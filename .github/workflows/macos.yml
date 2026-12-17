@@ -1,0 +1,62 @@
+name: macOS desktop
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/macos.yml'
+      - 'crates/**'
+      - 'Cargo.*'
+      - 'scripts/*macos*'
+      - 'scripts/third_party.py'
+      - 'docs/licenses/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, arch: arm64 }
+          - { runner: macos-15-intel, arch: x86_64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: crates/desk/web/package-lock.json
+      - name: Select stable Rust
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          rustup update stable --no-self-update
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target/release
+          key: macos-${{ matrix.arch }}-${{ hashFiles('Cargo.lock','crates/**/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: |
+            macos-${{ matrix.arch }}-${{ hashFiles('Cargo.lock','crates/**/Cargo.toml') }}-
+          save-always: true
+      - name: Build native app and verify packaged executables
+        run: bash scripts/build-macos.sh --test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Trellis-macos-${{ matrix.arch }}
+          path: target/macos/Trellis-v*-macos-*.zip
+          if-no-files-found: error
+          compression-level: 0
