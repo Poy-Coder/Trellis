@@ -156,12 +156,19 @@ export function PausePanel({ p }: { p: Panel }) {
   )
 }
 
+const codexSignals = new Set(['本轮执行中', '等待输入', '本轮中断', '本轮失败'])
+
 function Entry({ t }: { t: Task }) {
   const d = useDesk(),
     id = d.taskAgent(t),
     origin = d.taskSessions(t),
     s = origin.length === 1 ? origin[0] : undefined
   const pause = t.pause
+  const context = t.summary !== t.title ? t.summary : ''
+  const summary =
+    t.found?.agent === 'codex' && codexSignals.has(t.found.source)
+      ? [!t.localState && t.found.source, context].filter(Boolean).join(' · ')
+      : context || s?.detail
   return (
     <article className="resumeEntry">
       <div className="line">
@@ -192,12 +199,7 @@ function Entry({ t }: { t: Task }) {
         {t.title}
       </button>
       <p className="resumeNote">
-        {pause?.note ||
-          t.blocked_reason ||
-          t.next_action ||
-          (t.summary !== t.title ? t.summary : '') ||
-          s?.detail ||
-          '还没有接续备注'}
+        {pause?.note || t.blocked_reason || t.next_action || summary || '还没有接续备注'}
       </p>
       {pause?.resume && (
         <div className="resumeDay">
@@ -229,28 +231,30 @@ function Entry({ t }: { t: Task }) {
     </article>
   )
 }
+
+function Entries({ items }: { items: Task[] }) {
+  return (
+    <div className="resumeGrid">
+      {items.map((t) => (
+        <Entry key={t.id} t={t} />
+      ))}
+    </div>
+  )
+}
+
 export function Resume() {
   const d = useDesk()
   const [tab, setTab] = useState('all'),
     [q, setQ] = useState('')
   const filter = (t: Task) => d.inAgent(t, d.scope) && (d.taskMatch(t, q) || matches(q, t.pause?.note))
   const saved = d.paused.filter(filter)
-  const current = d.recent.filter(
-    (t) => filter(t) && !t.pause && t.status !== 'done' && t.status !== 'unsure',
-  )
+  const open = d.recent.filter((t) => !t.pause && t.status !== 'done' && filter(t))
+  const current = open.filter((t) => t.status !== 'unsure')
+  const pending = open.filter((t) => t.status === 'unsure')
   const stale = current.filter((t) => Date.now() - Date.parse(t.updated_at) >= 3 * 86400000)
-  const pending = d.recent.filter((t) => filter(t) && !t.pause && t.status === 'unsure')
-  const all = [...saved, ...current]
-  const list =
-    tab === 'saved'
-      ? saved
-      : tab === 'stale'
-        ? stale
-        : tab === 'pending'
-          ? pending
-          : tab === 'current'
-            ? current
-            : all
+  const primary: Record<string, Task[]> = { all: [...saved, ...current], saved, current, stale }
+  const list = primary[tab] || []
+  const showPending = (tab === 'all' || tab === 'pending') && pending.length > 0
   return (
     <>
       <Title title="继续工作" sub="跨会话找回文章、报表和未完工作。暂存后可记录下一步和提醒日期。">
@@ -261,7 +265,7 @@ export function Resume() {
           active={tab}
           set={setTab}
           items={{
-            all: '全部 ' + all.length,
+            all: '全部 ' + (saved.length + open.length),
             saved: '已暂存 ' + saved.length,
             current: '跟进中 ' + current.length,
             stale: '3 天未更新 ' + stale.length,
@@ -270,13 +274,19 @@ export function Resume() {
         />
         <Filter q={q} set={setQ} placeholder="搜索标题或接续备注" />
       </div>
-      {list.length ? (
-        <div className="resumeGrid">
-          {list.map((t) => (
-            <Entry key={t.id} t={t} />
-          ))}
-        </div>
-      ) : (
+      {list.length > 0 && <Entries items={list} />}
+      {showPending && (
+        <section className="resumePending" aria-labelledby="resumePendingTitle">
+          <div className="resumePendingHead">
+            <h2 id="resumePendingTitle">
+              待确认 <small>{pending.length}</small>
+            </h2>
+            <span>这些请求还没有明确进度，点击标题可以标记状态。</span>
+          </div>
+          <Entries items={pending} />
+        </section>
+      )}
+      {!list.length && !showPending && (
         <section className="box">
           <Empty title="这里暂时没有匹配的事项">从任务详情暂存进度，或先查看待确认的会话请求。</Empty>
         </section>

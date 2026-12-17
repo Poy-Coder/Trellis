@@ -2,6 +2,12 @@ use anyhow::{anyhow, Result};
 
 const DEFAULT_SERVICE: &str = "trellis-hub";
 const ACCOUNT: &str = "model-api-key";
+#[cfg(target_os = "macos")]
+const VAULT: &str = "macOS 钥匙串";
+#[cfg(windows)]
+const VAULT: &str = "Windows 凭据管理器";
+#[cfg(not(any(windows, target_os = "macos")))]
+const VAULT: &str = "系统凭据库";
 
 fn service() -> String {
     std::env::var("TRELLIS_CREDENTIAL_SERVICE")
@@ -10,25 +16,43 @@ fn service() -> String {
         .unwrap_or_else(|| DEFAULT_SERVICE.to_string())
 }
 
-fn entry() -> Result<keyring::Entry> {
-    keyring::Entry::new(&service(), ACCOUNT)
-        .map_err(|error| anyhow!("无法访问 Windows 凭据管理器：{error}"))
+fn entry(account: &str) -> Result<keyring::Entry> {
+    // keyring falls back to an in-memory mock on unsupported targets. A
+    // successful write there would vanish before the next Hub invocation.
+    anyhow::ensure!(
+        cfg!(any(windows, target_os = "macos")),
+        "当前平台尚未接入系统凭据库"
+    );
+    keyring::Entry::new(&service(), account).map_err(|_| anyhow!("无法访问{VAULT}"))
+}
+
+pub(crate) fn load(account: &str) -> Result<Option<String>> {
+    match entry(account)?.get_password() {
+        Ok(api_key) => Ok(Some(api_key)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => Err(anyhow!("无法读取模型密钥，请检查{VAULT}")),
+    }
+}
+
+pub(crate) fn set(account: &str, key: Option<&str>) -> Result<()> {
+    let entry = entry(account)?;
+    if let Some(key) = key {
+        return entry
+            .set_password(key)
+            .map_err(|_| anyhow!("无法保存模型密钥，请检查{VAULT}"));
+    }
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err(anyhow!("无法删除模型密钥，请检查{VAULT}")),
+    }
 }
 
 pub fn save_api_key(api_key: &str) -> Result<()> {
-    entry()?
-        .set_password(api_key.trim())
-        .map_err(|error| anyhow!("保存 API Key 到 Windows 凭据管理器失败：{error}"))
+    set(ACCOUNT, Some(api_key.trim()))
 }
 
 pub fn load_api_key() -> Result<Option<String>> {
-    match entry()?.get_password() {
-        Ok(api_key) => Ok(Some(api_key)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(anyhow!(
-            "读取 Windows 凭据管理器中的 API Key 失败：{error}"
-        )),
-    }
+    load(ACCOUNT)
 }
 
 pub fn has_api_key() -> bool {
@@ -36,11 +60,26 @@ pub fn has_api_key() -> bool {
 }
 
 pub fn delete_api_key() -> Result<()> {
-    match entry()?.delete_credential() {
-        Ok(()) => Ok(()),
-        Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(anyhow!(
-            "删除 Windows 凭据管理器中的 API Key 失败：{error}"
-        )),
+    set(ACCOUNT, None)
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    // Constructing a handle does not access a stored password or trigger
+    // a Keychain prompt. This is safe to run on a headless macOS builder.
+    #[test]
+    fn model_keys_use_native_persistent_credentials() -> Result<()> {
+        let handle = entry("trellis-credential-type-check")?;
+        #[cfg(windows)]
+        assert!(handle
+            .get_credential()
+            .is::<keyring::windows::WinCredential>());
+        #[cfg(target_os = "macos")]
+        assert!(handle
+            .get_credential()
+            .is::<keyring::macos::MacCredential>());
+        Ok(())
     }
 }

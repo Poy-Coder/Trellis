@@ -172,6 +172,9 @@ pub struct Store {
     data_dir: std::path::PathBuf,
 }
 
+#[path = "profiles.rs"]
+mod profiles;
+
 /// Exact values shown in the confirmation, never used as replacement fields.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]

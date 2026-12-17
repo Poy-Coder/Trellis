@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{env, fs::File, io::Read, path::PathBuf};
+use std::{fs::File, io::Read};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,10 +31,7 @@ struct Run {
 }
 
 pub fn scan() -> Result<Vec<Value>> {
-    let home = env::var_os("MYAGENTS_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|p| p.join(".myagents")))
-        .context("未找到 MyAgents 目录")?;
+    let home = crate::myagents::home_dir().context("未找到 MyAgents 目录")?;
     let path = home.join("tasks.jsonl");
     if !path.try_exists()? {
         return Ok(vec![]);

@@ -109,10 +109,21 @@ pub(crate) fn from_db(conn: &Connection) -> Result<Vec<(Session, String)>> {
     } else {
         "''"
     };
+    // A named child can have no nickname. Exclude internal reviews from
+    // request inference even when their generated names sound like tasks.
+    let origin = if has("thread_source") {
+        "thread_source"
+    } else {
+        "NULL"
+    };
+    let source = if has("source") { "source" } else { "NULL" };
     let mut query = conn.prepare(&format!(
-        "SELECT id, COALESCE(NULLIF(substr({name}, 1, 120), ''),
-                '子 Agent · ' || NULLIF(substr({nick}, 1, 60), ''),
-                CASE WHEN length(title) <= 80 AND instr(title, char(10)) = 0 THEN title END, ''),
+        "SELECT id, CASE WHEN {origin} IN ('subagent','guardian_review')
+                OR {source} LIKE '{{\"subagent\":%' OR NULLIF({nick}, '') IS NOT NULL
+                THEN '子 Agent · ' || COALESCE(NULLIF(substr({nick}, 1, 60), ''),
+                    NULLIF(substr({name}, 1, 80), ''), substr(id, -6))
+                ELSE COALESCE(NULLIF(substr({name}, 1, 120), ''),
+                CASE WHEN length(title) <= 80 AND instr(title, char(10)) = 0 THEN title END, '') END,
                 cwd, {stamp}, {rollout} FROM threads
          WHERE archived = 0 ORDER BY updated_at DESC, id LIMIT ?1"
     ))?;
@@ -238,6 +249,8 @@ struct Event<'a> {
     timestamp: DateTime<Utc>,
     #[serde(rename = "type")]
     kind: &'a str,
+    #[serde(alias = "threadId")]
+    thread_id: Option<&'a str>,
     #[serde(borrow)]
     payload: Header<'a>,
 }
@@ -246,15 +259,43 @@ struct Event<'a> {
 struct Header<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
+    #[serde(alias = "threadId")]
+    thread_id: Option<&'a str>,
+    #[serde(alias = "turnId")]
     turn_id: Option<&'a str>,
+    #[serde(borrow)]
+    item: Option<ItemHeader<'a>>,
 }
 
-fn apply_events(session: &mut Session, bytes: &[u8], now: DateTime<Utc>) {
+#[derive(Deserialize)]
+struct ItemHeader<'a> {
+    #[serde(alias = "threadId")]
+    thread_id: Option<&'a str>,
+}
+
+struct Turn<'a> {
+    id: Option<&'a str>,
+    state: &'static str,
+    detail: &'static str,
+    at: DateTime<Utc>,
+}
+
+fn latest_turn<'a>(id: &str, bytes: &'a [u8], now: DateTime<Utc>) -> Option<Turn<'a>> {
     for line in bytes.rsplit(|&b| b == b'\n') {
         let Ok(event) = serde_json::from_slice::<Event>(line) else {
             continue;
         };
-        if event.kind != "event_msg" || event.timestamp > now + chrono::Duration::seconds(30) {
+        if event.kind != "event_msg"
+            || event.timestamp > now + chrono::Duration::seconds(30)
+            || event.thread_id.is_some_and(|v| v != id)
+            || event.payload.thread_id.is_some_and(|v| v != id)
+            || event
+                .payload
+                .item
+                .as_ref()
+                .and_then(|item| item.thread_id)
+                .is_some_and(|v| v != id)
+        {
             continue;
         }
         let recent = now - event.timestamp <= chrono::Duration::minutes(2);
@@ -272,13 +313,24 @@ fn apply_events(session: &mut Session, bytes: &[u8], now: DateTime<Utc>) {
             }
             _ => continue,
         };
-        session.state = state.into();
-        session.detail = detail.into();
-        let stamp = event.timestamp.to_rfc3339_opts(SecondsFormat::Millis, true);
+        return Some(Turn {
+            id: event.payload.turn_id,
+            state,
+            detail,
+            at: event.timestamp,
+        });
+    }
+    None
+}
+
+fn apply_events(session: &mut Session, bytes: &[u8], now: DateTime<Utc>) {
+    if let Some(turn) = latest_turn(&session.id, bytes, now) {
+        session.state = turn.state.into();
+        session.detail = turn.detail.into();
+        let stamp = turn.at.to_rfc3339_opts(SecondsFormat::Millis, true);
         if stamp > session.updated_at {
             session.updated_at = stamp;
         }
-        break;
     }
 }
 

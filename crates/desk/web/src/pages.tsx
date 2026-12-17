@@ -1,3 +1,4 @@
+import { mac } from './platform'
 import { useState } from 'react'
 import { UpkeepAction, UpkeepOverview } from './upkeep'
 import {
@@ -51,7 +52,8 @@ function Trend({ items, agent, days }: { items: Session[]; agent: string; days: 
     (_, i) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - days + 1 + i),
   )
   const bins = ticks.map(
-    (day) => items.filter((s) => new Date(s.updated_at).toDateString() === day.toDateString()).length,
+    (day) =>
+      items.filter((s) => new Date(s.updated_at).toDateString() === day.toDateString()).length,
   )
   const max = Math.max(...bins, 1),
     step = 116 / (days - 1),
@@ -82,7 +84,14 @@ function Trend({ items, agent, days }: { items: Session[]; agent: string; days: 
       </defs>
       <path d={d + ' L118 48 H2 Z'} fill={'url(#g' + agent + ')'} />
       <path d={d} stroke="currentColor" strokeWidth={2.25} fill="none" strokeLinecap="round" />
-      <circle cx={118} cy={ys.at(-1)} r="3.3" fill="currentColor" stroke="white" strokeWidth="1.1" />
+      <circle
+        cx={118}
+        cy={ys.at(-1)}
+        r="3.3"
+        fill="currentColor"
+        stroke="white"
+        strokeWidth="1.1"
+      />
     </svg>
   )
 }
@@ -473,7 +482,8 @@ export function Board() {
           <Tabs
             items={{
               all: '全部任务',
-              extracted: '会话任务 ' + matched.filter((t) => t.found && t.status !== 'unsure').length,
+              extracted:
+                '会话任务 ' + matched.filter((t) => t.found && t.status !== 'unsure').length,
               hub: '中枢任务',
               ...(native.length || view === 'plans' ? { plans: '客户端任务 ' + plans.length } : {}),
               unsure: '待确认 ' + choices.length,
@@ -578,7 +588,9 @@ export function Board() {
                 <strong className="ellipsis">{j.name}</strong>
                 <div className="sub ellipsis">
                   {agentName(j.agent)} · {jobMode(j)} · 累计执行 {j.count ?? 0} 次
-                  {j.last?.at ? ' · 上次' + (j.last.ok ? '成功' : '失败') + ' ' + age(j.last.at) : ''}
+                  {j.last?.at
+                    ? ' · 上次' + (j.last.ok ? '成功' : '失败') + ' ' + age(j.last.at)
+                    : ''}
                 </div>
               </div>
               <State
@@ -727,20 +739,27 @@ export function Settings() {
       <section className="box config info">
         <Section title="任务与记忆同步" />
         <p>
-          点窗口关闭按钮可收起到系统托盘。双击桌面快捷方式或托盘图标可唤回工作台，右键托盘图标可退出。
+          {mac
+            ? '关闭窗口后工作台会继续运行。点击程序坞中的 Trellis 可重新打开窗口，按 ⌘ Q 退出。'
+            : '点窗口关闭按钮可收起到系统托盘。双击桌面快捷方式或托盘图标可唤回工作台，右键托盘图标可退出。'}
         </p>
         <p>
-          工作台每 15
-          秒刷新一次。窗口在后台时，新增待处理事项会通过任务栏提醒。会话状态来自本地索引和最新执行事件。“本轮结束”只表示一次执行已经结束，任务进度以
-          Hub 收到的上报和手动操作为准。
+          工作台每 15 秒刷新一次。{!mac && '窗口在后台时，新增待处理事项会通过任务栏提醒。'}
+          会话状态来自本地索引和最新执行事件。“本轮结束”只表示一次执行已经结束，任务进度以 Hub
+          收到的上报和手动操作为准。
         </p>
         <p>
           已配置 Trellis MCP 的 Agent 可通过 claim_task 和 report_progress 传入
-          session_ref，把会话与任务关联。原始记忆由 Hub 在启动或手动采集时读取，手写记忆仅保存在中枢。
+          session_ref，把会话与任务关联。原始记忆由 Hub
+          在启动或手动采集时读取，手写记忆仅保存在中枢。
         </p>
         <div className="codeLine">
           <code>{h.server.endpoint}</code>
-          <button className="ico" title="复制 MCP 地址" onClick={() => copy(h.server.endpoint, toast)}>
+          <button
+            className="ico"
+            title="复制 MCP 地址"
+            onClick={() => copy(h.server.endpoint, toast)}
+          >
             <Clipboard size={16} />
           </button>
         </div>

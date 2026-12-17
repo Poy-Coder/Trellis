@@ -5,6 +5,7 @@ mod manager_change;
 mod mcp;
 mod memory;
 mod model;
+mod model_endpoint;
 mod seed;
 
 use anyhow::{bail, Context, Result};
@@ -176,12 +177,18 @@ async fn manager_once(options: Options, db: &std::path::Path) -> Result<()> {
     use axum::{extract::State, Json};
     use serde_json::{json, Value};
     use std::io::Read;
-    let input: Value = serde_json::from_reader(std::io::stdin().lock().take(524288))?;
+    let mut input: Value = serde_json::from_reader(std::io::stdin().lock().take(524288))?;
+    let body = input.get_mut("body").map(Value::take).unwrap_or_default();
     let op = input["op"].as_str().unwrap_or("");
-    if !matches!(op, "probe" | "turn" | "change") {
+    let profile = matches!(
+        op,
+        "profiles" | "profile-save" | "profile-remove" | "profile-turn"
+    );
+    if !profile && !matches!(op, "probe" | "turn" | "change") {
         bail!("不支持的管理操作")
     }
-    let store = Arc::new(Store::manager_connection(db, options.demo, op == "change")?);
+    let write = matches!(op, "change" | "profile-save" | "profile-remove");
+    let store = Arc::new(Store::manager_connection(db, options.demo, write)?);
     let ctx = AppCtx {
         store,
         server: ServerInfo {
@@ -192,11 +199,11 @@ async fn manager_once(options: Options, db: &std::path::Path) -> Result<()> {
             demo: options.demo,
         },
     };
-    let body = input["body"].clone();
     let data = match op {
         "probe" => Ok(Json(json!({"version":1}))),
         "turn" => api::manager::turn(State(ctx), Ok(Json(serde_json::from_value(body)?))).await,
         "change" => manager_change::change(State(ctx), Json(body)).await,
+        _ if profile => api::manager::profile_once(ctx, op.to_owned(), body).await,
         _ => unreachable!(),
     };
     let result = match data {

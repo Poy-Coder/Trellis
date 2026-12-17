@@ -1,4 +1,4 @@
-"""Collect license texts offline for the Windows desktop release."""
+"""Collect license texts offline for a Windows or macOS desktop release."""
 
 import argparse
 import json
@@ -20,6 +20,16 @@ UPSTREAM = {
     "accesskit": ("AccessKit/accesskit", "f3026222559c7f5f46d8f25cb7404de68eb149f0"),
     "profiling": ("aclysma/profiling", "8271551172eb6fa4cba47369aedd93790c623df9"),
 }
+
+# These crates omit the repository-wide license in the .crate archive.
+# The older revisions have identical LICENSE.txt files. The newer LICENSE.md
+# documents which MIT/Apache/Zlib options are available for each component.
+OBJC2_MIT_REV = "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2"
+OBJC2_MIT = {OBJC2_MIT_REV, "5237cbf081d04ef75a1f6a207b4018e7c1ae7438",
+             "e282618be4c3a3b9542957e0c8540e9588472ce8"}
+OBJC2_MD = {"d7d2fa23ceaa5e6096c923b081040e5d81b3b9df", "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
+            "b4167b582b2f75f9a1be75495c41b765344fd03c", "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b"}
+DISPATCH_REV = "82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748"
 
 # The published crates omit the repository's root LICENSE. These source
 # revisions were checked against https://github.com/wravery/webview2-rs.
@@ -59,9 +69,12 @@ def cargo(command, *args):
 
 def cargo_packages(target):
     # Metadata alone may unify optional features from other workspace members.
-    # Ask Cargo for the three actual release roots with the build's feature set.
+    # The classic UI ships only in the Windows release.
+    roots = ["-p", "trellis", "-p", "hubd"]
+    if not target.endswith("-apple-darwin"):
+        roots += ["-p", "hub-ui"]
     meta = json.loads(cargo("metadata", "--format-version", "1", "--filter-platform", target))
-    tree = cargo("tree", "-p", "trellis", "-p", "hubd", "-p", "hub-ui", "--target", target,
+    tree = cargo("tree", *roots, "--target", target,
                  "--edges", "normal,build", "--prefix", "none", "--format", "{p}")
     selected = {tuple(line.split()[:2]) for line in tree.splitlines() if line.strip()}
     for pkg in meta["packages"]:
@@ -113,6 +126,23 @@ def font_notices(folder):
 
 def notices(name, folder, selected, standard):
     project = "egui" if name in EGUI else name
+    if name in {"block2", "objc-sys", "objc2", "dispatch"} or name.startswith("objc2-"):
+        revision = json.loads((folder / ".cargo_vcs_info.json").read_bytes())["git"]["sha1"]
+        mit = (LICENSES / "objc2-MIT.txt").read_text(encoding="utf-8").rstrip()
+        if name == "dispatch":
+            # rust-dispatch's manifest names the same author and MIT terms
+            # as the historical objc2 notice, but includes no license text.
+            if revision != DISPATCH_REV or selected != "MIT":
+                raise ValueError("Recheck the rust-dispatch author and license")
+            yield f"https://github.com/SSheldon/rust-dispatch/blob/{revision}/Cargo.toml (MIT)", mit
+            return
+        if selected != "MIT" or revision not in OBJC2_MIT | OBJC2_MD:
+            raise ValueError(f"Recheck the objc2 license for {name} at {revision}")
+        repo = "https://github.com/madsmtm/objc2/blob"
+        if revision in OBJC2_MD:
+            yield f"{repo}/{revision}/LICENSE.md", (LICENSES / "objc2-LICENSE.md").read_text(encoding="utf-8").rstrip()
+        yield f"{repo}/{OBJC2_MIT_REV}/LICENSE.txt", mit
+        return
     if project in UPSTREAM:
         repo, revision = UPSTREAM[project]
         if json.loads((folder / ".cargo_vcs_info.json").read_bytes())["git"]["sha1"] != revision:
@@ -173,6 +203,8 @@ def notices(name, folder, selected, standard):
 def package_text(standard, manager, name, version, expression, folder):
     selected = choice(expression)
     parts = [f"{manager}  {name}  {version}\nDeclared: {expression}\nSelected: {selected}"]
+    if manager == "Cargo" and selected == "MPL-2.0":
+        parts.append(f"Unmodified source: https://crates.io/api/v1/crates/{name}/{version}/download")
     for source, body in notices(name, folder, selected, standard):
         parts.append(f"--- {source} ---\n{body}")
     content = "\n\n".join(parts)
@@ -184,6 +216,7 @@ def package_text(standard, manager, name, version, expression, folder):
         "CDLA-Permissive-2.0": "community data license agreement", "ISC": "permission to use",
         "BSL-1.0": "boost software license", "OFL-1.1": "sil open font license",
         "Ubuntu-font-1.0": "ubuntu font licence version 1.0",
+        "MPL-2.0": "mozilla public license version 2.0",
     }
     for license_id in selected.split(" AND "):
         if license_id not in markers or markers[license_id] not in checked:
@@ -196,6 +229,7 @@ def main():
     parser.add_argument("--target", default="x86_64-pc-windows-gnullvm")
     parser.add_argument("--output", type=Path, default=OUTPUT)
     args = parser.parse_args()
+    mac = args.target.endswith("-apple-darwin")
     rust = sorted(cargo_packages(args.target))
     web = sorted(npm_packages())
     # Some published crates declare standard licenses but omit a copy of the
@@ -203,20 +237,25 @@ def main():
     folders = {name: path for name, _, _, path in rust}
     standard = {
         "Apache-2.0": (folders["winit"] / "LICENSE").read_text(encoding="utf-8").rstrip(),
-        "BSL-1.0": (folders["error-code"] / "LICENSE").read_text(encoding="utf-8").rstrip(),
     }
+    if "clipboard-win" in folders:
+        standard["BSL-1.0"] = (folders["error-code"] / "LICENSE").read_text(encoding="utf-8").rstrip()
+    components = "desktop, Hub and build dependencies" if mac else "desktop, Hub, classic UI and build dependencies"
     sections = [
         "Trellis | Third-party licenses and notices\n"
         f"Target: {args.target}\n"
-        f"Cargo: {len(rust)} packages (desktop, Hub, classic UI and build dependencies)\n"
+        f"Cargo: {len(rust)} packages ({components})\n"
         f"npm: {len(web)} packages (production dependency graph and Vite core)\n\n"
         "Some entries cover build-time components or unused portions of packages.\n"
-        "SQLite is listed under libsqlite3-sys. Lucide includes Feather notices.\n"
-        "Bundled egui fonts are listed under epaint_default_fonts.\n"
-        "For Microsoft WebView2Loader.dll, see Microsoft-WebView2-LICENSE.txt\n"
-        "and Microsoft-WebView2-NOTICE.txt alongside these notices.\n"
-        "https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47/License"
+        "SQLite is listed under libsqlite3-sys. Lucide includes Feather notices."
     ]
+    if not mac:
+        sections[0] += (
+            "\nBundled egui fonts are listed under epaint_default_fonts.\n"
+            "For Microsoft WebView2Loader.dll, see Microsoft-WebView2-LICENSE.txt\n"
+            "and Microsoft-WebView2-NOTICE.txt alongside these notices.\n"
+            "https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47/License"
+        )
     for manager, packages in [("Cargo", rust), ("npm", web)]:
         sections.extend(package_text(standard, manager, *pkg) for pkg in packages)
     args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -1,12 +1,13 @@
 //! Structured DSH task snapshots take precedence over the human prompt previews.
-use super::{visit, Row, INDEX};
+use super::{LastTurn, Projection, Row};
 use crate::{
     extract::{request_titles, safe_text},
     Extracted, Session,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use serde_json::Value;
+use std::collections::HashSet;
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -26,6 +27,7 @@ struct Todo {
 
 #[derive(Deserialize, Default)]
 struct Board {
+    id: Option<String>,
     #[serde(default)]
     tasks: Vec<TeamTask>,
 }
@@ -66,29 +68,145 @@ struct Outline {
 }
 
 // DSH turnOutline stores the first user-originated text preview per turn
-// (at most 50 UTF-16 code units). Ignore responses, drafts and tool events.
+// (at most 50 UTF-16 code units). A reply is never a new task. Retain only
+// the task ID in a completion receipt, never the reply or a tool event.
 #[derive(Deserialize)]
 struct Preview {
     seq: u64,
     prompt: String,
+    turn: Option<u64>,
+    #[serde(default, rename = "response", deserialize_with = "receipt")]
+    receipt: Option<String>,
 }
 
-pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
-    let selected: HashMap<&str, &Session> = sessions
-        .iter()
-        .filter(|s| s.agent == "dsh")
-        .map(|s| (s.id.as_str(), s))
-        .collect();
-    let mut out = Vec::new();
-    let Some(home) = std::env::home_dir().filter(|_| !selected.is_empty()) else {
-        return out;
+fn receipt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let value = Value::deserialize(d)?;
+    let Some(reply) = value.as_str().filter(|s| s.len() <= 1024) else {
+        return Ok(None);
     };
-    let _ = visit::<TaskRows>(
-        &home.join(INDEX),
-        |id| selected.contains_key(id),
-        |id, record| record.rows.extract(selected[id], &mut out),
-    );
-    out
+    let first = reply
+        .trim_start_matches([' ', '*'])
+        .split(['。', '\n'])
+        .next()
+        .unwrap_or("");
+    if !(first.starts_with("已") || first.starts_with("项目已") || first.starts_with("任务已"))
+        || !["标记为已完成", "标为已完成", "已结项", "移到「已完成」"]
+            .iter()
+            .any(|s| first.contains(s))
+        || [
+            "未能",
+            "失败",
+            "无法",
+            "尚未",
+            "不能",
+            "没有",
+            "尝试",
+            "待验收",
+        ]
+        .iter()
+        .any(|s| first.contains(s))
+    {
+        return Ok(None);
+    }
+    let mut ids = reply
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+        .filter(|s| {
+            s.len() == 10 && s.starts_with("t-") && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    let id = ids.next();
+    Ok(id
+        .filter(|id| ids.all(|other| other == *id))
+        .map(str::to_owned))
+}
+
+fn project_close_request(prompt: &str) -> bool {
+    let text: String = prompt.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut s = text.trim_end_matches(['。', '！', '!', '.']);
+    for prefixes in [
+        &["请", "麻烦"][..],
+        &["帮我"],
+        &["把", "将"],
+        &["这个", "当前", "该", "本"],
+    ] {
+        if let Some(rest) = prefixes.iter().find_map(|p| s.strip_prefix(p)) {
+            s = rest;
+        }
+    }
+    matches!(
+        s,
+        "项目标记为已完成"
+            | "项目标记为完成"
+            | "项目标为已完成"
+            | "项目标为完成"
+            | "项目结项"
+            | "项目已完成"
+            | "结束这个项目"
+            | "标记项目为已完成"
+            | "标记项目为完成"
+    )
+}
+
+impl TaskRows {
+    // A DSH lead may finish the project in Trellis without updating its native
+    // team checklist. Require a project-wide instruction AND the matching Hub
+    // transition in that exact closed turn. An idle agent is not evidence.
+    fn closed_project<'a>(
+        &'a self,
+        session: &Session,
+        turn: Option<LastTurn>,
+        hub: &Value,
+    ) -> Option<&'a str> {
+        let turn = turn?;
+        let team = self.agent_team.val.as_ref()?;
+        if !matches!(session.state.as_str(), "idle" | "done")
+            || self
+                .subagent
+                .val
+                .as_ref()
+                .is_some_and(|v| v["identity"].is_object())
+            || team.id.as_deref()? != session.id
+            || !team
+                .tasks
+                .iter()
+                .any(|t| matches!(status(&t.status), "doing" | "todo"))
+        {
+            return None;
+        }
+        let last = self.turn_outline.val.as_ref()?.turns.last()?;
+        if last.turn != Some(turn.number) || !project_close_request(&last.prompt) {
+            return None;
+        }
+        let id = last.receipt.as_deref()?;
+        let task = hub["tasks"].as_array()?.iter().find(|t| t["id"] == id)?;
+        if task["driver_agent"] != "dsh" || task["status"] != "done" || task["blocked"] == true {
+            return None;
+        }
+        let at = DateTime::parse_from_rfc3339(task["updated_at"].as_str()?)
+            .ok()?
+            .timestamp_millis();
+        // Hub timestamps can be rounded down to whole seconds.
+        (at <= turn.end_ms && at.saturating_add(999) >= turn.prompt_ms).then_some(id)
+    }
+}
+
+pub(super) fn read_board(
+    bytes: &[u8],
+    session: &mut Session,
+    turn: Option<LastTurn>,
+    hub: &Value,
+    out: &mut Vec<Extracted>,
+) {
+    let Ok(projection) = serde_json::from_slice::<Projection<TaskRows>>(bytes) else {
+        return;
+    };
+    let rows = projection.record.rows;
+    let closed = rows.closed_project(session, turn, hub);
+    if let Some(id) = closed {
+        session.detail = format!("项目已结项（Hub {id}） · DSH 原始记录 · {}", session.detail);
+        session.state = "done".into();
+    }
+    let is_closed = closed.is_some();
+    rows.extract(session, out, is_closed);
 }
 
 // DSH todo/write replaces the complete list and assigns no item IDs. Hide
@@ -193,7 +311,7 @@ fn same_subject(a: &str, b: &str) -> bool {
 }
 
 impl TaskRows {
-    fn extract(self, session: &Session, out: &mut Vec<Extracted>) {
+    fn extract(self, session: &Session, out: &mut Vec<Extracted>, closed: bool) {
         let mut keys = HashSet::new();
         let mut add = |key: String,
                        text: &str,
@@ -233,14 +351,20 @@ impl TaskRows {
             if item.status == "deleted" || item.id.is_empty() {
                 continue;
             }
-            let blocked = item.status != "completed"
+            let blocked = !closed
+                && item.status != "completed"
                 && item.blocked_by.iter().any(|id| !done.contains(id.as_str()));
+            let (raw, source) = match (closed, status(&item.status)) {
+                (true, "doing") => ("completed", "项目结项（原进行中）"),
+                (true, "todo") => ("completed", "项目结项（原待办）"),
+                _ => (item.status.as_str(), "团队任务"),
+            };
             add(
                 key("team", &item.id),
                 &item.subject,
-                &item.status,
+                raw,
                 blocked,
-                "团队任务",
+                source,
                 None,
             );
         }
@@ -348,7 +472,7 @@ mod tests {
             messages: None,
         };
         let mut out = Vec::new();
-        rows.extract(&session, &mut out);
+        rows.extract(&session, &mut out, false);
         out
     }
 

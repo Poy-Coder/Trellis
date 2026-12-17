@@ -42,6 +42,7 @@ pub(crate) fn private(s: &str) -> bool {
         || l == ".ssh"
         || l == ".aws"
         || l == ".gnupg"
+        || l == "keychains"
         || l == "id_rsa"
         || l == "id_ed25519"
         || [
@@ -66,9 +67,17 @@ pub(crate) fn private(s: &str) -> bool {
         ]
         .iter()
         .any(|k| l.contains(k))
-        || [".pem", ".p12", ".pfx", ".key", ".kdbx"]
-            .iter()
-            .any(|ext| l.ends_with(ext))
+        || [
+            ".pem",
+            ".p12",
+            ".pfx",
+            ".key",
+            ".kdbx",
+            ".keychain",
+            ".keychain-db",
+        ]
+        .iter()
+        .any(|ext| l.ends_with(ext))
 }
 fn acceptable_name(s: &str) -> bool {
     !private(s) && !s.chars().any(char::is_control)
@@ -79,13 +88,44 @@ fn reparse(meta: &fs::Metadata) -> bool {
         use std::os::windows::fs::MetadataExt;
         meta.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) != 0
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        // Darwin sys/stat.h, including not-yet-downloaded File Provider items.
+        const SF_DATALESS: u32 = 0x4000_0000;
+        meta.file_type().is_symlink() || meta.st_flags() & SF_DATALESS != 0
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         meta.file_type().is_symlink()
     }
 }
-fn local(path: &Path) -> Result<PathBuf> {
+
+#[cfg(target_os = "macos")]
+fn local_volume(path: &Path) -> bool {
+    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+    let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stats = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: name is NUL-terminated and the output buffer is only read
+    // when statfs reports that the entire structure has been initialized.
+    unsafe {
+        libc::statfs(name.as_ptr(), stats.as_mut_ptr()) == 0
+            && stats.assume_init().f_flags & libc::MNT_LOCAL as u32 != 0
+    }
+}
+
+pub(crate) fn local(path: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute(), "请选择本机绝对路径");
+    #[cfg(target_os = "macos")]
+    ensure!(
+        !path.as_os_str().as_encoded_bytes().starts_with(b"//")
+            && !["/Network", "/net", "/dev"]
+                .iter()
+                .any(|p| path.starts_with(p)),
+        "不访问网络磁盘或设备路径"
+    );
     #[cfg(windows)]
     {
         use windows::{core::HSTRING, Win32::Storage::FileSystem::GetDriveTypeW};
@@ -142,6 +182,8 @@ fn local(path: &Path) -> Result<PathBuf> {
             !reparse(&fs::symlink_metadata(parent).context("路径不存在或不可读")?),
             "不跟随符号链接、联接点或云端占位文件"
         );
+        #[cfg(target_os = "macos")]
+        ensure!(local_volume(parent), "不访问网络磁盘或设备路径");
     }
     let actual = fs::canonicalize(path)?;
     ensure!(
@@ -160,8 +202,15 @@ fn extension(path: &Path) -> String {
 }
 fn parse_path(raw: &str) -> PathBuf {
     let raw = raw.trim().trim_matches('"');
+    if let Some(tail) = raw.strip_prefix('~') {
+        if tail.is_empty() || tail.starts_with(['\\', '/']) {
+            if let Some(home) = env::home_dir() {
+                return home.join(tail.trim_start_matches(['\\', '/']));
+            }
+        }
+    }
+    #[cfg(windows)]
     for (s, var) in [
-        ("~", "USERPROFILE"),
         ("%USERPROFILE%", "USERPROFILE"),
         ("%APPDATA%", "APPDATA"),
         ("%LOCALAPPDATA%", "LOCALAPPDATA"),
@@ -196,6 +245,40 @@ fn compact(v: &str) -> String {
         .collect::<String>()
         .to_lowercase()
 }
+
+fn search_bases() -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    #[cfg(windows)]
+    for name in ["APPDATA", "LOCALAPPDATA", "PROGRAMDATA"] {
+        if let Some(path) = env::var_os(name) {
+            bases.push(PathBuf::from(path));
+        }
+    }
+    if let Some(home) = env::home_dir() {
+        for sub in [
+            ".config",
+            ".local/share",
+            ".local/state",
+            #[cfg(windows)]
+            "Documents",
+            #[cfg(windows)]
+            "AppData/Local/Packages",
+            #[cfg(target_os = "macos")]
+            "Library/Application Support",
+            #[cfg(target_os = "macos")]
+            "Library/Containers",
+            #[cfg(target_os = "macos")]
+            "Library/Group Containers",
+            #[cfg(target_os = "macos")]
+            "Library/Logs",
+        ] {
+            bases.push(home.join(sub));
+        }
+        bases.push(home);
+    }
+    bases
+}
+
 fn discover(app: &App, p: &Value) -> Result<Value> {
     let raw = p["path"].as_str().unwrap_or_default().trim();
     let name = compact(p["name"].as_str().unwrap_or_default());
@@ -209,23 +292,7 @@ fn discover(app: &App, p: &Value) -> Result<Value> {
             name.chars().count() >= 2,
             "请提供至少两个字的 Agent 名称，或指定路径"
         );
-        let mut bases: Vec<_> = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA"]
-            .into_iter()
-            .filter_map(env::var_os)
-            .map(PathBuf::from)
-            .collect();
-        if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
-            for sub in [
-                ".config",
-                ".local/share",
-                ".local/state",
-                "Documents",
-                "AppData/Local/Packages",
-            ] {
-                bases.push(home.join(sub))
-            }
-        }
-        for dir in bases {
+        for dir in search_bases() {
             if local(&dir).is_err() {
                 continue;
             }
@@ -259,6 +326,10 @@ fn discover(app: &App, p: &Value) -> Result<Value> {
             continue;
         };
         if reparse(&meta) {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if !local_volume(&path) {
             continue;
         }
         if meta.is_dir() && depth < 5 {
@@ -434,10 +505,10 @@ fn quoted(s: &str) -> String {
 }
 fn sqlite(path: &Path, only: Option<&str>) -> Result<Vec<Collection>> {
     // Immutable snapshots never create -wal or -shm sidecars. Uncheckpointed rows may be missing.
-    let file = path
-        .to_str()
-        .context("无法识别数据库路径")?
-        .replace('\\', "/")
+    let file = path.to_str().context("无法识别数据库路径")?;
+    #[cfg(windows)]
+    let file = file.replace('\\', "/");
+    let file = file
         .replace('%', "%25")
         .replace('#', "%23")
         .replace('?', "%3F");
@@ -1120,5 +1191,22 @@ mod tests {
         assert!(local(Path::new("..\\test")).is_err());
         assert!(local(Path::new("\\\\example\\share\\index.db")).is_err());
         assert!(local(Path::new("C:\\test.txt:stream")).is_err());
+        assert!(private("Keychains"));
+        assert!(private("login.keychain-db"));
+    }
+    #[test]
+    fn home_shorthand_stays_in_the_user_profile() {
+        let Some(home) = env::home_dir() else { return };
+        assert_eq!(parse_path("~"), home);
+        assert_eq!(
+            parse_path("~/.example/threads.json"),
+            home.join(".example/threads.json")
+        );
+        assert_eq!(
+            parse_path("~someone/.example"),
+            Path::new("~someone/.example")
+        );
+        #[cfg(target_os = "macos")]
+        assert!(search_bases().contains(&home.join("Library/Application Support")));
     }
 }

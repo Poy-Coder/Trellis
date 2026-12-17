@@ -2,12 +2,14 @@
 //! Never press keys, send messages, or type into an arbitrary focused control.
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
+use std::sync::Mutex;
+#[cfg(windows)]
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
     thread::sleep,
     time::Duration,
 };
+#[cfg(windows)]
 use windows::{
     core::{w, BSTR, HSTRING, PCWSTR, PWSTR},
     Win32::{
@@ -35,7 +37,9 @@ use windows::{
     },
 };
 
+#[cfg(windows)]
 struct Com;
+#[cfg(windows)]
 impl Drop for Com {
     fn drop(&mut self) {
         unsafe { CoUninitialize() }
@@ -47,6 +51,33 @@ fn codex_url(id: &str) -> Result<String> {
     Ok(format!("codex://threads/{id}"))
 }
 
+#[cfg(target_os = "macos")]
+fn shell_open(url: &str) -> Result<()> {
+    // Only codex_url() can supply a URL. Never pass a prompt or a file path.
+    let status = std::process::Command::new("/usr/bin/open")
+        .args(["-a", "Codex", url])
+        .status()?;
+    ensure!(status.success(), "未能启动 Codex，请在客户端搜索会话标题");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn activate_client(dsh: bool) -> &'static str {
+    // DSH and MyAgents don't have a verified per-session link here. Only
+    // activate a known application. The search string stays in Trellis.
+    let name = if dsh { "DeepSeek Harness" } else { "MyAgents" };
+    if std::process::Command::new("/usr/bin/open")
+        .args(["-a", name])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        "activated"
+    } else {
+        "manual"
+    }
+}
+
+#[cfg(windows)]
 fn shell_open(url: &str) -> Result<()> {
     let target = HSTRING::from(url);
     let r = unsafe {
@@ -63,6 +94,7 @@ fn shell_open(url: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn registered_myagents() -> Result<PathBuf> {
     let mut buf = [0u16; 2048];
     let mut len = (buf.len() * 2) as u32;
@@ -96,7 +128,9 @@ fn registered_myagents() -> Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(windows)]
 type El = IUIAutomationElement;
+#[cfg(windows)]
 unsafe fn app_window(
     ui: &IUIAutomation,
     name: &str,
@@ -154,6 +188,7 @@ unsafe fn app_window(
     Ok(window)
 }
 
+#[cfg(windows)]
 unsafe fn controls(
     ui: &IUIAutomation,
     root: &El,
@@ -175,6 +210,7 @@ unsafe fn controls(
     Ok(items)
 }
 
+#[cfg(windows)]
 unsafe fn invoke(el: &El, hwnd: HWND, expected: &str) -> Result<()> {
     let pattern = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)?;
     ensure!(
@@ -188,9 +224,11 @@ unsafe fn invoke(el: &El, hwnd: HWND, expected: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(windows, test))]
 fn compact(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+#[cfg(any(windows, test))]
 fn candidate(name: &str, title: &str, dsh: bool) -> bool {
     let (n, t) = (compact(name), compact(title));
     if t.chars().count() < 2
@@ -221,6 +259,7 @@ fn candidate(name: &str, title: &str, dsh: bool) -> bool {
     rename_or_pin && delete
 }
 
+#[cfg(windows)]
 fn contains(outer: RECT, inner: RECT) -> bool {
     inner.left < inner.right
         && inner.top < inner.bottom
@@ -230,6 +269,7 @@ fn contains(outer: RECT, inner: RECT) -> bool {
         && outer.bottom >= inner.bottom
 }
 
+#[cfg(windows)]
 fn search_bounds(window: RECT, area: RECT, edit: RECT) -> bool {
     // The whole document is not a search area. Require a bounded popover,
     // history panel or search dialog containing both edit and result.
@@ -241,6 +281,7 @@ fn search_bounds(window: RECT, area: RECT, edit: RECT) -> bool {
                 < window.bottom.saturating_sub(window.top).saturating_mul(9) / 10)
 }
 
+#[cfg(windows)]
 unsafe fn result_row(
     ui: &IUIAutomation,
     root: &El,
@@ -308,6 +349,7 @@ unsafe fn result_row(
     Ok(None)
 }
 
+#[cfg(windows)]
 unsafe fn confirm_result(
     ui: &IUIAutomation,
     root: &El,
@@ -331,6 +373,7 @@ unsafe fn confirm_result(
     invoke(&row, hwnd, &label)
 }
 
+#[cfg(windows)]
 unsafe fn locate(dsh: bool, term: &str, title: &str, unique: bool) -> Result<&'static str> {
     let ui: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
     let exe = if dsh {
@@ -444,6 +487,7 @@ unsafe fn locate(dsh: bool, term: &str, title: &str, unique: bool) -> Result<&'s
     Ok("manual")
 }
 
+#[cfg(any(windows, test))]
 fn unique_title<'a>(titles: impl Iterator<Item = &'a str>, title: &str) -> bool {
     let normalized = compact(title).to_lowercase();
     !normalized.is_empty()
@@ -471,7 +515,11 @@ pub fn jump(p: &Value) -> Result<Value> {
         sessions.iter().any(|s| s.id == sid),
         "客户端索引没有匹配此会话，请复制会话 ID 手动查找"
     );
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+    #[cfg(windows)]
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?
+    };
+    #[cfg(windows)]
     let _com = Com;
     if agent == "codex" {
         shell_open(&codex_url(sid)?)?;
@@ -495,12 +543,18 @@ pub fn jump(p: &Value) -> Result<Value> {
             && crate::extract::safe_text(term),
         "请通过客户端历史记录定位"
     );
-    let unique = unique_title(sessions.iter().map(|a| a.title.as_str()), &s.title);
-    let mode = unsafe { locate(dsh, term, &s.title, unique) }.unwrap_or("manual");
+    #[cfg(windows)]
+    let mode = {
+        let unique = unique_title(sessions.iter().map(|a| a.title.as_str()), &s.title);
+        unsafe { locate(dsh, term, &s.title, unique) }.unwrap_or("manual")
+    };
+    #[cfg(target_os = "macos")]
+    let mode = activate_client(dsh);
     Ok(
         json!({"mode":mode,"term":term,"parent":target!=sid,"message":match mode{
             "invoked" if target!=sid=>"已请求打开子会话所属的 DSH 主会话",
             "invoked"=>"已请求打开匹配的会话",
+            "activated"=>"已请求打开客户端，请复制下方搜索词查找会话",
             "results"=>"已填入搜索，请在客户端确认匹配结果",
             "existing"=>"保留了客户端原有搜索，请手动选择会话",
             _=>"未能自动定位，请使用下方搜索词"
@@ -542,6 +596,7 @@ mod tests {
         ));
     }
 
+    #[cfg(windows)]
     #[test]
     fn require_a_distinct_search_region_containing_the_edit() {
         let window = RECT {

@@ -55,7 +55,7 @@ pub(crate) fn safe_text(text: &str) -> bool {
 
 // These checks run before splitting a message so a second line of a pasted
 // credential, diagnostic or tool response cannot become its own candidate.
-fn ordinary_request(text: &str) -> bool {
+pub(crate) fn ordinary_request(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() || !safe_text(t) || t.starts_with(['<', '{', '[', '/', '#', '>']) {
         return false;
@@ -370,9 +370,8 @@ impl Cache {
         mut found: Vec<Extracted>,
     ) -> Vec<Extracted> {
         if !demo {
-            let scanners: [(&str, fn(&[Session]) -> Vec<Extracted>); 3] = [
+            let scanners: [(&str, fn(&[Session]) -> Vec<Extracted>); 2] = [
                 ("myagents", crate::myagents::tasks),
-                ("dsh", crate::dsh::tasks),
                 ("codex", crate::codex::tasks),
             ];
             for (agent, scan) in scanners {

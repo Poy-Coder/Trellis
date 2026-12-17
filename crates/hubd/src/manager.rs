@@ -34,6 +34,18 @@ pub(super) async fn version() -> Json<Value> {
     Json(json!({ "version": 1 }))
 }
 
+/// Only called from the companion process on inherited pipes. Never routed over HTTP.
+pub(crate) async fn profile_once(ctx: AppCtx, op: String, body: Value) -> ApiResult<Value> {
+    if ctx.server.demo {
+        return Err(api_error("演示模式不支持外部模型配置"));
+    }
+    tokio::task::spawn_blocking(move || ctx.store.profile_request(&op, body))
+        .await
+        .map_err(|_| api_error("模型配置操作异常"))?
+        .map(Json)
+        .map_err(api_error)
+}
+
 pub(crate) async fn turn(
     State(ctx): State<AppCtx>,
     input: Result<Json<Turn>, JsonRejection>,
@@ -60,6 +72,33 @@ pub(crate) async fn turn(
 }
 
 impl Turn {
+    pub(crate) fn profile_message(
+        self,
+        saved: ModelSettings,
+        load_key: impl FnOnce() -> Result<String>,
+    ) -> Result<Value> {
+        let mut config = self.checked_config(saved)?;
+        config.api_key = load_key()?;
+        // An HTTP error from a provider may quote its Authorization header.
+        let message = crate::model::manager_completion(&config, &self.messages, self.tools)
+            .map_err(|_| {
+                anyhow::anyhow!("模型调用失败，请检查服务地址、API Key、模型名称和工具支持")
+            })?;
+        // Some local servers use a one-character placeholder. Do not match it
+        // against ordinary text such as JSON field names.
+        let quoted = json!(config.api_key).to_string();
+        let marker = if config.api_key.len() < 8 {
+            &quoted[..]
+        } else {
+            &quoted[1..quoted.len() - 1]
+        };
+        ensure!(
+            !message.to_string().contains(marker),
+            "已拦截包含密钥的模型回复"
+        );
+        Ok(json!({"message":message}))
+    }
+
     /// Treat the desktop's identity as a precondition, never a destination.
     /// Resolve credentials only after the entire request has been checked.
     fn checked_config(&self, saved: ModelSettings) -> Result<ModelConfig> {
@@ -204,6 +243,11 @@ mod tests {
             },
         };
         assert_eq!(version().await.0, json!({"version":1}));
+        for op in ["profiles", "profile-save", "profile-remove", "profile-turn"] {
+            assert!(profile_once(ctx.clone(), op.to_string(), Value::Null)
+                .await
+                .is_err());
+        }
         let (_, Json(error)) = turn(State(ctx), Ok(Json(request()))).await.unwrap_err();
         assert_eq!(error["error"], "演示模式不调用模型");
     }

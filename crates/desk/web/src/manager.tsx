@@ -12,7 +12,6 @@ import {
   ShieldCheck,
   LoaderCircle,
   ClipboardCopy,
-  X,
 } from 'lucide-react'
 import Markdown from 'react-markdown'
 import gfm from 'remark-gfm'
@@ -30,7 +29,8 @@ import {
   type Proposal,
 } from './managerActions'
 
-type Info = { configured: boolean; legacy?: boolean; model: string; identity: string }
+import { useManagerModels } from './useManagerModels'
+import type { ModelProfile as Info } from './modelSettings'
 type Message = {
   id: number
   q: string
@@ -41,14 +41,6 @@ type Message = {
   scope: string
   note?: string
   results: Result[]
-}
-type Draft = {
-  q: string
-  info: Info
-  scope: string
-  results: Result[]
-  ticket?: string
-  pending?: string[]
 }
 type Turn = { reply: string } | { ticket: string; calls: ToolCall[] }
 const examples = ['今日日报', '本周周报', '哪些任务重复了？', '3 天没更新的任务', '长期维护有哪些？']
@@ -175,53 +167,36 @@ export function Manager() {
   const [log, setLog] = useState<Message[]>([])
   const [q, setQ] = useState(''),
     [scope, setScope] = useState('')
-  const [info, setInfo] = useState<Info>()
-  const [model, setModel] = useState(false),
-    [draft, setDraft] = useState<Draft>()
   const [include, setInclude] = useState(false)
   const [waiting, setWaiting] = useState('')
+  const run = useRef(0)
+  const blocked = !!waiting
+  const models = useManagerModels(active, blocked)
+  const { info } = models
   const area = useRef<HTMLDivElement>(null),
     input = useRef<HTMLTextAreaElement>(null)
   const live = useRef(d)
   live.current = d
   const serial = useRef(0)
   useEffect(() => {
-    if (!active) return
-    let ok = true
-    request<Info>('manager-info')
-      .then((r) => {
-        if (ok) {
-          setInfo(r)
-          if (!r.configured) setModel(false)
-        }
-      })
-      .catch(() => {
-        if (ok) {
-          setInfo(undefined)
-          setModel(false)
-        }
-      })
-    return () => {
-      ok = false
-    }
-  }, [active])
+    setInclude(false)
+  }, [scope, info?.identity])
   useEffect(() => {
     if (!active || !area.current) return
     const node = area.current
     const last = node.querySelector<HTMLElement>('.exchange:last-child')
     node.scrollTop = last ? last.offsetTop - 8 : node.scrollHeight
-    if (!draft) input.current?.focus()
-  }, [log, active, waiting, draft])
-  const history = draft
+    if (!blocked) input.current?.focus()
+  }, [log, active, waiting])
+  const history = info
     ? log
-        .filter((m) => m.identity === draft.info.identity && m.scope === draft.scope)
+        .filter((m) => m.identity === info.identity && m.scope === scope)
         .slice(-3)
         .flatMap((m) => [
           { role: 'user', content: m.q.slice(0, 1000) },
           { role: 'assistant', content: m.reply.slice(0, 1000) },
         ])
     : []
-  const blocked = !!waiting || !!draft
   function publish(
     question: string,
     results: Result[],
@@ -241,56 +216,63 @@ export function Manager() {
     }
     setLog((v) => [...v.slice(-29), next])
     setQ('')
-    setDraft(undefined)
   }
-  function stopDraft(v: Draft, show = false) {
-    if (v.ticket) request('manager-cancel', { ticket: v.ticket }).catch(() => {})
-    if (show) publish(v.q, v.results)
-    else setDraft(undefined)
-  }
-  async function submit(v: Draft) {
-    if (waiting) return
-    setWaiting(v.q)
-    setDraft(undefined)
+  async function submit(question: string, profile: Info) {
+    const serial = ++run.current
+    setWaiting(question)
+    setQ(question)
+    let ticket: string | undefined
+    let pending: string[] = []
+    const results: Result[] = []
+    const cancel = (id: string) => request('manager-cancel', { ticket: id }).catch(() => {})
     try {
-      const res = await request<Turn>('manager-ask', {
-        model: v.info.model,
-        identity: v.info.identity,
-        ...(v.ticket
-          ? { ticket: v.ticket, results: v.pending }
-          : {
-              question: v.q,
-              scope: v.scope ? d.agentName(v.scope) : '全部 Agent',
-              history: include ? history : [],
-            }),
-      })
-      if ('reply' in res) {
-        publish(v.q, v.results, { info: v.info, reply: res.reply })
-        return
+      // A user enables this destination once. A turn can only query the
+      // selected scope or create a preview. Mutations require a separate click.
+      for (let round = 0; round <= 3; round++) {
+        const res: Turn = await request<Turn>('manager-ask', {
+          model: profile.model,
+          profile_id: profile.id,
+          identity: profile.identity,
+          ...(ticket
+            ? { ticket, results: pending }
+            : {
+                question,
+                scope: scope ? d.agentName(scope) : '全部 Agent',
+                history: include ? history : [],
+              }),
+        })
+        if (run.current !== serial) {
+          if ('ticket' in res) void cancel(res.ticket)
+          return
+        }
+        if ('reply' in res) {
+          publish(question, results, { info: profile, reply: res.reply })
+          return
+        }
+        ticket = res.ticket
+        const next = res.calls.map((call) => execute(live.current, scope, call))
+        let offset = results.reduce((n, r) => n + r.items.length, 0)
+        pending = next.map((r) => {
+          const text = r.context.replace(/^\[(\d+)\]/gm, (_, n) => '[' + (Number(n) + offset) + ']')
+          offset += r.items.length
+          return text
+        })
+        results.push(...next)
       }
-      // The model can request pure queries and previews only. Never interpret
-      // a returned string as a route, external URI, instruction, or edit.
-      const newResults = res.calls.map((call) => execute(live.current, v.scope, call))
-      let offset = v.results.reduce((n, r) => n + r.items.length, 0)
-      const pending = newResults.map((r) => {
-        const s = r.context.replace(/^\[(\d+)\]/gm, (_, n) => '[' + (Number(n) + offset) + ']')
-        offset += r.items.length
-        return s
-      })
-      setDraft({ ...v, ticket: res.ticket, pending, results: [...v.results, ...newResults] })
+      throw Error('已达到工具查询次数上限')
     } catch (e) {
-      if (v.ticket) request('manager-cancel', { ticket: v.ticket }).catch(() => {})
-      const results = v.results.length
-        ? v.results
-        : [localQuestion(live.current, v.scope, v.q, log.at(-1))]
+      if (ticket) void cancel(ticket)
+      if (run.current !== serial) return
+      const message = (e as Error).message.slice(0, 140)
+      if (/模型设置已变更|确认启用此模型|完善服务地址/.test(message)) models.deactivate()
       publish(
-        v.q,
-        results,
+        question,
+        results.length ? results : [localQuestion(live.current, scope, question, log.at(-1))],
         undefined,
-        '模型请求未完成，以下是本机结果。' + (e as Error).message.slice(0, 140),
+        '模型请求未完成，以下是本机结果。' + message,
       )
     } finally {
-      setWaiting('')
+      if (run.current === serial) setWaiting('')
     }
   }
   function ask(raw: string) {
@@ -367,11 +349,8 @@ export function Manager() {
       setQ('')
       return
     }
-    if (model && info?.configured) {
-      setQ(v)
-      setInclude(false)
-      setDraft({ q: v, scope, info, results: [] })
-    } else publish(v, [localQuestion(d, scope, v, log.at(-1))])
+    if (info) void submit(v, info)
+    else publish(v, [localQuestion(d, scope, v, log.at(-1))])
   }
   const match = (id?: string) => !scope || id === scope
   const totals = [
@@ -384,6 +363,7 @@ export function Manager() {
     <section className="manager">
       <Title title="管理助手">
         <div className="line">
+          {models.buttons}
           <button className="btn" onClick={() => d.open({ type: 'discover' })}>
             接入助手
           </button>
@@ -393,6 +373,7 @@ export function Manager() {
               title="新对话，仅清空当前窗口"
               disabled={blocked}
               onClick={() => {
+                setInclude(false)
                 setLog([])
                 setQ('')
               }}
@@ -416,7 +397,7 @@ export function Manager() {
         </div>
       </Title>
       <div className="managerStream" ref={area}>
-        {log.length === 0 && !waiting && !draft && (
+        {log.length === 0 && !waiting && (
           <div className="welcome">
             <span className="managerMark">
               <Sparkles size={29} />
@@ -456,141 +437,90 @@ export function Manager() {
         {log.map((m) => (
           <Reply entry={m} key={m.id} />
         ))}
-        {draft && (
-          <div className="exchange">
-            <div className="question">{draft.q}</div>
-            <div className="toolTrail">
-              {draft.results.map((r, i) => (
-                <span key={i}>{toolNames[r.name]}</span>
-              ))}
-            </div>
-            {draft.ticket && (
-              <p className="toolHint">
-                已在本机完成查询，下面是本轮新增的资料。可直接查看本机结果，或继续让模型分析。
-              </p>
-            )}
-          </div>
-        )}
         {waiting && (
           <div className="exchange">
             <div className="question">{waiting}</div>
             <div className="line">
               <LoaderCircle size={17} className="spin" />
               正在整理相关记录…
+              <button
+                className="textBtn"
+                onClick={() => {
+                  ++run.current
+                  setWaiting('')
+                }}
+              >
+                停止后续查询
+              </button>
             </div>
           </div>
         )}
       </div>
       <div className="managerFoot">
-        {draft ? (
-          <div className="compose preview">
-            <div className="line">
-              <strong>
-                {draft.ticket ? '核对工具结果' : '发送前核对'} · {draft.info.model}
-              </strong>
-              <span className="spacer" />
-              <button className="ico" title="取消发送" onClick={() => stopDraft(draft)}>
-                <X size={16} />
+        {log.length > 0 && (
+          <div className="quickLinks">
+            {shortcuts.map((v) => (
+              <button disabled={blocked} key={v.key} onClick={() => ask(v.q)}>
+                {v.label}
               </button>
-            </div>
-            <p>
-              {draft.ticket
-                ? '确认后将把以下资料加入本轮对话并发送给模型。任务变更仍需单独确认。'
-                : '仅发送问题和范围。查询结果会在下一步单独核对，Trellis 不保存助手聊天历史。'}
-            </p>
-            <pre>
-              {draft.ticket
-                ? draft.pending!.join('\n\n')
-                : '查询范围 ' +
-                  (draft.scope ? d.agentName(draft.scope) : '全部 Agent') +
-                  '\n' +
-                  draft.q +
-                  (include ? '\n\n' + history.map((m) => m.content).join('\n') : '')}
-            </pre>
-            <div className="line">
-              {!draft.ticket && !!history.length && (
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={include}
-                    onChange={(e) => setInclude(e.target.checked)}
-                  />
-                  附带最近 {history.length / 2} 轮模型对话
-                </label>
-              )}
-              <span className="spacer" />
-              <button className="btn" onClick={() => stopDraft(draft, !!draft.ticket)}>
-                {draft.ticket ? '仅看本机结果' : '返回'}
-              </button>
-              <button className="btn primary" onClick={() => submit(draft)}>
-                {draft.ticket ? '发送查询结果' : '发送给模型'}
-              </button>
-            </div>
+            ))}
           </div>
-        ) : (
-          <>
-            {log.length > 0 && (
-              <div className="quickLinks">
-                {shortcuts.map((v) => (
-                  <button disabled={blocked} key={v.key} onClick={() => ask(v.q)}>
-                    {v.label}
-                  </button>
-                ))}
-              </div>
-            )}
-            <div className="compose">
-              <textarea
-                rows={2}
-                maxLength={3000}
-                ref={input}
-                aria-label="询问管理助手"
-                value={q}
-                onChange={(e) => setQ(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault()
-                    ask(q)
-                  }
-                }}
-                placeholder={
-                  model
-                    ? '向管理助手提问，发送前可以核对引用内容…'
-                    : '问问进度，或输入「把“任务标题”优先级改为高」…'
-                }
-              />
-              <div className="line">
-                <select
-                  aria-label="回答方式"
-                  disabled={blocked}
-                  value={model ? 'ai' : 'local'}
-                  onChange={(e) => setModel(e.target.value === 'ai')}
-                >
-                  <option value="local">本机汇总</option>
-                  {info?.configured && <option value="ai">{info.model}</option>}
-                </select>
-                <span className="spacer" />
-                <span className="sendHelp">{model ? 'Enter 预览' : 'Enter 提问'}</span>
-                <button
-                  aria-label={model ? '预览发送内容' : '提问'}
-                  className="sendAsk"
-                  disabled={blocked || !q.trim()}
-                  onClick={() => ask(q)}
-                >
-                  <ArrowUp size={19} />
-                </button>
-              </div>
-            </div>
-            <div className="privacy">
-              <ShieldCheck size={13} />
-              {model
-                ? '发送工具结果前由你核对，当前对话只保存在内存中'
-                : info?.legacy
-                  ? '当前 Hub 版本较旧，请重启配套 Hub 后使用模型工具'
-                  : '使用本机工具，不向模型发送数据'}
-            </div>
-          </>
         )}
+        <div className="compose">
+          <textarea
+            disabled={blocked}
+            rows={2}
+            maxLength={3000}
+            ref={input}
+            aria-label="询问管理助手"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                ask(q)
+              }
+            }}
+            placeholder={info ? '向管理助手提问…' : '问问进度，或输入「把“任务标题”优先级改为高」…'}
+          />
+          <div className="line">
+            {models.selector}
+            {info && history.length > 0 && (
+              <label className="modelHistory" title="仅附带同一模型和范围最近最多 3 轮问答">
+                <input
+                  type="checkbox"
+                  disabled={blocked}
+                  aria-label="附带最近对话"
+                  checked={include}
+                  onChange={(e) => setInclude(e.target.checked)}
+                />
+                附带最近 {history.length / 2} 轮
+              </label>
+            )}
+            <span className="spacer" />
+            <span className="sendHelp">Enter 提问</span>
+            <button
+              aria-label="提问"
+              className="sendAsk"
+              disabled={blocked || !q.trim()}
+              onClick={() => ask(q)}
+            >
+              <ArrowUp size={19} />
+            </button>
+          </div>
+        </div>
+        <div className="privacy">
+          <ShieldCheck size={13} />
+          {info
+            ? '问题与查询结果会自动发给 ' + info.model + ' · 修改任务需确认'
+            : models.error
+              ? '模型配置暂不可用 · ' + models.error
+              : models.legacy
+                ? '请更新配套 Hub 后使用外部模型'
+                : '使用本机工具，不向模型发送数据'}
+        </div>
       </div>
+      {models.modal}
     </section>
   )
 }

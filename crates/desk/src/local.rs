@@ -17,6 +17,7 @@ fn init(c: &Connection) -> Result<()> {
         "
         PRAGMA foreign_keys = ON;
         CREATE TABLE IF NOT EXISTS classification(id TEXT PRIMARY KEY, state TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS model_consent(profile TEXT PRIMARY KEY, identity TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS mapped_sources(id TEXT PRIMARY KEY, config TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS pauses(id TEXT PRIMARY KEY, record TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS upkeep(id TEXT PRIMARY KEY, record TEXT NOT NULL);

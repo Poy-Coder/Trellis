@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ArrowRight, FolderSearch, Database, ShieldCheck, ChevronDown, Copy, Trash2 } from 'lucide-react'
 import { useDesk, request, copy, type Panel, type Profile } from './store'
+import type { ModelProfile } from './modelSettings'
 import './discover.css'
 type FileRow = { path: string; size: number }
 type Probe = { roots: string[]; files: FileRow[]; partial: boolean }
@@ -31,7 +32,9 @@ export function Discover({ p }: { p: Panel }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(''),
     [answer, setAnswer] = useState('')
-  const [ready, setReady] = useState<{ configured: boolean; identity: string; model: string }>()
+  const [models, setModels] = useState<ModelProfile[]>([])
+  const [modelId, setModelId] = useState('')
+  const ready = models.find((m) => m.id === modelId) || models[0]
   const [review, setReview] = useState(false),
     [remove, setRemove] = useState(false)
   const [sample, setSample] = useState(false)
@@ -96,8 +99,8 @@ export function Discover({ p }: { p: Panel }) {
     })
   }
   useEffect(() => {
-    request<typeof ready>('manager-info')
-      .then(setReady)
+    request<{ profiles: ModelProfile[] }>('manager-info', { profiles: true })
+      .then((r) => setModels(r.profiles.filter((m) => m.configured)))
       .catch(() => {})
     if (previous || p.sid || p.agent) probe()
   }, [])
@@ -292,6 +295,23 @@ export function Discover({ p }: { p: Panel }) {
                 <summary>请 {ready.model} 分析结构 · 发送前核对</summary>
                 {review && (
                   <>
+                    <select
+                      aria-label="接入建议模型"
+                      value={ready.id}
+                      disabled={busy}
+                      onChange={(e) => {
+                        setModelId(e.target.value)
+                        setAnswer('')
+                        setSample(false)
+                      }}
+                    >
+                      {models.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name} · {m.model}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="sub">{ready.base_url}</div>
                     {found.sample && (
                       <label className="line">
                         <input
@@ -311,6 +331,7 @@ export function Discover({ p }: { p: Panel }) {
                             question: prompt,
                             scope: '接入方案',
                             purpose: 'setup',
+                            profile_id: ready.id,
                             model: ready.model,
                             identity: ready.identity,
                           })

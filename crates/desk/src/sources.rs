@@ -131,11 +131,14 @@ pub fn scan(
             Ok(list) => jobs = list,
             Err(e) => errors.push(json!({"id":"myagents-jobs","error":e.to_string()})),
         }
-        for (id, result) in [
-            ("codex", codex::scan()),
-            ("myagents", myagents::scan()),
-            ("dsh", dsh::scan()),
-        ] {
+        match dsh::scan_work(hub) {
+            Ok((mut items, mut tasks)) => {
+                sessions.append(&mut items);
+                reported.append(&mut tasks);
+            }
+            Err(e) => errors.push(json!({"id":"dsh","error":e.to_string()})),
+        }
+        for (id, result) in [("codex", codex::scan()), ("myagents", myagents::scan())] {
             match result {
                 Ok(mut items) => sessions.append(&mut items),
                 Err(e) => errors.push(json!({"id":id,"error":e.to_string()})),

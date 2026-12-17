@@ -1,24 +1,35 @@
-#[path = "desktop_lifecycle.rs"]
+#[cfg_attr(windows, path = "desktop_lifecycle.rs")]
+#[cfg_attr(target_os = "macos", path = "desktop_lifecycle_macos.rs")]
 mod lifecycle;
 use anyhow::Result;
+#[cfg(target_os = "macos")]
+pub use lifecycle::error;
+use lifecycle::Action;
+#[cfg(windows)]
+use lifecycle::Tray;
 pub use lifecycle::{claim, Instance};
-use lifecycle::{Action, Tray};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "macos")]
+use winit::platform::macos::ActiveEventLoopExtMacOS;
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    platform::windows::WindowAttributesExtWindows,
-    window::{Icon, UserAttentionType, Window, WindowId},
+    window::{UserAttentionType, Window, WindowId},
 };
-use wry::{WebViewBuilder, WebViewBuilderExtWindows};
+#[cfg(windows)]
+use winit::{platform::windows::WindowAttributesExtWindows, window::Icon};
+use wry::WebViewBuilder;
+#[cfg(windows)]
+use wry::WebViewBuilderExtWindows;
 
 struct Shell {
     // Drop the tray subclass and WebView before their native parent.
+    #[cfg(windows)]
     tray: Option<Tray>,
     view: Option<wry::WebView>,
     window: Option<Arc<Window>>,
@@ -32,18 +43,24 @@ struct Shell {
 
 impl Shell {
     fn create(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        let img = image::load_from_memory(include_bytes!("../icon.png"))?.to_rgba8();
-        let (w, h) = img.dimensions();
         let attrs = Window::default_attributes()
-            .with_class_name(lifecycle::CLASS)
             .with_title(if self.demo {
                 "Trellis · 演示工作台"
             } else {
                 "Trellis · Agent 工作台"
             })
-            .with_window_icon(Some(Icon::from_rgba(img.into_raw(), w, h)?))
             .with_inner_size(LogicalSize::new(1420., 920.))
             .with_min_inner_size(LogicalSize::new(840., 590.));
+        #[cfg(windows)]
+        let attrs = {
+            let img = image::load_from_memory(include_bytes!("../icon.png"))?.to_rgba8();
+            let (w, h) = img.dimensions();
+            attrs
+                .with_class_name(lifecycle::CLASS)
+                .with_window_icon(Some(Icon::from_rgba(img.into_raw(), w, h)?))
+        };
+        #[cfg(target_os = "macos")]
+        lifecycle::install_menus()?;
         let win = Arc::new(events.create_window(attrs)?);
         if let Some(mon) = win.current_monitor() {
             let bounds = mon.size().to_logical::<f64>(win.scale_factor());
@@ -60,12 +77,14 @@ impl Shell {
         let url = self.url.clone();
         let title_window = Arc::downgrade(&win);
         let signal = self.proxy.clone();
+        let builder = WebViewBuilder::new();
+        #[cfg(windows)]
+        let builder = builder.with_additional_browser_args(
+            "--disable-background-timer-throttling --disable-renderer-backgrounding \
+             --disable-backgrounding-occluded-windows --disable-features=msWebOOUI,msPdfOOUI",
+        );
         self.view = Some(
-            WebViewBuilder::new()
-                .with_additional_browser_args(
-                    "--disable-background-timer-throttling --disable-renderer-backgrounding \
-                     --disable-backgrounding-occluded-windows --disable-features=msWebOOUI,msPdfOOUI"
-                )
+            builder
                 .with_url(&self.url)
                 .with_incognito(true)
                 .with_devtools(false)
@@ -85,7 +104,10 @@ impl Shell {
                 .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
                 .build(win.as_ref())?,
         );
-        self.tray = Tray::attach(&win, &self.proxy, self.demo);
+        #[cfg(windows)]
+        {
+            self.tray = Tray::attach(&win, &self.proxy, self.demo);
+        }
         self.window = Some(win);
         Ok(())
     }
@@ -93,6 +115,8 @@ impl Shell {
     fn show(&mut self) {
         if let Some(win) = &self.window {
             self.hidden = false;
+            #[cfg(target_os = "macos")]
+            lifecycle::unhide();
             win.set_visible(true);
             if win.is_minimized() == Some(true) {
                 win.set_minimized(false)
@@ -113,6 +137,19 @@ impl ApplicationHandler<Action> for Shell {
         }
     }
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        #[cfg(target_os = "macos")]
+        match event {
+            // Hide the application, not the NSWindow. macOS can then restore
+            // the existing window on a Dock click or Command-Tab.
+            WindowEvent::CloseRequested => {
+                self.hidden = true;
+                events.hide_application();
+            }
+            WindowEvent::Occluded(hidden) => self.hidden = hidden,
+            WindowEvent::Focused(true) => self.hidden = false,
+            _ => {}
+        }
+        #[cfg(windows)]
         if matches!(event, WindowEvent::CloseRequested) {
             if let (Some(tray), Some(win)) = (&mut self.tray, &self.window) {
                 if tray.ensure_icon() {
@@ -127,20 +164,25 @@ impl ApplicationHandler<Action> for Shell {
     }
 
     fn user_event(&mut self, events: &ActiveEventLoop, event: Action) {
+        #[cfg(target_os = "macos")]
+        let _ = events;
         match event {
+            #[cfg(windows)]
             Action::Show => self.show(),
             Action::Attention => {
                 if let Some(win) = &self.window {
+                    #[cfg(windows)]
                     if self.hidden || win.is_minimized() == Some(true) {
                         if let Some(tray) = &self.tray {
                             tray.attention();
                         }
                     }
-                    if !self.hidden && !win.has_focus() {
+                    if (!self.hidden || cfg!(target_os = "macos")) && !win.has_focus() {
                         win.request_user_attention(Some(UserAttentionType::Informational));
                     }
                 }
             }
+            #[cfg(windows)]
             Action::Menu => {
                 if let Some(tray) = &self.tray {
                     match tray.menu() {
@@ -154,11 +196,13 @@ impl ApplicationHandler<Action> for Shell {
                     }
                 }
             }
+            #[cfg(windows)]
             Action::Reinstall => {
                 if !self.tray.as_ref().is_some_and(Tray::ensure_icon) && self.hidden {
                     self.show();
                 }
             }
+            #[cfg(windows)]
             Action::Exit => events.exit(),
         }
     }
@@ -183,15 +227,17 @@ impl ApplicationHandler<Action> for Shell {
                 }
             }
         }
-        // A WM_NULL normally wakes us immediately. Keep a fallback for startup
-        // races or foreground restrictions, without a permanent worker thread.
+        // Poll queued restore requests without a permanent worker thread.
         events.set_control_flow(ControlFlow::WaitUntil(
             self.next_poll.min(now + Duration::from_secs(2)),
         ));
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        self.tray = None;
+        #[cfg(windows)]
+        {
+            self.tray = None;
+        }
         self.view = None;
         self.window = None;
     }
@@ -200,6 +246,7 @@ impl ApplicationHandler<Action> for Shell {
 pub fn open(url: String, demo: bool, instance: Instance) -> Result<()> {
     let events = EventLoop::<Action>::with_user_event().build()?;
     let mut shell = Shell {
+        #[cfg(windows)]
         tray: None,
         view: None,
         window: None,
@@ -214,6 +261,7 @@ pub fn open(url: String, demo: bool, instance: Instance) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 pub fn error(text: &str) {
     #[link(name = "user32")]
     extern "system" {

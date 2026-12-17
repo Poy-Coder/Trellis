@@ -22,6 +22,14 @@ fn drive(s: &str) -> bool {
     matches!(s.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic())
 }
 
+fn unix_root(s: &str) -> bool {
+    s.starts_with('/') && !s.starts_with("//")
+}
+
+fn rooted(s: &str) -> bool {
+    drive(s) || unix_root(s)
+}
+
 fn decode(s: &str) -> Option<String> {
     let mut bytes = s.bytes();
     let mut out = Vec::with_capacity(s.len());
@@ -60,9 +68,42 @@ fn component(name: &str) -> bool {
         && !private(name)
 }
 
-// Resolve only unambiguous Windows drive paths and relative references
-// anchored to their own indexed workspace. No environment or shell expansion.
+// Keep the path syntax of the source. Only native paths pass the metadata
+// check later, so a copied Windows reference cannot target a file on a Mac.
 fn resolve(reference: &str, workspace: &str, demo: Option<&str>) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if let Some(tail) = reference.strip_prefix("~/").filter(|s| !s.starts_with('/')) {
+        if demo.is_some() {
+            return None;
+        }
+        let home = std::env::home_dir()?;
+        if !home.is_absolute() {
+            return None;
+        }
+        return resolve(home.join(tail).to_str()?, "", None);
+    }
+    if unix_root(reference) || (unix_root(workspace) && !drive(reference)) {
+        if reference.starts_with("//") || reference.contains('\\') || reference.starts_with('~') {
+            return None;
+        }
+        let value = if unix_root(reference) {
+            reference.to_owned()
+        } else {
+            let root = workspace.trim_end_matches('/');
+            let tail = reference.strip_prefix("./").unwrap_or(reference);
+            format!("{root}/{tail}")
+        };
+        if value.len() > PATH_LIMIT
+            || value.contains('\\')
+            || !value[1..].split('/').all(component)
+            || demo.is_some_and(|base| {
+                !unix_root(base) || !value.starts_with(&format!("{}/", base.trim_end_matches('/')))
+            })
+        {
+            return None;
+        }
+        return Some(value);
+    }
     let mut value = if drive(reference) && reference[2..].starts_with(r"\\") {
         reference.replace(r"\\", r"\")
     } else {
@@ -99,11 +140,11 @@ fn kind(name: &str) -> (&'static str, &'static str) {
         "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "ods" | "odt" | "odp" | "pdf"
         | "rtf" | "md" | "txt" | "csv" | "tsv" | "html" | "htm" | "epub" | "png" | "jpg"
         | "jpeg" | "webp" | "svg" | "gif" | "bmp" | "psd" | "ai" | "wav" | "mp3" | "mp4"
-        | "mov" | "webm" | "mkv" | "zip" | "7z" | "rar" => {
+        | "mov" | "webm" | "mkv" | "zip" | "7z" | "rar" | "pages" | "numbers" => {
             ("output", "文档、媒体或归档文件，请核对交付与留存需求。")
         }
         "ps1" | "psm1" | "py" | "pyw" | "sh" | "bat" | "cmd" | "js" | "jsx" | "cjs" | "mjs"
-        | "ts" | "tsx" | "vbs" | "lua" | "rb" | "sql" | "ipynb" => {
+        | "ts" | "tsx" | "vbs" | "lua" | "rb" | "sql" | "ipynb" | "command" | "scpt" | "zsh" => {
             ("script", "脚本可能仍被任务使用，请核对依赖关系。")
         }
         "log" | "trace" => (
@@ -126,19 +167,20 @@ fn reference(s: &str, linked: bool) -> Option<(String, &str)> {
     let lower = prefix.to_ascii_lowercase();
     let is_uri = lower.starts_with("file:///");
     let mut raw = if is_uri {
-        let path = &s[8..];
-        if !drive(path) {
-            return None;
+        let path = &s[7..];
+        if drive(&path[1..]) {
+            &path[1..]
+        } else {
+            path
         }
-        path
     } else if linked && s.starts_with('/') && drive(&s[1..]) {
         &s[1..]
-    } else if lower.contains("://") || s.starts_with(['/', '\\']) {
+    } else if lower.contains("://") || s.starts_with('\\') || s.starts_with("//") {
         return None;
     } else {
         s
     };
-    if !drive(raw) && !linked {
+    if !rooted(raw) && !linked {
         // An embedded drive may follow prose, but never a device, URI
         // or network prefix. Do not salvage suffixes of rejected inputs.
         if let Some(i) = prefix
@@ -155,13 +197,24 @@ fn reference(s: &str, linked: bool) -> Option<(String, &str)> {
             raw = &s[i..];
         } else if let Some((_, tail)) = raw.split_once(" ./").or_else(|| raw.split_once(r" .\")) {
             raw = tail;
+        } else if let Some(i) = prefix.find('/').filter(|i| {
+            let lead = &prefix[..*i];
+            !lead.contains(['/', '\\'])
+                && (!lead.contains(':') || lead.ends_with(": "))
+                && (lead.ends_with(' ')
+                    || (lead.ends_with(|c: char| !c.is_ascii())
+                        && ["/Users/", "/Volumes/", "/private/"]
+                            .iter()
+                            .any(|p| prefix[*i..].starts_with(p))))
+        }) {
+            raw = &s[i..];
         } else if let Some((before, after)) = raw.split_once(' ') {
             if !before.contains(['/', '\\', '.']) && after.contains(['/', '\\']) {
                 raw = after.trim_start();
             }
         }
     }
-    if raw.starts_with(['/', '\\']) || raw.is_empty() {
+    if raw.starts_with('\\') || raw.starts_with("//") || raw.is_empty() {
         return None;
     }
     let end = raw
@@ -235,7 +288,7 @@ pub(crate) fn paths(text: &str) -> Vec<String> {
                 out.push(v);
                 next = tail.trim_start();
                 if out.len() >= FIELD_LIMIT
-                    || !(drive(next)
+                    || !(rooted(next)
                         || next.starts_with("./")
                         || next.starts_with(r".\")
                         || next.starts_with("file:///"))
@@ -302,7 +355,7 @@ impl<'a> Index<'a> {
         if refs.len() >= FIELD_LIMIT {
             self.partial.insert("单条记录的路径");
         }
-        let workspace = if drive(workspace) {
+        let workspace = if rooted(workspace) {
             workspace
         } else if source.kind == "memory" && source.agent == "myagents" && source.session.is_empty()
         {
@@ -321,7 +374,11 @@ impl<'a> Index<'a> {
             let Some(path) = resolve(&item, workspace, self.demo) else {
                 continue;
             };
-            let key = path.to_lowercase();
+            let key = if drive(&path) {
+                path.to_lowercase()
+            } else {
+                path.clone()
+            };
             if (self.files.len() >= FILE_LIMIT && !self.files.contains_key(&key))
                 || source.id.len() > 4096
                 || source.agent.len() > 256
@@ -373,7 +430,7 @@ impl<'a> Index<'a> {
             // Hub's MyAgents snapshots store only the final folder name.
             // Resolve that name only when the native index has one match.
             let root = field(s, "workspace").trim_end_matches(['/', '\\']);
-            if agent == "myagents" && drive(root) {
+            if agent == "myagents" && rooted(root) {
                 if let Some(name) = root.rsplit(['/', '\\']).next() {
                     index
                         .myagents_roots
@@ -501,7 +558,7 @@ impl<'a> Index<'a> {
             let Some((size, modified)) = metadata(&path) else {
                 continue;
             };
-            let name = path.rsplit('\\').next().unwrap_or("");
+            let name = path.rsplit(['/', '\\']).next().unwrap_or("");
             let (kind, reason) = kind(name);
             let mut hash = DefaultHasher::new();
             key.hash(&mut hash);
@@ -559,9 +616,39 @@ fn metadata(path: &str) -> Option<(u64, Option<String>)> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn metadata(path: &str) -> Option<(u64, Option<String>)> {
+    if !unix_root(path) {
+        return None;
+    }
+    // Discovery applies local-volume, private-name, symlink and cloud
+    // placeholder checks to every component before we use the path.
+    let file = crate::discovery::local(Path::new(path)).ok()?;
+    let meta = fs::symlink_metadata(file).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta
+        .modified()
+        .ok()
+        .map(|t| DateTime::<Utc>::from(t).to_rfc3339_opts(SecondsFormat::Millis, true));
+    Some((meta.len(), modified))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn metadata(_: &str) -> Option<(u64, Option<String>)> {
     None
+}
+
+#[cfg(target_os = "macos")]
+fn show_parent(path: &str) -> Result<()> {
+    ensure!(metadata(path).is_some(), "文件已变化，请刷新后重试");
+    // Reveal in Finder. Never execute a script or launch a file handler.
+    let result = std::process::Command::new("/usr/bin/open")
+        .args(["-R", path])
+        .status()?;
+    ensure!(result.success(), "无法在访达中定位文件");
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -600,7 +687,10 @@ impl App {
         ensure!(reveal || op == "artifacts", "未知的文件操作");
         let id = field(p, "id");
         if reveal {
-            ensure!(!self.preview && cfg!(windows), "预览模式不打开本机文件夹");
+            ensure!(
+                !self.preview && cfg!(any(windows, target_os = "macos")),
+                "预览模式不打开本机文件夹"
+            );
             ensure!(
                 id.strip_prefix("file-")
                     .is_some_and(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit()))
@@ -621,7 +711,7 @@ impl App {
         let mut found = rows(&snapshot["items"]).iter().filter(|v| v["id"] == id);
         let file = found.next().context("文件或引用已变化，请刷新后重试")?;
         ensure!(found.next().is_none(), "文件标识冲突，请重新核对");
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         show_parent(field(file, "path"))?;
         Ok(json!({"ok":true}))
     }
@@ -630,6 +720,95 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_paths_support_workspaces_markdown_and_finder_uris() {
+        let input = concat!(
+            "已保存在/Users/mei/季度 报告.pages。\n",
+            "[图表](/Users/mei/My%20Work/图表.numbers) ",
+            "[摘要](file:///Users/mei/文档/报告%20A.pdf#L1)\n",
+            "输出目录 /Volumes/Public/Project/logs/run.log；",
+            "资料/工作表.csv；./运行.command"
+        );
+        assert_eq!(
+            paths(input),
+            [
+                "/Users/mei/季度 报告.pages",
+                "/Users/mei/My Work/图表.numbers",
+                "/Users/mei/文档/报告 A.pdf",
+                "/Volumes/Public/Project/logs/run.log",
+                "资料/工作表.csv",
+                "./运行.command",
+            ]
+        );
+        let root = "/Users/mei/demo";
+        let state = json!({
+            "sessions":[{"agent":"myagents","id":"s","workspace":root}],
+            "hub":{"memory_docs":[{"id":"doc","source_id":"myagents","workspace":"demo",
+                "content":"./工作表.numbers\n./运行.command\n/Users/mei/demo/run.log\n./Run.log"}]}
+        });
+        let snap = Index::collect(&state, Some(root)).snapshot(|path| {
+            assert!(path.starts_with("/Users/mei/demo/"));
+            Some((1, None))
+        });
+        let items = rows(&snap["items"]);
+        assert_eq!(items.len(), 4);
+        assert!(items
+            .iter()
+            .any(|v| v["name"] == "运行.command" && v["kind"] == "script"));
+        assert!(items
+            .iter()
+            .any(|v| v["name"] == "工作表.numbers" && v["kind"] == "output"));
+    }
+
+    #[test]
+    fn mac_paths_do_not_escape_or_read_sensitive_files() {
+        let root = "/Users/mei/demo";
+        for reference in [
+            "//server/share/file.pdf",
+            "[external](file://server/share/test.pdf)",
+            "[encoded](file:///Users/mei/demo/%2E%2e/file.pdf)",
+            "[encoded](file:///Users/mei/demo/%00file.pdf)",
+            "/Users/mei/Library/Keychains/safe.keychain-db",
+            "/Users/mei/.ssh/id_ed25519.txt",
+            "./../run.log",
+            r"..\run.log",
+            "/Users/mei/demo//file.pdf",
+            "/Users/mei/demo/.env.txt",
+        ] {
+            assert!(
+                paths(reference)
+                    .iter()
+                    .all(|v| resolve(v, root, None).is_none()),
+                "{reference}"
+            );
+        }
+        assert!(resolve("/Users/mei/demo-other/work.pdf", root, Some(root)).is_none());
+        assert!(resolve("relative.pdf", "", None).is_none());
+        assert!(resolve("/Users/mei/demo/work.pdf", root, Some(root)).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_metadata_only_accepts_regular_local_files() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir)?;
+        let report = dir.join("工作 文档.pdf");
+        let link = dir.join("link.pdf");
+        fs::write(&report, b"test")?;
+        symlink(&report, &link)?;
+        assert_eq!(metadata(report.to_str().unwrap()).map(|v| v.0), Some(4));
+        assert!(metadata(link.to_str().unwrap()).is_none());
+        assert!(metadata(dir.to_str().unwrap()).is_none());
+        assert!(metadata("D:/text/other.pdf").is_none());
+        fs::remove_file(link)?;
+        fs::remove_file(report)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn extracts_markdown_windows_chinese_and_relative_references() {

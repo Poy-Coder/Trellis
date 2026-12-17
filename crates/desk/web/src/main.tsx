@@ -28,6 +28,7 @@ import { Manager } from './manager'
 import { Artifacts } from './artifacts'
 import { Resume } from './resume'
 import { UpkeepPage } from './upkeep'
+import { modifier } from './platform'
 import './style.css'
 
 const nav = {
@@ -292,7 +293,7 @@ function App() {
             <button className="searchBox" onClick={() => open({ type: 'search' })}>
               <Search size={16} />
               <span>搜索会话、任务或记忆</span>
-              <kbd>Ctrl K</kbd>
+              <kbd>{modifier} K</kbd>
             </button>
             <div className="spacer" />
             <button
@@ -306,7 +307,7 @@ function App() {
             </button>
             <button
               className="btn primary add"
-              title="新建任务  Ctrl N"
+              title={'新建任务  ' + modifier + ' N'}
               onClick={() => open({ type: 'new' })}
             >
               <Plus size={17} />

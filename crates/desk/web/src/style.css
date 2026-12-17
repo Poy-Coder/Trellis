@@ -2233,34 +2233,12 @@ main.manageMode {
   color: var(--accent);
   border-color: #cdc8f5;
 }
-.compose.preview .line {
-  gap: 8px;
-}
-.compose.preview p,
 .managerNotice {
   font-size: 13px;
   color: #936329;
   line-height: 1.7;
   margin: 7px 0;
   overflow-wrap: anywhere;
-}
-.compose.preview pre {
-  font-family: inherit;
-  font-size: 13px;
-  line-height: 1.8;
-  max-height: 26vh;
-  overflow: auto;
-  padding: 12px;
-  border-radius: 10px;
-  background: var(--bg);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.compose.preview label {
-  margin: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
 }
 @media (max-height: 760px) {
   .welcome {
@@ -2390,10 +2368,6 @@ main.manageMode {
   padding: 3px 10px;
   border-radius: 6px;
 }
-.toolHint {
-  font-size: 14px;
-  color: var(--muted);
-}
 .evidenceGroup + .evidenceGroup {
   border-top: 1px solid var(--line);
 }
@@ -2460,12 +2434,6 @@ main.manageMode {
 }
 .changeCard button:disabled {
   cursor: default;
-}
-.manager .preview .line {
-  flex-wrap: wrap;
-}
-.manager .preview pre {
-  max-height: clamp(94px, 29vh, 340px);
 }
 .managerFoot {
   max-height: 72%;

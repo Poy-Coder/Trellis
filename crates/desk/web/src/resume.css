@@ -25,6 +25,26 @@
   gap: 15px;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr));
 }
+.resumeGrid + .resumePending {
+  margin-top: 28px;
+  border-top: 1px solid var(--border);
+  padding-top: 21px;
+}
+.resumePendingHead {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-bottom: 13px;
+}
+.resumePendingHead span {
+  color: #626d81;
+  font-size: 13px;
+}
+.resumePending .resumeState {
+  background: #f1f3f7;
+  color: #546078;
+}
 .resumeEntry {
   padding: 18px 19px 14px;
   border: 1px solid var(--border);

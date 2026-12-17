@@ -263,8 +263,8 @@ function Locate({ p }: { p: Panel }) {
               ? '在 MyAgents 的历史搜索中按标题查找，并核对工作区。'
               : s.agent === 'dsh'
                 ? result.parent
-                  ? '按 Ctrl + K 搜索所属主会话 ID。'
-                  : '按 Ctrl + K 搜索会话 ID。'
+                  ? '在会话搜索中查找所属主会话 ID。'
+                  : '在会话搜索中查找会话 ID。'
                 : s.agent === 'codex'
                   ? '也可以在 Codex 搜索会话标题。'
                   : '会话 ID'}

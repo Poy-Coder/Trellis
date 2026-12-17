@@ -1,0 +1,211 @@
+.modelSettings {
+  display: grid;
+  grid-template-columns: minmax(150px, 28%) minmax(0, 1fr);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  max-height: 72vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  background: #fff;
+}
+.modelSettings button:disabled {
+  cursor: not-allowed;
+}
+.msLine {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.msRail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  min-height: 0;
+  padding: 20px 12px;
+  background: var(--hover);
+  border-right: 1px solid var(--border);
+}
+.msAdd {
+  color: var(--accent);
+}
+.msList {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  height: 0;
+  flex: 1;
+  overflow: auto;
+  padding: 4px;
+  margin: -4px;
+}
+.msList button {
+  display: grid;
+  flex-shrink: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+  padding: 10px;
+  background: transparent;
+  border-radius: 9px;
+}
+.msList button:not(:disabled):hover {
+  background: #eceef6;
+}
+.msList button[aria-pressed='true'] {
+  background: var(--tint);
+  color: var(--accent);
+}
+.msList .msLine {
+  justify-content: space-between;
+}
+.msActive {
+  color: #16745c;
+  font-weight: 500;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.msHint,
+.msShared,
+.msList button > .ellipsis,
+.msActions [role='status'] {
+  display: block;
+  color: #6f798e;
+  font-size: 12px;
+  font-weight: 400;
+}
+.modelSettings .msEditor {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  padding: 20px 22px 18px;
+}
+.msEditor fieldset,
+.msPair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 15px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  min-width: 0;
+}
+.msPair {
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 12px;
+}
+.msShared {
+  margin-top: -8px;
+}
+.modelSettings .msEditor label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  min-width: 0;
+  font-weight: 500;
+}
+.msEditor label > .msLine {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.msEditor .msLine > .msHint,
+.msStored {
+  margin-left: auto;
+}
+.modelSettings .msEditor label input {
+  width: 100%;
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 13px;
+  font-weight: 400;
+}
+.msEditor input[readonly] {
+  background: var(--bg);
+  color: #59617a;
+}
+.msEditor .msHint.msLine,
+.msStored {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.msStored,
+.msActions [role='status'] {
+  color: #19745e;
+  font-size: 12px;
+}
+.msConsent,
+.msRemove {
+  background: var(--hover);
+  color: #54617c;
+  padding: 10px 12px;
+  border-radius: 9px;
+  flex-wrap: wrap;
+}
+.msConsent > svg {
+  color: var(--primary);
+}
+.msRemove {
+  color: #b63e40;
+  background: #fff5f3;
+}
+.msError {
+  color: #bb3339;
+}
+.msActions {
+  margin-top: auto;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+.modelSettings.msDemo {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 30px;
+  justify-items: center;
+  text-align: center;
+}
+.msDemo strong {
+  font-size: 16px;
+}
+.msDemo p {
+  color: #66718b;
+  max-width: 31em;
+  line-height: 1.8;
+}
+.msDemo svg {
+  color: var(--primary);
+}
+@media (max-width: 670px) {
+  .modelSettings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .msRail {
+    flex-direction: row;
+    padding: 12px 15px;
+    align-items: center;
+    border: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .msList {
+    flex-direction: row;
+    height: auto;
+  }
+  .msList button {
+    max-width: 160px;
+  }
+  .modelSettings .msEditor {
+    padding: 15px;
+  }
+}
+@media (max-width: 450px) {
+  .msPair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .msActions .btn {
+    padding: 0 10px;
+  }
+}

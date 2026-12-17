@@ -10,10 +10,10 @@ mod jobs;
 mod local;
 mod manager;
 mod myagents;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod navigate;
 mod sources;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod window;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -131,7 +131,12 @@ impl App {
             "source-search" | "source-inspect" | "source-preview" | "source-save"
             | "source-remove" => self.discovery(op, &p),
             "handoff-context" => handoff::context(&p, self.demo),
-            "manager-info" | "manager-ask" | "manager-cancel" => self.manager(op, &p),
+            "manager-info"
+            | "manager-ask"
+            | "manager-cancel"
+            | "manager-trust"
+            | "manager-profile-save"
+            | "manager-profile-remove" => self.manager(op, &p),
             "manager-change" if valid_id => self.manager_request("change", &p),
             "manager-change" if id.starts_with("auto:") => {
                 let state = self.state(&json!({}))?;
@@ -144,7 +149,7 @@ impl App {
                 local::change(&mut self.local.lock().unwrap(), source, &p)
             }
             "classify" => local::classify(&self.local.lock().unwrap(), &p),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             "navigate" if !self.demo && !self.preview => navigate::jump(&p),
             "state" => self.state(&p),
             "pin" | "seen" | "link" | "unlink" | "note" | "remove-note" => {
@@ -169,10 +174,12 @@ impl App {
             "resolve" if valid_id => self.hub_request(&format!("inbox/{id}/resolve"), Some(&p)),
             "history" if valid_id => self.hub_request(&format!("memory/docs/{id}/history"), None),
             "scan" if !self.demo => self.hub_request("memory/scan", Some(&json!({}))),
-            "open-feeds" => {
+            #[cfg(any(windows, target_os = "macos"))]
+            "open-feeds" if !self.preview => {
                 let path = self
                     .dir
                     .join(if self.demo { "demo-feeds" } else { "feeds" });
+                #[cfg(windows)]
                 std::process::Command::new("explorer.exe")
                     .arg(
                         path.canonicalize()?
@@ -180,6 +187,14 @@ impl App {
                             .trim_start_matches(r"\\?\"),
                     )
                     .spawn()?;
+                #[cfg(target_os = "macos")]
+                ensure!(
+                    std::process::Command::new("/usr/bin/open")
+                        .arg(path.canonicalize()?)
+                        .status()?
+                        .success(),
+                    "无法在访达中打开目录"
+                );
                 Ok(json!({"ok":true}))
             }
             _ => bail!("不支持的操作或标识无效"),
@@ -243,6 +258,20 @@ fn root() -> Result<PathBuf> {
     Ok(exe.parent().context("缺少安装目录")?.to_owned())
 }
 
+fn data_dir(root: &Path) -> Result<PathBuf> {
+    if cfg!(target_os = "macos") {
+        // The signed app bundle can be read-only and may move on upgrades.
+        return Ok(std::env::home_dir()
+            .context("无法定位用户主目录")?
+            .join("Library/Application Support/Trellis/data"));
+    }
+    Ok(root.join("data"))
+}
+
+fn hub_executable() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name(format!("hubd{}", std::env::consts::EXE_SUFFIX)))
+}
+
 fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
     let check = || -> Result<bool> {
         let Ok(info) = app.hub_request("health", None) else {
@@ -257,8 +286,7 @@ fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
     if check()? {
         return Ok(());
     }
-    let exe =
-        std::env::current_exe()?.with_file_name(if cfg!(windows) { "hubd.exe" } else { "hubd" });
+    let exe = hub_executable()?;
     let mut cmd = std::process::Command::new(&exe);
     cmd.current_dir(root)
         .arg("--port")
@@ -292,18 +320,20 @@ fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
 async fn run() -> Result<()> {
     let root = root()?;
     let mut args = std::env::args().skip(1);
-    let (mut demo, mut port, mut preview, mut dir) = (false, None, None, root.join("data"));
+    let (mut demo, mut port, mut preview, mut dir) = (false, None, None, data_dir(&root)?);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => demo = true,
             "--port" => port = Some(args.next().context("缺少 Hub 端口")?.parse::<u16>()?),
             "--preview" => preview = Some(args.next().context("缺少预览端口")?.parse::<u16>()?),
             "--data-dir" => dir = std::path::absolute(args.next().context("缺少数据目录")?)?,
+            #[cfg(target_os = "macos")]
+            _ if arg.starts_with("-psn_") => (),
             _ => bail!("未知参数 {arg}"),
         }
     }
     let port = port.unwrap_or(if demo { 17874 } else { 17873 });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let instance = if preview.is_none() {
         let Some(instance) = window::claim()? else {
             return Ok(());
@@ -351,7 +381,7 @@ async fn run() -> Result<()> {
         axum::serve(listener, router).await?;
         return Ok(());
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -362,7 +392,7 @@ async fn run() -> Result<()> {
             instance.expect("desktop instance"),
         )?;
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     bail!("当前平台请指定 --preview 端口");
     Ok(())
 }
@@ -370,7 +400,7 @@ async fn run() -> Result<()> {
 fn main() {
     if let Err(e) = run() {
         eprintln!("{e:#}");
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         window::error(&format!("{e:#}"));
         std::process::exit(1)
     }

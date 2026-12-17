@@ -14,7 +14,12 @@ pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
         return vec![];
     }
     // The caller can pass sessions from several sources in arbitrary order.
-    selected.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    selected.sort_by_key(|s| {
+        (
+            s.title.starts_with("子 Agent · "),
+            std::cmp::Reverse(&s.updated_at),
+        )
+    });
     let Ok(home) = codex_home() else {
         return vec![];
     };
@@ -47,6 +52,7 @@ pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
             batch.goal = indexed_goal(db, s);
         }
         if !s.title.starts_with("子 Agent · ") {
+            batch.mark_unfinished(s);
             if batch.goal.is_none() && batch.steps.is_empty() {
                 for first in first_requests(&index, s).unwrap_or_default() {
                     if batch.requests.iter().all(|r| r.key != first.key) {
@@ -136,7 +142,7 @@ fn first_requests(db: &Connection, s: &Session) -> Option<Vec<Extracted>> {
         .ok()?;
     let at = DateTime::from_timestamp(created, 0)?;
     Some(
-        request_titles(&text)
+        request_titles(request_body(&text)?)
             .into_iter()
             .filter_map(|title| task(s, "request", &title, "", at))
             .collect(),
@@ -148,6 +154,79 @@ struct Batch {
     steps: Vec<Extracted>,
     goal: Option<Extracted>,
     requests: Vec<Extracted>,
+    progress: Option<Progress>,
+    // Requests are read newest first. Only the most recent user message
+    // belonging to the open turn can provide its task(s).
+    current: Option<std::ops::Range<usize>>,
+}
+
+struct Progress {
+    status: &'static str,
+    source: &'static str,
+    blocked: bool,
+    at: DateTime<Utc>,
+}
+
+impl Progress {
+    fn from_turn(turn: &super::Turn<'_>) -> Option<Self> {
+        let (status, source, blocked) = match turn.state {
+            "active" => ("doing", "本轮执行中", false),
+            "waiting" => ("doing", "等待输入", true),
+            "failed" => ("todo", "本轮失败", true),
+            "idle" => ("todo", "本轮中断", false),
+            _ => return None,
+        };
+        Some(Self {
+            status,
+            source,
+            blocked,
+            at: turn.at,
+        })
+    }
+}
+
+impl Batch {
+    fn mark_unfinished(&mut self, s: &Session) {
+        let Some(p) = self.progress.take() else {
+            return;
+        };
+        let structured = || self.goal.iter().chain(&self.steps);
+        if let Some(range) = self.current.take().filter(|r| !r.is_empty()) {
+            let stamp = p.at.to_rfc3339_opts(SecondsFormat::Millis, true);
+            for task in &mut self.requests[range] {
+                // A distinct request can follow a finished plan. Do not use
+                // its activity to reopen any of the earlier steps.
+                if structured().any(|t| {
+                    t.status != "done" || t.updated_at >= task.updated_at || t.title == task.title
+                }) {
+                    continue;
+                }
+                task.status = p.status.into();
+                task.source = p.source.into();
+                task.blocked = p.blocked;
+                if stamp > task.updated_at {
+                    task.updated_at = stamp.clone();
+                }
+            }
+            return;
+        }
+        if structured().next().is_some() {
+            return;
+        }
+        // The prompt can be a short follow-up or outside the bounded tail.
+        // Keep a single resumable thread instead of promoting old requests.
+        let title = if crate::extract::ordinary_request(&s.title) {
+            s.title.as_str()
+        } else {
+            "未结束的 Codex 会话"
+        };
+        if let Some(mut row) = task(s, "turn", title, p.status, p.at) {
+            row.key = "session-title".into();
+            row.source = p.source.into();
+            row.blocked = p.blocked;
+            self.requests.push(row);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -155,6 +234,8 @@ struct Record<'a> {
     timestamp: DateTime<Utc>,
     #[serde(rename = "type")]
     kind: &'a str,
+    #[serde(alias = "threadId")]
+    thread_id: Option<&'a str>,
     #[serde(borrow)]
     payload: &'a RawValue,
 }
@@ -166,6 +247,8 @@ struct Header<'a> {
     name: Option<&'a str>,
     #[serde(alias = "threadId")]
     thread_id: Option<&'a str>,
+    #[serde(alias = "turnId")]
+    turn_id: Option<&'a str>,
     #[serde(borrow)]
     item: Option<Item<'a>>,
 }
@@ -174,45 +257,99 @@ struct Header<'a> {
 struct Item<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
+    #[serde(alias = "threadId")]
+    thread_id: Option<&'a str>,
+}
+
+// Ignore image data and file metadata. Only the public text parts of a
+// verified UserMessage can be passed to the ordinary request filters.
+fn user_text(raw: &str, legacy: bool) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Message {
+        message: Option<String>,
+        item: Option<Content>,
+    }
+    #[derive(Deserialize)]
+    struct Content {
+        content: Vec<Part>,
+    }
+    #[derive(Deserialize)]
+    struct Part {
+        #[serde(rename = "type")]
+        kind: String,
+        text: Option<String>,
+    }
+    let message = serde_json::from_str::<Message>(raw).ok()?;
+    let text = if legacy {
+        message.message?
+    } else {
+        message
+            .item?
+            .content
+            .into_iter()
+            .filter(|part| matches!(part.kind.as_str(), "text" | "Text"))
+            .filter_map(|part| part.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    request_body(&text).map(str::to_owned)
+}
+
+fn request_body(text: &str) -> Option<&str> {
+    let mut body = text.trim();
+    if let Some(files) = body.strip_prefix("# Files mentioned by the user:") {
+        body = files.split_once("\n## My request:")?.1.trim();
+    }
+    (body.len() <= 4096).then_some(body)
 }
 
 fn events(s: &Session, bytes: &[u8]) -> Batch {
-    let mut batch = Batch::default();
+    let now = Utc::now();
+    let turn = super::latest_turn(&s.id, bytes, now);
+    let mut batch = Batch {
+        progress: turn.as_ref().and_then(Progress::from_turn),
+        ..Batch::default()
+    };
+    let mut in_turn = batch.progress.is_some();
+    let mut terminal_seen = false;
     let mut found_plan = false;
     for line in bytes.rsplit(|&b| b == b'\n') {
-        if line.len() > 32 * 1024 {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(line) else {
-            continue;
-        };
-        let head = &text[..text.floor_char_boundary(1024)];
-        if ![
-            "\"plan_update\"",
-            "\"update_plan\"",
-            "\"thread_goal_updated\"",
-            "\"UserMessage\"",
-            "\"user_message\"",
-        ]
-        .iter()
-        .any(|v| head.contains(v))
-        {
-            continue;
-        }
-        let Ok(record) = serde_json::from_str::<Record>(text) else {
+        // The type field can follow a large inline image. Decode just the
+        // header before applying size limits, independent of JSON key order.
+        let Ok(record) = serde_json::from_slice::<Record>(line) else {
             continue;
         };
         let raw = record.payload.get();
         let Ok(h) = serde_json::from_str::<Header>(raw) else {
             continue;
         };
-        if h.thread_id.is_some_and(|id| id != s.id) {
+        let is_request = h.kind == "user_message"
+            || (h.kind == "item_completed"
+                && h.item.as_ref().is_some_and(|i| i.kind == "UserMessage"));
+        if (line.len() > 32 * 1024 && !is_request)
+            || record.thread_id.is_some_and(|id| id != s.id)
+            || h.thread_id.is_some_and(|id| id != s.id)
+            || h.item
+                .as_ref()
+                .and_then(|item| item.thread_id)
+                .is_some_and(|id| id != s.id)
+            || record.timestamp > now + chrono::Duration::seconds(30)
+        {
             continue;
         }
         let at = record.timestamp;
         // Do not inspect role=user response items. They also carry environment
         // context, injected instructions, and messages from other agents.
         match (record.kind, h.kind) {
+            ("event_msg", "task_started" | "turn_started" | "task_complete" | "turn_complete") => {
+                in_turn = false;
+            }
+            ("event_msg", "turn_aborted" | "turn_failed") => {
+                // Traversing backwards, the latest interruption belongs to
+                // this turn. An earlier one delimits a different request.
+                in_turn &= !terminal_seen && turn.as_ref().is_some_and(|t| t.at == at);
+                terminal_seen = true;
+            }
             ("event_msg", "plan_update") if !found_plan => {
                 if let Ok(data) = serde_json::from_str::<Value>(raw) {
                     found_plan = read_plan(&mut batch, s, &data, at);
@@ -247,30 +384,27 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
                 if !found_plan
                     && batch.goal.is_none()
                     && batch.requests.len() < 48
-                    && (h.kind == "user_message"
-                        || h.item.as_ref().is_some_and(|i| i.kind == "UserMessage")) =>
+                    && is_request =>
             {
-                let Ok(data) = serde_json::from_str::<Value>(raw) else {
-                    continue;
-                };
-                let text = if h.kind == "user_message" {
-                    data["message"].as_str()
-                } else {
-                    data["item"]["content"].as_array().and_then(|content| {
-                        content
-                            .iter()
-                            .find(|c| c["type"] == "text")
-                            .and_then(|c| c["text"].as_str())
-                    })
-                };
-                if let Some(text) = text.filter(|t| t.len() <= 4096) {
-                    for title in request_titles(text) {
+                let start = batch.requests.len();
+                if let Some(text) = user_text(raw, h.kind == "user_message") {
+                    for title in request_titles(&text) {
                         if let Some(row) = task(s, "request", &title, "", at) {
                             if !batch.requests.iter().any(|r| r.key == row.key) {
                                 batch.requests.push(row);
                             }
                         }
                     }
+                }
+                if in_turn
+                    && batch.current.is_none()
+                    && !turn
+                        .as_ref()
+                        .and_then(|t| t.id)
+                        .zip(h.turn_id)
+                        .is_some_and(|(a, b)| a != b)
+                {
+                    batch.current = Some(start..batch.requests.len());
                 }
             }
             _ => {}
@@ -312,7 +446,125 @@ mod tests {
     }
 
     fn row(ty: &str, payload: Value) -> String {
-        json!({"type":ty,"timestamp":"2026-12-17T00:00:00Z","payload":payload}).to_string()
+        json!({"type":ty,"timestamp":Utc::now(),"payload":payload}).to_string()
+    }
+
+    fn follow(s: &Session, payloads: &[Value]) -> Batch {
+        let lines = payloads
+            .iter()
+            .map(|v| row("event_msg", v.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut batch = events(s, lines.as_bytes());
+        batch.mark_unfinished(s);
+        batch
+    }
+
+    #[test]
+    fn only_current_request_follows_turn_and_keeps_manual_state_key() {
+        let s = demo();
+        let mut lines = vec![
+            json!({"type":"user_message","message":"撰写春季宣传文章","turn_id":"old"}),
+            json!({"type":"task_complete","turn_id":"old"}),
+            json!({"type":"task_started","turn_id":"new"}),
+            json!({"type":"user_message","message":"制作年度经营报表；整理采购清单","turn_id":"new"}),
+        ];
+        let active = follow(&s, &lines);
+        assert_eq!(active.requests.len(), 3);
+        assert_eq!(
+            active
+                .requests
+                .iter()
+                .filter(|t| t.status == "doing")
+                .count(),
+            2
+        );
+        assert!(active.requests[2].status.is_empty());
+        for (signal, status, blocked) in [
+            ("request_user_input", "doing", true),
+            ("turn_failed", "todo", true),
+            ("turn_aborted", "todo", false),
+            ("task_complete", "", false),
+        ] {
+            lines.push(json!({"type":signal,"turn_id":"new"}));
+            let b = follow(&s, &lines);
+            assert_eq!(b.requests[0].key, active.requests[0].key);
+            assert_eq!(b.requests[0].status, status);
+            assert_eq!(b.requests[0].blocked, blocked);
+            assert!(b.requests[2].status.is_empty());
+            lines.pop();
+        }
+    }
+
+    #[test]
+    fn interrupted_followup_recovers_thread_without_promoting_unrelated_work() {
+        let mut s = demo();
+        s.title = "季度汇报".into();
+        let lines = [
+            json!({"type":"user_message","turn_id":"old","message":"整理上个月的采购清单"}),
+            json!({"type":"item_completed","turn_id":"new","item":{"type":"UserMessage",
+                "content":[{"type":"Text","text":"继续"}]}}),
+            json!({"type":"turn_aborted","turn_id":"new"}),
+            json!({"type":"task_complete","threadId":"other"}),
+        ];
+        let b = follow(&s, &lines);
+        assert_eq!(b.requests.len(), 2);
+        assert!(b.requests[0].status.is_empty());
+        assert_eq!(b.requests[1].title, s.title);
+        assert_eq!(b.requests[1].source, "本轮中断");
+        assert_eq!(b.requests[1].key, "session-title");
+        s.title = "password=private".into();
+        let fallback = follow(&s, &lines[2..]);
+        assert_eq!(fallback.requests[0].title, "未结束的 Codex 会话");
+    }
+
+    #[test]
+    fn plan_is_authoritative_and_a_new_task_can_follow_completion() {
+        let s = demo();
+        let lines = [
+            json!({"type":"task_started","turn_id":"one"}),
+            json!({"type":"user_message","message":"整理上个月的采购清单"}),
+            json!({"type":"plan_update","plan":[{"step":"整理采购清单","status":"completed"}]}),
+            json!({"type":"turn_aborted","turn_id":"one"}),
+        ];
+        let b = follow(&s, &lines);
+        assert!(b.requests.is_empty());
+        assert_eq!(b.steps[0].status, "done");
+        let older =
+            json!({"type":"event_msg","timestamp":"2020-01-01T00:00:00Z","payload":lines[2]});
+        let next = row(
+            "event_msg",
+            json!({"type":"user_message","message":"撰写春季宣传文章"}),
+        );
+        let stop = row("event_msg", json!({"type":"turn_aborted"}));
+        let mut b = events(&s, format!("{older}\n{next}\n{stop}").as_bytes());
+        b.mark_unfinished(&s);
+        assert_eq!(b.steps[0].status, "done");
+        assert_eq!(b.requests[0].status, "todo");
+    }
+
+    #[test]
+    fn attachment_headers_and_other_threads_cannot_supply_tasks() {
+        let text = "\n# Files mentioned by the user:\r\n## 制作示例表格: C:/tmp/data.png\r\n## My request:\r\n帮我制作季度报表";
+        let message = json!({"type":"item_completed","item":{"type":"UserMessage","content":[
+            {"type":"Text","text":text},
+            {"type":"local_image","data":"x".repeat(96000)}
+        ]}});
+        let s = demo();
+        let b = follow(
+            &s,
+            &[
+                message.clone(),
+                json!({"type":"item_completed","item":{"type":"UserMessage","thread_id":"other",
+                "content":[{"type":"text","text":"请制作销售报表"}]}}),
+            ],
+        );
+        assert_eq!(b.requests.len(), 1);
+        assert_eq!(b.requests[0].title, "制作季度报表");
+        assert!(b.requests[0].status.is_empty());
+        let mut unsafe_message = message;
+        unsafe_message["item"]["content"][1] = json!({"type":"text","text":"password=private"});
+        assert!(follow(&s, &[unsafe_message]).requests.is_empty());
     }
 
     #[test]

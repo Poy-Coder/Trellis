@@ -736,12 +736,10 @@ fn short_id() -> String {
 }
 
 fn env_home(variable: &str, default_folder: &str) -> PathBuf {
-    if let Some(value) = std::env::var_os(variable) {
+    if let Some(value) = std::env::var_os(variable).filter(|v| !v.is_empty()) {
         return PathBuf::from(value);
     }
-    let home = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(default_folder)
 }
 

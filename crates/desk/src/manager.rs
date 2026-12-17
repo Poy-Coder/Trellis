@@ -9,9 +9,12 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "model_profiles.rs"]
+mod profiles;
+
 fn identity(settings: &Value) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for k in ["base_url", "protocol", "model"] {
+    for k in ["id", "base_url", "protocol", "model", "revision"] {
         settings[k].as_str().hash(&mut h);
     }
     format!("{:016x}", h.finish())
@@ -204,10 +207,6 @@ impl App {
     /// Only a missing capability endpoint selects the bundled one-shot Hub.
     /// Never retry a submitted model call or confirmed edit on failure.
     pub fn manager_request(&self, op: &str, body: &Value) -> Result<Value> {
-        use std::{
-            io::Write,
-            process::{Command, Stdio},
-        };
         ensure!(matches!(op, "probe" | "turn" | "change"), "未知管理操作");
         let version = self.hub_request("manager/turn", None)?;
         if version["legacy"] != true {
@@ -218,7 +217,15 @@ impl App {
                 self.hub_request(&format!("manager/{op}"), Some(body))
             };
         }
-        let exe = std::env::current_exe()?.with_file_name("hubd.exe");
+        self.manager_once(op, body)
+    }
+
+    fn manager_once(&self, op: &str, body: &Value) -> Result<Value> {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let exe = crate::hub_executable()?;
         ensure!(
             self.dir
                 .join(if self.demo { "demo.db" } else { "trellis.db" })
@@ -265,28 +272,37 @@ impl App {
             return Ok(json!({"ok":true}));
         }
         if self.demo && op == "manager-info" {
-            return Ok(json!({"configured":false,"model":"","identity":""}));
+            return Ok(json!({"configured":false,"model":"","identity":"","profiles":[]}));
         }
         ensure!(!self.demo, "演示环境仅支持本机工具");
-        let settings = self.hub_request("model/settings", None)?;
-        let configured = settings["has_key"] == true
-            && ["model", "base_url"]
-                .iter()
-                .all(|k| settings[*k].as_str().is_some_and(|s| !s.trim().is_empty()));
-        let key = identity(&settings);
-        if op == "manager-info" {
-            let ready = self
-                .manager_request("probe", &Value::Null)
-                .is_ok_and(|v| v["version"] == 1);
-            return Ok(
-                json!({"model":settings["model"],"configured":configured&&ready,"identity":key,"legacy":!ready}),
-            );
+        if op != "manager-ask" {
+            return self.profile_command(op, p);
         }
-        ensure!(configured, "请先在本机 Hub 配置模型");
+        let settings = self.selected_profile(p["profile_id"].as_str().unwrap_or("hub"))?;
+        let key = settings["identity"]
+            .as_str()
+            .context("未取得模型配置")?
+            .to_owned();
         ensure!(
             p["model"] == settings["model"] && p["identity"] == key,
             "当前模型设置已变更，请重新打开管理助手"
         );
+        ensure!(
+            settings["configured"] == true,
+            "请先在模型配置中完善服务地址、模型和密钥"
+        );
+        let setup = p["purpose"] == "setup";
+        if setup {
+            ensure!(
+                p.get("ticket").is_none() && p.get("history").is_none(),
+                "接入建议仅接受本次问题"
+            );
+        } else {
+            ensure!(
+                settings["trusted"] == true,
+                "请先在管理助手中确认启用此模型"
+            );
+        }
         let mut turn = if let Some(ticket) = p["ticket"].as_str() {
             let mut t = self
                 .turns
@@ -303,14 +319,23 @@ impl App {
         } else {
             Turn::new(p, key)?
         };
-        let allow = turn.rounds < 3 && p["purpose"] != "setup";
-        let body = json!({"model":settings["model"],"protocol":settings["protocol"],"base_url":settings["base_url"],
+        let allow = turn.rounds < 3 && !setup;
+        let mut body = json!({"model":settings["model"],"protocol":settings["protocol"],"base_url":settings["base_url"],
             "messages":turn.messages,"tools":if allow{tools()}else{json!([])}});
+        let custom = settings["id"] != "hub";
+        if custom {
+            body["profile_id"] = settings["id"].clone();
+            body["revision"] = settings["revision"].clone();
+        }
         ensure!(
             serde_json::to_vec(&body)?.len() < 500 * 1024,
             "上下文过长，请缩小查询范围"
         );
-        let response = self.manager_request("turn", &body)?;
+        let response = if custom {
+            self.manager_once("profile-turn", &body)?
+        } else {
+            self.manager_request("turn", &body)?
+        };
         let message = &response["message"];
         ensure!(message["role"] == "assistant", "模型回复格式无效");
         if message["tool_calls"]

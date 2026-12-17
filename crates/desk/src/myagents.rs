@@ -91,11 +91,7 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     env::var_os("MYAGENTS_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os("USERPROFILE")
-                .or_else(|| env::var_os("HOME"))
-                .map(|p| PathBuf::from(p).join(".myagents"))
-        })
+        .or_else(|| env::home_dir().map(|p| p.join(".myagents")))
 }
 
 pub fn scan() -> Result<Vec<Session>> {

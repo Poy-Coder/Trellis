@@ -1,4 +1,4 @@
-"""Exercise staged manager consent with synthetic records and a loopback-only Hub.
+"""Exercise per-model manager consent with synthetic records and a loopback-only Hub.
 
 Run after building trellis.exe. Requires Python Playwright and Microsoft Edge.
 No real Hub process, desktop agent, credentials or model provider is needed.
@@ -31,6 +31,7 @@ OTHER_STATUS = "核对签章"
 PRIVATE = "仅限本地的记忆内容"
 FINAL = "请先核对附件清单"
 QUESTION = "哪些任务待验收？"
+NEW_MODEL = "stub-alternate"
 
 
 def tool(name, **args):
@@ -78,6 +79,16 @@ class Stub(BaseHTTPRequestHandler):
         self.reject()
 
     def do_POST(self):
+        if self.path == "/api/model/settings":
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            # The UI may rename the model, but it must neither retrieve nor
+            # resend a stored API key when the endpoint hasn't changed.
+            if (self.server.saves or body.get("model") != NEW_MODEL or body.get("api_key")
+                    or body.get("base_url") != self.server.config["base_url"]):
+                return self.reject()
+            self.server.saves += 1
+            self.server.config.update(model=NEW_MODEL)
+            return self.send(self.server.config)
         if self.path != TURN or not self.server.replies:
             return self.reject()
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -114,8 +125,9 @@ def fixture():
 
 def exercise(page, stub, url):
     # Never forward state requests to the desktop's native file adapters.
-    # All browser mutations (including manager-change) and off-origin URLs fail.
-    denied = []
+    # Only the test's model configuration and consent may be modified.
+    # Any task mutation (including manager-change) or off-origin URL fails.
+    denied, consents = [], []
 
     def route(request):
         req = request.request
@@ -123,8 +135,13 @@ def exercise(page, stub, url):
         if req.url.startswith(url + "/"):
             if req.method == "POST" and path == "/desk/state":
                 return request.fulfill(json=fixture())
+            if req.method == "POST" and path == "/desk/manager-trust":
+                body = req.post_data_json
+                consents.append((body["identity"], body["trusted"]))
+                return request.continue_()
             if req.method == "POST" and path in {
                 "/desk/manager-info", "/desk/manager-ask", "/desk/manager-cancel",
+                "/desk/manager-profile-save",
             }:
                 return request.continue_()
             if req.method == "GET" and (path == "/" or path.endswith((".css", ".js", ".png", ".ico"))):
@@ -140,44 +157,59 @@ def exercise(page, stub, url):
 
     page.context.route("**/*", route)
     page.goto(url)
-    page.locator(".sidebar").get_by_title("管理助手", exact=True).click()
+    menu = page.locator(".sidebar").get_by_title("管理助手", exact=True)
+    menu.click()
     manager = page.locator(".manager")
     ask = manager.get_by_label("询问管理助手")
-    preview = manager.locator(".preview")
     replies = manager.locator(".managerReply")
+    mode = manager.get_by_label("回答方式")
+    history = manager.get_by_label("附带最近对话", exact=True)
+    consent = page.get_by_role("dialog", name="启用外部模型", exact=True)
+    settings = page.get_by_role("dialog", name="模型配置", exact=True)
 
     def question(text):
         ask.fill(text)
         ask.press("Enter")
 
-    def prepare(text, history=False):
-        question(text)
-        expect(preview).to_be_visible()
-        expect(preview).to_contain_text(text)
-        if history:
-            expect(preview.get_by_role("checkbox")).not_to_be_checked()
-        return preview.get_by_role("button", name="发送给模型", exact=True)
+    def enable():
+        expect(consent).to_be_visible()
+        expect(consent).to_contain_text(stub.config["model"])
+        consent.get_by_role("button", name="同意并启用", exact=True).click()
+        expect(consent).not_to_be_visible()
+        expect(mode).to_have_value("ai")
+
+    def reselect():
+        expect(mode).to_have_value("local")
+        mode.select_option("ai")
+        expect(mode).to_have_value("ai")
+        expect(consent).not_to_be_visible()
+        assert len(consents) == 1, "Trusted model should not require consent again"
 
     question("汇总任务进度")
     expect(replies.last).to_contain_text(OUTSIDE)
     check(0)
     manager.get_by_label("助手范围").select_option("checker")
-    manager.get_by_label("回答方式").select_option("ai")
+    mode.select_option("ai")
     assert stub.probes, "The stateless manager endpoint was not checked"
 
-    # Consent 1: only scope and question. No task, session, memory or old chat.
-    send = prepare(QUESTION)
-    for marker in (REVIEW, OUTSIDE, OTHER_STATUS, PRIVATE, "演示会话"):
-        expect(preview).not_to_contain_text(marker)
+    # Cancelling leaves us in local mode and sends nothing to a provider.
+    consent.get_by_role("button", name="取消", exact=True).click()
+    expect(mode).to_have_value("local")
+    assert not consents
     check(0)
-    stub.replies.append(tool("list_tasks", status="review"))
-    send.click()
-    results = preview.get_by_role("button", name="发送查询结果", exact=True)
-    expect(results).to_be_visible()
-    expect(preview).to_contain_text(REVIEW)
-    for marker in (OUTSIDE, OTHER_STATUS, PRIVATE):
-        expect(preview).not_to_contain_text(marker)
-    check(1)
+    mode.select_option("ai")
+    enable()
+    assert len(consents) == 1 and consents[0][0] and consents[0][1] is True
+    check(0)
+
+    # A single Enter now runs the question and both rounds of scoped tools.
+    second_tool = tool("list_tasks", status="doing")
+    second_tool["tool_calls"][0]["id"] = "call-second-query"
+    stub.replies.extend([tool("list_tasks", status="review"), second_tool,
+                         dict(role="assistant", content=FINAL + " [1]。")])
+    question(QUESTION)
+    expect(replies.last).to_contain_text(FINAL)
+    check(3)
     first = stub.calls[0]
     assert set(first) == {"base_url", "model", "protocol", "messages", "tools"}
     assert all(first[k] == stub.config[k] for k in ("base_url", "model", "protocol"))
@@ -192,48 +224,110 @@ def exercise(page, stub, url):
     assert {"list_tasks", "propose_task_change"} <= names
     assert not names.intersection({"manager-change", "move_task", "execute_task", "navigate"})
 
-    # Consent 2: exactly the selected agent's review result, with its call ID.
-    stub.replies.append(dict(role="assistant", content=FINAL + " [1]。"))
-    results.click()
-    expect(replies.last).to_contain_text(FINAL)
-    check(2)
+    # Each automatic continuation carries only results for the selected scope.
     messages = stub.calls[1]["messages"]
     assert messages[:2] == first["messages"]
     assert [m["role"] for m in messages[2:]] == ["assistant", "tool"]
     assert messages[-1]["tool_call_id"] == "call-list_tasks"
     assert REVIEW in messages[-1]["content"]
     assert all(v not in str(stub.calls[1]) for v in (OUTSIDE, OTHER_STATUS, PRIVATE, "session-test", "task-1"))
+    following = stub.calls[2]["messages"]
+    assert following[:4] == messages
+    assert following[-1]["tool_call_id"] == "call-second-query"
+    assert OTHER_STATUS in following[-1]["content"]
+    assert all(v not in str(following) for v in (OUTSIDE, PRIVATE, "session-test", "task-2"))
 
     # History is opt-in, and changing a task always needs its own user action.
-    send = prepare("请将复核附件的优先级改为高", history=True)
-    expect(preview).not_to_contain_text(FINAL)
-    check(2)
-    stub.replies.append(tool("propose_task_change", query=REVIEW, field="priority", value="high"))
-    send.click()
-    local = preview.get_by_role("button", name="仅看本机结果", exact=True)
-    expect(local).to_be_visible()
-    check(3)
-    assert [m["role"] for m in stub.calls[2]["messages"]] == ["system", "user"]
-    assert FINAL not in str(stub.calls[2])
-    local.click()
+    expect(history).not_to_be_checked()
+    stub.replies.extend([
+        tool("propose_task_change", query=REVIEW, field="priority", value="high"),
+        dict(role="assistant", content="请核对修改预览。"),
+    ])
+    question("请将复核附件的优先级改为高")
+    expect(replies.last).to_contain_text("请核对修改预览")
+    check(5)
+    assert [m["role"] for m in stub.calls[3]["messages"]] == ["system", "user"]
+    assert FINAL not in str(stub.calls[3])
     card = manager.locator(".changeCard").last
     expect(card).to_contain_text(REVIEW)
     expect(card).to_contain_text("高")
     expect(card.get_by_role("button", name=re.compile("确认(修改|变更|更改)"))).to_be_visible()
     # Deliberately leave the change unconfirmed.
-    check(3)
+    check(5)
 
-    send = prepare("检查这次请求")
+    history.check()
+    stub.replies.append(dict(role="assistant", content="上次建议已核对。"))
+    question("回顾刚才的建议")
+    expect(replies.last).to_contain_text("上次建议已核对")
+    check(6)
+    past = stub.calls[5]["messages"][1:-1]
+    assert [m["role"] for m in past] == ["user", "assistant", "user", "assistant"]
+    assert FINAL in past[1]["content"] and "请核对修改预览" in past[3]["content"]
+    assert OUTSIDE not in str(past) and PRIVATE not in str(past)
+    history.uncheck()
     stub.replies.append(tool("execute_task", query=REVIEW))
-    send.click()
+    question("检查这次请求")
     expect(manager).to_contain_text("已拦截未开放的工具请求")
-    check(4)
+    check(7)
+    assert [m["role"] for m in stub.calls[6]["messages"]] == ["system", "user"]
+    assert len(consents) == 1
 
-    send = prepare("重新查询待验收事项")
+    mode.select_option("local")
+    reselect()
+    page.reload()
+    menu.click()
+    reselect()
+    stub.replies.append(dict(role="assistant", content="刷新后仍可直接提问。"))
+    question("刷新后测试")
+    expect(replies.last).to_contain_text("刷新后仍可直接提问")
+    check(8)
+    assert [m["role"] for m in stub.calls[7]["messages"]] == ["system", "user"]
+
+    # Revoking an authorization restores the first-use check for that model.
+    mode.select_option("local")
+    configure = manager.get_by_role("button", name="模型配置", exact=True)
+    configure.click()
+    expect(settings).to_be_visible()
+    settings.locator('button[data-profile-id="hub"]').click()
+    settings.get_by_role("button", name="撤销授权", exact=True).click()
+    expect(settings.get_by_role("status")).to_contain_text("已撤销授权")
+    assert consents[-1] == (consents[0][0], False)
+    settings.get_by_role("button", name="使用此模型", exact=True).click()
+    enable()
+    assert consents == [consents[0], (consents[0][0], False), consents[0]]
+    check(8)
+
+    # A different endpoint must not silently receive the old credential.
+    mode.select_option("local")
+    configure.click()
+    expect(settings.get_by_label("API Key", exact=True)).to_have_value("")
+    settings.get_by_label("接口地址", exact=True).fill(stub.config["base_url"] + "/other")
+    settings.get_by_role("button", name="保存配置", exact=True).click()
+    expect(settings.get_by_role("alert")).to_contain_text("API Key")
+    assert stub.saves == 0
+    settings.get_by_role("button", name="取消修改", exact=True).click()
+
+    # A new model is a separate destination even on the same host.
+    settings.get_by_label("模型名称", exact=True).fill(NEW_MODEL)
+    settings.get_by_role("button", name="保存配置", exact=True).click()
+    settings.get_by_role("button", name="使用此模型", exact=True).click()
+    expect(consent).to_contain_text(NEW_MODEL)
+    assert stub.saves == 1
+    check(8)
+    enable()
+    assert len(consents) == 4 and consents[-1][1] is True and consents[0][0] != consents[-1][0]
+    stub.replies.append(dict(role="assistant", content="切换模型成功。"))
+    question("测试新模型")
+    expect(replies.last).to_contain_text("切换模型成功")
+    check(9)
+    assert stub.calls[8]["model"] == NEW_MODEL
+    assert [m["role"] for m in stub.calls[8]["messages"]] == ["system", "user"]
+
+    # Out-of-band configuration changes must not silently reroute questions.
     stub.config["base_url"] += "/changed"
-    send.click()
+    question("重新查询待验收事项")
     expect(manager).to_contain_text("当前模型设置已变更")
-    check(4)
+    check(9)
 
 
 def main():
@@ -249,7 +343,7 @@ def main():
         stub = stack.enter_context(ThreadingHTTPServer((HOST, 0), Stub))
         stub.config = dict(model="stub", protocol="openai", has_key=True,
                            base_url=f"http://{HOST}:{stub.server_port}/mock-model")
-        stub.probes, stub.calls, stub.replies, stub.unexpected = 0, [], deque(), []
+        stub.probes, stub.saves, stub.calls, stub.replies, stub.unexpected = 0, 0, [], deque(), []
         Thread(target=stub.serve_forever, daemon=True).start()
         stack.callback(stub.shutdown)
         ui = port()
@@ -280,8 +374,9 @@ def main():
         page = browser.new_page(viewport=dict(width=1200, height=850), locale="zh-CN", service_workers="block")
         page.set_default_timeout(8000)
         exercise(page, stub, url)
-        print("PASS local query, scoped two-step tool consent, preview-only change, "
-              "unknown tool and configuration guards, no writes or legacy history")
+        print("PASS one-time model consent, automatic scoped queries, opt-in history, "
+              "model editing and switching, preview-only changes, unknown tool and "
+              "configuration guards, no task writes or legacy history")
 
 
 if __name__ == "__main__":

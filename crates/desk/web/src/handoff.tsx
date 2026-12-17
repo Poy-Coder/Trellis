@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, ClipboardCopy, FileText, Info, LockKeyhole, Paperclip, RotateCcw } from 'lucide-react'
+import {
+  Check,
+  ClipboardCopy,
+  FileText,
+  Info,
+  LockKeyhole,
+  Paperclip,
+  RotateCcw,
+} from 'lucide-react'
 import { scopedArtifacts, type Snapshot } from './artifacts'
 import {
   type Desk,
@@ -27,10 +35,16 @@ const trim = (s: string, max: number) =>
   s.length > max ? s.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : s
 
 function safe(raw?: string, max = 128, keepPath = false) {
-  if (!raw || sensitive.test(raw) || internal.test(raw.trim()) || raw.includes('\x60\x60\x60')) return ''
+  if (!raw || sensitive.test(raw) || internal.test(raw.trim()) || raw.includes('\x60\x60\x60'))
+    return ''
   // Paths in a source summary must not bypass the explicit file picker.
   if (!keepPath)
-    raw = raw.replace(/(?:file:\/\/\/)?[a-z]:[\\/](?:[^\\/\r\n:，。；！？<>|"]+[\\/])*/gi, '')
+    raw = raw
+      .replace(/(?:file:\/\/\/)?[a-z]:[\\/](?:[^\\/\r\n:，。；！？<>|"]+[\\/])*/gi, '')
+      .replace(
+        /(?:file:\/\/)?\/(?:Users|Volumes|private|home|tmp|var|opt|Applications|Library)\/(?:[^/\r\n:，。；！？<>|"]+\/)*/gi,
+        '',
+      )
   return trim(
     raw
       .replace(/\b[A-Z]:[\\/]Users[\\/][^\\/\r\n]+/gi, '%USERPROFILE%')
@@ -193,7 +207,9 @@ function taskFacts(d: Desk, task: Task) {
 
 function jobFacts(d: Desk, job: Job) {
   const sessions = d.sessions
-    .filter((s) => s.agent === job.agent && (job.sessions.includes(s.id) || s.id === job.last?.session))
+    .filter(
+      (s) => s.agent === job.agent && (job.sessions.includes(s.id) || s.id === job.last?.session),
+    )
     .sort((a, b) => Number(b.id === job.last?.session) - Number(a.id === job.last?.session))
   const schedule: Record<string, string> = {
     running: '已启用',
@@ -259,10 +275,11 @@ export function prepareHandoff(d: Desk, p: Panel) {
 type Facts = NonNullable<ReturnType<typeof prepareHandoff>>
 type Output = { name: string; path: string }
 
-const pathKey = (path: string) => path.replaceAll('/', '\\').toLowerCase()
+const pathKey = (path: string) =>
+  path.startsWith('/') ? path : path.replaceAll('/', '\\').toLowerCase()
 function allowedPath(path: string) {
   return (
-    /^[a-z]:[\\/]/i.test(path) &&
+    (/^[a-z]:[\\/]/i.test(path) || /^\/[^/\\]/.test(path)) &&
     !sensitive.test(path) &&
     !internal.test(path) &&
     !/[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]|[?<>|"*]|(?:^|[\\/])(?:\.\.?|\.env|\.ssh|\.aws|\.gnupg|credentials?|secrets?|auth)(?:[.\\/]|$)|api[_-]?key|private[_-]?key|password|token|cookie|密码|密钥|口令|身份证|银行卡|私钥|验证码|凭据/i.test(
@@ -388,7 +405,8 @@ export function buildHandoff(f: Facts, options: Settings = {}) {
       context('会话记录', f.sessionDetail, 130)
     }
     if (options.memory !== false)
-      for (const note of f.notes.slice(0, short ? 1 : 2)) context('记忆摘录', note, short ? 84 : 170)
+      for (const note of f.notes.slice(0, short ? 1 : 2))
+        context('记忆摘录', note, short ? 84 : 170)
     const fragments = (options.messages || []).map((v) => safe(v, short ? 95 : 180)).filter(Boolean)
     for (const line of fragments.slice(short ? -1 : -3)) context('近期摘录', line, 180)
     if (
@@ -502,7 +520,9 @@ function OutputPicker({
                         aria-label={file.path}
                         onChange={() =>
                           change(
-                            checked ? selected.filter((x) => x.path !== file.path) : [...selected, file],
+                            checked
+                              ? selected.filter((x) => x.path !== file.path)
+                              : [...selected, file],
                           )
                         }
                       />
@@ -624,7 +644,11 @@ function Composer({ source: f }: { source: Facts }) {
       <fieldset disabled={locked}>
         <div className="hoControls">
           <span>目标 Agent</span>
-          <select aria-label="目标 Agent" value={target} onChange={(e) => setTarget(e.target.value)}>
+          <select
+            aria-label="目标 Agent"
+            value={target}
+            onChange={(e) => setTarget(e.target.value)}
+          >
             <option value="">任意 Agent</option>
             {d.agents.map((a) => (
               <option key={a.id} value={a.id}>
@@ -686,7 +710,9 @@ function Composer({ source: f }: { source: Facts }) {
           value={extra}
           onChange={(e) => setExtra(e.target.value)}
         />
-        {(f.taskId || f.session) && <OutputPicker source={f} selected={outputs} change={setOutputs} />}
+        {(f.taskId || f.session) && (
+          <OutputPicker source={f} selected={outputs} change={setOutputs} />
+        )}
       </fieldset>
       <div className="hoPreview">
         <div className="hoPreviewHead">
