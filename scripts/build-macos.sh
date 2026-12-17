@@ -32,7 +32,7 @@ cargo build --locked --release -p trellis -p hubd
 install -m 755 target/release/trellis "$bin/Trellis"
 install -m 755 target/release/hubd "$bin/hubd"
 for exe in "$bin/Trellis" "$bin/hubd"; do
-  lipo -verify_arch "$arch" "$exe"
+  lipo "$exe" -verify_arch "$arch"
 done
 
 cat > "$app/Contents/Info.plist" <<PLIST
