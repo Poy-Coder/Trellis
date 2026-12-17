@@ -14,7 +14,7 @@ labels: bug
 
 ## 环境
 
-- Trellis 版本和 Windows 版本
+- Trellis 版本和 操作系统版本、芯片架构
 - 来源客户端及版本
 - 正式模式或演示模式
 

@@ -1,4 +1,18 @@
-# 在 Windows 上构建 Trellis
+# 构建 Trellis
+
+## 在 macOS 上构建
+
+面向 macOS 14 及以上版本。在 Apple 芯片或 Intel Mac 上使用对应架构的稳定版 Rust、Node.js 24、Python 3.11 及以上、Xcode Command Line Tools 和系统的 WKWebView。切换架构时请使用对应的原生终端和 Rust 工具链。
+
+```sh
+bash scripts/build-macos.sh --test
+```
+
+脚本从锁文件安装前端依赖，编译内嵌资源、桌面程序和 Hub，运行单元测试，制作图标和第三方许可，用本地签名打包并在临时用户目录测试演示服务。输出文件在 `target/macos/`。如只需打包，省略 `--test`。生成的应用未使用 Developer ID 证书，未经 Apple 公证。
+
+[macOS 构建流程](../.github/workflows/macos.yml) 在 Apple 芯片和 Intel 两类 Mac 上分别构建。自动测试会在原生启动后再次运行同一个应用，验证单实例唤回。发布前还应手动检查程序坞恢复、编辑菜单、钥匙串权限、访达定位和第三方客户端跳转。
+
+## 在 Windows 上构建
 
 以下命令在仓库根目录的 PowerShell 里执行。要了解桌面功能和接入方式，请看[使用说明](DESKTOP.md)。
 
@@ -86,6 +100,7 @@ MCP 测试默认在临时目录中启动演示 Hub，验证任务认领、进度
 ```powershell
 python -m pip install playwright==1.59.0
 python -X utf8 scripts/smoke_desk.py --bin-dir Trellis
+python -X utf8 scripts/smoke_codex.py --bin-dir Trellis
 python -X utf8 scripts/smoke_office.py --bin-dir Trellis
 python -X utf8 scripts/smoke_upkeep.py --bin-dir Trellis
 python -X utf8 scripts/smoke_manager.py --bin-dir Trellis

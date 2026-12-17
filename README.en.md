@@ -1,18 +1,24 @@
 # Trellis
 
-[简体中文](README.md) · [Windows x64 download](https://github.com/Poy-Coder/Trellis/releases/latest) · [MIT license](LICENSE)
+[简体中文](README.md) · [Windows and macOS downloads](https://github.com/Poy-Coder/Trellis/releases/latest) · [MIT license](LICENSE)
 
-Trellis is a local-first Windows desktop app for tracking work across AI agents. Find a half-written article, pick up a monthly report, track a server maintenance plan, or hand off a task without pasting an entire chat. The user interface is currently in Simplified Chinese.
+Trellis is a local-first desktop app for Windows and macOS for tracking work across AI agents. Find a half-written article, pick up a monthly report, track a server maintenance plan, or hand off a task without pasting an entire chat. The user interface is currently in Simplified Chinese.
 
 ![Trellis dashboard with sample data](docs/screenshots/desk-overview.png)
 
 ## Try the demo
 
+**macOS 14 or later** — Choose the `macos-arm64` archive for Apple Silicon or `macos-x86_64` for Intel. Verify the checksum in the release and drag `Trellis.app` to Applications. The bundles are ad-hoc signed and have no Apple notarization. See [Apple’s guide](https://support.apple.com/102445) or build from source.
+
+Run `open -a Trellis --args --demo` to try it. Closing the window keeps the app in the Dock. Quit with ⌘Q before switching modes. Local data lives in `~/Library/Application Support/Trellis/data/`. Model keys use Keychain. Session links can open Codex directly. For MyAgents and DSH, copy the suggested search term into the client.
+
+**Windows x64**
+
 1. Extract the Windows x64 ZIP into a writable, private directory. Keep the executables and DLL together. You need the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 2. Open PowerShell there and run `.\Trellis.exe --demo`. Demo mode skips scanning your real clients.
 3. Exit Trellis from the system tray before switching modes. Closing the window keeps the app running. Double-click `Trellis.exe` for normal use.
 
-**Privacy**　Normal mode reads supported local session indexes and selected conversation fragments. The Hub stores collected memory snapshots in `data/`. Keep this directory private. The local management API trusts other programs on your machine. Do not expose its ports. Local queries require no model. Review every optional model request and handoff before sharing.
+**Privacy**　Normal mode reads supported local session indexes and selected conversation fragments. The Hub stores collected memory snapshots in `data/`. Keep this directory private. The local management API trusts other programs on your machine. Do not expose its ports. Local queries require no model. Use 管理助手 → 模型配置 to add or switch models. After one-time approval for a configuration, questions and scoped tool results are sent automatically to that model. Prior chat is opt-in. Task changes still require confirmation.
 
 ## What you can do
 
@@ -24,6 +30,8 @@ Trellis is a local-first Windows desktop app for tracking work across AI agents.
 
 ## Build
 
-Use Windows x64, stable Rust with Visual Studio C++ Build Tools and the Windows SDK, and Node.js 24. From the repository root run `.\scripts\build-desk.ps1 -RebuildWeb`, then `.\run.ps1 -Demo`. The Rust executable embeds the React frontend.
+On macOS, install Xcode Command Line Tools, stable Rust, Python 3.11+ and Node.js 24, then run `bash scripts/build-macos.sh --test`. The native archive is written to `target/macos/`.
+
+For Windows x64, use stable Rust with Visual Studio C++ Build Tools and the Windows SDK, and Node.js 24. From the repository root run `.\scripts\build-desk.ps1 -RebuildWeb`, then `.\run.ps1 -Demo`. The Rust executable embeds the React frontend.
 
 [Build and tests](docs/BUILD.md) · [Desktop guide](docs/DESKTOP.md) · [Agent integration](docs/INTEGRATION.md) · [Security](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES.md). Detailed guides are in Chinese.

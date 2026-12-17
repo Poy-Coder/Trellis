@@ -1,10 +1,11 @@
 # 第三方组件
 
-Trellis 的[项目许可证](LICENSE)适用于本项目的原创部分。第三方组件遵循各自的许可条款。请在转发 Windows 便携包时保留 `THIRD_PARTY_LICENSES.txt` 和随包提供的其他许可文件。
+Trellis 的[项目许可证](LICENSE)适用于本项目的原创部分。第三方组件遵循各自的许可条款。请在转发 Windows 或 macOS 发布包时保留 `THIRD_PARTY_LICENSES.txt` 和随包提供的其他许可文件。
 
 | 组件 | 说明 |
 | --- | --- |
-| Rust 桌面端和本地 Hub | [Cargo.lock](Cargo.lock) 锁定版本。发布清单按目标平台收集 `trellis`、`hubd` 和经典界面 `hub-ui` 的普通依赖及构建依赖。 |
+| Rust 桌面端和本地 Hub | [Cargo.lock](Cargo.lock) 锁定版本。按目标平台收集 `trellis`、`hubd` 的普通依赖及构建依赖。Windows 清单另含经典界面 `hub-ui`。 |
+| macOS | `objc2` 和 `dispatch` 的 MIT 许可随清单提供。`option-ext` 采用 MPL-2.0，清单附有完整条款和[未修改的源代码下载地址](https://crates.io/api/v1/crates/option-ext/0.2.0/download)。 |
 | 经典界面字体 | `epaint_default_fonts` 附带的 Hack、Ubuntu、Noto Emoji 与图标字体声明随清单提供。中文字体从本机系统加载，发布包不包含这些系统字体。 |
 | React、Lucide、Markdown 等 | [package-lock.json](crates/desk/web/package-lock.json) 锁定版本。清单包括生产依赖及 Vite 注入页面的辅助代码。Lucide 的声明包含源自 Feather 的图标许可。 |
 | SQLite | 随 `libsqlite3-sys` 编译，清单保留了 SQLite 源文件声明。 |
@@ -18,4 +19,11 @@ Trellis 的[项目许可证](LICENSE)适用于本项目的原创部分。第三�
 python scripts/third_party.py --target x86_64-pc-windows-gnullvm
 ```
 
-输出文件为 `.tools/public-notices/THIRD_PARTY_LICENSES.txt`。许可允许任选时优先采用 MIT，要求同时遵守的条款一并保留。清单也涵盖部分仅参与构建的组件。升级依赖后应重新生成并核对许可文本。
+macOS 的 Apple Silicon 和 Intel 版本分别使用以下目标。每个发布包保留与其目标一致的清单。
+
+```sh
+python3 scripts/third_party.py --target aarch64-apple-darwin
+python3 scripts/third_party.py --target x86_64-apple-darwin
+```
+
+输出文件默认为 `.tools/public-notices/THIRD_PARTY_LICENSES.txt`，可用 `--output` 自定义。许可允许任选时优先采用 MIT，要求同时遵守的条款一并保留。清单也涵盖部分仅参与构建的组件。升级依赖后应重新生成并核对许可文本。
