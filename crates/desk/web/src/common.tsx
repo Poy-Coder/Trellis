@@ -1,0 +1,397 @@
+import { useState, type ReactNode } from 'react'
+import {
+  Bot,
+  Layers,
+  Orbit,
+  Terminal,
+  Star,
+  Search,
+  ChevronRight,
+  ArrowUpRight,
+  ArrowRight,
+  FileText,
+  NotebookPen,
+  Link2,
+  MessagesSquare,
+  Inbox,
+  AlertCircle,
+  ClipboardCheck,
+  Clock3,
+  FilePlus2,
+  CheckCheck,
+  X,
+} from 'lucide-react'
+import {
+  type Alert,
+  type Session,
+  type Doc,
+  type Task,
+  useDesk,
+  age,
+  folder,
+  time,
+  follow,
+  sessionPanel,
+  sessionKey,
+  stateNames,
+  tasks,
+  lanes,
+  single,
+  itemTitle,
+} from './store'
+
+export function Logo({ id, size = 28 }: { id?: string; size?: number }) {
+  const Symbol = id === 'codex' ? Terminal : id === 'myagents' ? Layers : id === 'dsh' ? Orbit : null
+  if (Symbol)
+    return (
+      <span
+        className={'logo mark ' + id}
+        aria-hidden="true"
+        style={{ width: size, height: size, borderRadius: size * 0.3 }}
+      >
+        <Symbol size={Math.round(size * 0.66)} />
+      </span>
+    )
+  return (
+    <span className="logo generic" style={{ width: size, height: size }}>
+      <Bot size={size * 0.65} />
+    </span>
+  )
+}
+export function Empty({
+  title,
+  children,
+  success = false,
+}: {
+  title: string
+  children?: ReactNode
+  success?: boolean
+}) {
+  return (
+    <div className={'empty ' + (success ? 'success' : '')}>
+      <span>{success ? <CheckCheck /> : <Inbox />}</span>
+      <strong>{title}</strong>
+      {children}
+    </div>
+  )
+}
+export function Title({
+  title,
+  children,
+  sub,
+}: {
+  title: ReactNode
+  children?: ReactNode
+  sub?: ReactNode
+}) {
+  return (
+    <div className="heading">
+      <div>
+        <h1>{title}</h1>
+        {sub && <div className="headingSub">{sub}</div>}
+      </div>
+      <div className="tools">{children}</div>
+    </div>
+  )
+}
+export function Section({
+  title,
+  count,
+  action,
+  children,
+}: {
+  title: string
+  count?: number
+  action?: () => void
+  children?: ReactNode
+}) {
+  return (
+    <div className="section">
+      <h2>
+        {title}
+        {count !== undefined && <small>{count}</small>}
+      </h2>
+      {children}
+      {action && (
+        <button className="ico" title={'查看全部' + title} onClick={action}>
+          <ArrowRight size={17} />
+        </button>
+      )}
+    </div>
+  )
+}
+export function Filter({
+  q,
+  set,
+  placeholder,
+}: {
+  q: string
+  set: (v: string) => void
+  placeholder: string
+}) {
+  return (
+    <label className="filter">
+      <Search size={16} />
+      <input type="text" value={q} onChange={(e) => set(e.target.value)} placeholder={placeholder} />
+      {q && (
+        <button className="ico" title="清空" onClick={() => set('')}>
+          <X size={14} />
+        </button>
+      )}
+    </label>
+  )
+}
+export function AgentSelect() {
+  const { page, go, scope, agents } = useDesk()
+  return (
+    <select aria-label="选择 Agent" value={scope} onChange={(e) => go(page, e.target.value)}>
+      <option value="">全部 Agent</option>
+      {agents.map((a) => (
+        <option key={a.id} value={a.id}>
+          {a.name}
+        </option>
+      ))}
+    </select>
+  )
+}
+export function State({ state, label }: { state: string; label?: string }) {
+  return (
+    <span className={'state ' + state}>
+      <i />
+      {label || stateNames[state] || lanes[state] || state}
+    </span>
+  )
+}
+export function SessionRow({ s }: { s: Session }) {
+  const { open, pinned, save, agentName, sessionTasks } = useDesk()
+  const pin = pinned(s),
+    linked = sessionTasks(s)
+  const confirmed = linked.filter((x) => x.status !== 'unsure')
+  const t =
+    confirmed.find((t) => t.blocked) ||
+    confirmed.find((t) => t.status !== 'done') ||
+    confirmed[0] ||
+    linked[0]
+  const showTask = t && s.state === 'unknown' && t.status !== 'unsure'
+  const sub = t?.found
+    ? confirmed.length > 1
+      ? '会话任务 ' +
+        confirmed.filter((x) => x.status === 'done').length +
+        '/' +
+        confirmed.length +
+        ' 已完成 · ' +
+        t.title
+      : t.found.source + ' · ' + lanes[t.status] + ' · ' + t.title
+    : t
+      ? [
+          (t.blocked ? '已阻塞' : tasks[t.status]) + ' ' + t.progress + '%',
+          t.blocked_reason || t.next_action || t.summary || t.title,
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : s.state === 'waiting' ||
+          s.state === 'failed' ||
+          s.detail?.includes('已完成 ') ||
+          s.detail?.includes('待办') ||
+          !['codex', 'dsh', 'myagents'].includes(s.agent)
+        ? s.detail
+        : folder(s.workspace) || s.detail
+  return (
+    <div className="sessionRow">
+      <button className="sMain" onClick={() => open(sessionPanel(s))}>
+        <Logo size={32} id={s.agent} />
+        <div className="grow">
+          <div className="rowTitle">
+            <strong className="ellipsis" title={s.title}>
+              {itemTitle(s)}
+            </strong>
+            {linked.length > 0 && <Link2 size={14} className="linkColor" />}
+          </div>
+          <div className="sub ellipsis" title={sub}>
+            {agentName(s.agent)}
+            {sub && (
+              <>
+                <b>·</b>
+                {sub}
+              </>
+            )}
+          </div>
+        </div>
+        {showTask ? (
+          <span title="来自关联任务的进度，会话未提供独立状态">
+            <State
+              state={t.blocked ? 'failed' : t.status}
+              label={t.blocked ? '已阻塞' : tasks[t.status]}
+            />
+          </span>
+        ) : (
+          <State state={s.state} />
+        )}
+        <time title={time(s.updated_at)}>{age(s.updated_at)}</time>
+      </button>
+      <button
+        className={'ico pin ' + (pin ? 'marked' : '')}
+        onClick={() =>
+          save('pin', follow(s, !pin), pin ? '已取消关注' : '已关注，收到结束记录后会提醒你')
+        }
+        title={pin ? '取消关注' : '关注会话'}
+      >
+        <Star size={16} fill={pin ? 'currentColor' : 'none'} />
+      </button>
+    </div>
+  )
+}
+export function Sessions({ items, max = 40 }: { items: Session[]; max?: number }) {
+  const [n, setN] = useState(max)
+  return (
+    <>
+      {items.slice(0, n).map((s) => (
+        <SessionRow key={sessionKey(s)} s={s} />
+      ))}
+      {n < items.length && (
+        <button className="more" onClick={() => setN(n + max)}>
+          再显示 {Math.min(max, items.length - n)} 个会话
+        </button>
+      )}
+    </>
+  )
+}
+export function Progress({ t }: { t: Task }) {
+  if (t.found) return <small>{t.localState ? '本地标记' : t.found.source}</small>
+  return (
+    <div className={'progress ' + (t.blocked ? 'blocked' : t.status)}>
+      <div>
+        <i style={{ width: t.progress + '%' }} />
+      </div>
+      <span>{t.progress}%</span>
+    </div>
+  )
+}
+export function TaskRow({ t }: { t: Task }) {
+  const { open, taskAgent, agentName, taskSessions } = useDesk()
+  const origins = taskSessions(t)
+  const origin = origins.length === 1 ? origins[0] : null
+  const details = () => open({ type: 'task', id: t.id })
+  const jump = () => origin && open({ type: 'locate', agent: origin.agent, sid: origin.id })
+  return (
+    <div className="taskEntry">
+      <button
+        className="taskRow"
+        onClick={origin && t.found ? jump : details}
+        title={origin && t.found ? '前往来源会话' : '任务详情'}
+      >
+        <div className="rowTitle">
+          <Logo id={taskAgent(t)} size={21} />
+          <strong className="ellipsis" title={t.title}>
+            {t.title}
+          </strong>
+        </div>
+        <div className="rowSub">
+          <span>
+            {agentName(taskAgent(t))} · {t.blocked ? '已阻塞' : lanes[t.status]}
+          </span>
+          <Progress t={t} />
+        </div>
+      </button>
+      {origin &&
+        (t.found ? (
+          <button className="textBtn" onClick={details}>
+            详情
+          </button>
+        ) : (
+          <button className="ico" title="打开原会话" onClick={jump}>
+            <ArrowUpRight size={15} />
+          </button>
+        ))}
+    </div>
+  )
+}
+export function DocRow({ d, compact = false }: { d: Doc; compact?: boolean }) {
+  const { open, agentName } = useDesk()
+  const icon = d.kind === 'note' ? <NotebookPen size={18} /> : <FileText size={18} />
+  return (
+    <button
+      className={'docRow ' + (compact ? 'compact' : '')}
+      onClick={() => open({ type: 'memory', id: d.id })}
+    >
+      <span className={'square ' + (d.kind || '')}>{icon}</span>
+      <div className="grow">
+        <strong className="ellipsis" title={d.title}>
+          {d.title || d.rel_path}
+        </strong>
+        {!compact && <div className="excerpt ellipsis">{single(d.content.slice(0, 300))}</div>}
+        <div className="sub ellipsis">
+          {agentName(d.source_id)}
+          <b>·</b>
+          {compact ? age(d.captured_at) : d.kind === 'note' ? '手写记忆' : d.rel_path || '外部记忆'}
+        </div>
+      </div>
+      {!compact && (
+        <>
+          <time>{age(d.captured_at)}</time>
+          <ChevronRight size={15} />
+        </>
+      )}
+    </button>
+  )
+}
+export function AlertRow({ a, compact = false }: { a: Alert; compact?: boolean }) {
+  const { open, agentName } = useDesk()
+  const Ic =
+    a.rank === 4
+      ? CheckCheck
+      : a.rank === 0 || a.kind === '执行失败'
+        ? AlertCircle
+        : a.rank === 1
+          ? MessagesSquare
+          : a.rank === 2
+            ? ClipboardCheck
+            : a.kind === '记忆建议'
+              ? FilePlus2
+              : Clock3
+  return (
+    <button className={'alertRow ' + (compact ? 'compact' : '')} onClick={() => open(a.panel)}>
+      <span className={'square rank' + (a.kind === '执行失败' ? 0 : a.rank)}>
+        <Ic size={18} />
+      </span>
+      <div className="grow">
+        <strong className="ellipsis" title={a.what}>
+          {a.what}
+        </strong>
+        {!compact && a.why && <div className="excerpt ellipsis">{a.why}</div>}
+        <div className="sub ellipsis">
+          <em className={'rank' + a.rank}>{a.kind}</em>
+          <b>·</b>
+          {agentName(a.agent)}
+          {compact && (
+            <>
+              <b>·</b>
+              {age(a.date)}
+            </>
+          )}
+        </div>
+      </div>
+      {!compact && <time>{age(a.date)}</time>}
+      <ChevronRight size={16} />
+    </button>
+  )
+}
+export function Tabs({
+  items,
+  active,
+  set,
+}: {
+  items: Record<string, string>
+  active: string
+  set: (key: string) => void
+}) {
+  return (
+    <div className="tabs">
+      {Object.entries(items).map(([k, v]) => (
+        <button key={k} className={active === k ? 'active' : ''} onClick={() => set(k)}>
+          {v}
+        </button>
+      ))}
+    </div>
+  )
+}

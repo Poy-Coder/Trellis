@@ -1,0 +1,118 @@
+.sheet.discover {
+  width: min(670px, 94vw);
+}
+.discoverBody fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.discoverNote,
+.mappingTitle,
+.filePick {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.discoverNote,
+.sampleList {
+  background: #edf7f5;
+  color: #247363;
+  font-size: 13px;
+  padding: 12px;
+  border-radius: 10px;
+}
+.discoverNote svg {
+  flex-shrink: 0;
+}
+.discoverBody label {
+  display: grid;
+  gap: 5px;
+  margin: 12px 0;
+  font-size: 13px;
+}
+.discoverBody label input,
+.discoverBody label select {
+  width: 100%;
+  margin: 0;
+}
+.discoverBody label.line {
+  display: flex;
+}
+.discoverBody input[type='checkbox'] {
+  width: auto;
+}
+.discoverBody .line {
+  gap: 10px;
+  font-size: 12px;
+}
+.discoverBody .mappingTitle {
+  font-weight: 600;
+  margin-top: 20px;
+}
+.discoverBody .fileCount,
+.discoverBody .testLine,
+.unlinkSource {
+  margin-top: 18px;
+}
+.discoverBody summary {
+  cursor: pointer;
+  color: var(--accent);
+  padding: 9px 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.discoverBody summary > svg {
+  vertical-align: middle;
+}
+.discoverBody details {
+  margin: 8px 0;
+  background: #f6f7fb;
+  padding: 2px 12px;
+  border-radius: 8px;
+}
+.sourceFiles > div,
+.discoverBody pre {
+  max-height: 190px;
+  overflow: auto;
+}
+.discoverBody pre,
+.discoverBody .advice {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 13px/1.75 inherit;
+  font-family: inherit;
+  padding: 10px 0;
+  font-size: 13px;
+}
+.filePick {
+  font-size: 13px;
+  width: 100%;
+  padding: 7px 4px;
+}
+.filePick small {
+  display: block;
+  color: var(--muted);
+}
+.filePick:hover {
+  color: var(--primary);
+}
+.discoverBody .sourcePath {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.discoverGrid {
+  display: grid;
+  gap: 0 15px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.sampleList {
+  margin-top: 14px;
+}
+.sampleList p {
+  margin: 3px 0;
+}
+.sampleList .btn {
+  margin-top: 8px;
+}

@@ -1,0 +1,783 @@
+//! Local, on-demand evidence index. We never enumerate workspaces, read
+//! candidate files, persist results, or accept a path from a reveal request.
+use crate::{discovery::private, handoff, App};
+use anyhow::{ensure, Context, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::Path,
+};
+
+const PATH_LIMIT: usize = 2048;
+const FILE_LIMIT: usize = 8192;
+const SOURCE_LIMIT: usize = 32;
+const TEXT_LIMIT: usize = 16 * 1024 * 1024;
+const FIELD_LIMIT: usize = 1024;
+
+fn drive(s: &str) -> bool {
+    matches!(s.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic())
+}
+
+fn decode(s: &str) -> Option<String> {
+    let mut bytes = s.bytes();
+    let mut out = Vec::with_capacity(s.len());
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hi = char::from(bytes.next()?).to_digit(16)?;
+            let lo = char::from(bytes.next()?).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+        } else {
+            out.push(b);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn component(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !name.is_empty()
+        && !name.ends_with([' ', '.'])
+        && !name.contains([':', '*', '?', '"', '<', '>', '|'])
+        && !name.chars().any(|c| {
+            c.is_control()
+                || matches!(c,
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        && !matches!(
+            base.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !((base.starts_with("COM") || base.starts_with("LPT")) && base.chars().count() == 4)
+        && !private(name)
+}
+
+// Resolve only unambiguous Windows drive paths and relative references
+// anchored to their own indexed workspace. No environment or shell expansion.
+fn resolve(reference: &str, workspace: &str, demo: Option<&str>) -> Option<String> {
+    let mut value = if drive(reference) && reference[2..].starts_with(r"\\") {
+        reference.replace(r"\\", r"\")
+    } else {
+        reference.replace('/', r"\")
+    };
+    if !drive(&value) {
+        if !drive(workspace) || value.starts_with('\\') {
+            return None;
+        }
+        let root = workspace.trim_end_matches(['/', '\\']).replace('/', r"\");
+        value = format!(r"{root}\{}", value.strip_prefix(r".\").unwrap_or(&value));
+    }
+    if value.len() > PATH_LIMIT || !value[3..].split('\\').all(component) {
+        return None;
+    }
+    if let Some(root) = demo {
+        let root = root.strip_prefix(r"\\?\").unwrap_or(root);
+        let root = root.trim_end_matches(['/', '\\']).replace('/', r"\");
+        if !value.starts_with(&format!(r"{root}\")) {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+fn kind(name: &str) -> (&'static str, &'static str) {
+    match name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "ods" | "odt" | "odp" | "pdf"
+        | "rtf" | "md" | "txt" | "csv" | "tsv" | "html" | "htm" | "epub" | "png" | "jpg"
+        | "jpeg" | "webp" | "svg" | "gif" | "bmp" | "psd" | "ai" | "wav" | "mp3" | "mp4"
+        | "mov" | "webm" | "mkv" | "zip" | "7z" | "rar" => {
+            ("output", "文档、媒体或归档文件，请核对交付与留存需求。")
+        }
+        "ps1" | "psm1" | "py" | "pyw" | "sh" | "bat" | "cmd" | "js" | "jsx" | "cjs" | "mjs"
+        | "ts" | "tsx" | "vbs" | "lua" | "rb" | "sql" | "ipynb" => {
+            ("script", "脚本可能仍被任务使用，请核对依赖关系。")
+        }
+        "log" | "trace" => (
+            "log",
+            "日志扩展名，可能仍用于排错或审计，请先确认留存需求。",
+        ),
+        "tmp" | "temp" | "part" | "crdownload" => {
+            ("temp", "临时或未完成下载的文件，请先确认没有程序在使用。")
+        }
+        _ => ("other", "有明确的文件引用，用途尚未确定。"),
+    }
+}
+
+// A reference may contain spaces, parentheses and Chinese text. Stop at
+// the first complete extension, not at the first space in the directory.
+fn reference(s: &str, linked: bool) -> Option<(String, &str)> {
+    let s = s.trim().trim_start_matches(['(', '（']);
+    let n = s.len().min(PATH_LIMIT);
+    let prefix = s.get(..n).unwrap_or_else(|| &s[..s.floor_char_boundary(n)]);
+    let lower = prefix.to_ascii_lowercase();
+    let is_uri = lower.starts_with("file:///");
+    let mut raw = if is_uri {
+        let path = &s[8..];
+        if !drive(path) {
+            return None;
+        }
+        path
+    } else if linked && s.starts_with('/') && drive(&s[1..]) {
+        &s[1..]
+    } else if lower.contains("://") || s.starts_with(['/', '\\']) {
+        return None;
+    } else {
+        s
+    };
+    if !drive(raw) && !linked {
+        // An embedded drive may follow prose, but never a device, URI
+        // or network prefix. Do not salvage suffixes of rejected inputs.
+        if let Some(i) = prefix
+            .char_indices()
+            .find_map(|(i, _)| drive(&prefix[i..]).then_some(i))
+        {
+            let lead = &prefix[..i];
+            if lead.contains(['/', '\\'])
+                || (lead.contains(':') && !lead.ends_with(": "))
+                || lead.ends_with(|c: char| c.is_ascii_alphanumeric())
+            {
+                return None;
+            }
+            raw = &s[i..];
+        } else if let Some((_, tail)) = raw.split_once(" ./").or_else(|| raw.split_once(r" .\")) {
+            raw = tail;
+        } else if let Some((before, after)) = raw.split_once(' ') {
+            if !before.contains(['/', '\\', '.']) && after.contains(['/', '\\']) {
+                raw = after.trim_start();
+            }
+        }
+    }
+    if raw.starts_with(['/', '\\']) || raw.is_empty() {
+        return None;
+    }
+    let end = raw
+        .match_indices('.')
+        .take_while(|(i, _)| *i < PATH_LIMIT)
+        .find_map(|(i, _)| {
+            let rest = &raw[i + 1..];
+            let len = rest
+                .bytes()
+                .take(13)
+                .take_while(|b| b.is_ascii_alphanumeric())
+                .count();
+            let ext = &rest[..len];
+            let suffix = &rest[len..];
+            if i == 0 || !(1..=12).contains(&len) || !ext.bytes().any(|b| b.is_ascii_alphabetic()) {
+                return None;
+            }
+            let boundary = suffix.is_empty()
+                || suffix.starts_with(char::is_whitespace)
+                || suffix.starts_with([')', '）', '。', '，', '；', ',', ';', '!', '！', '、'])
+                || suffix == "."
+                || suffix.starts_with("#L")
+                || suffix
+                    .strip_prefix(':')
+                    .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()));
+            boundary.then_some(i + 1 + len)
+        })?;
+    if end > PATH_LIMIT {
+        return None;
+    }
+    let (raw, tail) = raw.split_at(end);
+    let value = if is_uri || linked {
+        decode(raw)?
+    } else {
+        raw.to_owned()
+    };
+    if !drive(&value) && value.contains(':') {
+        return None;
+    }
+    if !linked && !value.contains(['/', '\\']) && kind(&value).0 == "other" {
+        return None;
+    }
+    Some((value, tail))
+}
+
+pub(crate) fn paths(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in text.split([
+        '\n', '\r', '\t', '"', '\x60', '\'', '“', '”', '‘', '’', '「', '」', '《', '》', '|', '，',
+        '。', '；', '：', '、', '！', '？', ',', ';', '<', '>', '*',
+    ]) {
+        if out.len() >= FIELD_LIMIT {
+            break;
+        }
+        if !part.contains('.') {
+            continue;
+        }
+        let mut parts = part.split("](");
+        if let Some(plain) = parts.next() {
+            // Markdown display labels alone are never proof of a file.
+            let plain = plain.split('[').next().unwrap_or_default();
+            let plain = plain.find("file:///").map_or(plain, |i| {
+                if !plain[..i].contains("://") {
+                    &plain[i..]
+                } else {
+                    plain
+                }
+            });
+            let mut next = plain;
+            while let Some((v, tail)) = reference(next, false) {
+                out.push(v);
+                next = tail.trim_start();
+                if out.len() >= FIELD_LIMIT
+                    || !(drive(next)
+                        || next.starts_with("./")
+                        || next.starts_with(r".\")
+                        || next.starts_with("file:///"))
+                {
+                    break;
+                }
+            }
+        }
+        for target in parts {
+            if out.len() >= FIELD_LIMIT {
+                break;
+            }
+            if let Some((v, _)) = reference(target, true) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+fn field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_default()
+}
+
+fn rows(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
+#[derive(Clone, Default, PartialEq, Serialize)]
+struct Source {
+    kind: &'static str,
+    id: String,
+    title: String,
+    agent: String,
+    session: String,
+    task: String,
+}
+
+impl Source {
+    fn new(kind: &'static str, row: &Value, agent: &str, session: &str) -> Self {
+        Self {
+            kind,
+            id: field(row, "id").into(),
+            title: field(row, "title").chars().take(180).collect(),
+            agent: agent.into(),
+            session: session.into(),
+            task: String::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Index<'a> {
+    demo: Option<&'a str>,
+    workspaces: HashMap<(&'a str, &'a str), &'a str>,
+    myagents_roots: HashMap<&'a str, Option<&'a str>>,
+    files: BTreeMap<String, (String, Vec<Source>)>,
+    bytes: usize,
+    partial: BTreeSet<&'static str>,
+}
+
+impl<'a> Index<'a> {
+    fn references(&mut self, source: &Source, workspace: &str, refs: Vec<String>) {
+        if refs.len() >= FIELD_LIMIT {
+            self.partial.insert("单条记录的路径");
+        }
+        let workspace = if drive(workspace) {
+            workspace
+        } else if source.kind == "memory" && source.agent == "myagents" && source.session.is_empty()
+        {
+            self.myagents_roots
+                .get(workspace)
+                .copied()
+                .flatten()
+                .unwrap_or("")
+        } else {
+            self.workspaces
+                .get(&(source.agent.as_str(), source.session.as_str()))
+                .copied()
+                .unwrap_or("")
+        };
+        for item in refs {
+            let Some(path) = resolve(&item, workspace, self.demo) else {
+                continue;
+            };
+            let key = path.to_lowercase();
+            if (self.files.len() >= FILE_LIMIT && !self.files.contains_key(&key))
+                || source.id.len() > 4096
+                || source.agent.len() > 256
+                || source.session.len() > 1024
+                || source.task.len() > 4096
+            {
+                self.partial.insert("路径数量或标识长度");
+                continue;
+            }
+            let (_, sources) = self.files.entry(key).or_insert_with(|| (path, Vec::new()));
+            if sources.contains(source) {
+                continue;
+            }
+            if sources.len() >= SOURCE_LIMIT {
+                self.partial.insert("同一文件的引用来源");
+            } else {
+                sources.push(source.clone());
+            }
+        }
+    }
+
+    fn add(&mut self, source: &Source, row: &Value, fields: &[&str]) {
+        for name in fields {
+            let text = field(row, name);
+            if text.is_empty() {
+                continue;
+            }
+            if text.len() > TEXT_LIMIT - self.bytes {
+                self.partial.insert("记录文本总量");
+                continue;
+            }
+            self.bytes += text.len();
+            self.references(source, field(row, "workspace"), paths(text));
+        }
+    }
+
+    fn collect(state: &'a Value, demo: Option<&'a str>) -> Self {
+        let hub = &state["hub"];
+        let local = &state["local"];
+        let sessions = rows(&state["sessions"]);
+        let mut index = Self {
+            demo,
+            ..Self::default()
+        };
+        for s in sessions {
+            let agent = field(s, "agent");
+            let id = field(s, "id");
+            index.workspaces.insert((agent, id), field(s, "workspace"));
+            // Hub's MyAgents snapshots store only the final folder name.
+            // Resolve that name only when the native index has one match.
+            let root = field(s, "workspace").trim_end_matches(['/', '\\']);
+            if agent == "myagents" && drive(root) {
+                if let Some(name) = root.rsplit(['/', '\\']).next() {
+                    index
+                        .myagents_roots
+                        .entry(name)
+                        .and_modify(|prior| {
+                            if *prior != Some(root) {
+                                *prior = None;
+                            }
+                        })
+                        .or_insert(Some(root));
+                }
+            }
+            index.add(
+                &Source::new("session", s, agent, id),
+                s,
+                &["title", "detail"],
+            );
+        }
+        // A task with multiple manually linked workspaces cannot resolve
+        // relative paths reliably unless the Hub specifies a primary session.
+        let mut links = HashMap::new();
+        for row in rows(&local["links"]) {
+            links
+                .entry(field(row, "task"))
+                .and_modify(|v| *v = None)
+                .or_insert(Some((field(row, "agent"), field(row, "session"))));
+        }
+        let mut tasks = HashMap::new();
+        for t in rows(&hub["tasks"]) {
+            let id = field(t, "id");
+            let mut pair = (field(t, "driver_agent"), field(t, "session_ref"));
+            if pair.1.is_empty() {
+                if let Some(Some(link)) = links.get(id) {
+                    pair = *link;
+                }
+            }
+            let mut source = Source::new("task", t, pair.0, pair.1);
+            source.task = id.into();
+            index.add(&source, t, &["title", "summary", "next_action"]);
+            tasks.insert(id, source);
+        }
+        for t in rows(&state["extracted"]) {
+            let mut source = Source::new("task", t, field(t, "agent"), field(t, "session"));
+            source.id = format!("auto:{}", json!([t["agent"], t["session"], t["key"]]));
+            source.task = source.id.clone();
+            index.add(&source, t, &["title"]);
+        }
+        for (id, pause) in local["pauses"].as_object().into_iter().flatten() {
+            let mut source = Source::new(
+                "task",
+                pause,
+                field(pause, "agent"),
+                field(pause, "session"),
+            );
+            if source.session.is_empty() {
+                if let Some(task) = tasks.get(id.as_str()) {
+                    source = task.clone();
+                }
+            }
+            source.title = format!("暂存备注 · {}", source.title);
+            source.task = id.clone();
+            source.id = id.clone();
+            index.add(&source, pause, &["note"]);
+        }
+        for event in rows(&hub["task_events"]) {
+            let Some(task) = tasks.get(field(event, "subject")) else {
+                continue;
+            };
+            let mut source = task.clone();
+            source.kind = "event";
+            source.id = format!(
+                "{}:{}:{}",
+                task.id,
+                field(event, "at"),
+                field(event, "kind")
+            );
+            source.title = format!("{} · {}", task.title, field(event, "at"));
+            index.add(&source, event, &["detail"]);
+        }
+        // Prefer saved records over transient conversation samples when bounded.
+        for (docs, is_local) in [
+            (&local["notes"], true),
+            (&state["feed_docs"], false),
+            (&hub["memory_docs"], false),
+        ] {
+            for doc in rows(docs) {
+                let mut source = Source::new(
+                    "memory",
+                    doc,
+                    field(doc, "source_id"),
+                    field(doc, "session"),
+                );
+                if is_local {
+                    source.task = field(doc, "task").into();
+                }
+                index.add(&source, doc, &["title", "content", "excerpt"]);
+            }
+        }
+        if demo.is_none() {
+            let mut native: Vec<_> = sessions
+                .iter()
+                .filter(|s| {
+                    matches!(field(s, "agent"), "codex" | "dsh" | "myagents")
+                        && !field(s, "detail").starts_with("来自 MCP 任务引用")
+                        && !field(s, "title").starts_with("子 Agent · ")
+                })
+                .collect();
+            native.sort_by_key(|s| std::cmp::Reverse(field(s, "updated_at")));
+            let truncated = handoff::artifact_paths(&native, |s, paths| {
+                let mut source = Source::new("session", s, field(s, "agent"), field(s, "id"));
+                source.title = format!("最近答复 · {}", source.title);
+                index.references(&source, field(s, "workspace"), paths);
+            });
+            if truncated {
+                index.partial.insert("近期会话片段");
+            }
+        }
+        index
+    }
+
+    fn snapshot(self, metadata: impl Fn(&str) -> Option<(u64, Option<String>)>) -> Value {
+        let mut items = Vec::new();
+        let checked = self.files.len();
+        for (key, (path, sources)) in self.files {
+            let Some((size, modified)) = metadata(&path) else {
+                continue;
+            };
+            let name = path.rsplit('\\').next().unwrap_or("");
+            let (kind, reason) = kind(name);
+            let mut hash = DefaultHasher::new();
+            key.hash(&mut hash);
+            items.push(json!({
+                "id": format!("file-{:016x}",hash.finish()),
+                "path": path, "name": name, "kind":kind, "reason":reason,
+                "candidate":matches!(kind,"log"|"temp"), "size":size, "exists":true,
+                "modified_at":modified,"sources":sources
+            }));
+        }
+        json!({"items":items,"truncated":!self.partial.is_empty(),"partial":self.partial,"checked":checked})
+    }
+}
+
+#[cfg(windows)]
+fn metadata(path: &str) -> Option<(u64, Option<String>)> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::{core::HSTRING, Win32::Storage::FileSystem::GetDriveTypeW};
+    if !drive(path)
+        || !matches!(
+            unsafe { GetDriveTypeW(&HSTRING::from(&path[..3])) },
+            2 | 3 | 6
+        )
+    {
+        return None;
+    }
+    // Check every component from the drive down, before traversing it.
+    // Exclude junctions, symlinks and offline/cloud placeholders.
+    let file = Path::new(path);
+    for part in file
+        .ancestors()
+        .filter(|p| p.file_name().is_some())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let m = fs::symlink_metadata(part).ok()?;
+        if m.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) != 0 {
+            return None;
+        }
+        if part == file {
+            if !m.is_file() {
+                return None;
+            }
+            let modified = m
+                .modified()
+                .ok()
+                .map(|t| DateTime::<Utc>::from(t).to_rfc3339_opts(SecondsFormat::Millis, true));
+            return Some((m.len(), modified));
+        }
+        if !m.is_dir() {
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn metadata(_: &str) -> Option<(u64, Option<String>)> {
+    None
+}
+
+#[cfg(windows)]
+fn show_parent(path: &str) -> Result<()> {
+    use windows::{
+        core::{w, HSTRING, PCWSTR},
+        Win32::{
+            System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
+            UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        },
+    };
+    let parent = Path::new(path).parent().context("无法确认文件夹")?;
+    ensure!(metadata(path).is_some(), "文件已变化，请刷新后重试");
+    // Only the verified parent and a directory verb. Never pass the file
+    // name, a user-provided command line, arguments or a fallback open verb.
+    let result = unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let result = ShellExecuteW(
+            None,
+            w!("explore"),
+            &HSTRING::from(parent.as_os_str()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        CoUninitialize();
+        result
+    };
+    ensure!((result.0 as isize) > 32, "无法打开文件夹");
+    Ok(())
+}
+
+impl App {
+    pub fn artifacts(&self, op: &str, p: &Value) -> Result<Value> {
+        let reveal = op == "artifact-reveal";
+        ensure!(reveal || op == "artifacts", "未知的文件操作");
+        let id = field(p, "id");
+        if reveal {
+            ensure!(!self.preview && cfg!(windows), "预览模式不打开本机文件夹");
+            ensure!(
+                id.strip_prefix("file-")
+                    .is_some_and(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                    && p.as_object().is_some_and(|v| v.len() == 1),
+                "文件标识无效"
+            );
+        }
+        let demo = if self.demo {
+            Some(self.dir.to_str().context("演示目录无效")?)
+        } else {
+            None
+        };
+        let state = self.state(&json!({}))?;
+        let snapshot = Index::collect(&state, demo).snapshot(metadata);
+        if !reveal {
+            return Ok(snapshot);
+        }
+        let mut found = rows(&snapshot["items"]).iter().filter(|v| v["id"] == id);
+        let file = found.next().context("文件或引用已变化，请刷新后重试")?;
+        ensure!(found.next().is_none(), "文件标识冲突，请重新核对");
+        #[cfg(windows)]
+        show_parent(field(file, "path"))?;
+        Ok(json!({"ok":true}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_markdown_windows_chinese_and_relative_references() {
+        let input = concat!(
+            r#"完成于D:\成果 文件\图表 (终稿).xlsx。输出：'D:/资料/示例 视频.mp4' "#,
+            "[文件名.txt](file:///D:/%E6%88%90%E6%9E%9C%20A/report%201.pdf) ",
+            "[脚本](/D:/repo/test.py:31) [文档](./docs/版本%20A.md#L9)\n",
+            "日志：logs/run.log；临时文件：.\\文件 A.tmp。\n",
+            "output: C:\\My work\\demo.pptx",
+        );
+        assert_eq!(
+            paths(input),
+            [
+                r"D:\成果 文件\图表 (终稿).xlsx",
+                "D:/资料/示例 视频.mp4",
+                "D:/成果 A/report 1.pdf",
+                "D:/repo/test.py",
+                "./docs/版本 A.md",
+                "logs/run.log",
+                r".\文件 A.tmp",
+                r"C:\My work\demo.pptx"
+            ]
+        );
+        assert_eq!(
+            paths(r"D:\a b.pdf D:\中文\B.py ./log/run.log"),
+            [r"D:\a b.pdf", r"D:\中文\B.py", "./log/run.log"]
+        );
+        assert_eq!(
+            resolve(r"D:\\成果\\测试.pdf", "", None).as_deref(),
+            Some(r"D:\成果\测试.pdf")
+        );
+    }
+
+    #[test]
+    fn rejects_escapes_network_credentials_devices_and_ambiguous_paths() {
+        for reference in [
+            r"\\server\doc\report.pdf",
+            r"\\?\D:\demo\work.pdf",
+            r"\\.\D:\demo\file.tmp",
+            "https://example.com/C:/test.pdf",
+            "[a](file://server/share/a.md)",
+            "[b](file:///D:/demo/%2E%2e/secret.pdf)",
+            "[c](file:///D:/demo/%00bad.png)",
+            "D:/demo/file.docx:stream.txt",
+            "D:/demo/../foo.md",
+            "D:/demo/.env.txt",
+            r"C:\work\.ssh\example.md",
+            r"D:\demo\NUL.txt",
+            r"D:\demo\com1.py",
+            r"D:\demo\project.\demo.log",
+            r"D:\demo \demo.log",
+            r"D:\demo\private.key",
+            "D:/demo/\u{202e}demo.txt",
+            "file:///D:/demo/%XX.txt",
+            "D:report.pdf",
+        ] {
+            assert!(
+                paths(reference)
+                    .iter()
+                    .all(|p| resolve(p, r"D:\demo", None).is_none()),
+                "unexpected reference: {reference:?}"
+            );
+        }
+        assert_eq!(resolve("test.pdf", "", None), None);
+        assert_eq!(resolve("../test.pdf", r"D:\demo", None), None);
+        assert_eq!(
+            resolve("D:/demo-is-not/demo.pdf", "", Some(r"D:\demo")),
+            None
+        );
+        assert_eq!(
+            resolve(r"D:\demo\report.txt", "", Some(r"D:\demo")),
+            Some(r"D:\demo\report.txt".into())
+        );
+    }
+
+    #[test]
+    fn synthetic_sources_are_cross_linked_deduplicated_and_checked_before_return() {
+        let state = json!({
+            "sessions":[{"agent":"tool","id":"s","title":"分析","workspace":"D:/demo",
+                "detail":"./report.pdf；D:/demo/unknown.rs；D:/demo/missing.txt；D:/outside/test.pdf"}],
+            "hub":{
+                "tasks":[{"id":"t","title":"工作","summary":"./REPORT.pdf","next_action":"check.py"}],
+                "task_events":[{"subject":"t","at":"2026-09-05","kind":"task.update","detail":"run.log"}],
+                "memory_docs":[{"id":"doc","source_id":"tool","workspace":"D:/demo","content":"./report.pdf"}]
+            },
+            "extracted":[{"agent":"tool","session":"s","key":"1","title":"check.py"}],
+            "local":{
+                "links":[{"agent":"tool","session":"s","task":"t"}],
+                "notes":[{"id":"n","session":"s","source_id":"tool","content":"./report.pdf"}],
+                "pauses":{"t":{"title":"暂存","note":"./work.tmp","agent":"tool","session":"s"}}
+            },
+            "feed_docs":[{"id":"feed:tool:m","source_id":"tool","session":"s","content":"./report.pdf"}]
+        });
+        // Inject metadata for synthetic references. No workstation access.
+        let snap = Index::collect(&state, Some(r"D:\demo")).snapshot(|path| {
+            assert!(path.starts_with(r"D:\demo\"));
+            (!path.ends_with("missing.txt")).then(|| (128, Some("2026-12-01T00:00:10Z".into())))
+        });
+        let items = rows(&snap["items"]);
+        assert_eq!(items.len(), 5);
+        let pick = |kind: &str| items.iter().find(|v| v["kind"] == kind).unwrap();
+        assert_eq!(rows(&pick("output")["sources"]).len(), 5);
+        assert_eq!(pick("output")["candidate"], false);
+        assert_eq!(pick("script")["candidate"], false);
+        assert_eq!(
+            pick("script")["sources"][1]["task"],
+            r#"auto:["tool","s","1"]"#
+        );
+        assert_eq!(pick("other")["candidate"], false);
+        assert_eq!(pick("log")["candidate"], true);
+        assert_eq!(pick("log")["sources"][0]["kind"], "event");
+        assert_eq!(pick("temp")["candidate"], true);
+        assert_eq!(pick("temp")["sources"][0]["task"], "t");
+        assert_eq!(snap["truncated"], false);
+        assert!(items.iter().all(|v| v["exists"] == true
+            && v["size"] == 128
+            && v["modified_at"] == "2026-12-01T00:00:10Z"));
+    }
+
+    #[test]
+    fn no_workspace_guessing_and_reports_truncated_evidence() {
+        let state = json!({
+            "local":{"links":[{"task":"t","agent":"a","session":"x"},{"task":"t","agent":"a","session":"y"}]},
+            "sessions":[{"id":"x","agent":"a","workspace":"D:/demo/a"},{"id":"y","agent":"a","workspace":"D:/demo/b"}],
+            "hub":{"tasks":[{"id":"t","summary":"./a.png"}]},
+            "feed_docs":[{"id":"doc","content":"D:/demo/out.pdf\n".repeat(FIELD_LIMIT+1)}]
+        });
+        let out = Index::collect(&state, Some("D:/demo")).snapshot(|_| Some((0, None)));
+        assert_eq!(out["truncated"], true);
+        assert_eq!(rows(&out["items"]).len(), 1);
+        assert_eq!(out["items"][0]["name"], "out.pdf");
+    }
+
+    #[test]
+    fn myagents_memory_needs_one_exact_native_workspace_match() {
+        let mut state = json!({
+            "sessions":[{"agent":"myagents","id":"x","workspace":"D:/demo/A/报告"}],
+            "hub":{"memory_docs":[{"id":"m","source_id":"myagents","workspace":"报告","content":"./资产.xlsx"}]}
+        });
+        let snapshot = |s: &Value| Index::collect(s, Some("D:/demo")).snapshot(|_| Some((1, None)));
+        assert_eq!(
+            snapshot(&state)["items"][0]["path"],
+            r"D:\demo\A\报告\资产.xlsx"
+        );
+        state["sessions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"agent":"myagents","id":"y","workspace":"D:/demo/B/报告"}));
+        assert!(rows(&snapshot(&state)["items"]).is_empty());
+    }
+}

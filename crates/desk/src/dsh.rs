@@ -1,0 +1,430 @@
+//! Read DSH's projection cache. Never open the raw *.jsonl.zstd sessions.
+use crate::Session;
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::{
+    de::{DeserializeOwned, IgnoredAny},
+    Deserialize,
+};
+use serde_json::Value;
+use std::{fs, io::Read, path::Path};
+
+#[path = "dsh_tasks.rs"]
+mod extraction;
+pub use extraction::tasks;
+
+const INDEX: &str = ".dsh/storages/session_projcache/sessions";
+
+pub fn scan() -> Result<Vec<Session>> {
+    let home = std::env::home_dir().context("找不到本机用户目录")?;
+    scan_dir(&home.join(INDEX))
+}
+
+fn scan_dir(dir: &Path) -> Result<Vec<Session>> {
+    let now = Utc::now().timestamp_millis();
+    let mut result = Vec::new();
+    visit::<Rows>(
+        dir,
+        |_| true,
+        |id, record| {
+            if let Some(session) = record.session(id, now) {
+                result.push(session);
+            }
+        },
+    )?;
+    result.sort_unstable_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(result)
+}
+
+fn visit<R: DeserializeOwned>(
+    dir: &Path,
+    include: impl Fn(&str) -> bool,
+    mut handle: impl FnMut(&str, Record<R>),
+) -> Result<()> {
+    let entries = fs::read_dir(dir).context("未找到或无法读取 DSH 会话索引")?;
+    let mut files = 0;
+    let mut parsed = 0;
+    let mut buf = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|t| t.is_file())
+            || path.extension().and_then(|e| e.to_str()) != Some("json")
+        {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|v| v.to_str()) else {
+            continue;
+        };
+        if !include(id) {
+            continue;
+        }
+        files += 1;
+        // DSH may be replacing a projection right now. A malformed or oversized
+        // file must not prevent the other sessions from appearing.
+        const LIMIT: u64 = 4 * 1024 * 1024;
+        buf.clear();
+        let Ok(size) =
+            fs::File::open(path.as_path()).and_then(|f| f.take(LIMIT + 1).read_to_end(&mut buf))
+        else {
+            continue;
+        };
+        if size as u64 > LIMIT {
+            continue;
+        }
+        if let Ok(projection) = serde_json::from_slice::<Projection<R>>(&buf) {
+            parsed += 1;
+            handle(id, projection.record);
+        }
+    }
+    if files > 0 && parsed == 0 {
+        bail!("DSH 会话索引暂时无法解析");
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Projection<R = Rows> {
+    record: Record<R>,
+}
+
+#[derive(Deserialize)]
+struct Record<R = Rows> {
+    identity: Identity,
+    rows: R,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Identity {
+    cwd: Option<String>,
+    created_at: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+struct Row<T = Value> {
+    val: Option<T>,
+}
+
+// Allow-list projections. serde skips turnOutline, systemSections, tool
+// payloads and all other unused values without materializing their contents.
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Rows {
+    title: Row<String>,
+    working_directory: Row<String>,
+    session_list_metadata: Row,
+    time_context: Row,
+    turn_boundary: Row,
+    subagent: Row,
+    user_questions: Row<Questions>,
+    todos: Row<Vec<Item>>,
+    agent_team: Row<Team>,
+    goal: Row<Goal>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Navigation {
+    session_list_metadata: Row,
+    subagent: Row,
+    subagent_catalog: Row,
+}
+
+/// DSH's Ctrl+K index hides child sessions. Only return a nonblank, persisted
+/// main session or a verified child's unique parent, never arbitrary input.
+pub fn navigation_id(session: &str) -> Option<String> {
+    let home = std::env::home_dir()?;
+    let mut found = false;
+    let mut parent = Vec::new();
+    let mut main = false;
+    visit::<Navigation>(
+        &home.join(INDEX),
+        |_| true,
+        |id, record| {
+            let row = record.rows;
+            if !row
+                .session_list_metadata
+                .val
+                .is_some_and(|v| v["blank"] == false)
+            {
+                return;
+            }
+            let child = row.subagent.val.is_some_and(|v| v["identity"].is_object());
+            if id == session {
+                found = true;
+                main = !child && id.starts_with("session-");
+            }
+            if !child
+                && id.starts_with("session-")
+                && row.subagent_catalog.val.is_some_and(|v| {
+                    v["head"]["values"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item["childId"] == session))
+                })
+            {
+                parent.push(id.to_owned());
+            }
+        },
+    )
+    .ok()?;
+    if !found || (!main && parent.len() != 1) {
+        return None;
+    }
+    let target = if main { session } else { &parent[0] };
+    // Check native storage by metadata only. No path is constructed from
+    // request data and no session file is opened.
+    for workspace in fs::read_dir(home.join(".dsh/sessions")).ok()?.flatten() {
+        if !workspace.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(workspace.path()) else {
+            continue;
+        };
+        for child in children.flatten() {
+            if child.file_name() != target || !child.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if fs::read_dir(child.path()).ok()?.flatten().any(|f| {
+                let name = f.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("session.v")
+                    && name.ends_with(".jsonl.zstd")
+                    && f.file_type().is_ok_and(|t| t.is_file())
+            }) {
+                return Some(target.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Deserialize, Default)]
+struct Questions {
+    questions: Option<Active>,
+}
+
+#[derive(Deserialize, Default)]
+struct Active {
+    #[serde(default)]
+    active: Vec<IgnoredAny>,
+}
+
+#[derive(Deserialize, Default)]
+struct Item {
+    status: String,
+    #[serde(default, rename = "blockedBy")]
+    blocked_by: Vec<IgnoredAny>,
+}
+
+#[derive(Deserialize, Default)]
+struct Team {
+    tasks: Option<Vec<Item>>,
+}
+
+#[derive(Deserialize, Default)]
+struct Goal {
+    current: Option<Current>,
+    // A projection replay error invalidates this goal, not the whole session.
+    failure: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct Current {
+    goal: Phase,
+    #[serde(rename = "updatedAt")]
+    updated_at: i64,
+}
+
+#[derive(Deserialize)]
+struct Phase {
+    phase: String,
+}
+
+fn summarize(items: &[Item], name: &str, parts: &mut Vec<String>) {
+    let total = items.iter().filter(|t| t.status != "deleted").count();
+    if total == 0 {
+        return;
+    }
+    let done = items.iter().filter(|t| t.status == "completed").count();
+    parts.push(format!("{name}已完成 {done}/{total}"));
+    let blocked = items
+        .iter()
+        .filter(|t| {
+            !matches!(t.status.as_str(), "completed" | "deleted") && !t.blocked_by.is_empty()
+        })
+        .count();
+    if blocked > 0 {
+        parts.push(format!("{blocked} 项有前置依赖"));
+    }
+}
+
+impl Record {
+    fn session(self, id: &str, now: i64) -> Option<Session> {
+        let rows = self.rows;
+        let list = rows.session_list_metadata.val?;
+        if list["blank"].as_bool()? {
+            return None;
+        }
+        let prompt = list["lastPromptAt"].as_i64();
+        let message = rows
+            .time_context
+            .val
+            .and_then(|t| t["lastMessageTime"].as_i64());
+        let latest = message.max(prompt).or(self.identity.created_at)?;
+        let updated_at = DateTime::<Utc>::from_timestamp_millis(latest)?
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let sub = rows.subagent.val.unwrap_or_default();
+        let child = sub["identity"].is_object();
+        let title = rows
+            .title
+            .val
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| sub["identity"]["label"].as_str().map(String::from))
+            .unwrap_or_else(|| {
+                format!(
+                    "DSH 会话 {}",
+                    id.trim_start_matches("session-")
+                        .chars()
+                        .take(8)
+                        .collect::<String>()
+                )
+            });
+        let mut parts = Vec::new();
+        if child {
+            parts.push("子 Agent".to_owned());
+        }
+        let boundary = rows.turn_boundary.val.unwrap_or_default();
+        let questions = rows
+            .user_questions
+            .val
+            .and_then(|q| q.questions)
+            .map_or(0, |q| q.active.len());
+        let complete = rows
+            .goal
+            .val
+            .filter(|g| g.failure.is_none())
+            .and_then(|g| g.current)
+            .is_some_and(|g| {
+                g.goal.phase == "complete" && prompt.is_some_and(|t| g.updated_at >= t)
+            });
+        // An open turn is independent evidence of work, but an abandoned
+        // projection must not leave the session running indefinitely.
+        let state = if questions > 0 {
+            parts.push(format!("{questions} 个问题待回答"));
+            "waiting"
+        } else if boundary["openTurnStartSeq"].is_u64() {
+            if (0..=900_000).contains(&now.saturating_sub(latest)) {
+                "active"
+            } else {
+                parts.push("本轮未关闭，暂无新记录".to_owned());
+                "unknown"
+            }
+        } else if boundary.get("openTurnStartSeq") == Some(&Value::Null) {
+            match boundary["lastStepBoundary"]["kind"].as_str() {
+                // A completed step alone does not mean the goal was met.
+                // Old goals can persist through later, unrelated prompts.
+                Some("end") if complete => "done",
+                Some("end") => "idle",
+                _ => "unknown",
+            }
+        } else {
+            "unknown"
+        };
+        if let Some(turns) = boundary["lastTurn"].as_u64().filter(|n| *n > 0) {
+            parts.push(format!("{turns} 轮对话"));
+        }
+        if let Some(todos) = rows.todos.val {
+            summarize(&todos, "待办", &mut parts);
+        }
+        if let Some(tasks) = rows.agent_team.val.and_then(|t| t.tasks) {
+            summarize(&tasks, "团队任务", &mut parts);
+        }
+        Some(Session {
+            agent: "dsh".into(),
+            id: id.into(),
+            title,
+            workspace: rows
+                .working_directory
+                .val
+                .filter(|s| !s.trim().is_empty())
+                .or(self.identity.cwd)
+                .unwrap_or_default(),
+            updated_at,
+            state: state.into(),
+            detail: parts.join(" · "),
+            messages: None, // DSH counts turns, not messages.
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn rows() -> Value {
+        json!({
+            "sessionListMetadata":{"val":{"blank":false, "lastPromptAt":5000}},
+            "title":{"val":"示例"},
+            "timeContext":{"val":{"lastMessageTime":7000}},
+            "turnBoundary":{"val":{"openTurnStartSeq":null,"lastStepBoundary":{"kind":"end"},"lastTurn":2}},
+            "turnOutline":{"val":{"turns":[{"prompt":"private","response":"private"}]}}
+        })
+    }
+
+    fn read(r: Value, now: i64) -> Option<Session> {
+        let p: Projection = serde_json::from_value(json!({"version":7, "record":{
+            "identity":{"cwd":"D:/demo","createdAt":1000},"rows":r
+        }}))
+        .unwrap();
+        p.record.session("session-1", now)
+    }
+
+    #[test]
+    fn idle_until_current_goal_is_explicitly_complete() {
+        let mut r = rows();
+        r["goal"] = json!({"val":{"current":{"updatedAt":4000,"goal":{"phase":"complete"}}}});
+        let s = read(r.clone(), 7100).unwrap();
+        assert_eq!(s.state, "idle");
+        assert_eq!(s.updated_at, "1970-01-01T00:00:07.000Z");
+        assert_eq!(s.workspace, "D:/demo");
+        assert_eq!(s.detail, "2 轮对话");
+        assert_eq!(s.messages, None);
+        r["goal"]["val"]["current"]["updatedAt"] = json!(6000);
+        assert_eq!(read(r.clone(), 7100).unwrap().state, "done");
+        r["goal"]["val"]["failure"] = json!("failed projection");
+        assert_eq!(read(r, 7100).unwrap().state, "idle");
+    }
+
+    #[test]
+    fn open_turn_expires_and_questions_take_precedence() {
+        let mut r = rows();
+        r["turnBoundary"]["val"]["openTurnStartSeq"] = json!(8);
+        assert_eq!(read(r.clone(), 7100).unwrap().state, "active");
+        assert_eq!(read(r.clone(), 1_000_000).unwrap().state, "unknown");
+        r["userQuestions"] = json!({"val":{"questions":{"active":[{"text":"private"}]}}});
+        let s = read(r, 7100).unwrap();
+        assert_eq!(s.state, "waiting");
+        assert_eq!(s.detail, "1 个问题待回答 · 2 轮对话");
+    }
+
+    #[test]
+    fn summarizes_team_status_without_descriptions_or_inferred_completion() {
+        let mut r = rows();
+        r["title"]["val"] = Value::Null;
+        r["subagent"] = json!({"val":{"identity":{"label":"示例子任务"}}});
+        r["agentTeam"] = json!({"val":{"tasks":[
+            {"status":"completed","subject":"private"},
+            {"status":"pending","blockedBy":["1"]}
+        ]}});
+        let s = read(r.clone(), 7100).unwrap();
+        assert_eq!(s.title, "示例子任务");
+        assert_eq!(s.state, "idle");
+        assert_eq!(
+            s.detail,
+            "子 Agent · 2 轮对话 · 团队任务已完成 1/2 · 1 项有前置依赖"
+        );
+        r["sessionListMetadata"]["val"]["blank"] = json!(true);
+        assert!(read(r, 7100).is_none());
+    }
+}

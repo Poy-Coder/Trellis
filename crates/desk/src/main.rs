@@ -1,0 +1,377 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+mod artifacts;
+mod codex;
+mod discovery;
+mod dsh;
+mod extract;
+pub use extract::{request_title, Extracted};
+mod handoff;
+mod jobs;
+mod local;
+mod manager;
+mod myagents;
+#[cfg(windows)]
+mod navigate;
+mod sources;
+#[cfg(windows)]
+mod window;
+
+use anyhow::{bail, ensure, Context, Result};
+use axum::{
+    extract::{Path as RoutePath, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde_json::{json, Value};
+pub use sources::Session;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use uuid::Uuid;
+
+struct App {
+    client: ureq::Agent,
+    hub: String,
+    dir: PathBuf,
+    local: Mutex<rusqlite::Connection>,
+    cache: Mutex<extract::Cache>,
+    turns: Mutex<std::collections::HashMap<String, manager::Turn>>,
+    demo: bool,
+    host: String,
+    key: String,
+    preview: bool,
+}
+
+impl App {
+    fn hub_request(&self, route: &str, body: Option<&Value>) -> Result<Value> {
+        let url = format!("{}/api/{}", self.hub, route);
+        let mut response = if let Some(p) = body {
+            self.client
+                .post(&url)
+                .config()
+                .timeout_global(Some(Duration::from_secs(if route == "manager/turn" {
+                    100
+                } else {
+                    20
+                })))
+                .build()
+                .send_json(p)?
+        } else {
+            self.client.get(&url).call()?
+        };
+        if route == "manager/turn" && body.is_none() && response.status() == StatusCode::NOT_FOUND {
+            return Ok(json!({"legacy":true}));
+        }
+        let ok = response.status().is_success();
+        let data: Value = response
+            .body_mut()
+            .with_config()
+            .limit(96 * 1024 * 1024)
+            .read_json()?;
+        ensure!(
+            ok,
+            "{}",
+            data["error"].as_str().unwrap_or("Hub 未能完成请求")
+        );
+        Ok(data)
+    }
+
+    fn state(&self, p: &Value) -> Result<Value> {
+        let mut hub = self
+            .hub_request("state", None)
+            .context("无法获取任务，请检查本地 Hub 服务")?;
+        ensure!(
+            hub["server"]["demo"] == self.demo,
+            "Hub 模式已变更，请重新启动"
+        );
+        if self.demo {
+            if let Some(tasks) = hub["tasks"].as_array_mut() {
+                for t in tasks {
+                    if t["driver_agent"].is_string() && t["session_ref"].is_null() {
+                        t["session_ref"] =
+                            json!(format!("demo-{}", t["id"].as_str().unwrap_or("")));
+                    }
+                }
+            }
+        }
+        // Latest memory snapshots are immutable. Keep unchanged bodies in the UI.
+        let mut hash = std::hash::DefaultHasher::new();
+        for item in hub["memory_docs"].as_array().into_iter().flatten() {
+            std::hash::Hash::hash(&item["id"].as_str(), &mut hash);
+            std::hash::Hash::hash(&item["sha256"].as_str(), &mut hash);
+        }
+        let rev = std::hash::Hasher::finish(&hash).to_string();
+        if p["rev"] == rev {
+            hub["memory_docs"] = Value::Null;
+        }
+        let mut out = sources::scan(&self.dir, &hub, self.demo, &self.cache);
+        discovery::extend(self, &mut out)?;
+        out["hub"] = hub;
+        out["rev"] = json!(rev);
+        out["local"] = local::read(&self.local.lock().unwrap())?;
+        Ok(out)
+    }
+
+    fn command(&self, op: &str, p: Value) -> Result<Value> {
+        let id = p["id"].as_str().unwrap_or_default();
+        let valid_id = !id.is_empty()
+            && id.len() <= 256
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        match op {
+            "artifacts" | "artifact-reveal" => self.artifacts(op, &p),
+            "pause" => local::pause(&self.local.lock().unwrap(), &p),
+            "upkeep" => local::upkeep(&self.local.lock().unwrap(), &p),
+            "source-search" | "source-inspect" | "source-preview" | "source-save"
+            | "source-remove" => self.discovery(op, &p),
+            "handoff-context" => handoff::context(&p, self.demo),
+            "manager-info" | "manager-ask" | "manager-cancel" => self.manager(op, &p),
+            "manager-change" if valid_id => self.manager_request("change", &p),
+            "manager-change" if id.starts_with("auto:") => {
+                let state = self.state(&json!({}))?;
+                let source = state["extracted"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|x| format!("auto:{}", json!([x["agent"], x["session"], x["key"]])) == id)
+                    .context("任务已离开来源，请重新查询")?;
+                local::change(&mut self.local.lock().unwrap(), source, &p)
+            }
+            "classify" => local::classify(&self.local.lock().unwrap(), &p),
+            #[cfg(windows)]
+            "navigate" if !self.demo && !self.preview => navigate::jump(&p),
+            "state" => self.state(&p),
+            "pin" | "seen" | "link" | "unlink" | "note" | "remove-note" => {
+                local::update(&self.local.lock().unwrap(), op, &p)
+            }
+            "new-task" => {
+                let mut t = self.hub_request("tasks", Some(&p))?;
+                if let Some(s) = p["link"].as_object() {
+                    let mut link = Value::Object(s.clone());
+                    link["task"] = t["id"].clone();
+                    if let Err(e) = local::update(&self.local.lock().unwrap(), "link", &link) {
+                        t["message"] = json!(format!("已建任务，会话关联失败 · {e}"));
+                    }
+                }
+                Ok(t)
+            }
+            "new-project" => self.hub_request("projects", Some(&p)),
+            "edit-task" if valid_id => self.hub_request(&format!("tasks/{id}"), Some(&p)),
+            "move" | "release" if valid_id => {
+                self.hub_request(&format!("tasks/{id}/{op}"), Some(&p))
+            }
+            "resolve" if valid_id => self.hub_request(&format!("inbox/{id}/resolve"), Some(&p)),
+            "history" if valid_id => self.hub_request(&format!("memory/docs/{id}/history"), None),
+            "scan" if !self.demo => self.hub_request("memory/scan", Some(&json!({}))),
+            "open-feeds" => {
+                let path = self
+                    .dir
+                    .join(if self.demo { "demo-feeds" } else { "feeds" });
+                std::process::Command::new("explorer.exe")
+                    .arg(
+                        path.canonicalize()?
+                            .to_string_lossy()
+                            .trim_start_matches(r"\\?\"),
+                    )
+                    .spawn()?;
+                Ok(json!({"ok":true}))
+            }
+            _ => bail!("不支持的操作或标识无效"),
+        }
+    }
+}
+
+async fn api(
+    State(app): State<Arc<App>>,
+    RoutePath(op): RoutePath<String>,
+    h: HeaderMap,
+    Json(p): Json<Value>,
+) -> Response {
+    if h.get(header::HOST).and_then(|s| s.to_str().ok()) != Some(&app.host)
+        || h.get("x-trellis").and_then(|s| s.to_str().ok()) != Some(&app.key)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let res = tokio::task::spawn_blocking(move || app.command(&op, p)).await;
+    match res {
+        Ok(Ok(data)) => ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":e.to_string()})),
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn page(State(app): State<Arc<App>>, uri: axum::http::Uri, h: HeaderMap) -> Response {
+    if h.get(header::HOST).and_then(|s| s.to_str().ok()) != Some(&app.host) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let file = uri.path().trim_start_matches('/');
+    let (mime,bytes):(&str,&[u8]) = match file{
+        "app.js"=>("text/javascript; charset=utf-8",include_bytes!("../web/dist/app.js")),
+        "index.css"=>("text/css; charset=utf-8",include_bytes!("../web/dist/index.css")),
+        "trellis.png"=>("image/png",include_bytes!("../icon.png")),
+        other if other==app.key || (app.preview && other.is_empty())=>{
+            return ([
+                (header::CONTENT_TYPE,"text/html; charset=utf-8"),
+                (header::CACHE_CONTROL,"no-store"),
+                (header::REFERRER_POLICY,"no-referrer"),
+                (header::CONTENT_SECURITY_POLICY,"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+            ],include_str!("../web/dist/index.html").replace("__DESK_KEY__",&app.key)).into_response()
+        },
+        _=>return StatusCode::NOT_FOUND.into_response()
+    };
+    ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+}
+
+fn root() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    if let Some(root) = exe
+        .ancestors()
+        .find(|a| a.join("crates/desk/Cargo.toml").is_file())
+    {
+        return Ok(root.to_owned());
+    }
+    Ok(exe.parent().context("缺少安装目录")?.to_owned())
+}
+
+fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
+    let check = || -> Result<bool> {
+        let Ok(info) = app.hub_request("health", None) else {
+            return Ok(false);
+        };
+        ensure!(
+            info["name"] == "Trellis Hub" && info["demo"] == app.demo,
+            "端口 {port} 已被其他服务或不同模式的 Hub 占用"
+        );
+        Ok(info["ok"] == true)
+    };
+    if check()? {
+        return Ok(());
+    }
+    let exe =
+        std::env::current_exe()?.with_file_name(if cfg!(windows) { "hubd.exe" } else { "hubd" });
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.current_dir(root)
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--data-dir")
+        .arg(&app.dir);
+    if app.demo {
+        cmd.arg("--demo");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("未能启动 {}", exe.display()))?;
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(150));
+        if check()? {
+            return Ok(());
+        }
+        if child.try_wait()?.is_some() {
+            break;
+        }
+    }
+    bail!("本地 Hub 未就绪，请检查端口 {port} 及数据目录")
+}
+
+#[tokio::main(worker_threads = 3)]
+async fn run() -> Result<()> {
+    let root = root()?;
+    let mut args = std::env::args().skip(1);
+    let (mut demo, mut port, mut preview, mut dir) = (false, None, None, root.join("data"));
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--demo" => demo = true,
+            "--port" => port = Some(args.next().context("缺少 Hub 端口")?.parse::<u16>()?),
+            "--preview" => preview = Some(args.next().context("缺少预览端口")?.parse::<u16>()?),
+            "--data-dir" => dir = std::path::absolute(args.next().context("缺少数据目录")?)?,
+            _ => bail!("未知参数 {arg}"),
+        }
+    }
+    let port = port.unwrap_or(if demo { 17874 } else { 17873 });
+    #[cfg(windows)]
+    let instance = if preview.is_none() {
+        let Some(instance) = window::claim()? else {
+            return Ok(());
+        };
+        Some(instance)
+    } else {
+        None
+    };
+    fs::create_dir_all(dir.join(if demo { "demo-feeds" } else { "feeds" }))?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", preview.unwrap_or(0))).await?;
+    let app = Arc::new(App {
+        client: ureq::Agent::config_builder()
+            .proxy(None)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(20)))
+            .build()
+            .into(),
+        hub: format!("http://127.0.0.1:{port}"),
+        local: Mutex::new(local::open(&dir, demo)?),
+        cache: Mutex::default(),
+        turns: Mutex::default(),
+        dir,
+        demo,
+        host: listener.local_addr()?.to_string(),
+        key: Uuid::new_v4().to_string(),
+        preview: preview.is_some(),
+    });
+    start_hub(&app, port, &root)?;
+    let transient = Arc::downgrade(&app);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let Some(app) = transient.upgrade() else {
+                break;
+            };
+            app.turns.lock().unwrap().retain(|_, v| v.active());
+        }
+    });
+    let router = Router::new()
+        .route("/desk/{op}", post(api))
+        .fallback(get(page))
+        .with_state(app.clone());
+    if preview.is_some() {
+        axum::serve(listener, router).await?;
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        window::open(
+            format!("http://{}/{}", app.host, app.key),
+            demo,
+            instance.expect("desktop instance"),
+        )?;
+    }
+    #[cfg(not(windows))]
+    bail!("当前平台请指定 --preview 端口");
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e:#}");
+        #[cfg(windows)]
+        window::error(&format!("{e:#}"));
+        std::process::exit(1)
+    }
+}

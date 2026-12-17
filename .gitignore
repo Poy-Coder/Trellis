@@ -1,0 +1,39 @@
+# Personal data, local configuration and build tools
+/data/
+/.tools/
+/.cargo/config
+/.cargo/config.toml
+/.codex/
+/.agents/
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite*
+*.log
+*.pem
+*.key
+*.pfx
+*.lnk
+*.exe.WebView2/
+*.dll
+*.exe
+*.pdb
+*.zip
+
+# Build output
+/target/
+/Trellis/
+/crates/desk/web/dist/
+node_modules/
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local reference materials and legacy screenshots
+/assets/
+/docs/screenshots/*
+!/docs/screenshots/desk-*.png

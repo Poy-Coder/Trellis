@@ -1,0 +1,105 @@
+# 在 Windows 上构建 Trellis
+
+以下命令在仓库根目录的 PowerShell 里执行。要了解桌面功能和接入方式，请看[使用说明](DESKTOP.md)。
+
+## 准备环境
+
+建议在 Windows 10 或 11 x64 上使用以下工具。
+
+| 用途 | 工具 |
+| --- | --- |
+| Rust 编译和链接 | Rustup、当前稳定版 Rust 的 `x86_64-pc-windows-msvc` 工具链、Visual Studio Build Tools 的「使用 C++ 的桌面开发」工作负载，包含 MSVC x64 编译器和 Windows SDK |
+| 前端构建和测试 | Node.js 24 和随附的 npm。部分单元测试直接导入 TypeScript 文件，建议使用同一 Node.js 主版本 |
+| 启动桌面窗口 | Microsoft Edge WebView2 Runtime x64 |
+| 可选的自动化测试 | Python 3.12，界面测试另需 Playwright 和本机 Microsoft Edge 浏览器 |
+
+Trellis 使用 Rust 2021、winit、wry、React 19 和 TypeScript。SQLite 通过 `rusqlite` 的 `bundled` 功能编译，无需自行安装数据库服务。Rust 和前端依赖分别由 `Cargo.lock` 和 `crates/desk/web/package-lock.json` 锁定。首次构建需要下载依赖。
+
+## 第一次构建
+
+如果当前 Rust 工具链已是 x64 MSVC，可跳过下面前两行。目录覆盖仅影响当前仓库及其子目录。
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-msvc
+rustup override set stable-x86_64-pc-windows-msvc
+rustc -vV
+node --version
+npm.cmd --version
+.\scripts\build-desk.ps1 -RebuildWeb
+.\run.ps1 -Demo
+```
+
+核对 `rustc -vV` 的 `host` 行。脚本先用 `npm ci` 安装锁定依赖，再执行 `tsc --noEmit` 和 Vite 构建，最后用 Cargo 的 release 配置编译桌面程序与 Hub。首次启动演示模式时，工作台会启动或复用本机演示 Hub。
+
+默认输出目录为 `Trellis\`。以下三个文件要放在同一可写目录中。运行桌面版无需安装 Node.js、Rust 或 Python。
+
+| 文件 | 作用 |
+| --- | --- |
+| `Trellis.exe` | 内嵌网页资源的桌面程序 |
+| `hubd.exe` | 本机 Hub 服务 |
+| `WebView2Loader.dll` | 加载系统中的 WebView2 Runtime |
+
+可以用 `.\scripts\build-desk.ps1 -OutputDirectory .\target\portable` 输出到单独的目录。相对路径以仓库根目录为准。`.\run.ps1` 默认启动 `Trellis\` 下的程序，使用自定义目录时请从该目录直接运行 `Trellis.exe --demo`。
+
+项目已有的 x64 GNU LLVM 开发环境也可使用打包脚本。脚本从 Cargo 的构建消息读取程序和 DLL 的实际位置，支持自定义 `CARGO_TARGET_DIR`。自行选择 `x86_64-pc-windows-gnullvm` 时还要提供兼容的 C 编译器、归档工具、链接器和 Windows 导入库。新环境建议采用上面的 MSVC 流程。
+
+## 修改与调试
+
+- **只改 Rust** 时，重新执行 `.\scripts\build-desk.ps1`。缺少前端产物时脚本会自动构建。
+- **改动前端** 后，执行 `.\scripts\build-desk.ps1 -RebuildWeb`。依赖未变时也可以在 `crates/desk/web` 中先执行 `npm.cmd run build`，再回到仓库根目录运行打包脚本。Rust 编译时会嵌入 `dist` 文件，单独刷新页面无法更新已编译的程序。
+- **调试经典版** 时，执行 `.\run.ps1 -Classic -Demo`。这个入口增量编译并启动 `hub-ui` 和 `hubd` 的 debug 版本。新版桌面窗口位于 `crates/desk`，经典版位于 `crates/hub-ui`。
+
+默认的桌面演示模式使用端口 `17874`，正式模式使用 `17873`。在仓库内启动，演示模式使用 `data/demo.db`、`data/desk-demo.db` 和 `data/demo-feeds/`。正式模式使用独立的数据库和上报目录。切换模式前先从系统托盘退出工作台，否则新启动只会唤回已有窗口。托盘退出后，Hub 可以继续运行。
+
+### 在浏览器里检查界面
+
+下面的示例只使用 `target/preview-data/` 下的演示数据。请选用两个空闲端口，在一个 PowerShell 窗口里启动前台 Hub，保持它运行。
+
+```powershell
+.\Trellis\hubd.exe --demo --port 18774 --data-dir .\target\preview-data
+```
+
+在另一个 PowerShell 窗口启动演示预览，访问 [http://127.0.0.1:18775/](http://127.0.0.1:18775/)。预览会连接上一步的演示 Hub。仅在本机调试时使用该入口，请勿将端口转发到公网。
+
+```powershell
+$preview = Start-Process -FilePath .\Trellis\Trellis.exe -WindowStyle Hidden -PassThru `
+  -WorkingDirectory $PWD.Path -ArgumentList '--demo --port 18774 --preview 18775 --data-dir .\target\preview-data'
+```
+
+完成后，在第二个窗口运行 `$preview | Stop-Process` 结束本次预览，在第一个窗口按 `Ctrl+C` 结束演示 Hub。
+
+## 验证构建
+
+请先完成一次前端与桌面打包。Rust 测试会编译包含嵌入资源的桌面程序。
+
+```powershell
+cargo test --locked --workspace
+node --test "crates/desk/web/tests/*.test.mjs"
+python -X utf8 scripts/smoke_mcp.py --bin-dir Trellis
+python -X utf8 scripts/smoke_upgrade.py --bin-dir Trellis
+```
+
+MCP 测试默认在临时目录中启动演示 Hub，验证任务认领、进度、提议、记忆和交接。它会写入演示数据库。指定 `--base` 时仅可使用本机演示 Hub。升级测试使用临时数据库和本机模拟的旧版接口。
+
+如需运行界面测试，可在已安装 Microsoft Edge 的环境中执行以下命令。测试使用无头 Edge、自建的临时演示目录和本机服务，无需真实 Agent 或模型密钥。
+
+```powershell
+python -m pip install playwright==1.59.0
+python -X utf8 scripts/smoke_desk.py --bin-dir Trellis
+python -X utf8 scripts/smoke_office.py --bin-dir Trellis
+python -X utf8 scripts/smoke_upkeep.py --bin-dir Trellis
+python -X utf8 scripts/smoke_manager.py --bin-dir Trellis
+```
+
+界面测试覆盖任务、会话、交接、日常办公、长期维护和管理助手。在真实桌面上仍需单独检查系统托盘、单实例唤回、资源管理器定位和第三方 Agent 跳转。
+
+## 常见问题
+
+| 现象 | 处理方法 |
+| --- | --- |
+| 找不到 `link.exe` 或编译 SQLite 失败 | 检查 C++ 工作负载与 Windows SDK，使用 x64 开发者 PowerShell，确认 `rustc -vV` 和本地 Cargo 配置没有指向不同目标 |
+| 找不到 `web/dist/app.js`、`index.css` 或 `index.html` | 从根目录重新运行 `.\scripts\build-desk.ps1 -RebuildWeb` |
+| 测试提示无法加载 `.ts` 或找不到 `esbuild` | 检查 Node.js 24 是否生效，重新安装锁定的前端依赖 |
+| 打包时程序正在使用 | 先从托盘退出，再确认目标目录对应的 Hub 是否仍被其他客户端使用。也可用 `-OutputDirectory` 打包到新目录 |
+| 页面未启动或 WebView2 初始化失败 | 检查三个文件是否齐全，确认系统已安装 WebView2 Runtime，程序所在目录可写 |
+| 端口冲突 | 使用 `.\run.ps1 -Demo -Port 18774` 指定空闲端口。复用相同模式的已有 Hub 会继续读取该 Hub 的数据库 |

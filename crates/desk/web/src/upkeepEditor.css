@@ -1,0 +1,238 @@
+.sheet form.upkeepEditor {
+  gap: 13px;
+  color: #374159;
+}
+.ueIntro,
+.ueControls,
+.ueCaption,
+.ueSearch,
+.ueSelected,
+.ueSelected button,
+.ueOption {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+}
+.ueIntro {
+  color: #657089;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.ueIntro svg {
+  color: #3a9479;
+}
+.ueReviewHint {
+  margin-top: -6px;
+  color: var(--accent);
+  white-space: normal;
+}
+.ueGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.ueFirst {
+  grid-template-columns: minmax(0, 2fr) minmax(125px, 1fr);
+}
+.sheet .upkeepEditor label small {
+  margin-left: 7px;
+}
+.sheet .upkeepEditor label input,
+.sheet .upkeepEditor label select,
+.sheet .upkeepEditor textarea {
+  margin-top: 5px;
+  height: 37px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  font-size: 13px;
+  color: var(--text);
+}
+.sheet .upkeepEditor textarea {
+  height: 62px;
+  min-height: 54px;
+  max-height: 180px;
+}
+.ueLinks {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+}
+.ueCaption {
+  font-size: 13px;
+}
+.ueCaption strong {
+  font-weight: 500;
+}
+.ueCaption .textBtn {
+  font-size: 12px;
+}
+.ueSelected {
+  gap: 6px;
+  flex-wrap: wrap;
+  max-height: 88px;
+  padding: 2px;
+  margin: -2px;
+  overflow: auto;
+}
+.ueSelected button {
+  border-radius: 7px;
+  background: #f2f1ff;
+  color: #5549bc;
+  padding: 5px 7px;
+  font-size: 12px;
+  line-height: 17px;
+  gap: 5px;
+  max-width: 100%;
+}
+.ueSelected button:hover {
+  background: #e9e6ff;
+}
+.ueSelected button span {
+  max-width: 195px;
+}
+.ueSelected small {
+  font-size: 11px;
+  color: #7069a0;
+  max-width: 105px;
+}
+.ueControls select {
+  max-width: 116px;
+  flex-shrink: 0;
+  height: 36px;
+}
+.ueSearch {
+  flex: 1;
+  border: 1px solid #dfe2eb;
+  border-radius: 8px;
+  padding: 0 5px 0 10px;
+  height: 36px;
+  color: var(--muted);
+  gap: 5px;
+}
+.ueSearch:focus-within {
+  border-color: var(--primary);
+}
+.ueSearch input {
+  flex: 1;
+  font-size: 13px;
+  background: transparent;
+  border: 0;
+  padding: 0 2px;
+  color: var(--text);
+  outline: none;
+}
+.ueSearch .ico {
+  width: 23px;
+  height: 25px;
+}
+.ueSearch [aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+.ueOptions {
+  max-height: clamp(126px, 23vh, 196px);
+  padding: 4px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overscroll-behavior: contain;
+}
+.ueOptions .textBtn {
+  width: 100%;
+  min-height: 32px;
+}
+.ueOption {
+  width: 100%;
+  border-radius: 6px;
+  padding: 8px;
+  font-size: 13px;
+  gap: 9px;
+}
+.ueOption > svg {
+  color: var(--muted);
+}
+.ueOption > span:first-of-type {
+  flex: 1;
+}
+.ueOption small {
+  max-width: 38%;
+}
+.ueOption:enabled:hover {
+  background: var(--hover);
+}
+.ueOption[aria-pressed='true'],
+.ueOption[aria-pressed='true'] > svg {
+  color: var(--accent);
+}
+.ueCheck {
+  display: grid;
+  place-items: center;
+  border: 1px solid #d2d7e2;
+  border-radius: 5px;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+.ueOption[aria-pressed='true'] .ueCheck {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: white;
+}
+.ueNone {
+  text-align: center;
+  color: var(--muted);
+  padding: 20px;
+  font-size: 13px;
+}
+.upkeepEditor footer {
+  background: white;
+  position: sticky;
+  bottom: -28px;
+  padding: 14px 0 19px;
+  margin: 3px 0 -10px;
+}
+.upkeepEditor footer [role='alert'] {
+  color: #ac4e25;
+  font-size: 12px;
+  margin-right: auto;
+}
+.upkeepEditor button:disabled {
+  cursor: not-allowed;
+}
+@media (max-height: 740px) {
+  .sheet form.upkeepEditor {
+    gap: 10px;
+  }
+  .upkeepEditor footer {
+    padding-top: 11px;
+  }
+  .ueSelected {
+    max-height: 60px;
+  }
+}
+@media (max-width: 505px) {
+  .ueGrid {
+    gap: 9px;
+  }
+  .sheet .upkeepEditor label small {
+    display: block;
+    margin: 0;
+  }
+  .ueGrid {
+    align-items: end;
+  }
+  .ueCaption {
+    flex-wrap: wrap;
+  }
+  .ueControls {
+    flex-wrap: wrap;
+  }
+  .ueSearch {
+    min-width: 165px;
+  }
+}
+@media (max-width: 400px) {
+  .ueGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

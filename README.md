@@ -1,0 +1,77 @@
+<p align="center"><img src="crates/desk/icon.png" width="78" alt=""></p>
+
+<h1 align="center">Trellis</h1>
+
+<p align="center"><strong>把散在不同 AI 会话里的任务、进度和文件放到同一个桌面。</strong></p>
+
+<p align="center">
+  <a href="https://github.com/Poy-Coder/Trellis/releases/latest"><img alt="下载 Windows 版" src="https://img.shields.io/github/v/release/Poy-Coder/Trellis?label=Windows%20x64&color=635bdf"></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-178260"></a>
+  <a href="docs/BUILD.md"><img alt="Rust and TypeScript" src="https://img.shields.io/badge/Rust%20%2B%20TypeScript-2d3955"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Poy-Coder/Trellis/releases/latest">下载 Windows 版</a> ·
+  <a href="docs/DESKTOP.md">使用手册</a> ·
+  <a href="docs/INTEGRATION.md">接入 Agent</a> ·
+  <a href="docs/BUILD.md">从源码构建</a> ·
+  <a href="README.en.md">English</a>
+</p>
+
+你让一个 Agent 写文章，另一个做月报，还让第三个长期维护个人网站。几天后，哪份稿子在等你确认？报表放在哪个目录？网站上次检查是什么时候？
+
+Trellis 是一个本地优先的 Windows 工作台。打开「待处理」就能查看需要你介入的事项，再从任务回到对应会话、记忆或文件。日常整理可以离线使用，无需先配置模型。
+
+![Trellis 工作总览，使用演示数据](docs/screenshots/desk-overview.png)
+
+## 先用演示数据试一遍
+
+1. 从 [Releases](https://github.com/Poy-Coder/Trellis/releases/latest) 下载 `Trellis-v0.6.0-windows-x64.zip`，完整解压到当前用户可写的目录。需要 Windows x64 和 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。请保留压缩包中同目录的程序和 DLL。
+2. 在解压目录打开 PowerShell，运行 `.\Trellis.exe --demo`。演示库和正式库分开，演示模式跳过真实客户端扫描。
+3. 进入「任务看板」，打开一条任务，再点「生成交接工单」。先查看精简版，按需补充下一步、记忆和产物路径。
+4. 想接入自己的工作时，从系统托盘右键选择「退出 Trellis」，然后双击 `Trellis.exe`。直接关闭窗口会保留后台工作台。
+
+> **首次正式启动前请注意**　工作台会读取支持的本机会话索引和部分消息，Hub 会在 `data/` 中保存采集到的记忆原文。请在可信的个人电脑上使用，避免把该目录放在共享盘或提交到 Git。详见[数据与隐私](SECURITY.md)。
+
+## 按工作场景使用
+
+| 你想知道 | 去哪里看 |
+| --- | --- |
+| 上次写到哪了？ | 在「继续工作」查看暂存备注、下次继续日期和产物。到期后「待处理」会提醒你。 |
+| 同一会话里交代的三件事都做完了吗？ | 「任务看板」分开显示会话任务、中枢任务、客户端计划和待确认请求。完成一轮对话不会自动判定所有工作完成。 |
+| 谁在维护网站、服务器或常驻进程？ | 「长期维护」按维护对象关联项目、任务、计划、会话和记忆，分别显示计划状态、执行结果与人工复核日期。 |
+| 交给另一位 Agent，需要复制整段聊天吗？ | 「交接工单」生成可编辑的精简文本。接入同一 Hub 的 Agent 还可用 MCP 短指令按需取回上下文。 |
+| 文档、脚本和日志落在哪了？ | 「产物与清理」按记录中的路径找文件，核对来源、大小与清理建议。文件由你自行处理。 |
+| 哪些任务还在等我？ | 「管理助手」支持本机查询，结果可点回来源。任务变更需要确认，交接内容由你决定何时发给谁。 |
+
+![长期维护中的网站、服务、进程和待确认建议，使用演示数据](docs/screenshots/desk-upkeep.png)
+
+<details>
+<summary>查看更多界面，包括任务看板、继续工作和交接工单</summary>
+
+![任务看板](docs/screenshots/desk-board.png)
+![继续工作](docs/screenshots/desk-resume.png)
+![交接工单](docs/screenshots/desk-handoff.png)
+
+</details>
+
+## 支持哪些 Agent
+
+| 来源 | 接入方式 | 返回原会话 |
+| --- | --- | --- |
+| MyAgents | 读取本机索引、任务、周期计划和记忆 | 通过客户端搜索标题 |
+| DeepSeek Harness（DSH） | 读取本机会话与任务记录 | 搜索主会话编号 |
+| Codex | 读取本地索引、目标、计划和会话片段 | 调用已注册的会话链接 |
+| 其他客户端 | 接入助手映射本地文件，或使用 [JSON 上报](docs/SESSION_FEED.md) | 按来源提供的标识手动定位 |
+| 支持 MCP 的 Agent | [连接本机 Hub](docs/INTEGRATION.md)，主动上报进度和提交记忆建议 | 取决于执行客户端 |
+
+自动识别有读取范围限制。没有本地副本的对话、长会话中未被抽取的片段和含糊指令可能遗漏。原会话定位受客户端版本和系统设置影响。长期维护汇总本机记录，不会连接服务器执行巡检。
+
+## 面向开发者
+
+桌面端采用 Rust、winit、WebView2、React 和 TypeScript。`hubd` 提供本机 HTTP 与 MCP 服务，使用 SQLite 保存数据。旧版 egui 界面保留了模型设置和 Agent 接入配置入口。
+
+- [构建与测试](docs/BUILD.md) · [接入指南](docs/INTEGRATION.md) · [上报字段](docs/SESSION_FEED.md)
+- [贡献指南](CONTRIBUTING.md) · [问题反馈](https://github.com/Poy-Coder/Trellis/issues) · [发布记录](CHANGELOG.md)
+
+Trellis 按 [MIT 协议](LICENSE)开源。[第三方依赖](THIRD_PARTY_NOTICES.md)沿用各自许可证。Trellis 是独立项目，与所列客户端的开发方没有隶属关系。
