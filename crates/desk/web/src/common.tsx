@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react'
 import { logoFor } from './clients'
+import { TaskStatus } from './taskStatus'
 import {
   Bot,
   Star,
@@ -309,11 +310,12 @@ export function TaskRow({ t, latest }: { t: Task; latest?: boolean }) {
         </div>
         <div className="rowSub">
           <span>
-            {agentName(taskAgent(t))} · {t.blocked ? '已阻塞' : lanes[t.status]}
+            {agentName(taskAgent(t))}
           </span>
           <Progress t={t} />
         </div>
       </button>
+      <TaskStatus t={t} compact />
       {origin &&
         (t.found ? (
           <button className="textBtn" onClick={details}>

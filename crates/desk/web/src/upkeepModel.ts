@@ -1,4 +1,4 @@
-import type { Desk, Doc, Job, Task, Panel } from './store'
+import type { Desk, Doc, Job, Task, Panel, Session } from './store'
 
 export const kinds = {
   server: '服务器',
@@ -33,11 +33,14 @@ export type Upkeep = {
   last: string
   state: 'active' | 'paused' | 'archived' | 'ignored'
   refs: UpkeepRef[]
+  // Recomputed at sync, separate from the user's saved links and revision.
+  automatic?: UpkeepRef[]
   updated: string
   history: { date: string; note: string }[]
   suggested?: boolean
 }
 export const upkeepModel = (d: Desk): Upkeep[] => d.upkeep
+export const upkeepRefs = (u: Upkeep) => (u.automatic ? [...u.refs, ...u.automatic] : u.refs)
 export const credential =
   /-----BEGIN .{0,32}PRIVATE KEY|(?:api[_ -]?key|authorization|password|passwd|secret|token|cookie|密钥|密码|口令|验证码)\s*["']?\s*[=:：]\s*\S|(?:bearer|basic)\s+[a-z0-9+/_=.-]{6,}|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{6,}|[a-z]+:\/\/[^/\s]+@/i
 export function localDay(d = new Date()) {
@@ -69,7 +72,7 @@ export function sameRef(a: UpkeepRef, b: UpkeepRef) {
 }
 // The key is derived from a source and a stable topic, never from a memory
 // snapshot UUID, an excerpt or an execution timestamp.
-function stable(s: string) {
+export function stable(s: string) {
   let a = 2166136261,
     b = 5381
   for (let i = 0; i < s.length; i++) {
@@ -134,6 +137,7 @@ function topics(m: Doc): Hint[] {
     add('本机服务自启与进程看护', 'process', '跟进开机自启、常驻进程和重启后的复核。')
   if (
     !out.length &&
+    !oneOff.test(title) &&
     /(?:运维档案|长期维护|维护记录|巡检档案|常驻进程|守护进程|进程看护|定期维护)/.test(title)
   )
     add(
@@ -150,7 +154,198 @@ function topics(m: Doc): Hint[] {
   return out
 }
 
-export function collectUpkeep(saved: Upkeep[], docs: Doc[], jobs: Job[], tasks: Task[]): Upkeep[] {
+// Read product and change signals from existing records only. A path, a finished
+// task or a new snapshot of the same file does not establish recurring work.
+const packaged = /安装包|启动器|代码包|\.(?:exe|msi|apk|dmg)\b/i
+const software =
+  /小程序|桌面应用|客户端|服务端|前端|后端|源码|代码仓库|开源项目|项目根|package\.json|Cargo\.toml/i
+const release = /发版|上线|部署|打包|发布版本|版本发布|发布[^\d\n]{0,24}\d+\.\d+|安装包|代码包/i
+const change = /修复|修补|迭代|升级|重构|回归测试|热更新|版本更新|功能更新|修正缺陷|bug\s*fix/i
+const ongoing = /长期维护|持续维护|持续迭代|定期维护/
+const oneOff =
+  /一次性(?:交付|产物|任务|项目|使用)|(?:无需|不需要|不做|不再)(?:后续|长期|持续)?维护|停止维护|已停止开发/
+const profile = /项目档案|项目记忆|项目概况|项目进度|开源项目|项目主页/
+function projectName(value: string) {
+  const name = publicTitle(value)
+  if (
+    !name ||
+    credential.test(value) ||
+    /^(?:我的工作区|工作区|默认项目|默认工作区|项目档案|项目记忆|项目进度|项目概况|开源项目|desktop|downloads?|documents?|projects?|workspace|default|agents?|tmp|temp|users?|home|code|src|test|demo|codex)$/i.test(
+      name,
+    ) ||
+    /(?:报告|报表|课件|文稿|幻灯片|宣传片|会议纪要|周报|日报|月报|草稿|教程|调研|对标|构想)$|一次性|^临时|^20\d\d[-年]/.test(
+      name,
+    )
+  )
+    return ''
+  return name
+}
+const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) || ''
+const housekeeping = (s: Session) =>
+  s.detail === '自动维护记忆' ||
+  /Memory[-_ ](?:Gardener|Molt)\b|记忆园丁|自动维护记忆|自动整理记忆/i.test(
+    s.title + ' ' + (s.topic || ''),
+  )
+const rootPath = (path: string) => path.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
+type ProjectRecord = {
+  ref: UpkeepRef
+  product: 'package' | 'software' | ''
+  changed: boolean
+  released: boolean
+  days: string[]
+  explicit: boolean
+  versions: string[]
+}
+function releaseVersion(text: string) {
+  return text.match(/(?:发布|发版|打包|安装包|代码包|启动器)[^\d\n]{0,24}(\d+\.\d+\.\d+)\b/)?.[1]
+}
+function projectRecords(
+  docs: Doc[],
+  sessions: Session[],
+  tasks: Task[],
+  projects: Desk['h']['projects'],
+) {
+  const groups = new Map<string, { name: string; records: ProjectRecord[] }>()
+  // Memory providers may report only a folder name. Only resolve a short
+  // workspace to a full session path when there is exactly one matching root.
+  const roots = new Map<string, Set<string>>()
+  function register(agent: string, path?: string) {
+    if (!path || !/[\\/]/.test(path)) return
+    const key = unit(agent, folderName(path))
+    if (!roots.has(key)) roots.set(key, new Set())
+    roots.get(key)!.add(rootPath(path))
+  }
+  for (const m of docs) register(m.source_id, m.workspace)
+  for (const s of sessions) register(s.agent, s.workspace)
+  function scope(agent: string, path: string) {
+    const key = unit(agent, folderName(path))
+    return (roots.get(key)?.size || 0) > 1 ? unit(agent, rootPath(path)) : key
+  }
+  function record(
+    key: string,
+    name: string,
+    ref: UpkeepRef,
+    text: string,
+    date: string,
+    archive = false,
+  ) {
+    if (!name || !ref.id || oneOff.test(text.slice(0, 300))) return
+    const product = packaged.test(text) ? 'package' : software.test(text) ? 'software' : ''
+    const changed = change.test(text),
+      released = release.test(text)
+    const explicit = archive && ongoing.test(text)
+    if (!product && !changed && !released && !explicit) return
+    const days: string[] = [],
+      versions: string[] = []
+    function dated(day: string, body: string) {
+      if (!Number.isFinite(Date.parse(day))) return
+      days.push(day)
+      const version = releaseVersion(body)
+      if (version) versions.push(version)
+    }
+    if (archive) {
+      // A profile can contain a release history. Ignore its import timestamp.
+      for (const section of text.split(/(?=^#{1,6} [^\n]{0,50}?20\d\d-\d\d-\d\d)/m)) {
+        const day = section.match(/^#{1,6} [^\n]{0,50}?(20\d\d-\d\d-\d\d)/)?.[1]
+        if (day && (change.test(section) || release.test(section))) dated(day, section)
+      }
+    } else if (date && Number.isFinite(Date.parse(date))) {
+      dated(date.length === 10 ? date : localDay(new Date(date)), text)
+    }
+    days.sort()
+    if (!groups.has(key)) groups.set(key, { name, records: [] })
+    groups.get(key)!.records.push({ ref, product, changed, released, days, explicit, versions })
+  }
+
+  const profiles = new Map<string, Set<string>>()
+  const portfolios = new Map<string, Set<string>>()
+  for (const m of docs) {
+    if (!profile.test(m.title || '')) continue
+    const name = projectName(m.title)
+    if (!name) continue
+    const key = unit(m.source_id, name)
+    if (!profiles.has(key)) profiles.set(key, new Set())
+    profiles.get(key)!.add(rootPath(m.workspace || ''))
+    if (m.workspace) {
+      const root = scope(m.source_id, m.workspace)
+      if (!portfolios.has(root)) portfolios.set(root, new Set())
+      portfolios.get(root)!.add(key)
+    }
+  }
+  for (const m of docs) {
+    if (!m.id || !m.source_id) continue
+    const title = m.title || ''
+    const path = m.workspace || ''
+    const day = m.rel_path?.match(/(?:^|[\\/])memory[\\/](20\d\d-\d\d-\d\d)\.md$/i)?.[1]
+    if (day) {
+      const name = projectName(folderName(path))
+      const root = scope(m.source_id, path)
+      // A general workspace can contain logs for many unrelated products.
+      if (name && (portfolios.get(root)?.size || 0) < 2 && m.content?.includes(name))
+        record(root, name, memoryRef(m), m.content, day)
+      continue
+    }
+    const name = projectName(title).replace(/工具记忆$/, '工具')
+    const topic = m.layer === '主题' || /(?:^|[\\/])topics[\\/]/.test(m.rel_path || '')
+    const key = unit(m.source_id, name)
+    const sources = profiles.get(key)
+    const namedTopic =
+      topic &&
+      (sources?.has(rootPath(path)) || /(?:工具|助手|系统|平台|应用|插件|软件|小程序)$/.test(name))
+    if (!name || (!profile.test(title) && !namedTopic)) continue
+    const separate = (sources?.size || 0) > 1 || (roots.get(key)?.size || 0) > 1
+    const group = separate ? JSON.stringify([key, rootPath(path)]) : key
+    record(group, name, memoryRef(m), title + '\n' + (m.content || ''), '', true)
+  }
+  const linked = new Map<string, string[]>()
+  for (const t of tasks) {
+    if (!t.driver_agent || !t.session_ref) continue
+    const key = JSON.stringify([t.driver_agent, t.session_ref])
+    if (!linked.has(key)) linked.set(key, [])
+    linked.get(key)!.push(t.title)
+  }
+  for (const s of sessions) {
+    if (
+      !s.workspace ||
+      !s.agent ||
+      housekeeping(s) ||
+      (portfolios.get(scope(s.agent, s.workspace))?.size || 0) > 1
+    )
+      continue
+    const name = projectName(folderName(s.workspace))
+    const titles = linked.get(JSON.stringify([s.agent, s.id])) || []
+    record(
+      scope(s.agent, s.workspace),
+      name,
+      { kind: 'session', agent: s.agent, id: s.id },
+      [s.title, s.topic, ...titles].join('\n'),
+      s.updated_at,
+    )
+  }
+  const names = new Map(projects.map((p) => [p.id, projectName(p.name)]))
+  for (const t of tasks) {
+    const name = names.get(t.project_id)
+    if (!name) continue
+    record(
+      'project:' + t.project_id,
+      name,
+      { kind: 'project', agent: '', id: t.project_id },
+      t.title + '\n' + (t.summary || ''),
+      t.updated_at,
+    )
+  }
+  return groups
+}
+
+export function collectUpkeep(
+  saved: Upkeep[],
+  docs: Doc[],
+  jobs: Job[],
+  tasks: Task[],
+  sessions: Session[] = [],
+  projects: Desk['h']['projects'] = [],
+  taskSessions?: (t: Task) => Session[],
+): Upkeep[] {
   const owners = new Map<string, Set<string>>(),
     hints = new Map<string, Upkeep>()
   const skip = new Set(saved.map((u) => u.id))
@@ -194,6 +389,49 @@ export function collectUpkeep(saved: Upkeep[], docs: Doc[], jobs: Job[], tasks: 
     for (const h of topics(m))
       add(scope, h.name, h, memoryRef(m), scopeOwner((m.content || '').slice(0, 400)))
   }
+  const projectSources = new Map<string, UpkeepRef[]>()
+  for (const [scope, { name, records }] of projectRecords(docs, sessions, tasks, projects)) {
+    records.sort((a, b) => (b.days.at(-1) || '').localeCompare(a.days.at(-1) || ''))
+    const product = records.find((r) => r.product === 'package') || records.find((r) => r.product)
+    const update = records.find((r) => r.changed)
+    const launch = records.find((r) => r.released)
+    const explicit = records.find((r) => r.explicit)
+    const days = new Set(records.flatMap((r) => r.days))
+    const releases = new Map<string, ProjectRecord>()
+    for (const r of records) {
+      for (const version of r.versions) {
+        if (!releases.has(version)) releases.set(version, r)
+      }
+    }
+    const repeated = days.size >= 2 && (update || releases.size >= 2)
+    if (!product || (!explicit && !repeated)) continue
+    const activity = releases.size >= 2 ? '多个版本的发布' : '迭代或修复'
+    const reason = repeated
+      ? '有 ' + days.size + ' 天的相关记录，涉及' + activity
+      : '项目档案提到持续维护'
+    const note =
+      reason +
+      '。' +
+      (product.product === 'package' ? '记录中提到程序文件或交付包。' : '记录中提到软件开发。')
+    const hint: Hint = { name, kind: 'project', note }
+    projectSources.set(
+      stable(JSON.stringify([scope, hint.kind, name.toLowerCase()])),
+      records.map((r) => r.ref),
+    )
+    // Keep the decisive records visible even if a project has many updates.
+    const session = records.find((r) => r.ref.kind === 'session')
+    for (const r of [
+      explicit,
+      product,
+      update,
+      launch,
+      session,
+      ...[...releases.values()].slice(0, 2),
+      ...records,
+    ]) {
+      if (r) add(scope, name.toLowerCase(), hint, r.ref)
+    }
+  }
   const folders = new Map<string, Set<string>>()
   const jobScope = (j: Job) => unit(j.agent, j.workspace?.split(/[\\/]/).filter(Boolean).at(-1))
   for (const j of jobs) {
@@ -213,7 +451,8 @@ export function collectUpkeep(saved: Upkeep[], docs: Doc[], jobs: Job[], tasks: 
       continue
     const name = publicTitle(j.name)
     if (!name) continue
-    const scope = (folders.get(jobScope(j))?.size || 0) > 1 ? unit(j.agent, j.workspace) : jobScope(j)
+    const scope =
+      (folders.get(jobScope(j))?.size || 0) > 1 ? unit(j.agent, j.workspace) : jobScope(j)
     const ref: UpkeepRef = { kind: 'job', id: j.id, agent: j.agent }
     const gateways = [...hints.values()].filter(
       (u) =>
@@ -264,7 +503,107 @@ export function collectUpkeep(saved: Upkeep[], docs: Doc[], jobs: Job[], tasks: 
       ) &&
       !(h.refs.length === 1 && h.refs[0].kind !== 'memory' && bound(h.refs[0])),
   )
-  return [...saved, ...proposals]
+  return [...saved, ...proposals].map((u) => {
+    if (u.state !== 'active') return u
+    const automatic: UpkeepRef[] = []
+    const links = u.refs.slice()
+    function attach(ref: UpkeepRef) {
+      if (links.some((r) => sameRef(r, ref))) return
+      automatic.push(ref)
+      links.push(ref)
+    }
+    const project = u.kind === 'project'
+    if (project && !u.suggested) {
+      const match =
+        hints.get(u.id) ||
+        [...hints.values()].find(
+          (h) =>
+            h.kind === 'project' &&
+            h.agent === u.agent &&
+            h.title === u.title &&
+            h.refs.some((r) => links.some((v) => sameRef(r, v))),
+        )
+      if (match) for (const r of projectSources.get(match.id) || []) attach(r)
+    }
+    const ids = new Set(links.filter((r) => r.kind === 'project').map((r) => r.id))
+    const thread = (agent: string, id: string) => JSON.stringify([agent, id])
+    const threads = new Set(
+      links.filter((r) => r.kind === 'session').map((r) => thread(r.agent, r.id)),
+    )
+    const hasMemory = (r?: UpkeepRef) => !!r && links.some((v) => sameRef(v, r))
+    const roots = new Set<string>()
+    const sameName = new Set<string>()
+    if (project) {
+      for (const s of sessions) {
+        if (!s.workspace || folderName(s.workspace).toLowerCase() !== u.title.toLowerCase())
+          continue
+        const root = unit(s.agent, rootPath(s.workspace))
+        if (s.agent === u.agent) sameName.add(root)
+        if (threads.has(thread(s.agent, s.id))) roots.add(root)
+      }
+      for (const ref of u.refs) {
+        if (ref.kind !== 'memory' || !ref.workspace || ref.agent !== u.agent) continue
+        if (rootPath(ref.workspace) === u.title.toLowerCase() && sameName.size === 1) {
+          for (const root of sameName) roots.add(root)
+        } else if (sameName.has(unit(ref.agent, rootPath(ref.workspace)))) {
+          roots.add(unit(ref.agent, rootPath(ref.workspace)))
+        }
+      }
+    }
+    const named = (agent: string, title: string) =>
+      project &&
+      sameName.size < 2 &&
+      !!u.agent &&
+      u.agent === agent &&
+      u.title.length >= 3 &&
+      !!title &&
+      (title.startsWith(u.title + ' · ') ||
+        title.startsWith(u.title + '：') ||
+        title.startsWith('【' + u.title + '】') ||
+        title.startsWith('[' + u.title + ']') ||
+        (title.startsWith(u.title) &&
+          /^\s*(?:修复|升级|迭代|部署|发版|回归|打包|维护|上线)/.test(title.slice(u.title.length))))
+    function attachSession(s: Session) {
+      threads.add(thread(s.agent, s.id))
+      attach({ kind: 'session', id: s.id, agent: s.agent })
+    }
+    for (const s of sessions) {
+      if (housekeeping(s)) continue
+      if (
+        (s.workspace && roots.has(unit(s.agent, rootPath(s.workspace)))) ||
+        named(s.agent, s.title)
+      )
+        attachSession(s)
+    }
+    const related = new Set(links.filter((r) => r.kind === 'task').map((r) => r.id))
+    const work = tasks.map((t) => {
+      const agent = t.driver_agent || ''
+      const direct =
+        related.has(t.id) ||
+        ids.has(t.project_id) ||
+        hasMemory(t.continuation?.memory) ||
+        named(agent, t.title)
+      const origin = taskSessions
+        ? taskSessions(t)
+        : sessions.filter((s) => s.agent === agent && s.id === t.session_ref)
+      if (direct) for (const s of origin) attachSession(s)
+      return { t, agent, direct, origin }
+    })
+    for (const { t, agent, direct, origin } of work) {
+      if (!direct && !origin.some((s) => threads.has(thread(s.agent, s.id)))) continue
+      related.add(t.id)
+      if (t.continuation?.memory) attach(t.continuation.memory)
+      if (!ids.has(t.project_id)) attach({ kind: 'task', id: t.id, agent })
+    }
+    for (const m of docs) {
+      if (
+        (m.task && related.has(m.task)) ||
+        (m.session && threads.has(thread(m.source_id, m.session)))
+      )
+        attach(memoryRef(m))
+    }
+    return automatic.length ? { ...u, automatic } : u
+  })
 }
 
 export type Evidence = {
@@ -278,7 +617,7 @@ export type Evidence = {
   children?: Task[]
 }
 export function evidence(d: Desk, u: Upkeep): Evidence[] {
-  return u.refs.map((ref): Evidence => {
+  return upkeepRefs(u).map((ref): Evidence => {
     const { id, kind, agent } = ref
     if (kind === 'memory') {
       const m = d.docs.find((m) => sameRef(memoryRef(m), ref))
@@ -308,7 +647,11 @@ export function evidence(d: Desk, u: Upkeep): Evidence[] {
           caption:
             status +
             ' · ' +
-            (j.last?.ok === false ? '上次失败' : j.last?.ok === true ? '上次成功' : '未报告执行结果'),
+            (j.last?.ok === false
+              ? '上次失败'
+              : j.last?.ok === true
+                ? '上次成功'
+                : '未报告执行结果'),
           issue: j.status === 'blocked' || j.last?.ok === false,
           at: j.last?.at || j.updated_at,
           panel: { type: 'job', id, agent },
@@ -342,10 +685,12 @@ export function evidence(d: Desk, u: Upkeep): Evidence[] {
           title: s.topic || s.title,
           caption:
             (
-              { failed: '会话失败', waiting: '待回复', done: '本轮结束', active: '执行中' } as Record<
-                string,
-                string
-              >
+              {
+                failed: '会话失败',
+                waiting: '待回复',
+                done: '本轮结束',
+                active: '执行中',
+              } as Record<string, string>
             )[s.state] || '会话记录',
           issue: ['failed', 'waiting'].includes(s.state),
           at: s.updated_at,

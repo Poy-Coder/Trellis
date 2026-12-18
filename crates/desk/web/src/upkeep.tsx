@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { upkeepArtifacts, type Snapshot } from './artifacts'
 import {
   Archive,
   ArrowRight,
@@ -19,9 +20,11 @@ import {
   Wrench,
 } from 'lucide-react'
 import { AgentSelect, Empty, Filter, Logo, Section, Tabs, Title } from './common'
-import { age, matches, time, type Panel, useDesk } from './store'
+import { TaskStatus } from './taskStatus'
+import { age, matches, request, time, type Panel, useDesk } from './store'
 import {
   assess,
+  upkeepRefs,
   credential,
   kinds,
   sourceKinds,
@@ -62,7 +65,10 @@ export function UpkeepOverview() {
   const rows = d.upkeep
     .filter((u) => u.state === 'active')
     .map((u) => ({ u, info: assess(d, u) }))
-    .sort((a, b) => sortByAttention(a.info, b.info) || Number(!!a.u.suggested) - Number(!!b.u.suggested))
+    .sort(
+      (a, b) =>
+        sortByAttention(a.info, b.info) || Number(!!a.u.suggested) - Number(!!b.u.suggested),
+    )
   if (!rows.length) return null
   return (
     <section className="box upSummary">
@@ -80,7 +86,9 @@ export function UpkeepOverview() {
 }
 export function UpkeepAction({ link }: { link: UpkeepRef }) {
   const d = useDesk()
-  const entry = d.upkeep.find((u) => u.state !== 'ignored' && u.refs.some((r) => sameRef(r, link)))
+  const entry = d.upkeep.find(
+    (u) => u.state !== 'ignored' && upkeepRefs(u).some((r) => sameRef(r, link)),
+  )
   return (
     <button
       className="btn"
@@ -100,7 +108,15 @@ function Badge({ u, info }: { u: Upkeep; info: ReturnType<typeof assess> }) {
     </span>
   )
 }
-function Card({ u, info, reset }: { u: Upkeep; info: ReturnType<typeof assess>; reset: () => void }) {
+function Card({
+  u,
+  info,
+  reset,
+}: {
+  u: Upkeep
+  info: ReturnType<typeof assess>
+  reset: () => void
+}) {
   const d = useDesk()
   const { links, issue, latest, due, late, missing } = info
   const show = () => d.open({ type: 'upkeep', id: u.id })
@@ -123,7 +139,8 @@ function Card({ u, info, reset }: { u: Upkeep; info: ReturnType<typeof assess>; 
       <div className="upBy">
         <Logo id={u.agent} size={16} />
         <span className="ellipsis">
-          {[u.owner, u.agent ? d.agentName(u.agent) : ''].filter(Boolean).join(' · ') || '负责人待定'}
+          {[u.owner, u.agent ? d.agentName(u.agent) : ''].filter(Boolean).join(' · ') ||
+            '负责人待定'}
         </span>
       </div>
       <p className={'upNote ' + (issue ? 'upUrgent' : '')} title={hint}>
@@ -170,7 +187,12 @@ function Card({ u, info, reset }: { u: Upkeep; info: ReturnType<typeof assess>; 
             className="textBtn"
             disabled={d.busy}
             onClick={() =>
-              d.save('upkeep', { action: 'restore', id: u.id, updated: u.updated }, '已取消忽略', reset)
+              d.save(
+                'upkeep',
+                { action: 'restore', id: u.id, updated: u.updated },
+                '已取消忽略',
+                reset,
+              )
             }
           >
             恢复建议
@@ -194,7 +216,7 @@ export function UpkeepPage() {
   const rows = d.upkeep
     .filter(
       (u) =>
-        (!d.scope || u.agent === d.scope || u.refs.some((r) => r.agent === d.scope)) &&
+        (!d.scope || u.agent === d.scope || upkeepRefs(u).some((r) => r.agent === d.scope)) &&
         (!kind || u.kind === kind),
     )
     .map((u) => ({ u, info: assess(d, u) }))
@@ -253,7 +275,7 @@ export function UpkeepPage() {
     <div className="upRoot">
       <Title
         title="长期维护"
-        sub="按维护对象归集任务、计划和记忆。这里显示记录与复核提醒，不探测实时运行状态。"
+        sub="按维护对象归集项目、会话、任务、计划和记忆。这里显示记录与复核提醒，不探测实时运行状态。"
       >
         <AgentSelect />
         <button
@@ -294,7 +316,7 @@ export function UpkeepPage() {
       {tab === 'open' ? (
         <>
           {group('正在跟进', saved)}
-          {group('从记忆和计划中发现', suggested)}
+          {group('待确认的维护建议', suggested)}
         </>
       ) : (
         group(
@@ -346,14 +368,18 @@ function LinkRow({ e }: { e: Evidence }) {
           <ChevronRight size={14} />
         </summary>
         {e.children.map((t) => (
-          <button key={t.id} className="option" onClick={() => d.open({ type: 'task', id: t.id })}>
-            {t.title}
-            <ChevronRight size={14} />
-          </button>
+          <div key={t.id} className="upTask">
+            <button className="option" onClick={() => d.open({ type: 'task', id: t.id })}>
+              <span className="grow ellipsis">{t.title}</span>
+              <ChevronRight size={14} />
+            </button>
+            <TaskStatus t={t} compact />
+          </div>
         ))}
       </details>
     )
-  return (
+  const linked = e.panel?.type === 'task' && d.recent.find((t) => t.id === e.ref.id)
+  const link = (
     <button
       className="upLink"
       data-kind={e.ref.kind}
@@ -364,7 +390,57 @@ function LinkRow({ e }: { e: Evidence }) {
       {e.panel && <ChevronRight size={14} />}
     </button>
   )
+  return linked ? (
+    <div className="upTask">
+      {link}
+      <TaskStatus t={linked} compact />
+    </div>
+  ) : link
 }
+function UpkeepFiles({ u }: { u: Upkeep }) {
+  const d = useDesk()
+  const [snapshot, setSnapshot] = useState<Snapshot | null>()
+  const refs = JSON.stringify(upkeepRefs(u).map((r) => [r.kind, r.id, r.agent]))
+  useEffect(() => {
+    let live = true
+    request<Snapshot>('artifacts', {})
+      .then((data) => {
+        if (live) setSnapshot(Array.isArray(data.items) ? data : null)
+      })
+      .catch(() => {
+        if (live) setSnapshot(null)
+      })
+    return () => {
+      live = false
+    }
+  }, [u.id, refs, d.data.rev])
+  const rows = snapshot && upkeepArtifacts(snapshot.items, d, u)
+  return (
+    <div className="group">
+      <Section title="关联产物" count={rows?.length} />
+      <p className="upFootnote">
+        {rows
+          ? rows.length
+            ? rows
+                .slice(0, 3)
+                .map((r) => r.name)
+                .join(' · ')
+            : '暂未找到可核实的关联文件。'
+          : snapshot === null
+            ? '暂时无法核对文件。'
+            : '正在核对关联记录中的文件…'}
+      </p>
+      {snapshot?.truncated && (
+        <p className="upFootnote">部分记录达到读取上限，仅显示本次核实的文件。</p>
+      )}
+      <button className="textBtn" onClick={() => d.go('artifacts', '', { upkeep: u.id })}>
+        查看关联产物
+        <ChevronRight size={14} />
+      </button>
+    </div>
+  )
+}
+
 export function UpkeepDetail({ p }: { p: Panel }) {
   const d = useDesk()
   const u = d.upkeep.find((u) => u.id === p.id)
@@ -375,7 +451,12 @@ export function UpkeepDetail({ p }: { p: Panel }) {
   const { id, updated } = u
   const info = assess(d, u)
   const change = (state: Upkeep['state'], msg: string) =>
-    d.save('upkeep', { ...u, action: 'save', state }, msg, state === 'ignored' ? d.back : undefined)
+    d.save(
+      'upkeep',
+      { ...u, automatic: undefined, action: 'save', state },
+      msg,
+      state === 'ignored' ? d.back : undefined,
+    )
   const active = u.state === 'active',
     suggested = !!u.suggested
   const edit = () => d.open({ type: 'upkeepEdit', id })
@@ -491,7 +572,9 @@ export function UpkeepDetail({ p }: { p: Panel }) {
           ) : u.state === 'ignored' ? (
             <button
               className="btn"
-              onClick={() => d.save('upkeep', { action: 'restore', id, updated }, '已取消忽略', d.back)}
+              onClick={() =>
+                d.save('upkeep', { action: 'restore', id, updated }, '已取消忽略', d.back)
+              }
             >
               恢复建议
             </button>
@@ -523,7 +606,11 @@ export function UpkeepDetail({ p }: { p: Panel }) {
                 编辑
               </button>
               {active && (
-                <button className="btn" disabled={d.busy} onClick={() => change('paused', '已暂停提醒')}>
+                <button
+                  className="btn"
+                  disabled={d.busy}
+                  onClick={() => change('paused', '已暂停提醒')}
+                >
                   <Pause size={14} />
                   暂停跟进
                 </button>
@@ -543,11 +630,24 @@ export function UpkeepDetail({ p }: { p: Panel }) {
         </div>
       )}
       <p className="upFootnote">仅在 Trellis 本机记录。不会访问服务器、启停进程或修改原计划。</p>
+      {active && u.refs.length > 0 && <UpkeepFiles u={u} />}
       <div className="group">
-        <Section title="关联记录" count={info.links.length} />
-        {info.links.map((e, i) => (
+        <Section title="关联记录" count={u.refs.length} />
+        {info.links.slice(0, u.refs.length).map((e, i) => (
           <LinkRow key={i} e={e} />
         ))}
+        {!!u.automatic?.length && (
+          <>
+            <Section title="自动关联" count={u.automatic.length} />
+            <p className="upFootnote">随本机记录更新，按项目、会话和任务的来源匹配。</p>
+            {info.links
+              .slice(u.refs.length)
+              .sort((a, b) => (b.at || '').localeCompare(a.at || ''))
+              .map((e, i) => (
+                <LinkRow key={i} e={e} />
+              ))}
+          </>
+        )}
         {!info.links.length && <p>编辑维护项可关联项目、任务、计划、会话和记忆。</p>}
       </div>
       {u.history.length > 0 && (

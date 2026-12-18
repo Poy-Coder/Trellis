@@ -221,6 +221,36 @@ fn parse(
     gap: Option<usize>,
     modified: DateTime<Utc>,
 ) -> Option<(Session, Vec<Extracted>)> {
+    parse_with_review(id, data, gap, modified, None)
+}
+
+pub(crate) fn review_lines(id: &str) -> Vec<(bool, String)> {
+    let mut lines = vec![];
+    if uuid::Uuid::try_parse(id).is_err() { return lines; }
+    let Some(home) = env::var_os("CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| env::home_dir().map(|p| p.join(".claude"))) else { return lines; };
+    let root = home.join("projects");
+    if !crate::cli::directory(&root) { return lines; }
+    for entry in fs::read_dir(&root).into_iter().flatten().take(1024).flatten() {
+        let dir = entry.path();
+        let path = dir.join(format!("{id}.jsonl"));
+        if !regular_path(&dir, true) || !regular_path(&path, false) { continue; }
+        if let Ok((data, gap)) = sample(&path, 2048 * KIB) {
+            parse_with_review(id, &data, gap, Utc::now(), Some(&mut lines));
+        }
+        break;
+    }
+    lines
+}
+
+fn parse_with_review(
+    id: &str,
+    data: &[u8],
+    gap: Option<usize>,
+    modified: DateTime<Utc>,
+    mut review: Option<&mut Vec<(bool, String)>>,
+) -> Option<(Session, Vec<Extracted>)> {
     let mut custom = None;
     let mut generated = None;
     let mut summary = None;
@@ -294,8 +324,10 @@ fn parse(
             match m.role {
                 "user" => {
                     let Some(text) = m.content.and_then(user_text) else {
+                        if let Some(rows) = review.as_mut() { rows.push((true, String::new())); }
                         continue;
                     };
+                    if let Some(rows) = review.as_mut() { rows.push((true, text.clone())); }
                     if first.is_none() {
                         first = label(&text);
                     }
@@ -324,6 +356,13 @@ fn parse(
                     }
                 }
                 "assistant" => {
+                    if let Some(rows) = review.as_mut() {
+                        if r.api_error != Some(true) && matches!(m.stop_reason, Some("end_turn" | "stop_sequence")) {
+                            if let Some(text) = m.content.and_then(user_text) {
+                                rows.push((false, text));
+                            }
+                        }
+                    }
                     state = match (r.api_error, m.stop_reason) {
                         (Some(true), _) => ("failed", "本轮请求失败"),
                         (_, Some("end_turn" | "stop_sequence")) => ("done", "本轮已结束"),

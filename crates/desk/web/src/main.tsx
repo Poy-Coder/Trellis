@@ -20,7 +20,17 @@ import {
   TriangleAlert,
   ChevronRight,
 } from 'lucide-react'
-import { Context, index, request, pages, type Desk, type Page, type Data, type Panel } from './store'
+import {
+  Context,
+  index,
+  request,
+  pages,
+  lanes,
+  type Desk,
+  type Page,
+  type Data,
+  type Panel,
+} from './store'
 import { Logo } from './common'
 import { Overview, Attention, AllSessions, Board, Library, Settings } from './pages'
 import { PanelView } from './panels'
@@ -55,6 +65,8 @@ const views = {
   settings: Settings,
 }
 
+type MarkChange = { id: string; state: string; expected: string }
+
 function App() {
   const [data, setData] = useState<Data>()
   const current = useRef<Data>(undefined),
@@ -66,16 +78,16 @@ function App() {
   const [page, setPage] = useState<Page>('overview'),
     [scope, setScope] = useState('')
   const [stack, setStack] = useState<Panel[]>([]),
-    [msg, setMsg] = useState('')
+    [msg, setMsg] = useState<{ text: string; undo?: MarkChange }>()
   const [small, setSmall] = useState(false)
   const area = useRef<HTMLDivElement>(null)
   const notice = useRef(0)
   const lastPoll = useRef(0)
   const polling = useRef(false)
-  const toast = useCallback((text: string) => {
+  const toast = useCallback((text: string, undo?: MarkChange) => {
     window.clearTimeout(notice.current)
-    setMsg(text)
-    notice.current = window.setTimeout(() => setMsg(''), 3200)
+    setMsg({ text, undo })
+    notice.current = window.setTimeout(() => setMsg(undefined), undo ? 8000 : 3200)
   }, [])
   const refresh = useCallback(async (rescan = false) => {
     polling.current = true
@@ -100,21 +112,46 @@ function App() {
     }
   }, [])
   const sync = useCallback(() => refresh(), [refresh])
-  const save: Desk['save'] = async (op, p, msg, after) => {
+  // The local flag is the entire effect of classify. Apply it after the
+  // database confirms the write, without waiting for a full client scan.
+  function showMark({ id, state }: MarkChange) {
+    const d = current.current
+    if (!d) return
+    const flags = { ...d.local.flags }
+    if (state) flags[id] = state
+    else delete flags[id]
+    current.current = { ...d, local: { ...d.local, flags } }
+    setData(current.current)
+    // Supersede any in-flight read that might still contain the old mark.
+    if (polling.current) void sync()
+  }
+  async function save(op: string, p: unknown, msg?: string, after?: () => void, undo?: MarkChange) {
     if (busy) return false
     setBusy(true)
     try {
       const r = await request(op, p)
-      await sync()
-      toast(String(r.message || msg || '已保存'))
+      if (op === 'classify') showMark(p as MarkChange)
+      else await sync()
+      toast(String(r.message || msg || '已保存'), undo)
       after?.()
       return true
     } catch (e) {
       toast((e as Error).message)
+      if (op === 'classify') void sync()
       return false
     } finally {
       setBusy(false)
     }
+  }
+  const mark: Desk['mark'] = async (t, state, after) => {
+    const before = t.localState || ''
+    if (!t.found || t.missing || before === state) return false
+    const label = state === 'hidden' ? '已隐藏' : state ? '已标为' + lanes[state] : '已恢复自动判断'
+    return save('classify', { id: t.id, state, expected: before }, label + ' · ' + t.title, after, {
+      id: t.id,
+      state: before,
+      expected: state,
+    })
   }
   const [artifactFilter, setArtifactFilter] = useState<Desk['artifactFilter']>()
   const go: Desk['go'] = (dest, id = '', filter) => {
@@ -150,6 +187,20 @@ function App() {
       if (e.isComposing || busy) return
       if (e.key === 'Escape') back()
       if (e.ctrlKey || e.metaKey) {
+        if (
+          msg?.undo &&
+          e.key.toLowerCase() === 'z' &&
+          !e.shiftKey &&
+          !e.altKey &&
+          !e.repeat &&
+          !e.defaultPrevented &&
+          e.target instanceof HTMLElement &&
+          !e.target.isContentEditable &&
+          !e.target.closest('input,textarea,[role="textbox"]')
+        ) {
+          e.preventDefault()
+          void save('classify', msg.undo, '已撤销状态修改')
+        }
         if (e.key.toLowerCase() === 'k') {
           e.preventDefault()
           if (!panel) open({ type: 'search' })
@@ -162,7 +213,7 @@ function App() {
     }
     document.addEventListener('keydown', key)
     return () => document.removeEventListener('keydown', key)
-  }, [busy, panel])
+  }, [busy, panel, msg])
   const model = useMemo(() => (data ? index(data) : null), [data])
   const previousAlerts = useRef<Set<string>>(undefined)
   useEffect(() => {
@@ -207,6 +258,7 @@ function App() {
         back,
         close,
         busy,
+        mark,
         save,
         sync,
         synced,
@@ -337,8 +389,17 @@ function App() {
       </div>
       {panel && <PanelView key={stack.length + panel.type} p={panel} canBack={stack.length > 1} />}
       {msg && (
-        <div className="toast" role="status">
-          {msg}
+        <div className={'toast' + (msg.undo ? ' canUndo' : '')} role="status">
+          <span>{msg.text}</span>
+          {msg.undo && (
+            <button
+              title={'撤销上次标记 · ' + modifier + '+Z'}
+              disabled={busy}
+              onClick={() => save('classify', msg.undo, '已撤销状态修改')}
+            >
+              撤销
+            </button>
+          )}
         </div>
       )}
     </Context.Provider>

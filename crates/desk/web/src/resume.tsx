@@ -11,6 +11,7 @@ import {
 } from 'lucide-react'
 import { useDesk, type Task, type Panel, age, time, lanes, matches, sessionPanel } from './store'
 import { AgentSelect, Title, Logo, Tabs, Empty, Filter } from './common'
+import { TaskStatus } from './taskStatus'
 import './resume.css'
 
 function dateAfter(days: number) {
@@ -26,6 +27,7 @@ const due = (t: Task) => !!t.pause?.resume && t.pause.resume <= dateAfter(0) && 
 function fileFilter(t: Task) {
   return {
     task: t.id,
+    memory: t.continuation?.memory?.id,
     agent: t.found?.agent,
     session: t.found?.session,
   }
@@ -116,7 +118,8 @@ export function PausePanel({ p }: { p: Panel }) {
       {t.pause && !!note.trim() && (
         <label className="resumeKeep">
           <input type="checkbox" checked={archive} onChange={(e) => setArchive(e.target.checked)} />
-          {t.missing || t.status === 'done' ? '移除记录' : '恢复跟进'}时，将备注和文件路径存入本机记忆库
+          {t.missing || t.status === 'done' ? '移除记录' : '恢复跟进'}
+          时，将备注和文件路径存入本机记忆库
         </label>
       )}
       <div className="resumeFooter">
@@ -164,9 +167,9 @@ function Entry({ t }: { t: Task }) {
     origin = d.taskSessions(t),
     s = origin.length === 1 ? origin[0] : undefined
   const pause = t.pause
-  const context = t.summary && t.summary !== t.title
-    ? (t.found && s?.topic ? '原会话 · ' : '') + t.summary
-    : ''
+  const memory = t.continuation?.memory
+  const context =
+    t.summary && t.summary !== t.title ? (t.found && s?.topic ? '原会话 · ' : '') + t.summary : ''
   const summary =
     t.found?.agent === 'codex' && codexSignals.has(t.found.source)
       ? [!t.localState && t.found.source, context].filter(Boolean).join(' · ')
@@ -174,25 +177,16 @@ function Entry({ t }: { t: Task }) {
   return (
     <article className="resumeEntry">
       <div className="line">
-        <Logo id={id} size={21} />
-        <strong>{d.agentName(id)}</strong>
-        <span className={'resumeState ' + (due(t) ? 'now' : pause ? 'later' : '')}>
-          {t.missing
-            ? '原任务暂不可用'
-            : t.status === 'done'
-              ? '已完成'
-              : due(t)
-                ? '到期接续'
-                : pause
-                  ? '已暂存'
-                  : t.blocked
-                    ? '受阻'
-                    : lanes[t.status]}
-        </span>
-        <span className="spacer" />
-        <time title={time(t.updated_at)}>
-          {pause ? '暂存于 ' + age(pause.at) : age(t.updated_at) + '更新'}
-        </time>
+        <Logo id={id} size={24} />
+        <div className="resumeMeta grow">
+          <strong className="ellipsis">{d.agentName(id)}</strong>
+          <time title={time(t.updated_at)}>
+            {pause
+              ? '暂存于 ' + age(pause.at)
+              : (!t.proof && t.continuation?.review?.day) || age(t.updated_at) + '更新'}
+          </time>
+        </div>
+        <TaskStatus t={t} />
       </div>
       <button
         className="resumeTitle"
@@ -201,23 +195,48 @@ function Entry({ t }: { t: Task }) {
         {t.title}
       </button>
       <p className="resumeNote">
-        {pause?.note || t.blocked_reason || t.next_action || summary || '还没有接续备注'}
+        {pause?.note ||
+          t.blocked_reason ||
+          t.next_action ||
+          t.receipt ||
+          summary ||
+          '还没有接续备注'}
       </p>
-      {pause?.resume && (
+      {pause && !t.missing && (
         <div className="resumeDay">
-          <CalendarClock size={14} />
-          {pause.resume} 继续
+          <span className={'resumeState ' + (due(t) ? 'now' : 'later')}>
+            {due(t) ? '到期接续' : '已暂存'}
+          </span>
+          {pause.resume && t.status !== 'done' && (
+            <>
+              <CalendarClock size={14} />
+              {pause.resume} 继续
+            </>
+          )}
         </div>
       )}
       <div className="resumeOps">
-        <button className="textBtn" onClick={() => d.open({ type: 'pause', id: t.id })}>
-          <Pause size={13} />
-          {pause ? '接续记录' : '暂存进度'}
-        </button>
+        {(t.status !== 'done' || pause) && (
+          <button className="textBtn" onClick={() => d.open({ type: 'pause', id: t.id })}>
+            <Pause size={13} />
+            {pause ? '接续记录' : '暂存进度'}
+          </button>
+        )}
         {s && (
-          <button className="textBtn" onClick={() => d.open({ ...sessionPanel(s), type: 'locate' })}>
+          <button
+            className="textBtn"
+            onClick={() => d.open({ ...sessionPanel(s), type: 'locate' })}
+          >
             原会话
             <ArrowUpRight size={13} />
+          </button>
+        )}
+        {memory && (
+          <button
+            className="textBtn"
+            onClick={() => d.open({ type: 'memory', id: memory.id, ref: memory })}
+          >
+            来源记忆
           </button>
         )}
         <button className="textBtn" onClick={() => d.go('artifacts', '', fileFilter(t))}>
@@ -248,18 +267,38 @@ export function Resume() {
   const d = useDesk()
   const [tab, setTab] = useState('all'),
     [q, setQ] = useState('')
-  const filter = (t: Task) => d.inAgent(t, d.scope) && (d.taskMatch(t, q) || matches(q, t.pause?.note))
+  const filter = (t: Task) =>
+    d.inAgent(t, d.scope) && (d.taskMatch(t, q) || matches(q, t.pause?.note))
   const saved = d.paused.filter(filter)
   const open = d.recent.filter((t) => !t.pause && t.status !== 'done' && filter(t))
   const current = open.filter((t) => t.status !== 'unsure')
   const pending = open.filter((t) => t.status === 'unsure')
   const stale = current.filter((t) => Date.now() - Date.parse(t.updated_at) >= 3 * 86400000)
-  const primary: Record<string, Task[]> = { all: [...saved, ...current], saved, current, stale }
+  const inferred = current.filter((t) => t.continuation)
+  const reviewed = d.recent.filter((t) => t.continuation?.review && filter(t))
+  const activity = d.data.activity
+  const receipts = d.recent.filter((t) => t.receipt && !t.continuation?.review && filter(t))
+  const showReview = tab === 'review' && (reviewed.length > 0 || receipts.length > 0)
+  const groups = [
+    { name: '需要推进', items: reviewed.filter((t) => !['done', 'unsure'].includes(t.status)) },
+    { name: '待确认', items: reviewed.filter((t) => t.status === 'unsure') },
+    { name: '已完成', items: reviewed.filter((t) => t.status === 'done') },
+  ]
+  const primary: Record<string, Task[]> = {
+    all: [...saved, ...current],
+    saved,
+    current,
+    stale,
+    inferred,
+  }
   const list = primary[tab] || []
   const showPending = (tab === 'all' || tab === 'pending') && pending.length > 0
   return (
     <>
-      <Title title="继续工作" sub="跨会话找回文章、报表和未完工作。暂存后可记录下一步和提醒日期。">
+      <Title
+        title="继续工作"
+        sub="点状态切换进度，点标题查看依据。手动标记优先，随时可恢复自动判断。"
+      >
         <AgentSelect />
       </Title>
       <div className="resumeFilter">
@@ -271,26 +310,79 @@ export function Resume() {
             saved: '已暂存 ' + saved.length,
             current: '跟进中 ' + current.length,
             stale: '3 天未更新 ' + stale.length,
+            ...(inferred.length || tab === 'inferred'
+              ? { inferred: '自动接续 ' + inferred.length }
+              : {}),
             pending: '待确认 ' + pending.length,
+            ...(activity || d.data.review?.items.length || tab === 'review'
+              ? { review: '历史复盘 ' + reviewed.length }
+              : {}),
           }}
         />
         <Filter q={q} set={setQ} placeholder="搜索标题或接续备注" />
       </div>
       {list.length > 0 && <Entries items={list} />}
+      {tab === 'review' && activity && (
+        <p className="reviewHint" role="status">
+          {activity.error ||
+            (activity.last
+              ? '自动复盘已开启 · 最近检查 ' +
+                time(activity.last) +
+                ' · 本轮变化 ' +
+                activity.changed +
+                ' 处'
+              : '正在建立复盘索引')}
+          {activity.sweep && ' · 最近补查 ' + activity.sweep}
+          {d.data.review?.checked_through &&
+            ' · 上次上下文复核 ' + time(d.data.review.checked_through)}
+        </p>
+      )}
+      {showReview && (
+        <>
+          <p className="reviewHint">
+            {d.data.review?.as_of && '历史基准 ' + d.data.review.as_of + ' · '}
+            按工作事项合并。点击标题查看依据，已完成只指所列阶段。
+          </p>
+          {groups.map(
+            ({ name, items }) =>
+              items.length > 0 && (
+                <section className="reviewGroup" key={name}>
+                  <div className="resumePendingHead">
+                    <h2>
+                      {name} <small>{items.length}</small>
+                    </h2>
+                  </div>
+                  <Entries items={items} />
+                </section>
+              ),
+          )}
+          {receipts.length > 0 && (
+            <details className="reviewReceipts">
+              <summary>已核实完成的原始请求 {receipts.length} 条</summary>
+              <p className="reviewHint">
+                同一阶段可能对应多条请求或多个客户端的记录。这里按原始记录列出，未重复计入阶段数。
+              </p>
+              <Entries items={receipts} />
+            </details>
+          )}
+        </>
+      )}
       {showPending && (
         <section className="resumePending" aria-labelledby="resumePendingTitle">
           <div className="resumePendingHead">
             <h2 id="resumePendingTitle">
               待确认 <small>{pending.length}</small>
             </h2>
-            <span>这些请求还没有明确进度，点击标题可以标记状态。</span>
+            <span>选择状态即可归类，误识别的事项可在状态菜单中隐藏。</span>
           </div>
           <Entries items={pending} />
         </section>
       )}
-      {!list.length && !showPending && (
+      {!list.length && !showPending && !showReview && (
         <section className="box">
-          <Empty title="这里暂时没有匹配的事项">从任务详情暂存进度，或先查看待确认的会话请求。</Empty>
+          <Empty title="这里暂时没有匹配的事项">
+            从任务详情暂存进度，或先查看待确认的会话请求。
+          </Empty>
         </section>
       )}
     </>

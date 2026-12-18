@@ -12,6 +12,18 @@
   margin-bottom: 18px;
   justify-content: space-between;
 }
+.reviewHint {
+  color: #546078;
+  font-size: 13px;
+}
+.reviewGroup {
+  margin: 20px 0 28px;
+}
+.reviewReceipts summary {
+  cursor: pointer;
+  font-size: 15px;
+  font-weight: 600;
+}
 .resumeFilter .tabs {
   background: #ebeef4;
   max-width: 100%;
@@ -41,9 +53,10 @@
   color: #626d81;
   font-size: 13px;
 }
-.resumePending .resumeState {
-  background: #f1f3f7;
-  color: #546078;
+.resumeMeta {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
 }
 .resumeEntry {
   padding: 18px 19px 14px;
@@ -58,8 +71,9 @@
   gap: 8px;
   flex-wrap: wrap;
 }
-.resumeEntry .line strong {
-  max-width: 50%;
+.resumeEntry .line strong,
+.resumeMeta time {
+  display: block;
   text-overflow: ellipsis;
   white-space: nowrap;
   overflow: hidden;
@@ -75,7 +89,7 @@
   font-size: 16px;
   font-weight: 600;
   line-height: 1.65;
-  margin: 14px 0 7px;
+  margin: 9px 0 7px;
   -webkit-line-clamp: 2;
   line-clamp: 2;
 }

@@ -7,7 +7,7 @@ import { buildSync } from 'esbuild'
 const { outputFiles } = buildSync({
   stdin: {
     resolveDir: fileURLToPath(new URL('../src/', import.meta.url)),
-    contents: "export {artifactResults,scopedArtifacts} from './artifacts'",
+    contents: "export {artifactResults,scopedArtifacts,upkeepArtifacts} from './artifacts'",
   },
   bundle: true,
   write: false,
@@ -17,7 +17,7 @@ const { outputFiles } = buildSync({
     js: "const document={querySelector:()=>({content:'test'})};const fetch=()=>{throw Error('Unexpected network call')}",
   },
 })
-const { artifactResults, scopedArtifacts } = await import(
+const { artifactResults, scopedArtifacts, upkeepArtifacts } = await import(
   'data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64')
 )
 const now = Date.parse('2026-12-17T00:00:00Z')
@@ -43,6 +43,50 @@ const items = [
   row('draft', 'temp', 35, 524, [{ ...direct, kind: 'event', task: 'a' }], true),
   row('kept', 'log', 15, 300, [direct]),
 ]
+test('maintenance uses current memory IDs, linked tasks and exact session identities', () => {
+  const d = {
+    docs: [
+      {
+        id: 'document',
+        source_id: 'writer',
+        workspace: 'app',
+        rel_path: 'notes.md',
+        title: '发布记录',
+      },
+    ],
+    sessions: [],
+    recent: [],
+    jobs: [],
+  }
+  const u = {
+    refs: [{ kind: 'memory', agent: 'writer', workspace: 'app', path: 'notes.md', id: 'old' }],
+    automatic: [
+      { kind: 'task', agent: 'writer', id: 'a' },
+      { kind: 'session', agent: 'writer', id: 's1' },
+    ],
+  }
+  const sources = [
+    first,
+    second,
+    direct,
+    { ...second, agent: 'writer' },
+    { ...first, agent: 'other' },
+  ]
+  const file = row('shared', 'output', 3, 99, sources)
+  const found = upkeepArtifacts(
+    [file, { ...file, exists: false }, row('unrelated', 'output', 3, 22, [second])],
+    d,
+    u,
+  )
+  assert.equal(found.length, 1)
+  assert.deepEqual(found[0].sources, [first, direct, sources[3]])
+  const scoped = scopedArtifacts([file], '', {
+    memory: 'document',
+    agent: 'writer',
+    task: 'memory-task',
+  })
+  assert.deepEqual(scoped[0].sources, [first])
+})
 test('candidate is limited to explicitly marked temp/log files; 90-day output review is separate', () => {
   const { stats, list, total } = artifactResults(items, 'candidate', '', 'largest', now)
   assert.deepEqual(

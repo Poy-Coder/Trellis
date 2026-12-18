@@ -397,7 +397,30 @@ pub fn change(c: &mut Connection, source: &Value, p: &Value) -> Result<Value> {
     Ok(json!({"ok":true}))
 }
 
-pub fn classify(c: &Connection, p: &Value) -> Result<Value> {
+/// A status shortcut may be used just before a refresh, and undo may run
+/// after the card has left its list. Never clobber a newer local decision.
+pub fn classify_checked(c: &mut Connection, p: &Value) -> Result<Value> {
+    let Some(expected) = p.get("expected") else {
+        return classify(c, p);
+    };
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT state FROM classification WHERE id=?1",
+            [p["id"].as_str().unwrap_or_default()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    ensure!(
+        expected.as_str() == Some(current.as_deref().unwrap_or_default()),
+        "任务标记已变化，请重新核对"
+    );
+    let result = classify(&tx, p)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+fn classify(c: &Connection, p: &Value) -> Result<Value> {
     let id = p["id"].as_str().unwrap_or_default();
     let state = p["state"].as_str().unwrap_or("invalid");
     ensure!(
@@ -519,6 +542,21 @@ pub fn update(c: &Connection, op: &str, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_only_reverts_the_latest_classification() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        init(&c)?;
+        let mark = |from: &str, to: &str| json!({"id":"auto:example","expected":from,"state":to});
+        classify_checked(&mut c, &mark("", "doing"))?;
+        classify_checked(&mut c, &mark("doing", "done"))?;
+        assert!(classify_checked(&mut c, &mark("doing", "")).is_err());
+        assert_eq!(read(&c)?["flags"]["auto:example"], "done");
+        classify_checked(&mut c, &mark("done", "doing"))?;
+        classify_checked(&mut c, &mark("doing", ""))?;
+        assert_eq!(read(&c)?["flags"], json!({}));
+        Ok(())
+    }
 
     fn upkeep_fixture() -> Result<(Connection, Value)> {
         let c = Connection::open_in_memory()?;

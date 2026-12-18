@@ -483,6 +483,8 @@ nav small {
   background: #ee7c33;
 }
 .workspace {
+  position: relative;
+  --bar-height: 68px;
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -490,7 +492,7 @@ nav small {
 }
 .bar {
   background: white;
-  height: 68px;
+  height: var(--bar-height);
   flex-shrink: 0;
   border-bottom: 1px solid var(--border);
   padding: 0 34px 0 27px;
@@ -1106,10 +1108,18 @@ em {
 .lane {
   display: grid;
   gap: 13px;
+  align-self: stretch;
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+  border-radius: 12px;
 }
 .laneTitle {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
   gap: 10px;
-  padding: 0 3px 2px;
+  padding: 7px 3px;
 }
 .laneTitle small {
   color: #7a8499;
@@ -1604,6 +1614,28 @@ footer .btn {
   border-radius: 10px;
   animation: fade 0.15s;
 }
+.toast.canUndo {
+  display: flex;
+  max-width: min(520px, 90vw);
+  gap: 16px;
+  align-items: center;
+  padding: 9px 12px 9px 18px;
+  white-space: nowrap;
+}
+.toast.canUndo span {
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.toast.canUndo button {
+  padding: 6px 10px;
+  color: white;
+  font-weight: 600;
+  background: #ffffff21;
+  border-radius: 6px;
+}
+.toast.canUndo button:hover {
+  background: #ffffff3d;
+}
 .app.small {
   grid-template-columns: 74px minmax(0, 1fr);
 }
@@ -1768,8 +1800,8 @@ footer .btn {
   .columns {
     gap: 12px;
   }
-  .bar {
-    height: 61px;
+  .workspace {
+    --bar-height: 61px;
   }
   .rail .compact,
   .rail .taskRow {
@@ -1949,6 +1981,184 @@ footer .btn {
 }
 
 /* Session tasks */
+.taskStatus,
+.statusPicker .resumeState,
+.taskFinish {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  gap: 5px;
+}
+.taskStatus {
+  flex: none;
+  gap: 8px;
+}
+.cardStatus {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.cardStatus .taskStatus {
+  flex: 1;
+  justify-content: space-between;
+}
+.cardGrip {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 28px;
+  margin-left: -5px;
+  border-radius: 6px;
+  color: #9ca6ba;
+}
+.cardGrip[draggable=true],
+.cardBody[draggable=true] {
+  cursor: grab;
+}
+.cardGrip:hover {
+  color: var(--accent);
+  background: var(--tint);
+}
+.cardGrip svg {
+  pointer-events: none;
+}
+.card[data-dragging] {
+  opacity: 0.48;
+  border: 1px dashed var(--primary);
+}
+.lane[data-drop] {
+  outline: 1px dashed #bec4de;
+  outline-offset: 4px;
+}
+.lane[data-drop=active] {
+  outline: 2px solid var(--primary);
+  background: var(--tint);
+  box-shadow: 0 0 0 5px var(--tint);
+}
+.lane[data-drop=active] .laneTitle,
+.lane[data-drop=active] .noTasks {
+  background: var(--tint);
+  color: var(--accent);
+}
+.boardDropBar {
+  position: absolute;
+  z-index: 3;
+  inset: 0 0 auto;
+  height: var(--bar-height);
+  display: grid;
+  grid-template-columns: auto repeat(4, minmax(0, 1fr));
+  align-items: stretch;
+  gap: 10px;
+  padding: 8px 20px;
+  background: white;
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 4px 14px #2726490d;
+}
+.boardDropBar > span,
+.boardDropZone {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: #5e6680;
+  font-size: 13px;
+}
+.boardDropZone {
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: var(--bg);
+}
+.boardDropZone > * {
+  pointer-events: none;
+}
+.boardDropZone[data-drop] {
+  border: 1px dashed #b7bdd7;
+  background: white;
+}
+.boardDropZone[data-drop=active] {
+  border: 2px solid var(--primary);
+  color: var(--accent);
+  background: var(--tint);
+}
+.app:has(.boardDropBar) ~ .toast {
+  pointer-events: none;
+}
+.statusPicker {
+  position: relative;
+  display: flex;
+  --tone: #536483;
+  --fill: #eff2f8;
+}
+.statusPicker.doing {
+  --tone: #275cb7;
+  --fill: #e9f2ff;
+}
+.statusPicker.review {
+  --tone: #925807;
+  --fill: #fff2d9;
+}
+.statusPicker.done {
+  --tone: #167456;
+  --fill: #e3f6ef;
+}
+.statusPicker.unsure {
+  --tone: #6850b0;
+  --fill: #f1eeff;
+}
+.statusPicker.blocked {
+  --tone: #b64339;
+  --fill: #fff0ec;
+}
+.statusPicker .resumeState {
+  color: var(--tone);
+  background: var(--fill);
+  padding: 5px 7px 5px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 600;
+}
+.statusPicker i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.statusPicker:hover .resumeState {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.statusPicker:focus-within .resumeState {
+  outline: 2px solid #938aff;
+  outline-offset: 2px;
+}
+select.taskStatusSelect {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  margin: 0;
+  padding: 0;
+}
+.taskFinish {
+  gap: 3px;
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: 8px;
+  height: 28px;
+  padding: 0 8px;
+  color: #207257;
+  box-shadow: inset 0 0 0 1px #d0e7df;
+}
+.taskFinish:hover {
+  background: #e3f6ef;
+}
+.taskEntry .taskStatus {
+  margin-left: 6px;
+}
+.taskEntry .taskStatus:not(:last-child) {
+  margin-right: 8px;
+}
 .card,
 .lane {
   min-width: 0;
@@ -2389,6 +2599,10 @@ main.manageMode {
 }
 .taskEntry .rowSub > span {
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.taskEntry .rowSub small {
   overflow: hidden;
   text-overflow: ellipsis;
 }

@@ -69,6 +69,198 @@ const task = (extra = {}) => ({
 })
 const linked = (kind, id, agent = 'alpha') => item({ refs: [{ kind, id, agent }] })
 
+const journal = (date, text, workspace = '巡检台') =>
+  doc({
+    id: date,
+    title: date,
+    workspace,
+    rel_path: 'memory/' + date + '.md',
+    content: workspace + ' ' + text,
+  })
+const thread = (id, title, updated_at, workspace = 'D:/apps/巡检台') => ({
+  id,
+  title,
+  updated_at,
+  workspace,
+  state: 'done',
+  agent: 'alpha',
+})
+
+test('a named profile and dated releases in the dedicated workspace form one reviewable project', () => {
+  const profile = doc({
+    title: '巡检台 —— 项目档案',
+    content: '后端部署和版本记录。内部讨论内容不显示。',
+    rel_path: 'memory/topics/overview.md',
+  })
+  const docs = [
+    profile,
+    journal('2028-01-12', '打包安装包 v1.0.0'),
+    journal('2028-02-03', '打包安装包 v1.1.0'),
+  ]
+  const sessions = [thread('s', '修复启动器', recent)]
+  const hints = collectUpkeep([], docs, [], [], sessions)
+  assert.equal(hints.length, 1)
+  const [hint] = hints
+  assert.equal(hint.kind, 'project')
+  assert.equal(hint.title, '巡检台')
+  assert.match(hint.note, /多个版本/)
+  assert.equal(hint.refs.length, 4)
+  assert.equal(assess(desk({ docs, sessions }), hint).status, '待确认')
+  assert.equal(reviewDue(hint), '')
+  assert.doesNotMatch(JSON.stringify(hints), /内部讨论|D:|v1\.0\.0/)
+  const next = [...docs].reverse().map((d) => ({ ...d, id: 'new-' + d.id, captured_at: recent }))
+  for (const state of ['ignored', 'active', 'archived']) {
+    const saved = { ...hint, state, title: '改名', suggested: false }
+    assert.deepEqual(collectUpkeep([saved], next, [], []), [saved])
+  }
+})
+
+test('one-off files, duplicate snapshots, repeated copies and same-day releases do not qualify', () => {
+  const first = journal('2028-02-27', '打包安装包 v1.0.0 并修复错误')
+  const one = thread('a', '发布 v1.0.0 安装包', old)
+  const two = thread('b', '发布 v1.0.0 安装包', recent)
+  for (const sessions of [
+    [one],
+    [one, two],
+    [one, thread('b', '修复启动器', old)],
+    [thread('a', '交付统计表.xlsx', old), thread('b', '修复公式并发布报告.pdf', recent)],
+    [thread('a', '一次性交付安装包', old), thread('b', '修复笔误', recent)],
+    [one, thread('b', '修复启动器', recent, 'E:/other/巡检台')],
+    [one, { ...two, title: '修复启动器', agent: 'beta' }],
+  ])
+    assert.deepEqual(collectUpkeep([], [], [], [], sessions), [])
+  assert.deepEqual(
+    collectUpkeep([], [first, { ...first, id: 'copy', captured_at: recent }], [], []),
+    [],
+  )
+})
+
+test('a profile needs software evidence and maintenance intent or dated changes', () => {
+  const profile = doc({ title: '演示工具 — 项目记忆', content: '源码和前端部署，持续维护。' })
+  const history = '## 2028-01-03 打包安装包\n## 2028-02-10 修复启动失败'
+  const collect = (d) => collectUpkeep([], [d], [], [])
+  assert.equal(collect(profile).length, 1)
+  assert.equal(collect({ ...profile, content: history }).length, 1)
+  assert.deepEqual(collect({ ...profile, content: '无需长期维护。\n' + history }), [])
+  assert.deepEqual(collect({ ...profile, content: '持续维护会议纪要.docx' }), [])
+  assert.deepEqual(collect({ ...profile, title: '示例月报 — 项目档案' }), [])
+  assert.deepEqual(collect({ ...profile, title: 'token=private — 项目档案' }), [])
+})
+
+test('a release history within one profile needs distinct dates and versions', () => {
+  const collect = (day, version) =>
+    collectUpkeep(
+      [],
+      [
+        doc({
+          title: '演示助手 — 项目档案',
+          content: '## 2028-02-01 发布客户端 v1.0.0\n## ' + day + ' 发布客户端 v' + version,
+        }),
+      ],
+      [],
+      [],
+    )
+  assert.equal(collect('2028-02-08', '1.1.0').length, 1)
+  assert.equal(collect('2028-02-01', '1.1.0').length, 0)
+  assert.equal(collect('2028-02-08', '1.0.0').length, 0)
+})
+
+test('finished tasks count for their own Hub project, including after reassignment', () => {
+  const projects = [{ id: 'project-a', name: '演示助手' }]
+  const tasks = [
+    task({ title: '发布客户端安装包', labels: [], status: 'done' }),
+    task({
+      id: 't2',
+      title: '修复闪退',
+      driver_agent: 'beta',
+      labels: [],
+      status: 'done',
+      updated_at: recent,
+    }),
+  ]
+  const [hint] = collectUpkeep([], [], [], tasks, [], projects)
+  assert.equal(hint.title, '演示助手')
+  assert.deepEqual(hint.refs, [{ kind: 'project', id: 'project-a', agent: '' }])
+  const manual = linked('project', 'project-a', '')
+  assert.deepEqual(collectUpkeep([manual], [], [], tasks, [], projects), [manual])
+  tasks[1].project_id = 'other'
+  assert.deepEqual(collectUpkeep([], [], [], tasks, [], projects), [])
+})
+
+test('a shared workspace does not turn multiple projects into one umbrella suggestion', () => {
+  const docs = [
+    doc({ title: '应用甲 — 项目档案', content: '持续维护小程序' }),
+    doc({ title: '应用乙 — 项目档案', rel_path: 'b.md', content: '长期维护后端' }),
+    journal('2028-01-12', '打包安装包', '演示甲'),
+    journal('2028-01-20', '修复错误', '演示甲'),
+  ]
+  assert.deepEqual(
+    collectUpkeep([], docs, [], [])
+      .map((u) => u.title)
+      .sort(),
+    ['应用乙', '应用甲'],
+  )
+})
+
+test('adopted project keeps manual fields and tracks new work without using up saved slots', () => {
+  const docs = [journal('2028-02-10', '打包安装包'), journal('2028-02-12', '修复后端')]
+  const s = thread('old', '部署后端', old)
+  const [candidate] = collectUpkeep([], docs, [], [], [s])
+  const saved = {
+    ...candidate,
+    suggested: false,
+    owner: '人工',
+    note: '保留',
+    days: 14,
+    updated: old,
+  }
+  const sessions = [
+    s,
+    thread('new', '核对页面', recent),
+    { ...thread('system', '系统任务', recent), detail: '自动维护记忆' },
+    thread('garden', 'Memory Gardener', recent),
+    thread('garden-task', 'Use the myagents-memory-gardener skill to maintain notes', recent),
+    { ...thread('molt', '自动整理', recent), topic: 'Use the myagents-memory-molt skill' },
+    thread('other', '同步', recent, 'E:/docs/其他'),
+    { ...thread('new', '核对页面', recent), agent: 'beta' },
+  ]
+  const tasks = [
+    task({ id: 'new-task', labels: [], session_ref: 'new' }),
+    task({ id: 'foreign', labels: [], driver_agent: 'beta', session_ref: 'new' }),
+    task({ id: 'case', labels: [], session_ref: 'NEW' }),
+  ]
+  const fresh = journal('2028-02-28', '升级客户端')
+  const next = (u) => collectUpkeep([u], [...docs, fresh], [], tasks, sessions)
+  const [row] = next(saved)
+  assert.equal(next(saved).length, 1)
+  assert.deepEqual(row.automatic.map((r) => r.id).sort(), [fresh.id, 'new', 'new-task'].sort())
+  assert.deepEqual({ ...row, automatic: undefined }, { ...saved, automatic: undefined })
+  assert.equal(saved.automatic, undefined)
+  assert.equal(
+    next({ ...saved, title: '保留人工名称' })[0].automatic.some((r) => r.id === fresh.id),
+    true,
+  )
+  for (const state of ['ignored', 'paused', 'archived'])
+    assert.equal(next({ ...saved, state })[0].automatic, undefined)
+})
+
+test('two project roots with the same name stay separate even with a named session', () => {
+  const u = item({
+    kind: 'project',
+    title: '巡检台',
+    refs: [{ kind: 'session', agent: 'alpha', id: 'old' }],
+  })
+  const sessions = [
+    thread('old', '启动', old),
+    thread('new', '确认', recent),
+    thread('foreign', '巡检台：升级', recent, 'E:/other/巡检台'),
+  ]
+  assert.deepEqual(
+    collectUpkeep([u], [], [], [], sessions)[0].automatic.map((r) => r.id),
+    ['new'],
+  )
+})
+
 test('review dates use local calendar days across leap days, year boundaries and clock changes', () => {
   assert.equal(localDay(new Date(2028, 1, 29, 0, 1)), '2028-02-29')
   assert.equal(localDay(new Date(2028, 1, 29, 23, 59)), '2028-02-29')

@@ -10,6 +10,7 @@ mod extract;
 pub use extract::{request_title, Extracted};
 mod gemini;
 mod handoff;
+mod history;
 mod jobs;
 mod local;
 mod manager;
@@ -17,6 +18,7 @@ mod myagents;
 #[cfg(any(windows, target_os = "macos"))]
 mod navigate;
 mod opencode;
+mod review;
 mod sources;
 mod workbuddy;
 #[cfg(any(windows, target_os = "macos"))]
@@ -51,6 +53,7 @@ struct App {
     host: String,
     key: String,
     preview: bool,
+    review: Mutex<Value>,
 }
 
 impl App {
@@ -125,6 +128,17 @@ impl App {
         out["hub"] = hub;
         out["rev"] = json!(rev);
         out["local"] = local::read(&self.local.lock().unwrap())?;
+        if !self.demo {
+            out["activity"] = self.review.lock().unwrap().clone();
+            match history::load(&self.dir) {
+                Ok(review) => out["review"] = review,
+                Err(e) => {
+                    if let Some(errors) = out["errors"].as_array_mut() {
+                        errors.push(json!({"id":"history-review","error":e.to_string()}));
+                    }
+                }
+            }
+        }
         Ok(out)
     }
 
@@ -159,7 +173,7 @@ impl App {
                     .context("任务已离开来源，请重新查询")?;
                 local::change(&mut self.local.lock().unwrap(), source, &p)
             }
-            "classify" => local::classify(&self.local.lock().unwrap(), &p),
+            "classify" => local::classify_checked(&mut self.local.lock().unwrap(), &p),
             #[cfg(any(windows, target_os = "macos"))]
             "navigate" if !self.demo && !self.preview => navigate::jump(&p),
             "state" => self.state(&p),
@@ -344,10 +358,12 @@ fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
 async fn run() -> Result<()> {
     let root = root()?;
     let mut args = std::env::args().skip(1);
+    let mut review_once = false;
     let (mut demo, mut port, mut preview, mut dir) = (false, None, None, data_dir(&root)?);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => demo = true,
+            "--review-once" => review_once = true,
             "--port" => port = Some(args.next().context("缺少 Hub 端口")?.parse::<u16>()?),
             "--preview" => preview = Some(args.next().context("缺少预览端口")?.parse::<u16>()?),
             "--data-dir" => dir = std::path::absolute(args.next().context("缺少数据目录")?)?,
@@ -357,8 +373,9 @@ async fn run() -> Result<()> {
         }
     }
     let port = port.unwrap_or(if demo { 17874 } else { 17873 });
+    ensure!(!review_once || (!demo && preview.is_none()), "复盘不能在演示或预览中运行");
     #[cfg(any(windows, target_os = "macos"))]
-    let instance = if preview.is_none() {
+    let instance = if preview.is_none() && !review_once {
         let Some(instance) = window::claim()? else {
             return Ok(());
         };
@@ -385,8 +402,15 @@ async fn run() -> Result<()> {
         host: listener.local_addr()?.to_string(),
         key: Uuid::new_v4().to_string(),
         preview: preview.is_some(),
+        review: Mutex::new(Value::Null),
     });
     start_hub(&app, port, &root)?;
+    if review_once {
+        return review::tick(&app);
+    }
+    if !app.demo && !app.preview {
+        review::start(&app);
+    }
     let transient = Arc::downgrade(&app);
     tokio::spawn(async move {
         loop {
@@ -425,7 +449,9 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("{e:#}");
         #[cfg(any(windows, target_os = "macos"))]
-        window::error(&format!("{e:#}"));
+        if !std::env::args().any(|a| a == "--review-once") {
+            window::error(&format!("{e:#}"));
+        }
         std::process::exit(1)
     }
 }

@@ -23,7 +23,18 @@ import {
   X,
 } from 'lucide-react'
 import { AgentSelect, Empty, Filter, Logo, Title } from './common'
-import { age, type ArtifactFilter, copy, matches, type Panel, request, time, useDesk } from './store'
+import {
+  age,
+  type ArtifactFilter,
+  copy,
+  matches,
+  type Panel,
+  type Desk,
+  request,
+  time,
+  useDesk,
+} from './store'
+import { evidence, type Upkeep } from './upkeepModel'
 import './artifacts.css'
 
 type Source = {
@@ -121,6 +132,30 @@ function fits(row: Artifact, group: Group, now: number) {
 const taskId = (s: Source) => s.task || (s.kind === 'task' ? s.id : '')
 const sessionId = (s: Source) => s.session || (s.kind === 'session' ? s.id : '')
 
+// Use the same current snapshot IDs as the maintenance detail. Never accept a
+// filename substring or an unrelated source attached to the same physical file.
+export function upkeepArtifacts(rows: Artifact[], d: Desk, u: Upkeep) {
+  const tasks = new Set<string>(), sessions = new Set<string>(), memories = new Set<string>()
+  const key = (agent:string,id:string) => JSON.stringify([agent,id])
+  for (const {ref, panel, children} of evidence(d,u)) {
+    if (ref.kind === 'memory' && panel?.id) memories.add(key(ref.agent,panel.id))
+    if (ref.kind === 'session') sessions.add(key(ref.agent,ref.id))
+    if (ref.kind === 'task') tasks.add(ref.id)
+    for (const t of children || []) tasks.add(t.id)
+    if (ref.kind === 'job') {
+      const job = d.jobs.find(j => j.id === ref.id && j.agent === ref.agent)
+      for (const id of job?.sessions || []) sessions.add(key(ref.agent,id))
+    }
+  }
+  return rows.flatMap(row => {
+    if (!row.exists) return []
+    const sources = row.sources.filter(s => tasks.has(taskId(s)) ||
+      (s.kind === 'memory' && memories.has(key(s.agent,s.id))) ||
+      sessions.has(key(s.agent,sessionId(s))))
+    return sources.length ? [{...row,sources}] : []
+  })
+}
+
 // Keep the agent and the session on the same source. A matching title or a
 // reused session ID in a different client does not establish a relationship.
 export function scopedArtifacts(
@@ -131,10 +166,17 @@ export function scopedArtifacts(
 ) {
   return rows.flatMap((row) => {
     if (!row.exists) return []
-    if (!scope && !filter.agent && !filter.task && !filter.session) return [row]
+    if (!scope && !filter.agent && !filter.task && !filter.session && !filter.memory) return [row]
     const sources = row.sources.filter((s) => {
       if ((scope && scope !== s.agent) || (filter.agent && filter.agent !== s.agent)) return false
-      if (!filter.task && !filter.session) return true
+      if (
+        filter.memory &&
+        s.kind === 'memory' &&
+        s.id === filter.memory &&
+        filter.agent === s.agent
+      )
+        return true
+      if (!filter.task && !filter.session) return !filter.memory
       if (filter.task && taskId(s)) return taskId(s) === filter.task
       const sid = sessionId(s)
       return (
@@ -352,12 +394,21 @@ function FilesPage({ data, now }: { data: Snapshot; now: number }) {
   const [limit, setLimit] = useState(40)
   const [expanded, expand] = useState('')
   const [revealing, setRevealing] = useState('')
-  const task = filter?.task && d.recent.find((t) => t.id === filter.task)
+  const task = filter?.task ? d.recent.find((t) => t.id === filter.task) : undefined
+  const upkeep = d.upkeep.find((u) => u.id === filter?.upkeep)
   const session =
     filter?.session && d.sessions.find((s) => s.agent === filter.agent && s.id === filter.session)
   const rows = useMemo(() => {
     const related = task ? d.taskSessions(task) : []
-    const items = scopedArtifacts(data.items, scope, filter, related).filter(
+    const base = filter?.upkeep
+      ? upkeep
+        ? upkeepArtifacts(data.items, d, upkeep)
+        : []
+      : data.items
+    const current = task?.continuation?.memory
+      ? { ...filter, memory: task.continuation.memory.id }
+      : filter
+    const items = scopedArtifacts(base, scope, current, related).filter(
       (row) =>
         !source ||
         row.sources.some((s) => s.kind === source || (source === 'task' && s.kind === 'event')),
@@ -367,10 +418,18 @@ function FilesPage({ data, now }: { data: Snapshot; now: number }) {
       (r) =>
         matches(query, r.name, r.path, kinds[r.kind], r.reason) ||
         r.sources.some((s) =>
-          matches(query, s.title, s.agent, d.agentName(s.agent), s.session, s.task, origins[s.kind]),
+          matches(
+            query,
+            s.title,
+            s.agent,
+            d.agentName(s.agent),
+            s.session,
+            s.task,
+            origins[s.kind],
+          ),
         ),
     )
-  }, [data.items, scope, filter, task, d.taskSessions, d.agentName, query, source])
+  }, [data.items, scope, filter, task, d, upkeep, query, source])
   const { stats, list, total } = useMemo(
     () => artifactResults(rows, group, kind, sort, now),
     [rows, group, kind, sort, now],
@@ -402,13 +461,24 @@ function FilesPage({ data, now }: { data: Snapshot; now: number }) {
   }
   return (
     <>
-      {(filter?.task || filter?.session) && (
+      {(filter?.task || filter?.session || filter?.upkeep) && (
         <div className="afContext">
-          <span>{filter.task ? '关联任务' : '来源会话'}</span>
+          <span>{filter.upkeep ? '长期维护' : filter.task ? '关联任务' : '来源会话'}</span>
           <strong className="ellipsis">
-            {task ? task.title : session ? session.topic || session.title : filter.task || filter.session}
+            {filter.upkeep
+              ? upkeep?.title || '维护项暂不可用'
+              : task
+                ? task.title
+                : session
+                  ? session.topic || session.title
+                  : filter.task || filter.session}
           </strong>
-          {filter.task && <span>含关联会话引用</span>}
+          {filter.task && <span>{filter.memory ? '含来源记忆引用' : '含关联会话引用'}</span>}
+          {upkeep && (
+            <button className="textBtn" onClick={() => d.open({ type: 'upkeep', id: upkeep.id })}>
+              查看维护项
+            </button>
+          )}
           <button className="textBtn" onClick={() => d.go('artifacts')}>
             <X size={14} />
             清除限定

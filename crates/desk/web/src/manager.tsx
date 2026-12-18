@@ -18,7 +18,7 @@ import gfm from 'remark-gfm'
 import { useDesk, request, copy, age } from './store'
 import { Title, Logo } from './common'
 import { type Source } from './brief'
-import { assess, kinds } from './upkeepModel'
+import { assess, kinds, upkeepRefs } from './upkeepModel'
 import { type ToolCall } from './managerTools'
 import {
   toolNames,
@@ -83,7 +83,13 @@ function Evidence({ row, i }: { row: Source; i: number }) {
         {task && (
           <button
             className="textBtn adjust"
-            onClick={() => setEdit({ task, field: 'priority', value: task.priority })}
+            onClick={() =>
+              setEdit(
+                task.continuation
+                  ? { task, field: 'status', value: task.status }
+                  : { task, field: 'priority', value: task.priority },
+              )
+            }
           >
             整理
           </button>
@@ -290,7 +296,7 @@ export function Manager() {
         .filter(
           (u) =>
             u.state === 'active' &&
-            (!scope || u.agent === scope || u.refs.some((r) => r.agent === scope)) &&
+            (!scope || u.agent === scope || upkeepRefs(u).some((r) => r.agent === scope)) &&
             (!owner || u.owner === owner) &&
             (!keyword || [u.title, u.owner, kinds[u.kind]].some((t) => t.includes(keyword))),
         )
