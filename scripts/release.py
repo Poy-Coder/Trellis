@@ -1,0 +1,331 @@
+"""Prepare and publish Trellis from the Windows checkout. Default to a read-only plan."""
+import argparse
+import datetime
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+from zipfile import BadZipFile
+
+if __package__:
+    from . import release_github as github
+    from .package_windows import desktop_version, write_asset
+    from .release_verify import PRIVATE, verify_archive, write_checksums
+else:
+    import release_github as github
+    from package_windows import desktop_version, write_asset
+    from release_verify import PRIVATE, verify_archive, write_checksums
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "target/releases"
+WEB = "crates/desk/web"
+FILES = ("crates/desk/Cargo.toml", "Cargo.lock", f"{WEB}/package.json",
+         f"{WEB}/package-lock.json", "README.md", "README.en.md", "CHANGELOG.md")
+VERSION = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+check = github.check
+
+
+def version_key(version):
+    check(re.fullmatch(VERSION, version, flags=re.ASCII), "请使用三段数字版本号，例如 0.11.0")
+    return tuple(map(int, version.split(".")))
+
+
+def prepare(root, old, version, messages):
+    """Compute every edit in memory first. Only touch the desktop's own versions."""
+    check(version_key(version) > version_key(old), f"新版本应高于 {old}")
+    check(messages and all(m.strip() and "\n" not in m and "\r" not in m for m in messages),
+          "请用 -m 提供一条更新说明，可重复传入多条")
+    original = {name: (root / name).read_bytes() for name in FILES}
+    texts = {name: raw.decode("utf-8").replace("\r\n", "\n") for name, raw in original.items()}
+    for name in FILES[:2]:
+        pattern = r'(?m)(^name = "trellis"\nversion = ")' + re.escape(old) + '"'
+        texts[name], count = re.subn(pattern, lambda m: m[1] + version + '"', texts[name])
+        check(count == 1, f"无法定位 {name} 中的 trellis 版本")
+    for name in FILES[2:4]:
+        pattern = (r'("name": "trellis-desktop",\s*(?:"private": true,\s*)?"version": ")'
+                   + re.escape(old) + '"')
+        texts[name], count = re.subn(pattern, lambda m: m[1] + version + '"', texts[name])
+        check(count == (2 if name.endswith("-lock.json") else 1), f"{name} 版本不匹配")
+    for name in FILES[4:6]:
+        text = texts[name]
+        start = text.index(f"[Trellis v{old}]")
+        end = text.index("\n\n", text.index("\n\n", start) + 2)
+        block = text[start:end].replace(f"v{old}", f"v{version}")
+        headline = (f"[Trellis v{version}]({github.URL}/releases/tag/v{version}) " +
+                    ("的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择压缩包，下载后可用 "
+                     if name == "README.md" else
+                     "· [What's new](CHANGELOG.md). Verify your download against "))
+        block = headline + block[block.index("[SHA256SUMS.txt]"):]
+        for filename in github.filenames(version):
+            check(f"/download/v{version}/{filename}" in block, f"{name} 缺少 {filename} 下载链接")
+        texts[name] = text[:start] + block + text[end:]
+    history = texts["CHANGELOG.md"]
+    start = history.index("## [")
+    check(history.startswith(f"## [{old}]", start), "CHANGELOG.md 的最近版本与桌面不匹配")
+    title = f"## [{version}]({github.URL}/releases/tag/v{version}) · {datetime.date.today()}"
+    bullets = "\n".join(f"- {m.strip()}" for m in messages)
+    texts["CHANGELOG.md"] = history[:start] + title + "\n\n" + bullets + "\n\n" + history[start:]
+    return {name: text.replace("\n", "\r\n" if b"\r\n" in original[name] else "\n").encode()
+            for name, text in texts.items()}
+
+
+def notes(version, history):
+    section = history.split("\n## ", 2)[1]
+    check(section.startswith(f"[{version}]("), "找不到当前版本的更新记录")
+    changes = section.split("\n", 1)[1].strip()
+    base = github.URL
+    files = github.filenames(version)
+    links = "\n".join(f"- [{title}]({base}/releases/download/v{version}/{name})"
+                      for title, name in zip(("Windows x64", "macOS 14+ · Apple 芯片",
+                                              "macOS 14+ · Intel", "SHA256SUMS.txt"), files, strict=True))
+    return f"""## 本次更新
+
+{changes}
+
+## 下载
+
+{links}
+
+## 安装与升级
+
+- Windows 需安装 WebView2 Runtime。完整解压后运行 `Trellis.exe`。程序未签名。
+- Mac 请将 `Trellis.app` 拖入「应用程序」。应用使用本地签名，未经过 Apple 公证。
+- 升级前请退出工作台和对应的 Hub，备份 `data/` 后成套替换程序。请勿分享个人数据或访问令牌。
+
+[使用手册]({base}/blob/v{version}/docs/DESKTOP.md) · [更新记录]({base}/blob/v{version}/CHANGELOG.md) · [数据与隐私]({base}/blob/v{version}/SECURITY.md)
+"""
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT).decode("utf-8").rstrip("\r\n")
+
+
+def paths(*args):
+    return set(git(*args, "-z").split("\0")) - {""}
+
+
+def new_sources():
+    unknown = paths("ls-files", "--others", "--exclude-standard")
+    # Pick up new code alongside tracked edits. Data, screenshots, notes and
+    # other resources require an explicit git add, even in interactive mode.
+    sources = {p for p in unknown if re.fullmatch(
+        r"crates/[^/]+/(?:web/)?(?:src|tests)/.+\.(?:rs|ts|tsx|css|js|mjs)|scripts/[\w.-]+\.(?:py|sh|ps1)",
+        p)}
+    pending = {p for p in unknown - sources if p.startswith(("crates/", "scripts/", "docs/", ".github/"))}
+    check(not pending, "有未纳入版本管理的项目文件，请 git add 要发布的资源或移走无关文件。\n"
+          + "\n".join(sorted(pending)))
+    return sources
+
+
+def inspect_changes():
+    check(git("branch", "--show-current") == "main", "请在 main 上运行，脚本不会自动切换或合并分支")
+    for option in ([], ["--push"]):
+        remote = git("remote", "get-url", *option, "--all", "origin").removesuffix(".git")
+        check(remote in (github.URL, f"git@github.com:{github.REPO}"), "origin 必须指向 Trellis 官方仓库")
+    check(not git("ls-files", "-u"), "请先处理 Git 冲突")
+    for ref in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"):
+        check(not (ROOT / git("rev-parse", "--git-path", ref)).exists(), "当前有未完成的 Git 操作")
+    staged = paths("diff", "--cached", "--no-renames", "--name-only")
+    unstaged = paths("diff", "--no-renames", "--name-only")
+    check(not staged.intersection(unstaged), "有部分暂存的文件，请先核对并完成暂存")
+    return staged | unstaged | new_sources()
+
+
+def snapshot(names):
+    return {name: github.sha((ROOT / name).read_bytes()) if (ROOT / name).exists() else None
+            for name in names}
+
+
+def screen(name, data):
+    path = Path(name)
+    check(path.parts[0] in (".github", "crates", "scripts", "docs") or
+          (len(path.parts) == 1 and name in (".gitattributes", ".gitignore", "Cargo.toml", "Cargo.lock",
+                                           "LICENSE", "run.ps1", "release.cmd", "README.md", "README.en.md",
+                                           "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md")),
+          f"不在发布源码范围内，已停止  {name}")
+    check(not re.search(r"(?i)(^|/)(data|target|node_modules|\.env[^/]*|\.codex|\.git|\.tools)(/|$)"
+                        r"|\.(?:sqlite\w*|db|log|jsonl|pem|key|pfx|zip|exe|dll|lnk)$", name)
+          and not data.startswith(b"SQLite format 3") and not PRIVATE.search(data),
+          f"文件可能包含个人数据或本地配置，已停止  {name}")
+    for folder in (ROOT, Path.home()):
+        for value in (str(folder), folder.as_posix(), str(folder).replace("\\", "\\\\")):
+            check(value.encode().lower() not in data.lower(), f"文件包含本机路径，已停止  {name}")
+
+
+def run(*args, env=None):
+    print(">", *args, flush=True)
+    subprocess.run(args, cwd=ROOT, check=True, env=env)
+
+
+
+def push_main(commit):
+    """Check the actual remote before retrying an interrupted push."""
+    base = git("rev-parse", "origin/main")
+    for attempt in range(4):
+        if attempt:
+            time.sleep(2 ** attempt)
+        try:
+            current = git("ls-remote", "origin", "refs/heads/main").split()[0]
+            if current == commit:
+                return
+            check(current == base, "远端 main 已更新，未覆盖，请先同步")
+            if attempt < 3:
+                run("git", "push", "origin", f"{commit}:refs/heads/main")
+        except subprocess.CalledProcessError:
+            print("正在重新核对远端 main", flush=True)
+    raise RuntimeError("无法确认 Git 推送结果，请检查网络和仓库权限")
+
+
+def build_windows(version, folder):
+    exe = shutil.which("pwsh") or shutil.which("powershell")
+    check(exe and os.name == "nt", "请在 Windows 上执行打包")
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = str(OUT / "build")
+    # Use the encoded form to support workspaces containing spaces.
+    flags = [f"--remap-path-prefix={p}={to}" for p, to in
+             ((Path.home(), "/build/home"), (ROOT, "/build/trellis"))]
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+    env.setdefault("npm_config_prefer_offline", "true")
+    binaries = folder / "bin"
+    archive = folder / github.filenames(version)[0]
+    marker = folder / "windows.ok"
+    if marker.exists() and archive.exists() and marker.read_text() == github.sha(archive.read_bytes()):
+        verify_archive(archive, version, "windows-x64", bin_dir=binaries)
+        print("复用该提交已测试的 Windows 构建")
+        return
+    run(exe, "-NoProfile", "-File", "scripts/build-desk.ps1", "-RebuildWeb",
+        "-OutputDirectory", str(binaries), env=env)
+    run("node", "--test", f"{WEB}/tests/*.test.mjs")
+    run("cargo", "test", "--locked", "--release", "-p", "trellis", "-p", "hubd", "-p", "hub-core", env=env)
+    python = (sys.executable, "-X", "utf8")
+    run(*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py")
+    for suite in ("desk", "upkeep", "upgrade", "mcp", "clients", "codex", "office", "manager"):
+        run(*python, f"scripts/smoke_{suite}.py", "--bin-dir", str(binaries))
+    run(*python, "scripts/package_windows.py", "--bin-dir", str(binaries), "--output-dir", str(folder))
+    digest = verify_archive(archive, version, "windows-x64", bin_dir=binaries)
+    write_asset(marker, digest.encode("ascii"))
+
+
+def preflight(version):
+    tag = f"v{version}"
+    for command in ("gh", "curl", "cargo", "node", "npm.cmd"):
+        check(shutil.which(command), f"缺少命令 {command}")
+    check(sys.platform == "win32", "正式发布需要 Windows x64 构建环境")
+    check(github.api("")["permissions"]["push"], "当前 GitHub CLI 账号没有推送权限")
+    existing = github.releases().get(tag)
+    if existing and not existing["draft"]:
+        check(existing["target_commitish"] == git("rev-parse", "HEAD") and not inspect_changes(),
+              f"{tag} 已发布，不能覆盖。核对现有版本可运行 --verify。")
+        github.verify_public(version, OUT / tag / "downloaded", commit=git("rev-parse", "HEAD"))
+        return False
+    if existing:
+        check(existing["target_commitish"] == git("rev-parse", "HEAD") and not inspect_changes(),
+              "已有其他提交的同名草稿，已停止")
+    latest = github.api("releases/latest")["tag_name"].removeprefix("v")
+    check(version_key(version) > version_key(latest), f"当前最新版本为 {latest}，请提高版本号")
+    check(not git("ls-remote", "--tags", "origin", f"refs/tags/{tag}"), f"远端标签 {tag} 已存在")
+    check(not git("tag", "--list", tag), f"本地标签 {tag} 已存在，请核对")
+    run("git", "fetch", "--no-tags", "origin", "main")
+    run("git", "merge-base", "--is-ancestor", "origin/main", "HEAD")
+    return True
+
+
+def deliver(version, edits, changed, previous, before):
+    if not preflight(version):
+        return
+    check(git("rev-parse", "HEAD") == previous and inspect_changes() == changed
+          and snapshot(before) == before,
+          "工作区已变化，请重新核对")
+    for name, data in edits.items():
+        write_asset(ROOT / name, data)
+    names = sorted(changed | edits.keys())
+    if names:
+        to_stage = sorted(paths("diff", "--no-renames", "--name-only") | new_sources())
+        check(set(to_stage) <= set(names), "出现了未预览的修改")
+        if to_stage:
+            git("--literal-pathspecs", "add", "--", *to_stage)
+        check(paths("diff", "--cached", "--no-renames", "--name-only") <= set(names),
+              "暂存区出现了未预览的文件")
+        git("diff", "--cached", "--check")
+        check(not git("diff", "--name-only"), "文件在暂存后发生变化")
+        run("git", "commit", "-m", f"Release Trellis v{version}")
+    commit = git("rev-parse", "HEAD")
+    check(not inspect_changes(), "提交后工作区有其他变化")
+    for name in paths("diff", "--no-renames", "--diff-filter=ACMRT", "--name-only", "origin/main", "HEAD"):
+        screen(name, subprocess.check_output(["git", "show", f"{commit}:{name}"], cwd=ROOT))
+    folder = OUT / f"v{version}" / commit
+    folder.mkdir(parents=True, exist_ok=True)
+    note_file = folder / "notes.md"
+    write_asset(note_file, notes(version, (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")).encode())
+    build_windows(version, folder)
+    check(not inspect_changes() and git("rev-parse", "HEAD") == commit, "构建期间代码有变动，已停止推送")
+    push_main(commit)
+    github.download_macos(commit, version, folder)
+    write_checksums(folder, version, bin_dir=folder / "bin")
+    github.publish(version, commit, folder, note_file)
+    github.verify_public(version, folder / "downloaded", commit=commit, latest=True)
+    run("git", "fetch", "origin", "tag", f"v{version}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Trellis 一键发布。默认只预览，不写入版本或推送。")
+    parser.add_argument("version", nargs="?", help="例如 0.11.0 或 v0.11.0")
+    parser.add_argument("-m", "--message", action="append", default=[], help="一条更新说明，可重复")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--publish", action="store_true", help="提交并推送 main，测试后公开发布")
+    mode.add_argument("--verify", action="store_true", help="只下载并核验现有版本")
+    mode.add_argument("--interactive", action="store_true", help="交互式输入版本和说明")
+    args = parser.parse_args()
+    old = desktop_version()
+    if args.interactive:
+        print(f"当前源码版本为 {old}。中断续传请填相同版本。")
+        args.version = input("要发布的版本号（直接回车退出） > ").strip()
+        if not args.version:
+            return
+    if not args.version and not args.verify:
+        parser.print_help()
+        return
+    version = (args.version or old).removeprefix("v")
+    version_key(version)
+    if args.verify:
+        github.verify_public(version, OUT / f"v{version}" / "downloaded")
+        return
+    if args.interactive and version != old:
+        args.message = [input("更新说明 > ").strip()]
+    changed = inspect_changes()
+    head = git("rev-parse", "HEAD")
+    before = snapshot(changed | set(FILES))
+    edits = prepare(ROOT, old, version, args.message) if version != old else {}
+    if not edits and args.message:
+        text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## ", 2)[1]
+        check(all(f"- {m.strip()}" in text.splitlines() for m in args.message),
+              "相同版本仅可续传。请使用原更新说明或省略 -m。")
+    print(f"目标  {github.REPO}  main  v{version}")
+    print("尚未推送的提交")
+    print(git("log", "--oneline", "origin/main..HEAD") or "无")
+    print("本次提交文件")
+    for name in sorted(changed | edits.keys()):
+        check(not (ROOT / name).is_symlink(), f"禁止提交符号链接 {name}")
+        if name in edits or (ROOT / name).exists():
+            screen(name, edits[name] if name in edits else (ROOT / name).read_bytes())
+        print(" ", name)
+    history = edits["CHANGELOG.md"].decode() if edits else (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    print(notes(version, history.replace("\r\n", "\n")))
+    if args.interactive:
+        if input("确认提交、推送并公开发布？输入 Y 继续 > ").strip().lower() != "y":
+            return
+    elif not args.publish:
+        print("仅预览。追加 --publish 执行。")
+        return
+    deliver(version, edits, changed, head, before)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, BadZipFile,
+            KeyError, IndexError, EOFError, KeyboardInterrupt) as error:
+        sys.exit(f"已停止。{error}  修复后可用相同版本号重跑。")
