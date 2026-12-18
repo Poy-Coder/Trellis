@@ -164,7 +164,9 @@ function Entry({ t }: { t: Task }) {
     origin = d.taskSessions(t),
     s = origin.length === 1 ? origin[0] : undefined
   const pause = t.pause
-  const context = t.summary !== t.title ? t.summary : ''
+  const context = t.summary && t.summary !== t.title
+    ? (t.found && s?.topic ? '原会话 · ' : '') + t.summary
+    : ''
   const summary =
     t.found?.agent === 'codex' && codexSignals.has(t.found.source)
       ? [!t.localState && t.found.source, context].filter(Boolean).join(' · ')

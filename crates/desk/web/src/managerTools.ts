@@ -101,7 +101,11 @@ export function runTool(d: Desk, scope: string, call: ToolCall): Brief {
   const query = text(args.query)
   if (name === 'locate_session' && !query) throw Error('请指定任务名、会话名或会话编号。')
   const limit = number(args.limit, 12, 12)
-  const period = option(args.period, ['all', 'today', 'week'], name === 'build_report' ? 'today' : 'all')
+  const period = option(
+    args.period,
+    ['all', 'today', 'week'],
+    name === 'build_report' ? 'today' : 'all',
+  )
   const now = new Date()
   const start = new Date(now)
   start.setHours(0, 0, 0, 0)
@@ -156,7 +160,7 @@ export function runTool(d: Desk, scope: string, call: ToolCall): Brief {
     session: jump(s),
     agent: s.agent,
     at: s.updated_at,
-    title: clean(s.title, 96) || '未命名会话',
+    title: clean(s.topic || s.title, 96) || '未命名会话',
     label: '会话 · ' + stateNames[s.state],
     detail: clean(s.detail),
   })
@@ -218,9 +222,10 @@ export function runTool(d: Desk, scope: string, call: ToolCall): Brief {
       if (!within(d.taskAgent(t)) || !matches(query, t.title)) continue
       for (const s of d.taskSessions(t)) if (within(s.agent)) linked.add(sessionKey(s))
     }
-    const exact = (s: Session) => [s.id, s.title].some((v) => v.toLowerCase() === query.toLowerCase())
+    const exact = (s: Session) =>
+      [s.id, s.title, s.topic].some((v) => v?.toLowerCase() === query.toLowerCase())
     const found = sessions
-      .filter((s) => matches(query, s.title, s.id) || linked.has(sessionKey(s)))
+      .filter((s) => matches(query, s.topic, s.title, s.id) || linked.has(sessionKey(s)))
       .sort((a, b) => Number(exact(b)) - Number(exact(a)))
     return result(
       '匹配到 ' +
@@ -231,7 +236,7 @@ export function runTool(d: Desk, scope: string, call: ToolCall): Brief {
       found.slice(0, limit).map(sessionSource),
     )
   }
-  const conversations = sessions.filter((s) => matches(query, s.title, s.detail, s.id))
+  const conversations = sessions.filter((s) => matches(query, s.topic, s.title, s.detail, s.id))
   if (name === 'list_sessions') {
     const status = option(args.status, ['all', ...Object.keys(stateNames)])
     const rows = conversations.filter((s) => status === 'all' || s.state === status)
@@ -330,7 +335,9 @@ export function runTool(d: Desk, scope: string, call: ToolCall): Brief {
   }
   if (name !== 'analyze_progress' && name !== 'build_report') throw Error('未识别的查询工具。')
   const focus =
-    name === 'analyze_progress' ? option(args.focus, ['all', 'attention', 'stale', 'duplicates']) : 'all'
+    name === 'analyze_progress'
+      ? option(args.focus, ['all', 'attention', 'stale', 'duplicates'])
+      : 'all'
   const days = number(args.days, 365, 3)
   const stale = tasks.filter((t) => open(t) && +now - Date.parse(t.updated_at) >= days * day)
   if (focus === 'stale') {
@@ -376,7 +383,9 @@ export function runTool(d: Desk, scope: string, call: ToolCall): Brief {
   )
   if (focus === 'attention') {
     const kinds = [...new Set(alerts.map((a) => a.kind))]
-    const details = kinds.map((kind) => clean(kind, 32) + ' ' + count(alerts, (a) => a.kind === kind))
+    const details = kinds.map(
+      (kind) => clean(kind, 32) + ' ' + count(alerts, (a) => a.kind === kind),
+    )
     return result(
       '有 ' +
         alerts.length +

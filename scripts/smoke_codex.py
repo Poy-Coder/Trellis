@@ -153,6 +153,55 @@ def exercise(page, url, home, parent, start, original):
     assert snapshot(home) == completed
     print("PASS interruption, next turn completion, refresh and read-only Codex files")
 
+    # Reuse the very same thread and index entry for two unrelated new jobs.
+    second = "部署公司主页"
+    append(parent, start + timedelta(seconds=6), "three", dict(type="task_started"),
+           user("接下来帮我" + second))
+    page.locator(".sync").click()
+    expect(page.locator(".resumeEntry").filter(has_text=second).locator(".resumeState")).to_have_text("进行中")
+    expect(pending.locator(".resumeTitle").filter(has_text=ACTIVE)).to_have_count(1)
+    page.locator(".sidebar").get_by_title("全部会话", exact=True).click()
+    row = page.locator(".sessionRow").filter(has_text="采购讨论")
+
+    def check_subject(subject, count):
+        expect(row.locator(".rowTitle strong")).to_have_text(subject)
+        expect(row.locator(".sub")).to_contain_text(f"{count} 项任务")
+        row.locator(".sMain").click()
+        sheet = page.get_by_role("dialog")
+        expect(sheet.locator("h3").first).to_have_text(subject)
+        expect(sheet.get_by_text("原会话名", exact=True)).to_be_visible()
+        expect(sheet.get_by_text("采购讨论", exact=True)).to_be_visible()
+        linked = sheet.locator(".linked .taskRow strong")
+        expect(linked).to_have_count(count)
+        expect(linked.first).to_have_text(subject)
+        expect(sheet.locator(".latestTopic")).to_have_text("最近任务")
+        for name in [ACTIVE, second]:
+            expect(linked.filter(has_text=name)).to_have_count(1)
+        page.keyboard.press("Escape")
+        expect(sheet).to_have_count(0)
+
+    check_subject(second, 2)
+    append(parent, start + timedelta(seconds=8), "three", dict(type="task_complete"))
+    append(parent, start + timedelta(seconds=9), "four", dict(type="task_started"),
+           user("继续"), dict(type="task_complete"))
+    after_continue = snapshot(home)
+    page.locator(".sync").click()
+    check_subject(second, 2)
+    assert snapshot(home) == after_continue
+    # A legacy user_message alone changes neither index nor execution stamp.
+    # Explicit sync must still re-read it before the regular cache expires.
+    append(parent, start + timedelta(seconds=12), "five",
+           dict(type="user_message", message="另一个任务：起草旅行攻略"))
+    after_switch = snapshot(home)
+    page.locator(".sync").click()
+    check_subject("起草旅行攻略", 3)
+    search = page.get_by_placeholder("搜索标题、工作区或任务")
+    for query in ["采购讨论", ACTIVE, second, "旅行攻略"]:
+        search.fill(query)
+        expect(page.locator(".sessionRow .rowTitle strong")).to_have_text("起草旅行攻略")
+    assert snapshot(home) == after_switch
+    print("PASS three subjects in one thread, stable follow-up, searchable source title and read-only files")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

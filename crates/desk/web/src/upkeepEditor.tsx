@@ -70,7 +70,7 @@ function choices(d: Desk) {
   }
   for (const t of d.recent) add({ kind: 'task', id: t.id, agent: d.taskAgent(t) || '' }, t.title)
   for (const project of d.h.projects) add({ kind: 'project', id: project.id, agent: '' }, project.name)
-  for (const s of d.sessions) add({ kind: 'session', id: s.id, agent: s.agent }, s.title)
+  for (const s of d.sessions) add({ kind: 'session', id: s.id, agent: s.agent }, s.topic || s.title)
   for (const m of d.docs) add(memoryRef(m), m.title)
   for (const j of d.jobs) add({ kind: 'job', id: j.id, agent: j.agent }, j.name)
   return {

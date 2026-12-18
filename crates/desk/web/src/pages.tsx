@@ -1,4 +1,5 @@
 import { mac } from './platform'
+import { clients } from './clients'
 import { useState } from 'react'
 import { UpkeepAction, UpkeepOverview } from './upkeep'
 import {
@@ -134,6 +135,11 @@ function AgentCard({ a, days }: { a: Agent; days: number }) {
 
 export function Overview() {
   const { agents, alerts, recent, sessions, pinned, go, docs, data, sessionTasks } = useDesk()
+  const activeAgents = agents.filter((a) =>
+    !clients.has(a.id) || a.last_seen || sessions.some((s) => s.agent === a.id) ||
+    docs.some((d) => d.source_id === a.id) || recent.some((t) => t.driver_agent === a.id) ||
+    data.jobs.some((job) => job.agent === a.id) || data.errors.some((e) => e.id === a.id)
+  )
   const [tab, setTab] = useState('all'),
     [days, setDays] = useState(7)
   const items = sessions.filter(
@@ -174,7 +180,7 @@ export function Overview() {
         </button>
       )}
       <div className="agentGrid">
-        {agents.map((a) => (
+        {(activeAgents.length ? activeAgents : agents).map((a) => (
           <AgentCard key={a.id} a={a} days={days} />
         ))}
       </div>
@@ -388,7 +394,7 @@ function Card({ t }: { t: Task }) {
         {(t.blocked_reason || t.next_action || (t.summary && t.summary !== t.title)) && (
           <p className={t.blocked ? 'dangerText' : ''}>
             {t.blocked ? '阻塞 · ' : ''}
-            {t.blocked_reason || t.next_action || t.summary}
+            {t.blocked_reason || t.next_action || (t.found ? '原会话 · ' + t.summary : t.summary)}
           </p>
         )}
         {!t.found && <Progress t={t} />}
@@ -680,29 +686,27 @@ export function Settings() {
         <Section title="本地来源" />
         {agents.map((a) => {
           const error = data.errors.find((e) => e.id === a.id)
+          const native = clients.get(a.id)
+          const threads = sessions.filter((s) => s.agent === a.id).length
+          const memories = docs.filter((d) => d.source_id === a.id).length
+          const empty = native && !threads && !memories && !a.last_seen
           return (
             <div className="configRow" key={a.id}>
               <Logo id={a.id} size={34} />
               <div className="grow">
                 <strong>{a.name}</strong>
                 <p>
-                  {error?.error ||
-                    (a.kind === 'mapped'
-                      ? '自定义只读映射'
-                      : h.server.demo && a.kind !== 'feed'
-                        ? '演示数据'
-                        : a.kind === 'feed'
-                          ? '本地 JSON 文件'
-                          : a.id === 'codex'
-                            ? '本地会话索引、事件类型与记忆快照'
-                            : a.id === 'myagents'
-                              ? '会话索引、自动执行结果与记忆快照'
-                              : '会话缓存、待办进度与已采纳的记忆')}
+                  {error?.error || (a.kind === 'mapped' ? '自定义只读映射' :
+                    a.kind === 'feed' ? '本地 JSON 文件' :
+                    h.server.demo ? '演示数据' : native?.summary || '本地来源')}
                 </p>
               </div>
-              <span>{sessions.filter((s) => s.agent === a.id).length} 个会话</span>
-              <span>{docs.filter((d) => d.source_id === a.id).length} 条记忆</span>
-              <State state={error ? 'failed' : 'done'} label={error ? '读取异常' : '可读取'} />
+              <span>{threads} 个会话</span>
+              <span>{memories} 条记忆</span>
+              <State state={error ? 'failed' : empty ? 'unknown' : 'done'}
+                label={error ? '读取异常' : empty ? '暂无记录' : '可读取'} />
+              {native && <button className="btn" aria-label={a.name + ' 接入说明'}
+                onClick={() => open({type:'connect', agent:a.id})}>接入说明</button>}
             </div>
           )
         })}

@@ -42,6 +42,10 @@ struct Memory {
 
 fn decode_feed(id: &str, bytes: &[u8]) -> Result<External> {
     ensure!(
+        !crate::cli::is_native(id),
+        "该标识已用于内置来源，请为 JSON 上报使用其他文件名"
+    );
+    ensure!(
         (1..=48).contains(&id.len())
             && id
                 .bytes()
@@ -136,12 +140,30 @@ pub fn scan(
                 sessions.append(&mut items);
                 reported.append(&mut tasks);
             }
+            Err(e) if not_installed(&e) => (),
             Err(e) => errors.push(json!({"id":"dsh","error":e.to_string()})),
         }
         for (id, result) in [("codex", codex::scan()), ("myagents", myagents::scan())] {
             match result {
                 Ok(mut items) => sessions.append(&mut items),
+                Err(e) if not_installed(&e) => (),
                 Err(e) => errors.push(json!({"id":id,"error":e.to_string()})),
+            }
+        }
+        let mut native = cache.lock().unwrap_or_else(|e| e.into_inner()).cli.read();
+        sessions.append(&mut native.sessions);
+        reported.append(&mut native.tasks);
+        errors.append(&mut native.errors);
+        extras.append(&mut native.docs);
+        // A desktop upgrade can coexist with an older running Hub.
+        for (id, name, _) in crate::cli::CLIENTS {
+            if !hub["agents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|a| a["id"] == id)
+            {
+                feeds.push(json!({"id":id, "name":name, "kind":"native"}));
             }
         }
     }
@@ -212,6 +234,11 @@ pub fn scan(
     json!({"sessions":sessions,"extracted":extracted,"jobs":jobs,"feed_docs":extras,"feeds":feeds,"errors":errors,"directory":path})
 }
 
+fn not_installed(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +250,9 @@ mod tests {
             "new-agent"
         );
         assert!(decode_feed("dsh", data).is_err());
+        for (id, _, _) in crate::cli::CLIENTS {
+            assert!(decode_feed(id, data).is_err());
+        }
         assert!(decode_feed("new-agent", &data[..33]).is_err());
     }
 }

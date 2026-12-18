@@ -7,7 +7,7 @@ use crate::{
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -73,7 +73,7 @@ struct Outline {
 #[derive(Deserialize)]
 struct Preview {
     seq: u64,
-    prompt: String,
+    prompt: Option<String>,
     turn: Option<u64>,
     #[serde(default, rename = "response", deserialize_with = "receipt")]
     receipt: Option<String>,
@@ -173,7 +173,7 @@ impl TaskRows {
             return None;
         }
         let last = self.turn_outline.val.as_ref()?.turns.last()?;
-        if last.turn != Some(turn.number) || !project_close_request(&last.prompt) {
+        if last.turn != Some(turn.number) || !project_close_request(last.prompt.as_deref()?) {
             return None;
         }
         let id = last.receipt.as_deref()?;
@@ -246,9 +246,8 @@ fn status(raw: &str) -> &'static str {
     }
 }
 
-// A snapshot may contain only the individual steps of the original request.
-// Use its subject and the opening prompt as exclusions, never as evidence of
-// the state of a later request. Keep dates and qualifiers (e.g. 三月 vs 四月).
+// Compare a request to a checklist item without requiring a particular kind
+// of output. Keep dates and qualifiers (e.g. 三月 vs 四月).
 fn delivery(label: &str) -> (String, bool) {
     let compact = label
         .split(['，', ',', '。', '；', ';'])
@@ -285,20 +284,15 @@ fn delivery(label: &str) -> (String, bool) {
         }
     }
     let subject = subject.replace('的', "");
-    let outputs = "文章 论文 稿件 文稿 初稿 宣传稿 新闻稿 发言稿 讲话稿 演讲稿 脚本 文案 提纲 总结 纪要 推文 公众号稿
-        报表 报告 汇报 简报 周报 月报 年报 材料 清单 表格 数据表 台账 演示文稿 幻灯片 ppt pptx
-        海报 插图 封面 图标 logo 方案 计划书 策划案 邮件 合同 通知 函件 邀请函 教案 课件 建议书 申请书 日程表 计划";
-    let specific = match action {
-        Some("调研" | "调查" | "研究") => subject.chars().count() >= 4,
-        Some(_) => outputs.split_whitespace().any(|suffix| {
-            subject
-                .strip_suffix(suffix)
-                .is_some_and(|topic| topic.chars().count() >= 2)
-        }),
-        None => false,
-    };
+    // request_titles already requires a request or deliverable. In a session
+    // with a plan, asking for just another format can refer to existing work.
+    let specific = !subject.is_empty()
+        && !matches!(
+            subject.as_str(),
+            "ppt" | "pptx" | "word" | "excel" | "pdf" | "幻灯片"
+        );
     let dependent = "这个 那个 这份 那份 这篇 那篇 上面 上述 前面 之前 刚才 原来 原有 同样 同一
-        继续 重新 修改 补充 一版 一遍 为什么 怎么 如何 能否 是不是";
+        继续 重新 一版 一遍 为什么 怎么 如何 能否 是不是";
     let independent = specific
         && !dependent
             .split_whitespace()
@@ -306,14 +300,18 @@ fn delivery(label: &str) -> (String, bool) {
     (subject, independent)
 }
 
-fn same_subject(a: &str, b: &str) -> bool {
-    a == b || (a.chars().count().min(b.chars().count()) >= 3 && (a.contains(b) || b.contains(a)))
+fn same_subject(item: &str, request: &str) -> bool {
+    // A step may be "年度汇报 PPT 排版" for a request for "年度汇报 PPT".
+    // The reverse is unsafe: "翻译年度汇报 PPT" can be a separate task.
+    item == request || (request.chars().count() >= 3 && item.contains(request))
 }
 
 impl TaskRows {
     fn extract(self, session: &Session, out: &mut Vec<Extracted>, closed: bool) {
+        let start = out.len();
         let mut keys = HashSet::new();
-        let mut add = |key: String,
+        let mut add = |out: &mut Vec<Extracted>,
+                       key: String,
                        text: &str,
                        raw: &str,
                        blocked: bool,
@@ -338,6 +336,7 @@ impl TaskRows {
                 blocked,
                 source: source.into(),
                 updated_at,
+                topic_order: 0,
             });
         };
 
@@ -360,6 +359,7 @@ impl TaskRows {
                 _ => (item.status.as_str(), "团队任务"),
             };
             add(
+                out,
                 key("team", &item.id),
                 &item.subject,
                 raw,
@@ -371,6 +371,7 @@ impl TaskRows {
         let todos = self.todos.val.unwrap_or_default();
         for item in &todos {
             add(
+                out,
                 key("todo", item.content.trim()),
                 &item.content,
                 &item.status,
@@ -387,6 +388,7 @@ impl TaskRows {
         if let Some(current) = &goal {
             let g = &current.goal;
             add(
+                out,
                 key("goal", &g.id),
                 &g.objective,
                 &g.phase,
@@ -399,56 +401,88 @@ impl TaskRows {
             return;
         }
 
-        let mut subjects: Vec<_> = team
+        let subjects: Vec<_> = out[start..]
             .iter()
-            .map(|t| &t.subject)
-            .chain(todos.iter().map(|t| &t.content))
-            .chain(goal.iter().map(|g| &g.goal.objective))
-            .map(|text| delivery(text).0)
+            .map(|item| delivery(&item.title).0)
             .collect();
         let structured = !subjects.is_empty();
-        let mut titles = HashSet::new();
-        let turns = self.turn_outline.val.unwrap_or_default().turns;
-        // DSH does not record creation turns for todos. Skip the initial brief
-        // and never infer a new deliverable from a cut-off or incomplete turn.
-        let opening = turns
-            .iter()
-            .find(|t| !t.prompt.trim().is_empty())
-            .map(|t| t.seq);
+        let mut turns = self.turn_outline.val.unwrap_or_default().turns;
+        turns.sort_by_key(|t| t.seq);
+        let mut opening = None;
+        let mut requests = Vec::new();
         for turn in turns {
-            if turn.prompt.encode_utf16().take(51).count() > 50
-                || (structured
-                    && (turn.prompt.trim_end().ends_with(['…', '？', '?'])
-                        || turn.prompt.trim_end().ends_with("...")))
+            let Some(prompt) = turn
+                .prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            else {
+                continue;
+            };
+            opening.get_or_insert(turn.seq);
+            if prompt.encode_utf16().take(51).count() > 50
+                || project_close_request(prompt)
+                || (structured && (prompt.ends_with(['…', '？', '?']) || prompt.ends_with("...")))
             {
                 continue;
             }
-            for (n, label) in request_titles(&turn.prompt).into_iter().enumerate() {
-                if structured {
-                    let (subject, independent) = delivery(&label);
-                    if Some(turn.seq) == opening {
-                        subjects.push(subject);
-                        continue;
-                    }
-                    if !independent || subjects.iter().any(|s| same_subject(&subject, s)) {
-                        continue;
-                    }
-                    subjects.push(subject);
+            for (n, label) in request_titles(prompt).into_iter().enumerate() {
+                let (subject, independent) = delivery(&label);
+                if !structured || independent {
+                    requests.push((turn.seq, n, label, subject));
                 }
-                if titles.insert(label.to_lowercase()) {
-                    add(
-                        if n == 0 {
-                            format!("turn-{}", turn.seq)
-                        } else {
-                            format!("turn-{}-{n}", turn.seq)
-                        },
-                        &label,
-                        "",
-                        false,
-                        "用户请求",
-                        None,
-                    );
-                }
+            }
+        }
+        // DSH only keeps the latest checklist. Usually it represents the
+        // opening brief, but a later request may have replaced it entirely.
+        let later: HashSet<_> = requests
+            .iter()
+            .filter(|(seq, _, _, _)| Some(*seq) != opening)
+            .map(|(_, _, _, subject)| subject)
+            .collect();
+        let replaced = subjects.iter().all(|subject| later.contains(subject));
+        let mut represented = HashSet::new();
+        let mut seen = HashMap::<String, usize>::new();
+        for (seq, n, label, subject) in requests {
+            // The projection's seq, not a timestamp assigned to the session
+            // as a whole, is evidence of the order of these requests.
+            let order = seq.saturating_add(1);
+            if let Some(i) = subjects
+                .iter()
+                .position(|s| s == &subject)
+                .or_else(|| subjects.iter().position(|s| same_subject(s, &subject)))
+            {
+                out[start + i].topic_order = order;
+                continue;
+            }
+            if structured && !replaced && Some(seq) == opening && n == 0 {
+                represented.insert(subject);
+                continue;
+            }
+            if represented.contains(&subject) {
+                continue;
+            }
+            // A return to an earlier topic should keep its local flags and
+            // notes. A new title gets the same stable turn key as before.
+            let fingerprint = if structured {
+                subject
+            } else {
+                label.to_lowercase()
+            };
+            if let Some(&i) = seen.get(&fingerprint) {
+                out[i].topic_order = order;
+                continue;
+            }
+            let id = if n == 0 {
+                format!("turn-{seq}")
+            } else {
+                format!("turn-{seq}-{n}")
+            };
+            let i = out.len();
+            add(out, id, &label, "", false, "用户请求", None);
+            if let Some(row) = out.get_mut(i) {
+                row.topic_order = order;
+                seen.insert(fingerprint, i);
             }
         }
     }
@@ -531,6 +565,69 @@ mod tests {
         assert!(added
             .iter()
             .all(|t| t.source == "用户请求" && t.status.is_empty() && !t.blocked));
+        assert_eq!(added[2].topic_order, added[3].topic_order);
+        assert!(added[2].topic_order > added[1].topic_order);
+        assert!(added[1].topic_order > added[0].topic_order);
+    }
+
+    #[test]
+    fn a_stale_plan_does_not_hide_later_unrelated_requests() {
+        let tasks = extract(json!({
+            "todos":{"val":[{"content":"编制季度销售报表","status":"completed"}]},
+            "turnOutline":{"val":{"turns":[
+                {"seq":0,"prompt":"帮我编制季度销售报表"},
+                {"seq":130,"prompt":"部署个人主页到服务器"},
+                {"seq":60,"prompt":"检查办公室网络故障"},
+                {"seq":145,"prompt":"请继续"},
+                {"seq":148,"prompt":"再改一下"},
+                {"seq":150,"prompt":null,"response":"请整理别的文件"}
+            ]}}
+        }));
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].status, "done");
+        assert_eq!(tasks[0].topic_order, 1);
+        assert_eq!(tasks[1].key, "turn-60");
+        assert_eq!(tasks[2].key, "turn-130");
+        assert_eq!(tasks[2].title, "部署个人主页到服务器");
+        assert!(tasks[1..].iter().all(|t| t.status.is_empty()));
+        assert!(tasks[2].topic_order > tasks[1].topic_order);
+    }
+
+    #[test]
+    fn latest_checklist_can_correspond_to_a_later_topic() {
+        let tasks = extract(json!({
+            "todos":{"val":[
+                {"content":"检查办公室网络故障","status":"in_progress"},
+                {"content":"部署个人主页到服务器","status":"pending"}
+            ]},
+            "turnOutline":{"val":{"turns":[
+                {"seq":4,"prompt":"制作迎新活动海报"},
+                {"seq":10,"prompt":"检查办公室网络故障；部署个人主页到服务器"}
+            ]}}
+        }));
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].status, "doing");
+        assert_eq!(tasks[0].topic_order, 11);
+        assert_eq!(tasks[1].status, "todo");
+        assert_eq!(tasks[1].topic_order, 11);
+        assert_eq!(tasks[2].key, "turn-4");
+        assert_eq!(tasks[2].title, "制作迎新活动海报");
+        assert!(tasks[2].status.is_empty());
+        assert!(tasks[0].topic_order > tasks[2].topic_order);
+    }
+
+    #[test]
+    fn returning_to_a_prior_request_keeps_its_key_and_renews_the_topic() {
+        let tasks = extract(json!({"turnOutline":{"val":{"turns":[
+            {"seq":3,"prompt":"调研苏州周末路线"},
+            {"seq":8,"prompt":"检查家中服务器状态"},
+            {"seq":10,"prompt":"调研苏州周末路线"},
+            {"seq":12,"prompt":"谢谢"}
+        ]}}}));
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].key, "turn-3");
+        assert_eq!(tasks[0].topic_order, 11);
+        assert!(tasks[0].topic_order > tasks[1].topic_order);
     }
 
     #[test]

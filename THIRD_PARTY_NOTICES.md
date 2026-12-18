@@ -11,6 +11,10 @@ Trellis 的[项目许可证](LICENSE)适用于本项目的原创部分。第三�
 | SQLite | 随 `libsqlite3-sys` 编译，清单保留了 SQLite 源文件声明。 |
 | WebView2 | [Rust 绑定](https://github.com/wravery/webview2-rs) 使用 MIT 许可。微软的 `WebView2Loader.dll` 适用 [Microsoft.Web.WebView2 1.0.3800.47 许可条款](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47/License)，见压缩包中的 `Microsoft-WebView2-LICENSE.txt` 和 `Microsoft-WebView2-NOTICE.txt`。[WebView2 Runtime](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution) 由系统单独安装。 |
 
+## 客户端标识
+
+[内置客户端图标](crates/desk/agents/)只用于标识对应的接入来源。MyAgents、DeepSeek Harness 和 OpenAI Codex 使用各自桌面程序随附的应用图标。其余图标分别取自 [Claude 官网](https://claude.com/icon.png)、[Gemini CLI 品牌资源](https://geminicli.com/brand-kit/) 与 [OpenCode 品牌资源](https://opencode.ai/brand)。标识及商标归各自权利人所有，使用这些标识不代表官方背书。工作台运行时只从本机加载图标。
+
 ## 生成发布清单
 
 在完成桌面端构建、Cargo 包与 npm 依赖均已就绪的源码目录中运行以下命令。脚本使用 Python 3.10 或更新版本的标准库，离线读取依赖自带的声明。使用 MSVC 构建时把目标改成 `x86_64-pc-windows-msvc`。

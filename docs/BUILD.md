@@ -101,6 +101,7 @@ MCP 测试默认在临时目录中启动演示 Hub，验证任务认领、进度
 python -m pip install playwright==1.59.0
 python -X utf8 scripts/smoke_desk.py --bin-dir Trellis
 python -X utf8 scripts/smoke_codex.py --bin-dir Trellis
+python -X utf8 scripts/smoke_clients.py --bin-dir Trellis
 python -X utf8 scripts/smoke_office.py --bin-dir Trellis
 python -X utf8 scripts/smoke_upkeep.py --bin-dir Trellis
 python -X utf8 scripts/smoke_manager.py --bin-dir Trellis

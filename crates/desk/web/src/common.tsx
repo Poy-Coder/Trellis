@@ -1,9 +1,7 @@
 import { useState, type ReactNode } from 'react'
+import { logoFor } from './clients'
 import {
   Bot,
-  Layers,
-  Orbit,
-  Terminal,
   Star,
   Search,
   ChevronRight,
@@ -38,19 +36,24 @@ import {
   lanes,
   single,
   itemTitle,
+  originalTitle,
 } from './store'
 
 export function Logo({ id, size = 28 }: { id?: string; size?: number }) {
-  const Symbol = id === 'codex' ? Terminal : id === 'myagents' ? Layers : id === 'dsh' ? Orbit : null
-  if (Symbol)
+  const desk = useDesk()
+  const src = logoFor(id, id && desk?.agentName(id))
+  const [failed, setFailed] = useState<string>()
+  if (src && failed !== src)
     return (
-      <span
-        className={'logo mark ' + id}
-        aria-hidden="true"
-        style={{ width: size, height: size, borderRadius: size * 0.3 }}
-      >
-        <Symbol size={Math.round(size * 0.66)} />
-      </span>
+      <img
+        className="logo"
+        alt=""
+        src={src}
+        width={size}
+        height={size}
+        draggable={false}
+        onError={() => setFailed(src)}
+      />
     )
   return (
     <span className="logo generic" style={{ width: size, height: size }}>
@@ -132,7 +135,12 @@ export function Filter({
   return (
     <label className="filter">
       <Search size={16} />
-      <input type="text" value={q} onChange={(e) => set(e.target.value)} placeholder={placeholder} />
+      <input
+        type="text"
+        value={q}
+        onChange={(e) => set(e.target.value)}
+        placeholder={placeholder}
+      />
       {q && (
         <button className="ico" title="清空" onClick={() => set('')}>
           <X size={14} />
@@ -168,42 +176,54 @@ export function SessionRow({ s }: { s: Session }) {
     linked = sessionTasks(s)
   const confirmed = linked.filter((x) => x.status !== 'unsure')
   const t =
+    linked.find((t) => t.id === s.topicTask) ||
     confirmed.find((t) => t.blocked) ||
     confirmed.find((t) => t.status !== 'done') ||
     confirmed[0] ||
     linked[0]
   const showTask = t && s.state === 'unknown' && t.status !== 'unsure'
-  const sub = t?.found
-    ? confirmed.length > 1
-      ? '会话任务 ' +
-        confirmed.filter((x) => x.status === 'done').length +
-        '/' +
-        confirmed.length +
-        ' 已完成 · ' +
-        t.title
-      : t.found.source + ' · ' + lanes[t.status] + ' · ' + t.title
-    : t
+  const subject = itemTitle(s)
+  const original = originalTitle(s)
+  const sub =
+    s.topicTask && t
       ? [
-          (t.blocked ? '已阻塞' : tasks[t.status]) + ' ' + t.progress + '%',
-          t.blocked_reason || t.next_action || t.summary || t.title,
+          linked.length > 1 ? linked.length + ' 项任务' : '',
+          t.blocked ? '已阻塞' : lanes[t.status],
+          subject !== original ? '原会话 · ' + original : folder(s.workspace) || s.detail,
         ]
           .filter(Boolean)
           .join(' · ')
-      : s.state === 'waiting' ||
-          s.state === 'failed' ||
-          s.detail?.includes('已完成 ') ||
-          s.detail?.includes('待办') ||
-          !['codex', 'dsh', 'myagents'].includes(s.agent)
-        ? s.detail
-        : folder(s.workspace) || s.detail
+      : t?.found
+        ? confirmed.length > 1
+          ? '会话任务 ' +
+            confirmed.filter((x) => x.status === 'done').length +
+            '/' +
+            confirmed.length +
+            ' 已完成 · ' +
+            t.title
+          : t.found.source + ' · ' + lanes[t.status] + ' · ' + t.title
+        : t
+          ? [
+              (t.blocked ? '已阻塞' : tasks[t.status]) + ' ' + t.progress + '%',
+              t.blocked_reason || t.next_action || t.summary || t.title,
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          : s.state === 'waiting' ||
+              s.state === 'failed' ||
+              s.detail?.includes('已完成 ') ||
+              s.detail?.includes('待办') ||
+              !['codex', 'dsh', 'myagents'].includes(s.agent)
+            ? s.detail
+            : folder(s.workspace) || s.detail
   return (
     <div className="sessionRow">
       <button className="sMain" onClick={() => open(sessionPanel(s))}>
         <Logo size={32} id={s.agent} />
         <div className="grow">
           <div className="rowTitle">
-            <strong className="ellipsis" title={s.title}>
-              {itemTitle(s)}
+            <strong className="ellipsis" title={subject}>
+              {subject}
             </strong>
             {linked.length > 0 && <Link2 size={14} className="linkColor" />}
           </div>
@@ -267,7 +287,7 @@ export function Progress({ t }: { t: Task }) {
     </div>
   )
 }
-export function TaskRow({ t }: { t: Task }) {
+export function TaskRow({ t, latest }: { t: Task; latest?: boolean }) {
   const { open, taskAgent, agentName, taskSessions } = useDesk()
   const origins = taskSessions(t)
   const origin = origins.length === 1 ? origins[0] : null
@@ -285,6 +305,7 @@ export function TaskRow({ t }: { t: Task }) {
           <strong className="ellipsis" title={t.title}>
             {t.title}
           </strong>
+          {latest && <span className="latestTopic">最近任务</span>}
         </div>
         <div className="rowSub">
           <span>

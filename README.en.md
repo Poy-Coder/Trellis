@@ -26,7 +26,7 @@ Run `open -a Trellis --args --demo` to try it. Closing the window keeps the app 
 - Pause work with a next step, a date and relevant files. Find outputs, logs and scripts referenced in local records.
 - Track ongoing projects, websites, servers and processes independently of individual tasks. Review dates and reported job status are separate from live service health.
 - Prepare an editable handoff for another agent or use an MCP resume packet on the same Hub.
-- Read local records from MyAgents, DeepSeek Harness and Codex. For other tools, map supported local files or use a JSON feed or MCP. Session navigation depends on the client and version.
+- Read local records from MyAgents, DeepSeek Harness, Codex, Claude Code, Gemini CLI and OpenCode. Built-in icons work offline. For the three CLI adapters, copy the session resume command and run it from the original project directory. For other tools, map supported local files or use a JSON feed or MCP. Session navigation depends on the client and version.
 
 ## Build
 

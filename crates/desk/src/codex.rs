@@ -215,6 +215,10 @@ pub(crate) fn tail(file: &mut (impl Read + Seek), limit: u64) -> std::io::Result
 }
 
 pub(crate) fn rollout_tail(root: &Path, value: &str, id: &str, limit: u64) -> Option<Vec<u8>> {
+    tail(&mut open_rollout(root, value, id)?, limit).ok()
+}
+
+fn open_rollout(root: &Path, value: &str, id: &str) -> Option<fs::File> {
     // Only Codex's own sessions/YYYY/MM/DD/rollout-...-ID.jsonl files.
     // Reject foreign paths in the index before opening any file.
     let path = Path::new(value.strip_prefix(r"\\?\").unwrap_or(value));
@@ -239,7 +243,7 @@ pub(crate) fn rollout_tail(root: &Path, value: &str, id: &str, limit: u64) -> Op
     {
         return None;
     }
-    tail(&mut fs::File::open(path).ok()?, limit).ok()
+    fs::File::open(path).ok()
 }
 
 // Deserialise only the event header. Message bodies, tool inputs/outputs,

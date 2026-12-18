@@ -15,6 +15,10 @@ pub struct Extracted {
     pub source: String,
     #[serde(default)]
     pub updated_at: String,
+    /// Chronology of a distinct user request within this session. Zero means
+    /// no evidence. Tool refreshes and edits to local status do not advance it.
+    #[serde(default)]
+    pub topic_order: u64,
 }
 
 pub(crate) fn safe_text(text: &str) -> bool {
@@ -92,14 +96,16 @@ const OUTPUTS: &str = "
 文章 论文 稿件 文稿 初稿 宣传稿 新闻稿 发言稿 讲话稿 演讲稿 脚本 文案 提纲 总结 纪要 专栏 推文 公众号稿
 报表 报告 汇报 简报 周报 月报 年报 材料 汇总表 清单 表格 数据表 台账 演示文稿 幻灯片
 ppt pptx excel word 调研 设计 海报 插图 封面 方案 计划书 策划案 邮件 合同 公文 通知
-函件 邀请函 教案 课件 建议书 申请书 日程表 计划";
+函件 邀请函 教案 课件 建议书 申请书 日程表 计划 攻略 主持词 活动日程 行程单";
 const ACTIONS: &str = "
 做 写 修复 开发 调试 实现 设计 更新 创建 部署 接入 重构 导出 制作 编写 添加 增加 优化
 调整 改进 修改 处理 绘制 分析 整理 对比 总结 跟进 审查 检查 测试 梳理 提取 清理 安排
 翻译 撰写 撰稿 起草 润色 校对 改写 拟定 拟写 编制 编排 排版 复核 审阅 归纳 归档 摘录
 汇总 统计 盘点 调研 汇报 策划 规划 收集 搜集 出一份 准备 完善 补充 导入 转换 整合 拟一
 核查 比对 对账 画一 美化 提炼 发布 拟个 草拟 修订 修正 汇编 核实 核对 研究 查询 调查
-搜索 生成 安装 配置 解决 排查 合并 搭建 推进 查找 提供 继续写 继续整理";
+搜索 生成 安装 配置 解决 排查 合并 搭建 推进 查找 提供 继续写 继续整理
+重做 维护 重启 迁移 备份 恢复 上线 适配 上传 推送 打包 下载 升级 制定 比较 搜一下 核算 计算
+预订 预约 申请 购买 订购 预定 选购 提醒我";
 const CHAT: &str = "
 请问 请教 你能理解 你觉得 你知道 你会 怎么 如何 为什么 什么是 我想问 我想知道 我想了解
 我觉得 我喜欢 我看过 我已经 我刚刚 昨天写了 做得 写得 写的不错 谢谢 收到 没问题 不用
@@ -111,7 +117,10 @@ const FOLLOW_UP: &str = "
 处理一下 调整一下 重新做一下 改一下 继续 继续吧 请继续 继续做 继续执行 继续上面的任务
 请继续上面的任务 继续之前的任务 请继续之前的任务 继续刚才的任务 重新生成 再来一次
 重写一遍 给我看看 怎么回事 查一下进度 看看进度 做到哪了 还有多久 继续完成 往下做
-做以下几件事 做以下任务 完成以下任务 处理以下事项 以下任务 继续处理";
+做以下几件事 做以下任务 完成以下任务 处理以下事项 以下任务 继续处理 看下进度 确认一下进度
+看看怎么样了 再试一次 重试一下 继续优化 继续修改 继续完善 继续上一个任务 继续下一步 继续这个任务
+重新检查一下 再确认一下 再优化一下 优化一下 再调整一下 进度怎么样 现在进度如何
+再写一版 重写一版 重新写一遍 再试试 继续做吧 看看进展 查看进度 继续往下做";
 
 fn begins(value: &str, words: &str) -> bool {
     words.split_ascii_whitespace().any(|w| value.starts_with(w))
@@ -119,24 +128,77 @@ fn begins(value: &str, words: &str) -> bool {
 
 fn action(value: &str) -> bool {
     begins(value, ACTIONS) || value.split_once(' ').is_some_and(|(first,_)|
-        "draft research proofread summarize translate compile make build fix add generate create write review update implement design prepare refactor check plan"
+        "draft research proofread summarize translate compile make build fix add generate create write review update implement design prepare refactor check plan deploy audit investigate migrate restart export compare"
             .split_ascii_whitespace().any(|w| w==first))
+}
+
+// Remove a topic switch only at the start of a request, never in quoted
+// material or within the task itself. An explicit label may introduce a noun.
+fn topic_body(mut s: &str) -> (&str, bool) {
+    let mut explicit = false;
+    for _ in 0..3 {
+        let lower = s.to_ascii_lowercase();
+        let Some(prefix) = [
+            "接下来另一个任务",
+            "另一个任务",
+            "下一项任务",
+            "下一个任务",
+            "新增任务",
+            "换一个任务",
+            "换个任务",
+            "新任务",
+            "另外一件事",
+            "另一件事",
+            "换个话题",
+            "new task:",
+            "next task:",
+            "different task:",
+            "接下来",
+            "现在",
+            "再帮我",
+            "另外请",
+            "now ",
+            "next,",
+        ]
+        .into_iter()
+        .find(|v| lower.starts_with(v)) else {
+            break;
+        };
+        let rest = s[prefix.len()..].trim_start_matches([' ', '，', ',', '：', ':', '、', '　']);
+        if rest.is_empty() {
+            return ("", false);
+        }
+        explicit |= prefix.contains("任务") || prefix.ends_with("task:");
+        // Keep direct-request wording for verbs outside the dictionary.
+        if matches!(prefix, "再帮我" | "另外请") {
+            s = &s[if prefix == "再帮我" {
+                "再".len()
+            } else {
+                "另外".len()
+            }..];
+            break;
+        }
+        s = rest;
+    }
+    (s, explicit)
 }
 
 pub fn request_title(text: &str) -> Option<String> {
     if !ordinary_request(text) {
         return None;
     }
-    let t = unnumbered(text);
+    let (t, explicit) = topic_body(unnumbered(text));
     let first = t
         .split(['\n', '\r', '。', '！', '；', '!', ';'])
         .next()?
         .trim();
     let lower = first.to_ascii_lowercase();
-    let direct = begins(&lower, "帮我 请帮 能否帮 能不能帮 可以帮 麻烦你 请你")
-        || ["could you ", "can you ", "please "]
-            .iter()
-            .any(|p| lower.starts_with(p));
+    let direct = begins(
+        &lower,
+        "帮我 请帮 能否帮 能不能帮 可以帮 麻烦你 请你 能帮我",
+    ) || ["could you ", "can you ", "please "]
+        .iter()
+        .any(|p| lower.starts_with(p));
     if !direct && first.ends_with(['?', '？', '吗', '么', '呢']) {
         return None;
     }
@@ -199,7 +261,26 @@ pub fn request_title(text: &str) -> Option<String> {
     .find_map(|p| lower.strip_prefix(p))
     .unwrap_or(&lower)
     .trim();
-    if !request && !action(cmd) && !deliverable {
+    // A specific subject followed by a failure report can introduce work
+    // without an imperative. A bare “还是打不开” is usually a follow-up.
+    let issue = !begins(cmd, "我 你 有人 如果 是否 还是 仍然 依旧 刚才")
+        && [
+            "没有显示",
+            "不能正常",
+            "一直报错",
+            "无法",
+            "没法",
+            "没办法",
+            "识别不到",
+            "打不开",
+            "没有更新",
+        ]
+        .iter()
+        .any(|v| {
+            cmd.split_once(v)
+                .is_some_and(|(subject, _)| subject.trim().chars().count() >= 2)
+        });
+    if !explicit && !request && !action(cmd) && !deliverable && !issue {
         return None;
     }
     let short = first
@@ -207,8 +288,8 @@ pub fn request_title(text: &str) -> Option<String> {
         .trim_start_matches("帮我")
         .trim_start_matches("请帮我")
         .trim();
-    if short.chars().count() < if deliverable { 3 } else { 4 }
-        || (!deliverable && first.chars().count() < 5)
+    if short.chars().count() < if deliverable || explicit { 3 } else { 4 }
+        || (!deliverable && !explicit && first.chars().count() < 5)
         || FOLLOW_UP
             .split_ascii_whitespace()
             .any(|w| w == short || w == cmd)
@@ -216,7 +297,37 @@ pub fn request_title(text: &str) -> Option<String> {
             short,
             "看一下这 看一下那 给我看 帮忙看一下 重做一下 做得 写得",
         )
-        || (!deliverable && begins(short, "改成 调整为 换成 稍微 继续 接着做 再改 再看看"))
+        || begins(
+            short,
+            "继续上面 继续之前 继续刚才 继续这个 再做一版 继续改 继续优化 继续修改 继续完善",
+        )
+        || [
+            "这份",
+            "这一版",
+            "上面的",
+            "刚才的",
+            "前面的",
+            "这个",
+            "上一个",
+        ]
+        .iter()
+        .any(|v| short.contains(v))
+            && [
+                "改成",
+                "改为",
+                "换成",
+                "继续",
+                "再改",
+                "再优化",
+                "再调整",
+                "改一下",
+                "进度",
+            ]
+            .iter()
+            .any(|v| short.contains(v))
+        || (!deliverable
+            && !issue
+            && begins(short, "改成 调整为 换成 稍微 继续 接着做 再改 再看看"))
     {
         return None;
     }
@@ -305,8 +416,27 @@ pub(crate) fn request_titles(text: &str) -> Vec<String> {
             }
         }
         if parts.len() <= 1 {
-            if let Some(value) = request_title(line) {
-                parts = vec![value]
+            // A preamble such as “上一个已完成，接下来…” describes the
+            // switch. It should not leak into the new task title.
+            let switch_after_comma = line.split_once(['，', ',']).is_some_and(|(left, right)| {
+                let next = right.trim();
+                topic_body(next).0 != next
+                    || [
+                        "已完成",
+                        "结束了",
+                        "先放下",
+                        "先放一放",
+                        "先暂停",
+                        "先这样",
+                        "好了",
+                    ]
+                    .iter()
+                    .any(|p| left.trim().ends_with(p))
+            });
+            if !switch_after_comma || parts.is_empty() {
+                if let Some(value) = request_title(line) {
+                    parts = vec![value]
+                }
             }
         }
         for title in parts {
@@ -360,7 +490,10 @@ use std::{
 };
 
 #[derive(Default)]
-pub struct Cache(HashMap<String, (u64, Instant, Vec<Extracted>)>);
+pub struct Cache {
+    boards: HashMap<String, (u64, Instant, Vec<Extracted>)>,
+    pub(crate) cli: crate::cli::Cache,
+}
 
 impl Cache {
     pub fn collect(
@@ -385,7 +518,7 @@ impl Cache {
                     (&s.id, &s.updated_at, &s.title, &s.state).hash(&mut hash)
                 }
                 let rev = hash.finish();
-                if let Some((prev, at, items)) = self.0.get(agent) {
+                if let Some((prev, at, items)) = self.boards.get(agent) {
                     if *prev == rev && at.elapsed() < Duration::from_secs(60) {
                         found.extend(items.iter().cloned());
                         continue;
@@ -393,7 +526,7 @@ impl Cache {
                 }
                 let rows = scan(&group);
                 found.extend(rows.iter().cloned());
-                self.0.insert(agent.into(), (rev, Instant::now(), rows));
+                self.boards.insert(agent.into(), (rev, Instant::now(), rows));
             }
         }
         normalize(sessions, found)
@@ -404,7 +537,7 @@ fn normalize(sessions: &[Session], mut found: Vec<Extracted>) -> Vec<Extracted> 
     let known: HashSet<_> = sessions.iter().map(|s| (&s.agent, &s.id)).collect();
     let mut ids = HashSet::new();
     let mut titles = HashSet::new();
-    let mut candidates = HashSet::new();
+    let mut topics = HashMap::<_, u64>::new();
     // Prefer structured state over an equivalent suggestion from a heading.
     found.sort_by_key(|t| t.status.is_empty());
     found.retain_mut(|t| {
@@ -433,13 +566,26 @@ fn normalize(sessions: &[Session], mut found: Vec<Extracted>) -> Vec<Extracted> 
             t.blocked = false;
         }
         let key = (t.agent.clone(), t.session.clone(), t.key.clone());
+        let topic = (t.agent.clone(), t.session.clone(), canonical(&t.title));
+        let fresh = !topics.contains_key(&topic);
+        topics
+            .entry(topic)
+            .and_modify(|v| *v = (*v).max(t.topic_order))
+            .or_insert(t.topic_order);
         let normalized = t.title.to_lowercase().replace(char::is_whitespace, "");
         if !ids.insert(key) || !titles.insert((t.agent.clone(), t.session.clone(), normalized)) {
             return false;
         }
-        let fresh = candidates.insert((t.agent.clone(), t.session.clone(), canonical(&t.title)));
         !t.status.is_empty() || fresh
     });
+    // Preserve the original key and structured status, but carry a subsequent
+    // mention of the same task forward even if its wording changed slightly.
+    for t in &mut found {
+        let topic = (t.agent.clone(), t.session.clone(), canonical(&t.title));
+        if let Some(order) = topics.remove(&topic) {
+            t.topic_order = order;
+        }
+    }
     let covered: HashSet<_> = found
         .iter()
         .map(|t| (t.agent.clone(), t.session.clone()))
@@ -469,6 +615,7 @@ fn normalize(sessions: &[Session], mut found: Vec<Extracted>) -> Vec<Extracted> 
                 blocked: false,
                 source: "会话标题".into(),
                 updated_at: s.updated_at.clone(),
+                topic_order: 0,
             });
         }
     }
@@ -478,6 +625,83 @@ fn normalize(sessions: &[Session], mut found: Vec<Extracted>) -> Vec<Extracted> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn distinguish_topic_switches_from_edits_and_acknowledgements() {
+        for (input, title) in [
+            ("上一个已完成，接下来帮我部署公司主页", "部署公司主页"),
+            ("新任务：编制九月销售报表", "编制九月销售报表"),
+            ("另一个任务：重启网站服务", "重启网站服务"),
+            ("接下来，请帮我整理访谈纪要", "整理访谈纪要"),
+            ("再帮我检查生产服务器", "检查生产服务器"),
+            ("下一项任务：订机票", "订机票"),
+            ("继续工作中没有显示新的任务", "继续工作中没有显示新的任务"),
+            ("现在首页无法打开", "首页无法打开"),
+            (
+                "Next task: Prepare a travel itinerary",
+                "Prepare a travel itinerary",
+            ),
+        ] {
+            assert_eq!(request_titles(input), [title], "{input}");
+        }
+        for input in [
+            "帮我把上面的标题改成蓝色",
+            "帮我看下进度",
+            "按刚才的要求继续",
+            "短一点",
+            "谢谢",
+            "继续",
+            "继续上一个任务",
+            "请帮我继续优化",
+            "另一个任务：",
+            "现在还要多久？",
+            "还是打不开",
+            "请帮我重新写一遍",
+            "新任务：请核对密码",
+        ] {
+            assert!(request_titles(input).is_empty(), "{input}");
+        }
+    }
+
+    #[test]
+    fn repeat_mention_moves_only_the_matching_session_forward() {
+        let session = Session {
+            agent: "writer".into(),
+            id: "one".into(),
+            title: "起草春季文章".into(),
+            workspace: String::new(),
+            state: "active".into(),
+            updated_at: "t".into(),
+            detail: String::new(),
+            messages: None,
+        };
+        let other = Session {
+            agent: "other".into(),
+            ..session.clone()
+        };
+        let sessions = [session, other];
+        let mut rows = normalize(&sessions, vec![]);
+        rows[0].key = "stable".into();
+        rows[0].status = "done".into();
+        rows[0].topic_order = 1;
+        let mut repeated = rows[0].clone();
+        repeated.key = "later".into();
+        repeated.title = "写一篇春季文章".into();
+        repeated.status.clear();
+        repeated.topic_order = 5;
+        rows.push(repeated);
+        let rows = normalize(&sessions, rows);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (
+                rows[0].key.as_str(),
+                rows[0].status.as_str(),
+                rows[0].topic_order
+            ),
+            ("stable", "done", 5)
+        );
+        assert_eq!(rows[1].topic_order, 0);
+    }
+
     #[test]
     fn office_deliverables_and_lists_are_distinct_requests() {
         for input in [

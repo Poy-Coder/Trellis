@@ -1,10 +1,13 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod artifacts;
+mod claude;
+mod cli;
 mod codex;
 mod discovery;
 mod dsh;
 mod extract;
 pub use extract::{request_title, Extracted};
+mod gemini;
 mod handoff;
 mod jobs;
 mod local;
@@ -12,6 +15,7 @@ mod manager;
 mod myagents;
 #[cfg(any(windows, target_os = "macos"))]
 mod navigate;
+mod opencode;
 mod sources;
 #[cfg(any(windows, target_os = "macos"))]
 mod window;
@@ -109,6 +113,11 @@ impl App {
         if p["rev"] == rev {
             hub["memory_docs"] = Value::Null;
         }
+        // A client may append user messages before updating its session
+        // index. Only explicit refresh bypasses the normal scan cache.
+        if p["rescan"] == true {
+            *self.cache.lock().unwrap() = extract::Cache::default();
+        }
         let mut out = sources::scan(&self.dir, &hub, self.demo, &self.cache);
         discovery::extend(self, &mut out)?;
         out["hub"] = hub;
@@ -152,6 +161,11 @@ impl App {
             #[cfg(any(windows, target_os = "macos"))]
             "navigate" if !self.demo && !self.preview => navigate::jump(&p),
             "state" => self.state(&p),
+            // Setup includes the per-client MCP credential. Only a deliberate
+            // copy action in the native UI may request it, never a state poll.
+            "agent-setup" if !self.demo && !self.preview && matches!(id,
+                "claude-code" | "gemini-cli" | "opencode" | "codex" | "dsh" | "myagents") =>
+                self.hub_request(&format!("agents/{id}/setup"), None),
             "pin" | "seen" | "link" | "unlink" | "note" | "remove-note" => {
                 local::update(&self.local.lock().unwrap(), op, &p)
             }
@@ -234,6 +248,12 @@ async fn page(State(app): State<Arc<App>>, uri: axum::http::Uri, h: HeaderMap) -
         "app.js"=>("text/javascript; charset=utf-8",include_bytes!("../web/dist/app.js")),
         "index.css"=>("text/css; charset=utf-8",include_bytes!("../web/dist/index.css")),
         "trellis.png"=>("image/png",include_bytes!("../icon.png")),
+        "agents/myagents.png"=>("image/png",include_bytes!("../agents/myagents.png")),
+        "agents/dsh.png"=>("image/png",include_bytes!("../agents/dsh.png")),
+        "agents/codex.png"=>("image/png",include_bytes!("../agents/codex.png")),
+        "agents/claude-code.png"=>("image/png",include_bytes!("../agents/claude-code.png")),
+        "agents/gemini-cli.svg"=>("image/svg+xml",include_bytes!("../agents/gemini-cli.svg")),
+        "agents/opencode.svg"=>("image/svg+xml",include_bytes!("../agents/opencode.svg")),
         other if other==app.key || (app.preview && other.is_empty())=>{
             return ([
                 (header::CONTENT_TYPE,"text/html; charset=utf-8"),

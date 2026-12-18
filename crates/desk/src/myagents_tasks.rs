@@ -58,6 +58,7 @@ pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
     }
     candidates.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
     let mut budget = 112 * 1024 * 1024;
+    let mut recent_desktop = 0;
     for (s, desktop) in candidates.into_iter().take(150) {
         if budget < 1024 * 1024 {
             break;
@@ -65,11 +66,16 @@ pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
         let Some(file) = open_v2(&root, &s.id) else {
             continue;
         };
-        let Some(data) = sample(file, &mut budget) else {
+        let recent = desktop && recent_desktop < 10;
+        if recent {
+            recent_desktop += 1;
+        }
+        let Some((data, gap)) = sample(file, &mut budget, recent) else {
             continue;
         };
-        let fallback = desktop && !result.iter().any(|t| t.session == s.id);
-        result.extend(extract(s, &data, fallback));
+        // A goal describes one topic. It doesn't cover every request in a
+        // desktop conversation, even when the goal is still open.
+        result.extend(extract_sample(s, &data, desktop, gap));
     }
     result
 }
@@ -85,9 +91,9 @@ fn has_tools(text: &str) -> bool {
     .any(|s| text.contains(s))
 }
 
-// Most checklists are created near the start. Include a tail for status changes
-// and read the intervening data only for small transcripts with task events.
-fn sample(mut file: File, budget: &mut usize) -> Option<Vec<u8>> {
+// Retain the start for existing tasks and give recent desktop conversations
+// more tail space: a single tool response can bury the latest user request.
+fn sample(mut file: File, budget: &mut usize, recent: bool) -> Option<(Vec<u8>, Option<usize>)> {
     const HEAD: usize = 640 * 1024;
     const TAIL: usize = 128 * 1024;
     let size = usize::try_from(file.metadata().ok()?.len()).ok()?;
@@ -95,29 +101,37 @@ fn sample(mut file: File, budget: &mut usize) -> Option<Vec<u8>> {
     (&mut file).take(HEAD as u64).read_to_end(&mut data).ok()?;
     *budget = budget.saturating_sub(data.len());
     if size <= data.len() {
-        return Some(data);
+        return Some((data, None));
     }
     let remaining = size - data.len();
-    let head = std::str::from_utf8(&data[..data.iter().rposition(|c| *c == b'\n')?]).ok()?;
-    let cap = if has_tools(head) {
-        (5 * 1024 * 1024).min(*budget)
+    let end = data
+        .iter()
+        .rposition(|c| *c == b'\n')
+        .map_or(0, |at| at + 1);
+    let cap = if std::str::from_utf8(&data[..end]).is_ok_and(has_tools) {
+        5 * 1024 * 1024
+    } else if recent {
+        2 * 1024 * 1024
     } else {
         TAIL
-    };
+    }
+    .min(*budget);
+    let mut gap = None;
     if remaining > cap {
-        data.truncate(head.len() + 1);
+        data.truncate(end);
         file.seek(SeekFrom::Start((size - cap) as u64)).ok()?;
         let mut tail = Vec::new();
         file.take(cap as u64).read_to_end(&mut tail).ok()?;
         *budget = budget.saturating_sub(tail.len());
         if let Some(index) = tail.iter().position(|c| *c == b'\n') {
+            gap = Some(data.len());
             data.extend_from_slice(&tail[index + 1..]);
         }
     } else {
         file.take(remaining as u64).read_to_end(&mut data).ok()?;
         *budget = budget.saturating_sub(remaining);
     }
-    Some(data)
+    Some((data, gap))
 }
 
 fn item(s: &Session, key: String, title: &str, status: &str, source: &str) -> Option<Extracted> {
@@ -145,6 +159,7 @@ fn item(s: &Session, key: String, title: &str, status: &str, source: &str) -> Op
         blocked: matches!(status, "blocked" | "failed"),
         source: source.into(),
         updated_at: s.updated_at.clone(),
+        topic_order: 0,
     })
 }
 
@@ -219,7 +234,8 @@ struct Message<'a> {
     id: &'a str,
     role: &'a str,
     timestamp: DateTime<Utc>,
-    content: &'a RawValue,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
     metadata: Option<Metadata<'a>>,
     message_kind: Option<&'a str>,
     async_question_reply: Option<&'a RawValue>,
@@ -278,6 +294,8 @@ struct Call<'a> {
     name: &'a str,
     id: &'a str,
     message: Option<&'a str>,
+    at: Option<DateTime<Utc>>,
+    after_user: usize,
     input: String,
     complete: bool,
     failed: bool,
@@ -341,23 +359,71 @@ fn string(raw: &RawValue) -> Option<String> {
     serde_json::from_str(raw.get()).ok()
 }
 
-fn extract(s: &Session, data: &[u8], desktop: bool) -> Vec<Extracted> {
-    let mut requests: Vec<(&str, DateTime<Utc>, &RawValue)> = vec![];
-    let mut covered = 0;
+struct Request<'a> {
+    id: &'a str,
+    at: DateTime<Utc>,
+    order: usize,
+    text: Option<String>,
+}
+
+impl Request<'_> {
+    fn update(&mut self, op: &Event<'_>) {
+        match op.kind {
+            "content-confirm" => {
+                self.text = op.content.and_then(string).filter(|s| s.len() <= 4096)
+            }
+            "text-append" if op.field == Some("text") => {
+                // Offsets count UTF-16 code units. A missing or oversized part
+                // invalidates the whole request until its full text is confirmed.
+                self.text = self.text.take().and_then(|mut text| {
+                    let part = op.text.and_then(string)?;
+                    if op.offset != Some(text.encode_utf16().count())
+                        || text.len() + part.len() > 4096
+                    {
+                        return None;
+                    }
+                    text.push_str(&part);
+                    Some(text)
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_sample(s: &Session, data: &[u8], desktop: bool, gap: Option<usize>) -> Vec<Extracted> {
+    let mut requests: Vec<Request> = vec![];
+    let mut user_ids = HashMap::new();
+    let mut message_times = HashMap::new();
     let mut calls: Vec<Call> = vec![];
     let mut by_id = HashMap::new();
     let mut removed = HashSet::new();
     let mut removed_blocks = HashSet::new();
-    let text = std::str::from_utf8(data).unwrap_or_default();
+    // A partially written UTF-8 character at EOF must not hide prior turns.
+    let text = std::str::from_utf8(data)
+        .unwrap_or_else(|err| std::str::from_utf8(&data[..err.valid_up_to()]).unwrap_or_default());
     let tools = has_tools(text);
     if !desktop && !tools {
         return vec![];
     }
-    for line in text.lines() {
+    let mut offset = 0;
+    let mut order = 0;
+    let mut boundary = None;
+    for line in text.split_inclusive('\n') {
+        if gap == Some(offset) {
+            // The missing interval may contain a new request. Never attach
+            // orphaned tail snapshots or fragments to the last head message.
+            order += 1;
+            boundary = Some(order);
+            user_ids.clear();
+            message_times.clear();
+        }
+        offset += line.len();
         if !tools
             && !line.contains(r#""message-create""#)
             && !line.contains(r#""messages-remove""#)
-            && !requests.last().is_some_and(|(id, _, _)| line.contains(id))
+            && !line.contains(r#""content-confirm""#)
+            && !line.contains(r#""text-append""#)
         {
             continue;
         }
@@ -365,6 +431,9 @@ fn extract(s: &Session, data: &[u8], desktop: bool) -> Vec<Extracted> {
             continue;
         };
         for op in record.batch.operations {
+            if op.subagent_tool_id.is_some() {
+                continue;
+            }
             if let Some(ids) = op.message_ids {
                 removed.extend(ids);
                 continue;
@@ -373,23 +442,33 @@ fn extract(s: &Session, data: &[u8], desktop: bool) -> Vec<Extracted> {
                 removed_blocks.extend(ids);
                 continue;
             }
-            if op.subagent_tool_id.is_some() {
-                continue;
-            }
-            if desktop && op.kind == "message-create" {
+            if op.kind == "message-create" {
                 let Some(msg) = op
                     .message
                     .and_then(|m| serde_json::from_str::<Message>(m.get()).ok())
                 else {
                     continue;
                 };
-                if msg.role == "user"
+                if tools {
+                    message_times.insert(msg.id, msg.timestamp);
+                }
+                if desktop
+                    && msg.role == "user"
                     && msg.async_question_reply.is_none()
                     && msg.message_kind.is_none()
                     && msg.metadata.is_none_or(|m| m.source == "desktop")
-                    && msg.content.get().len() <= 4096
                 {
-                    requests.push((msg.id, msg.timestamp, msg.content));
+                    order += 1;
+                    user_ids.insert(msg.id, requests.len());
+                    requests.push(Request {
+                        id: msg.id,
+                        at: msg.timestamp,
+                        order,
+                        text: match msg.content {
+                            Some(raw) => string(raw).filter(|s| s.len() <= 4096),
+                            None => Some(String::new()),
+                        },
+                    });
                 }
             } else if desktop
                 && matches!(op.kind, "text-append" | "content-confirm")
@@ -398,18 +477,8 @@ fn extract(s: &Session, data: &[u8], desktop: bool) -> Vec<Extracted> {
             {
                 // The native client first creates an empty user message. Only
                 // accept its own plain text, never block/thinking/tool text.
-                if let Some((_, _, content)) = requests
-                    .last_mut()
-                    .filter(|(id, _, _)| Some(*id) == op.message_id)
-                {
-                    let raw = match (op.kind, op.field, op.offset) {
-                        ("text-append", Some("text"), Some(0)) => op.text,
-                        ("content-confirm", _, _) => op.content,
-                        _ => None,
-                    };
-                    if let Some(value) = raw {
-                        *content = value;
-                    }
+                if let Some(&i) = op.message_id.and_then(|id| user_ids.get(id)) {
+                    requests[i].update(&op);
                 }
             } else if op.kind == "block-upsert" && tools {
                 let Some(block) = op
@@ -425,12 +494,21 @@ fn extract(s: &Session, data: &[u8], desktop: bool) -> Vec<Extracted> {
                 ) {
                     continue;
                 }
-                covered = requests.len();
                 let index = *by_id.entry(block.id).or_insert_with(|| {
                     calls.push(Call {
                         name,
                         id: block.id,
                         message: op.message_id,
+                        after_user: order,
+                        at: op
+                            .message_id
+                            .and_then(|id| message_times.get(id).copied())
+                            .or_else(|| {
+                                requests
+                                    .last()
+                                    .filter(|r| boundary.is_none_or(|n| r.order > n))
+                                    .map(|r| r.at)
+                            }),
                         ..Default::default()
                     });
                     calls.len() - 1
@@ -444,42 +522,67 @@ fn extract(s: &Session, data: &[u8], desktop: bool) -> Vec<Extracted> {
     calls.retain(|call| {
         !removed_blocks.contains(call.id) && !call.message.is_some_and(|id| removed.contains(id))
     });
-    let mut tasks = tasks_from_calls(s, calls);
-    if desktop {
-        // A later independent request may follow a structured checklist.
-        // Keep the original first/last keys and include intervening turns.
-        if !tasks.is_empty() {
-            requests.drain(..covered);
+    // Keep the first turn and the latest 64 requests. A long series of
+    // follow-ups ("继续") must not push the current topic out of the window.
+    requests.retain(|r| !removed.contains(r.id));
+    let mut groups = Vec::new();
+    for (i, request) in requests.into_iter().enumerate().rev() {
+        if i != 0 && groups.len() >= 64 {
+            continue;
         }
-        requests.retain(|(id, _, _)| !removed.contains(id));
-        let rest = requests.get(1..).unwrap_or_default();
-        for &(id, timestamp, content) in requests
-            .first()
-            .into_iter()
-            .chain(rest.iter().rev().take(64))
-        {
-            let Some(text) = string(content).filter(|q| q.len() <= 4096) else {
-                continue;
-            };
-            for (n, title) in request_items(&text).into_iter().enumerate() {
-                if tasks.iter().any(|t| t.title == title) {
-                    continue;
-                }
-                if let Some(mut task) = item(s, format!("request:{id}:{n}"), &title, "", "用户请求")
-                {
-                    task.updated_at = timestamp.to_rfc3339();
-                    tasks.push(task);
-                }
+        let Some(text) = request.text.as_deref() else {
+            continue;
+        };
+        let titles = request_items(text);
+        if !titles.is_empty() {
+            groups.push((request, titles));
+        }
+    }
+    let mut topics = Vec::new();
+    let mut candidates = Vec::new();
+    for (request, titles) in groups.into_iter().rev() {
+        topics.push((request.order, Some(request.id)));
+        for (n, title) in titles.into_iter().enumerate() {
+            let key = format!("request:{}:{n}", request.id);
+            if let Some(mut task) = item(s, key, &title, "", "用户请求") {
+                task.updated_at = request.at.to_rfc3339();
+                task.topic_order = request.order as u64;
+                candidates.push(task);
             }
+        }
+    }
+    if let Some(n) = boundary {
+        let index = topics.partition_point(|(order, _)| *order < n);
+        topics.insert(index, (n, None));
+    }
+    let (mut tasks, retired) = tasks_from_calls(s, calls, &topics);
+    for candidate in candidates {
+        let renamed = retired.get(&candidate.title);
+        if let Some(t) = tasks
+            .iter_mut()
+            .find(|t| t.title == candidate.title || renamed == Some(&t.key))
+        {
+            t.topic_order = candidate.topic_order;
+            if t.source == "用户请求" {
+                t.updated_at = candidate.updated_at;
+            }
+        } else if renamed.is_none() {
+            tasks.push(candidate);
         }
     }
     tasks
 }
 
-fn tasks_from_calls(s: &Session, calls: Vec<Call>) -> Vec<Extracted> {
+fn tasks_from_calls(
+    s: &Session,
+    calls: Vec<Call>,
+    topics: &[(usize, Option<&str>)],
+) -> (Vec<Extracted>, HashMap<String, String>) {
     let mut tasks = vec![];
+    let mut retired = HashMap::new();
     let mut ids = HashMap::new();
-    let mut steps = vec![];
+    let mut plans = Vec::<(usize, Vec<Extracted>)>::new();
+    let mut gap_id = None;
     for call in calls {
         if call.failed || !call.complete {
             continue;
@@ -504,7 +607,10 @@ fn tasks_from_calls(s: &Session, calls: Vec<Call>) -> Vec<Extracted> {
                 if let Some(id) = id {
                     ids.insert(id, key.clone());
                 }
-                if let Some(t) = item(s, key, &subject, "pending", "会话任务") {
+                if let Some(mut t) = item(s, key, &subject, "pending", "会话任务") {
+                    if let Some(at) = call.at {
+                        t.updated_at = at.to_rfc3339();
+                    }
                     tasks.push(t)
                 }
             }
@@ -512,40 +618,100 @@ fn tasks_from_calls(s: &Session, calls: Vec<Call>) -> Vec<Extracted> {
                 let Some(key) = id.and_then(|n| ids.get(&n)).cloned() else {
                     continue;
                 };
-                let Some(status) = input.status else { continue };
-                if matches!(status.as_str(), "deleted" | "cancelled" | "canceled") {
-                    tasks.retain(|t| t.key != key);
+                let Some(i) = tasks.iter().position(|t| t.key == key) else {
+                    continue;
+                };
+                let status = input.status.as_deref().unwrap_or_default();
+                if matches!(status, "deleted" | "cancelled" | "canceled") {
+                    retired.insert(tasks.remove(i).title, key);
                     continue;
                 }
-                if let Some(t) = tasks.iter_mut().find(|t| t.key == key) {
-                    if let Some(new) = item(s, key, &t.title, &status, "会话任务") {
-                        *t = new
+                let t = &mut tasks[i];
+                // A verified rename need not repeat the task's status. Keep
+                // the block key so local flags and saved progress stay linked.
+                if let Some(subject) = input.subject {
+                    if let Some(new) = item(s, key.clone(), &subject, status, "会话任务") {
+                        if t.title != new.title {
+                            retired.insert(std::mem::replace(&mut t.title, new.title), key.clone());
+                        }
                     }
+                }
+                if let Some(new) = item(s, key, &t.title, status, "会话任务") {
+                    if !new.status.is_empty() {
+                        t.status = new.status;
+                        t.blocked = new.blocked;
+                    }
+                }
+                if let Some(at) = call.at {
+                    t.updated_at = at.to_rfc3339();
                 }
             }
             "TodoWrite" | "update_plan" => {
                 if let Some(list) = input.todos.or(input.plan) {
-                    steps = list
+                    // Follow-ups update the same snapshot. A different user
+                    // request owns separate steps, even if both start at 0.
+                    let topic = topics.partition_point(|(n, _)| *n <= call.after_user);
+                    if plans.last().is_some_and(|(last, _)| *last == topic) {
+                        plans.pop();
+                    }
+                    let (prefix, fallback_order) = match topics[..topic].last() {
+                        // The plan is our only evidence of the new topic when
+                        // the user turn fell between the sampled windows.
+                        Some((n, None)) => (
+                            format!("step:gap:{}", gap_id.get_or_insert(call.id)),
+                            *n as u64,
+                        ),
+                        Some((_, Some(id))) if !plans.is_empty() => (format!("step:{id}"), 0),
+                        _ => ("step".to_string(), 0),
+                    };
+                    let steps = list
                         .iter()
                         .take(100)
                         .enumerate()
                         .filter_map(|(i, v)| {
-                            item(s, format!("step:{i}"), &v.content, &v.status, "执行计划")
+                            let mut task = item(
+                                s,
+                                format!("{prefix}:{i}"),
+                                &v.content,
+                                &v.status,
+                                "执行计划",
+                            )?;
+                            task.topic_order = fallback_order;
+                            if let Some(at) = call.at {
+                                task.updated_at = at.to_rfc3339();
+                            }
+                            Some(task)
                         })
                         .collect();
+                    plans.push((topic, steps));
                 }
             }
             _ => {}
         }
     }
-    tasks.extend(steps);
-    tasks
+    // A carried-over step keeps its first identity and latest state. Local
+    // progress and notes are indexed by that original key.
+    let mut latest = HashMap::<String, usize>::new();
+    for row in plans.into_iter().rev().flat_map(|(_, items)| items) {
+        if let Some(&i) = latest.get(&row.title) {
+            tasks[i].key = row.key;
+            tasks[i].topic_order = row.topic_order;
+        } else if latest.len() < 100 {
+            latest.insert(row.title.clone(), tasks.len());
+            tasks.push(row);
+        }
+    }
+    (tasks, retired)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    fn extract(s: &Session, data: &[u8], desktop: bool) -> Vec<Extracted> {
+        extract_sample(s, data, desktop, None)
+    }
 
     fn session() -> Session {
         Session {
@@ -609,6 +775,178 @@ mod tests {
         assert_eq!(rows[1].key, "request:b:0");
         assert_eq!(rows[2].key, "request:b:1");
         assert!(rows[1..].iter().all(|t| t.status.is_empty()));
+        assert_eq!(rows[0].topic_order, 1);
+        assert_eq!(rows[1].topic_order, 2);
+        assert_eq!(rows[1].topic_order, rows[2].topic_order);
+    }
+
+    fn request(id: &str, text: &str) -> Value {
+        json!({"kind":"message-create","message":{"role":"user","id":id,
+            "timestamp":"2026-01-01T00:00:00Z","content":text}})
+    }
+
+    fn plan(id: &str, title: &str, status: &str) -> Value {
+        json!({"kind":"block-upsert","block":{"id":id,"tool":{"name":"TodoWrite",
+            "input":{"todos":[{"content":title,"status":status}]}}}})
+    }
+
+    #[test]
+    fn many_follow_ups_do_not_hide_the_last_independent_request() {
+        let mut ops = vec![request("a", "撰写会议纪要"), request("b", "制作年度报表")];
+        ops.extend((0..70).map(|i| request(&format!("next{i}"), "请继续")));
+        let rows = extract(&session(), &batch(Value::Array(ops)), true);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].title, "制作年度报表");
+        assert_eq!(rows[1].topic_order, 2);
+    }
+
+    #[test]
+    fn new_topic_keeps_earlier_requests_and_their_own_checklists() {
+        let data = batch(json!([
+            request("a", "撰写会议纪要"),
+            plan("one", "撰写会议纪要", "pending"),
+            request("b", "请继续"),
+            plan("two", "撰写会议纪要", "completed"),
+            request("c", "整理客户清单"),
+            request("d", "制作年度报表"),
+            plan("three", "制作年度报表", "in_progress"),
+            request("e", "继续"),
+            plan("four", "制作年度报表", "completed"),
+            request("f", "看看进度"),
+        ]));
+        let mut s = session();
+        s.updated_at = "2026-01-02T00:00:00Z".into();
+        let rows = extract(&s, &data, true);
+        assert_eq!(rows.len(), 3);
+        let first = rows.iter().find(|t| t.title == "撰写会议纪要").unwrap();
+        let middle = rows.iter().find(|t| t.title == "整理客户清单").unwrap();
+        let latest = rows.iter().max_by_key(|t| t.topic_order).unwrap();
+        assert_eq!(first.key, "step:0");
+        assert_eq!(first.status, "done");
+        assert_eq!(middle.key, "request:c:0");
+        assert!(middle.status.is_empty());
+        assert!(middle.topic_order > first.topic_order);
+        assert_eq!(latest.title, "制作年度报表");
+        assert_eq!(latest.status, "done");
+        assert_eq!(latest.key, "step:d:0");
+        assert!(latest.topic_order > middle.topic_order);
+        assert_eq!(first.updated_at, "2026-01-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn a_carried_over_step_keeps_its_key_but_gets_the_latest_status() {
+        let data = batch(json!([
+            request("a", "撰写会议纪要"),
+            plan("one", "撰写会议纪要", "pending"),
+            request("b", "制作年度报表"),
+            {"kind":"block-upsert","block":{"id":"two","tool":{"name":"TodoWrite",
+                "input":{"todos":[
+                    {"content":"撰写会议纪要","status":"completed"},
+                    {"content":"制作年度报表","status":"in_progress"}
+                ]}}}}
+        ]));
+        let rows = extract(&session(), &data, true);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].key, "step:0");
+        assert_eq!(rows[0].status, "done");
+        assert_eq!(rows[1].key, "step:b:1");
+        assert_eq!(rows[1].status, "doing");
+        assert!(rows[0].topic_order < rows[1].topic_order);
+    }
+
+    #[test]
+    fn a_verified_rename_retains_the_task_and_does_not_steal_a_later_topic() {
+        let data = batch(json!([
+            request("a", "整理数据清单"),
+            {"kind":"block-upsert","block":{"id":"c","tool":{"name":"TaskCreate","input":{"subject":"整理数据清单"}}}},
+            {"kind":"text-append","blockId":"c","field":"result","offset":0,"text":"{\"task\":{\"id\":\"7\"}}"},
+            request("b", "撰写会议纪要"),
+            {"kind":"block-upsert","block":{"id":"u","tool":{"name":"TaskUpdate","input":{"taskId":"7","subject":"汇总数据清单"}}}},
+            {"kind":"text-append","blockId":"u","field":"result","offset":0,"text":"{\"taskId\":\"7\",\"success\":true}"}
+        ]));
+        let rows = extract(&session(), &data, true);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title, "汇总数据清单");
+        assert_eq!(rows[0].key, "block:c");
+        assert_eq!(rows[0].status, "todo");
+        assert_eq!(rows[0].topic_order, 1);
+        assert_eq!(rows[1].title, "撰写会议纪要");
+        assert_eq!(rows[1].topic_order, 2);
+    }
+
+    #[test]
+    fn user_fragments_survive_interleaving_but_ignore_untrusted_or_removed_messages() {
+        let data = batch(json!([
+            request("a", "撰写会议纪要"),
+            request("b", ""),
+            {"kind":"text-append","messageId":"b","field":"text","offset":0,"text":"制作📅"},
+            request("c", "请继续"),
+            {"kind":"text-append","messageId":"b","field":"text","offset":4,"text":"年度报表"},
+            request("d", "编写待删除脚本"),
+            {"kind":"messages-remove","messageIds":["d"]},
+            request("e", "设计展会邀请函"),
+            {"kind":"text-append","messageId":"e","field":"text","offset":14,"text":"missing"},
+            {"kind":"message-create","message":{"id":"other","role":"user","timestamp":"2026-12-02T02:00:00Z",
+                "content":"创建不相关的报表","metadata":{"source":"automation"}}},
+            {"kind":"content-confirm","messageId":"b","subagentToolId":"x","content":"设计首页"},
+            {"kind":"text-append","messageId":"b","blockId":"hidden","field":"text","offset":8,"text":"hidden"}
+        ]));
+        let rows = extract(&session(), &data, true);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].title, "制作📅年度报表");
+        assert_eq!(rows[1].topic_order, 2);
+    }
+
+    fn sampled_rows(records: impl IntoIterator<Item = Vec<u8>>) -> Vec<Extracted> {
+        use std::io::Write;
+        let root = std::env::temp_dir();
+        let path = root.join(format!("trellis-myagents-{}.jsonl", uuid::Uuid::new_v4()));
+        let mut file = File::create(&path).unwrap();
+        for record in records {
+            file.write_all(&record).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        drop(file);
+        let mut budget = 8 * 1024 * 1024;
+        let content = sample(File::open(&path).unwrap(), &mut budget, true);
+        std::fs::remove_file(path).unwrap();
+        let (data, gap) = content.unwrap();
+        assert!(budget < 8 * 1024 * 1024);
+        extract_sample(&session(), &data, true, gap)
+    }
+
+    #[test]
+    fn recent_activity_is_read_beyond_the_old_tail_even_after_a_large_first_record() {
+        let rows = sampled_rows([
+            batch(json!([{"kind":"skip","text":"a".repeat(720 * 1024)}])),
+            batch(json!([request("b", "制作年度报表")])),
+            batch(json!([{"kind":"skip","text":"b".repeat(210 * 1024)}])),
+        ]);
+        assert_eq!(rows[0].title, "制作年度报表");
+    }
+
+    #[test]
+    fn a_gap_between_samples_must_not_assign_a_new_plan_to_the_old_request() {
+        let rows = sampled_rows([
+            batch(json!([
+                request("a", "撰写会议纪要"),
+                plan("one", "撰写会议纪要", "completed")
+            ])),
+            batch(json!([{"kind":"skip","text":"a".repeat(700 * 1024)}])),
+            batch(json!([request("b", "制作年度报表")])),
+            batch(json!([{"kind":"skip","text":"b".repeat(5200 * 1024)}])),
+            batch(json!([plan("two", "制作年度报表", "pending")])),
+            batch(json!([plan("three", "制作年度报表", "in_progress")])),
+        ]);
+        assert_eq!(rows.len(), 2);
+        let first = rows.iter().find(|row| row.title == "撰写会议纪要").unwrap();
+        let latest = rows.iter().max_by_key(|row| row.topic_order).unwrap();
+        assert_eq!(first.key, "step:0");
+        assert_eq!(first.status, "done");
+        assert_eq!(latest.title, "制作年度报表");
+        assert_eq!(latest.status, "doing");
+        assert_eq!(latest.key, "step:gap:two:0");
+        assert!(latest.topic_order > first.topic_order);
     }
 
     #[test]

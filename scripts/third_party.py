@@ -247,7 +247,13 @@ def main():
         f"Cargo: {len(rust)} packages ({components})\n"
         f"npm: {len(web)} packages (production dependency graph and Vite core)\n\n"
         "Some entries cover build-time components or unused portions of packages.\n"
-        "SQLite is listed under libsqlite3-sys. Lucide includes Feather notices."
+        "SQLite is listed under libsqlite3-sys. Lucide includes Feather notices.\n\n"
+        "Client icons identify the corresponding integrations. Names and marks belong "
+        "to their respective owners. No endorsement is implied.\n"
+        "MyAgents, DeepSeek Harness and OpenAI Codex: desktop application icons.\n"
+        "Claude: https://claude.com/icon.png\n"
+        "Gemini CLI: https://geminicli.com/brand-kit/\n"
+        "OpenCode: https://opencode.ai/brand"
     ]
     if not mac:
         sections[0] += (

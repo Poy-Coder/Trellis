@@ -339,7 +339,7 @@ export function evidence(d: Desk, u: Upkeep): Evidence[] {
       if (s)
         return {
           ref,
-          title: s.title,
+          title: s.topic || s.title,
           caption:
             (
               { failed: '会话失败', waiting: '待回复', done: '本轮结束', active: '执行中' } as Record<

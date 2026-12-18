@@ -406,7 +406,7 @@ function FilesPage({ data, now }: { data: Snapshot; now: number }) {
         <div className="afContext">
           <span>{filter.task ? '关联任务' : '来源会话'}</span>
           <strong className="ellipsis">
-            {task ? task.title : session ? session.title : filter.task || filter.session}
+            {task ? task.title : session ? session.topic || session.title : filter.task || filter.session}
           </strong>
           {filter.task && <span>含关联会话引用</span>}
           <button className="textBtn" onClick={() => d.go('artifacts')}>

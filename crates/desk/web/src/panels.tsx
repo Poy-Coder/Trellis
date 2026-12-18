@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Handoff } from './handoff'
+import { clients, resumeCommand } from './clients'
 import { Discover } from './discover'
 import { PausePanel, FollowTools } from './resume'
 import { UpkeepDetail, UpkeepAction } from './upkeep'
@@ -48,6 +49,7 @@ import {
   request,
   copy,
   itemTitle,
+  originalTitle,
   jobMode,
   jobStatus,
   jobStamp,
@@ -105,7 +107,9 @@ export function PanelView({ p, canBack }: { p: Panel; canBack: boolean }) {
       onKeyDown={(e) => {
         if (e.key === 'Tab') {
           const list = Array.from(
-            ref.current!.querySelectorAll<HTMLElement>('button:not([disabled]),input,select,textarea'),
+            ref.current!.querySelectorAll<HTMLElement>(
+              'button:not([disabled]),input,select,textarea',
+            ),
           )
           if (e.shiftKey && document.activeElement === list[0]) {
             list.at(-1)?.focus()
@@ -178,7 +182,7 @@ export function PanelView({ p, canBack }: { p: Panel; canBack: boolean }) {
           ) : p.type === 'search' ? (
             <GlobalSearch />
           ) : p.type === 'connect' ? (
-            <Connect />
+            <Connect initial={p.agent} />
           ) : (
             <EditTask p={p} />
           )}
@@ -233,10 +237,12 @@ function Locate({ p }: { p: Panel }) {
         p,
         manual
           ? Promise.resolve({ mode: 'manual', message: manual })
-          : request<JumpResult>('navigate', { agent: p.agent, session: p.sid }).catch((e: Error) => ({
-              mode: 'manual',
-              message: e.message,
-            })),
+          : request<JumpResult>('navigate', { agent: p.agent, session: p.sid }).catch(
+              (e: Error) => ({
+                mode: 'manual',
+                message: e.message,
+              }),
+            ),
       )
     }
     attempts.get(p)!.then((r) => {
@@ -247,6 +253,31 @@ function Locate({ p }: { p: Panel }) {
     }
   }, [p, ready, h.server.demo])
   if (!s) return <Missing />
+  const command = !h.server.demo && resumeCommand(s)
+  if (command)
+    return (
+      <>
+        <div className="line">
+          <Logo id={s.agent} />
+          <strong>{agentName(s.agent)}</strong>
+        </div>
+        <h3>{originalTitle(s)}</h3>
+        <p>在原项目目录打开终端，复制并运行下方命令，即可接续这段会话。Trellis 不会执行命令。</p>
+        <Code text={command} />
+        {s.workspace && (
+          <>
+            <h2>原项目目录</h2>
+            <Code text={s.workspace} />
+          </>
+        )}
+        <h2>会话编号</h2>
+        <Code text={s.id} />
+        <button className="btn" onClick={() => open(sessionPanel(s))}>
+          会话详情
+          <ArrowRight size={15} />
+        </button>
+      </>
+    )
   return (
     <>
       <div className="line">
@@ -254,7 +285,7 @@ function Locate({ p }: { p: Panel }) {
         <strong>{agentName(s.agent)}</strong>
         <State state={s.state} />
       </div>
-      <h3>{itemTitle(s)}</h3>
+      <h3>{originalTitle(s)}</h3>
       <p aria-live="polite">{result?.message || '正在请求客户端打开会话…'}</p>
       {result && result.mode !== 'invoked' && (
         <div className="group">
@@ -269,7 +300,11 @@ function Locate({ p }: { p: Panel }) {
                   ? '也可以在 Codex 搜索会话标题。'
                   : '会话 ID'}
           </p>
-          <Code text={result.term || (['myagents', 'codex'].includes(s.agent) ? itemTitle(s) : s.id)} />
+          <Code
+            text={
+              result.term || (['myagents', 'codex'].includes(s.agent) ? originalTitle(s) : s.id)
+            }
+          />
           {s.workspace && <p className="pathHint">{s.workspace}</p>}
         </div>
       )}
@@ -307,7 +342,10 @@ function JobDetail({ p }: { p: Panel }) {
       <div className="line">
         <Logo id={j.agent} />
         <strong>{agentName(j.agent)}</strong>
-        <State state={issue ? 'failed' : j.status === 'done' ? 'done' : 'idle'} label={jobStatus(j)} />
+        <State
+          state={issue ? 'failed' : j.status === 'done' ? 'done' : 'idle'}
+          label={jobStatus(j)}
+        />
       </div>
       <h3>{j.name}</h3>
       <div className="statusActions">
@@ -369,7 +407,8 @@ function JobDetail({ p }: { p: Panel }) {
 }
 function SessionDetail({ p }: { p: Panel }) {
   const { sessionJobs, go } = useDesk()
-  const { sessions, agentName, pinned, seen, save, open, docs, sessionTasks, explicit, busy } = useDesk()
+  const { sessions, agentName, pinned, seen, save, open, docs, sessionTasks, explicit, busy } =
+    useDesk()
   const s = sessions.find((s) => s.agent === p.agent && s.id === p.sid)
   if (!s) return <Missing />
   const ref = refOf(s),
@@ -399,11 +438,20 @@ function SessionDetail({ p }: { p: Panel }) {
       <div className="statusActions">
         <UpkeepAction link={{ kind: 'session', id: s.id, agent: s.agent }} />
         <OpenSession s={s} />
-        <button className="btn" onClick={() => go('artifacts', '', { agent: s.agent, session: s.id })}>
+        <button
+          className="btn"
+          onClick={() => go('artifacts', '', { agent: s.agent, session: s.id })}
+        >
           找产物
         </button>
       </div>
       <dl>
+        {itemTitle(s) !== originalTitle(s) && (
+          <>
+            <dt>原会话名</dt>
+            <dd>{originalTitle(s)}</dd>
+          </>
+        )}
         <dt>最后更新</dt>
         <dd>{time(s.updated_at)}</dd>
         {s.messages != null && (
@@ -421,7 +469,9 @@ function SessionDetail({ p }: { p: Panel }) {
         <dt>最近记录</dt>
         <dd>{s.detail || stateNames[s.state]}</dd>
       </dl>
-      {s.state === 'unknown' && <p className="hint">来源未提供可确认的执行状态，保留最后更新时间。</p>}
+      {s.state === 'unknown' && (
+        <p className="hint">来源未提供可确认的执行状态，保留最后更新时间。</p>
+      )}
       {(s.state === 'waiting' || s.state === 'failed' || (pin && s.state === 'done')) && (
         <button
           className="btn primary"
@@ -457,7 +507,7 @@ function SessionDetail({ p }: { p: Panel }) {
         </Section>
         {list.map((t) => (
           <div key={t.id} className="linked">
-            <TaskRow t={t} />
+            <TaskRow t={t} latest={s.topicTask === t.id} />
             {!explicit(s, t) && (
               <button
                 className="ico"
@@ -559,7 +609,10 @@ function RecognizedDetail({ t }: { t: Task }) {
       <div className="line">
         <Logo id={s.agent} />
         <strong>{agentName(s.agent)}</strong>
-        <State state={t.blocked ? 'failed' : t.status} label={t.blocked ? '已阻塞' : lanes[t.status]} />
+        <State
+          state={t.blocked ? 'failed' : t.status}
+          label={t.blocked ? '已阻塞' : lanes[t.status]}
+        />
         {t.localState && <small>本地标记</small>}
       </div>
       <h3>{t.title}</h3>
@@ -577,7 +630,7 @@ function RecognizedDetail({ t }: { t: Task }) {
       </div>
       <dl>
         <dt>来源会话</dt>
-        <dd>{itemTitle(s)}</dd>
+        <dd>{originalTitle(s)}</dd>
         <dt>识别依据</dt>
         <dd>
           {x.source} · {x.blocked ? '已阻塞' : lanes[x.status] || '无明确状态'}
@@ -656,7 +709,10 @@ function TaskDetail({ p }: { p: Panel }) {
   return (
     <>
       <div className="line">
-        <State state={t.blocked ? 'failed' : t.status} label={t.blocked ? '已阻塞' : tasks[t.status]} />
+        <State
+          state={t.blocked ? 'failed' : t.status}
+          label={t.blocked ? '已阻塞' : tasks[t.status]}
+        />
         <span>{projectName(t.project_id)}</span>
         <span className="spacer" />
         {t.status !== 'done' && (
@@ -811,7 +867,9 @@ function EditTask({ p }: { p: Panel }) {
   const items = sessions.filter(
     (s) =>
       (!scope || s.agent === scope) &&
-      (s.title + agentName(s.agent) + s.workspace).toLowerCase().includes(q.toLowerCase()),
+      (itemTitle(s) + s.title + agentName(s.agent) + s.workspace)
+        .toLowerCase()
+        .includes(q.toLowerCase()),
   )
   if (p.type === 'edit' && !t) return <Missing />
   if (!t && !h.projects.length)
@@ -847,7 +905,7 @@ function EditTask({ p }: { p: Panel }) {
           autoFocus
           required
           name="title"
-          defaultValue={t?.title || chosen?.title}
+          defaultValue={t?.title || (chosen && itemTitle(chosen))}
           placeholder="需要完成什么？"
           maxLength={240}
         />
@@ -856,7 +914,10 @@ function EditTask({ p }: { p: Panel }) {
         {!t && (
           <label>
             所属项目
-            <select value={project || h.projects[0]?.id} onChange={(e) => setProject(e.target.value)}>
+            <select
+              value={project || h.projects[0]?.id}
+              onChange={(e) => setProject(e.target.value)}
+            >
               {h.projects.map((proj) => (
                 <option key={proj.id} value={proj.id}>
                   {proj.name}
@@ -905,7 +966,11 @@ function EditTask({ p }: { p: Panel }) {
       </label>
       <label>
         下一步
-        <input name="next_action" defaultValue={t?.next_action || ''} placeholder="下一步要做什么？" />
+        <input
+          name="next_action"
+          defaultValue={t?.next_action || ''}
+          placeholder="下一步要做什么？"
+        />
       </label>
       {!t && (
         <label>
@@ -913,7 +978,7 @@ function EditTask({ p }: { p: Panel }) {
           {chosen ? (
             <div className="option chosen">
               <Logo id={chosen.agent} size={22} />
-              <span className="grow ellipsis">{chosen.title}</span>
+              <span className="grow ellipsis">{itemTitle(chosen)}</span>
               <button type="button" className="ico" title="取消关联" onClick={() => select('')}>
                 <X size={16} />
               </button>
@@ -938,7 +1003,7 @@ function EditTask({ p }: { p: Panel }) {
                       }}
                     >
                       <Logo id={s.agent} size={18} />
-                      <span className="ellipsis">{s.title}</span>
+                      <span className="ellipsis">{itemTitle(s)}</span>
                     </button>
                   ))}
                   {!items.length && <p>没有匹配项</p>}
@@ -1009,7 +1074,11 @@ function Note({ p }: { p: Panel }) {
     >
       <label>
         所属 Agent
-        <select disabled={!!sid || !!d || !!p.task} value={id} onChange={(e) => setId(e.target.value)}>
+        <select
+          disabled={!!sid || !!d || !!p.task}
+          value={id}
+          onChange={(e) => setId(e.target.value)}
+        >
           {id && !agents.some((a) => a.id === id) && <option value={id}>{id}</option>}
           {agents.map((a) => (
             <option key={a.id} value={a.id}>
@@ -1018,7 +1087,7 @@ function Note({ p }: { p: Panel }) {
           ))}
         </select>
       </label>
-      {sid && <div className="hint ellipsis">关联会话 · {s?.title || sid}</div>}
+      {sid && <div className="hint ellipsis">关联会话 · {s ? itemTitle(s) : sid}</div>}
       <label>
         标题
         <input
@@ -1222,32 +1291,75 @@ function InboxDetail({ p }: { p: Panel }) {
     </>
   )
 }
-function Connect() {
+function Connect({ initial }: { initial?: string }) {
   const { h, data, toast, open } = useDesk()
+  const [id, setId] = useState(initial || 'claude-code')
+  const [copying, setCopying] = useState(false)
+  const client = clients.get(id)!
+  const hasSetup = !h.server.demo && h.agents.some((a) => a.id === id)
+  const copySetup = async () => {
+    setCopying(true)
+    try {
+      const cfg = await request<{ snippet: string }>('agent-setup', { id })
+      if (!cfg.snippet) throw Error()
+      await navigator.clipboard.writeText(cfg.snippet)
+      toast('已复制 ' + client.name + ' 的私密配置，请勿分享')
+    } catch {
+      toast('无法复制配置，请在桌面应用内检查 Hub 版本和剪贴板权限')
+    } finally {
+      setCopying(false)
+    }
+  }
   const cmd =
     'python scripts/trellis_feed.py ' +
     (h.server.demo ? '--demo ' : '') +
     '--agent writer --name "写作助手" --session s-1 --title "整理产品周报" --state waiting --detail "请确认是否附上原始数据"'
   return (
     <>
+      <div className="clientPicker">
+        {[...clients].map(([key, entry]) => (
+          <button key={key} aria-pressed={id === key} disabled={copying} onClick={() => setId(key)}>
+            <Logo id={key} size={24} />
+            {entry.name}
+          </button>
+        ))}
+      </div>
+      <div className="clientSetup">
+        <strong>本地自动识别</strong>
+        <p>{client.summary}。在客户端开始会话后，回到 Trellis 点同步即可。无需配置模型或 MCP。</p>
+        <code>{client.location}</code>
+        {client.resume && <p>在会话详情点「打开原会话」，可复制对应的终端恢复命令。</p>}
+        <strong>接入 MCP · 可选</strong>
+        <p>如需 Agent 主动上报进度或提交记忆，可单独启用 MCP。{client.setup}</p>
+        {hasSetup ? (
+          <>
+            <p>配置包含该 Agent 的本机访问令牌。只合并 Trellis 条目，请勿上传或粘贴到聊天。</p>
+            <button className="btn" disabled={copying} onClick={copySetup}>
+              <Copy size={15} />
+              复制私密 MCP 配置
+            </button>
+          </>
+        ) : (
+          <p>
+            {h.server.demo
+              ? '演示模式不读取真实配置。'
+              : '重启新版 Hub 后可复制此客户端的专用配置。'}
+          </p>
+        )}
+      </div>
+      <h2>接入其他 Agent</h2>
       <button className="btn primary" onClick={() => open({ type: 'discover' })}>
         <Search size={15} />
         让助手识别本机 Agent
       </button>
-      <h2>已有的桌面客户端</h2>
-      <p>
-        MyAgents、DSH 和 Codex 会自动读取本机索引。要查看明确的任务进度，可使用已配置的 Trellis MCP
-        上报任务编号、进度与会话 ID。
-      </p>
-      <h2>接入其他 Agent</h2>
       <p>
         在项目根目录运行示例，或者把这条命令加进 Agent 的执行回调。再次上报时保持 Agent 和会话 ID
         相同，修改状态与说明即可。
       </p>
       <Code text={cmd} />
       <p>
-        支持 active、waiting、failed、done、idle、unknown。也可用 --memory-id、--memory-title 和 --memory
-        一起提交会话记忆。请勿传入凭据或完整对话。
+        支持 active、waiting、failed、done、idle、unknown。也可用 --memory-id、--memory-title 和
+        --memory 一起提交会话记忆。请勿传入凭据或完整对话。
       </p>
       <h2>本地接入目录</h2>
       <Code text={data.directory} />
@@ -1288,7 +1400,7 @@ function GlobalSearch() {
     ...sessions
       .filter((s) => sessionMatch(s, q))
       .slice(0, 6)
-      .map((s) => ({ p: sessionPanel(s), title: s.title, agent: s.agent, label: '会话' })),
+      .map((s) => ({ p: sessionPanel(s), title: itemTitle(s), agent: s.agent, label: '会话' })),
     ...recent
       .filter((t) => taskMatch(t, q))
       .slice(0, 6)

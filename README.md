@@ -30,9 +30,9 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 
 | 电脑 | 压缩包 |
 | --- | --- |
-| Windows x64 | `Trellis-v0.7.0-windows-x64.zip` |
-| Apple 芯片 Mac，macOS 14 或更新 | `Trellis-v0.7.0-macos-arm64.zip` |
-| Intel Mac，macOS 14 或更新 | `Trellis-v0.7.0-macos-x86_64.zip` |
+| Windows x64 | `Trellis-v0.8.0-windows-x64.zip` |
+| Apple 芯片 Mac，macOS 14 或更新 | `Trellis-v0.8.0-macos-arm64.zip` |
+| Intel Mac，macOS 14 或更新 | `Trellis-v0.8.0-macos-x86_64.zip` |
 
 ### macOS
 
@@ -42,7 +42,7 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 
 ### Windows
 
-1. 从 [Releases](https://github.com/Poy-Coder/Trellis/releases/latest) 下载 `Trellis-v0.7.0-windows-x64.zip`，完整解压到当前用户可写的目录。需要 Windows x64 和 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。请保留压缩包中同目录的程序和 DLL。
+1. 从 [Releases](https://github.com/Poy-Coder/Trellis/releases/latest) 下载 `Trellis-v0.8.0-windows-x64.zip`，完整解压到当前用户可写的目录。需要 Windows x64 和 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。请保留压缩包中同目录的程序和 DLL。
 2. 在解压目录打开 PowerShell，运行 `.\Trellis.exe --demo`。演示库和正式库分开，演示模式跳过真实客户端扫描。
 3. 进入「任务看板」，打开一条任务，再点「生成交接工单」。先查看精简版，按需补充下一步、记忆和产物路径。
 4. 想接入自己的工作时，从系统托盘右键选择「退出 Trellis」，然后双击 `Trellis.exe`。直接关闭窗口会保留后台工作台。
@@ -78,8 +78,13 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 | MyAgents | 读取本机索引、任务、周期计划和记忆 | 按会话标题搜索 |
 | DeepSeek Harness（DSH） | 读取本机会话与任务记录 | 搜索主会话编号 |
 | Codex | 读取本地索引、目标、计划和会话片段 | 调用已注册的会话链接 |
+| Claude Code | 项目会话、同会话任务、项目记忆和全局指令 | 复制 `claude --resume` 命令 |
+| Gemini CLI | 本地项目聊天、待办清单和全局指令 | 复制 `gemini --resume` 命令 |
+| OpenCode | 本地 SQLite 会话、待办和全局指令 | 复制 `opencode -s` 命令 |
 | 其他客户端 | 接入助手映射本地文件，或使用 [JSON 上报](docs/SESSION_FEED.md) | 按来源提供的标识手动定位 |
 | 支持 MCP 的 Agent | [连接本机 Hub](docs/INTEGRATION.md)，主动上报进度和提交记忆建议 | 取决于执行客户端 |
+
+六个内置来源均支持本地只读识别和离线图标。在「接入设置 → 接入说明」查看默认路径和可选 MCP 配置。命令行客户端请在原项目目录运行恢复命令。
 
 macOS 上，Codex 可请求打开原会话，MyAgents 和 DSH 会尝试唤起客户端，随后可复制搜索词手动定位。
 

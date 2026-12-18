@@ -4,7 +4,11 @@ export type Agent = { id: string; name: string; kind: string; last_seen?: string
 export type Session = {
   agent: string
   id: string
+  /** Keep the client's actual title intact for deep links and history search. */
   title: string
+  topic?: string
+  topicTask?: string
+  multipleTopics?: boolean
   updated_at: string
   state: string
   workspace: string
@@ -43,6 +47,7 @@ export type Extracted = {
   blocked: boolean
   source: string
   updated_at: string
+  topic_order?: number
 }
 export type Doc = {
   task?: string
@@ -218,8 +223,9 @@ export const pages: Record<Page, string> = {
   attention: '待处理',
   settings: '接入设置',
 }
-export const nameOf = (a: Agent[], id?: string) => a.find((i) => i.id === id)?.name || id || '未分配'
-export const sessionKey = (s: Session) => JSON.stringify([s.agent, s.id])
+export const nameOf = (a: Agent[], id?: string) =>
+  a.find((i) => i.id === id)?.name || id || '未分配'
+export const sessionKey = (s: Pick<Session, 'agent' | 'id'>) => JSON.stringify([s.agent, s.id])
 export const sessionPanel = (s: Session): Panel => ({ type: 'session', agent: s.agent, sid: s.id })
 export const refOf = (s: Session) => ({ agent: s.agent, session: s.id })
 export const stamp = (s: Session) => s.updated_at + '|' + s.state
@@ -275,7 +281,8 @@ export const single = (t: string) =>
     .replace(/\s+/g, ' ')
     .trim()
 export const order = (a: string, b: string) => Date.parse(b) - Date.parse(a)
-export const itemTitle = (s: Session) => s.title.trim() || s.id
+export const originalTitle = (s: Session) => s.title.trim() || s.id
+export const itemTitle = (s: Session) => s.topic || originalTitle(s)
 export type Alert = {
   key: string
   kind: string
@@ -290,26 +297,36 @@ export type Alert = {
 export function index(data: Data) {
   const { hub: h, local: l } = data
   const agents = [...h.agents, ...data.feeds]
-  const sessions = data.sessions.slice().sort((a, b) => order(a.updated_at, b.updated_at))
+  // Display titles are derived afresh on each sync. Never rewrite the original
+  // object (it may be reused on refresh) or use a title for session identity.
+  const sessions: Session[] = data.sessions
+    .map((s) => ({ ...s, topic: undefined, topicTask: undefined, multipleTopics: false }))
+    .sort((a, b) => order(a.updated_at, b.updated_at))
+  const bySession = new Map(sessions.map((s) => [sessionKey(s), s]))
+  const topics = new Map<Session, Map<string, number>>()
   const docs = [...l.notes, ...data.feed_docs, ...h.memory_docs].sort((a, b) =>
     order(a.captured_at, b.captured_at),
   )
   const found: Task[] = []
   const hidden: Task[] = []
   for (const x of data.extracted) {
-    const s = sessions.find((s) => s.agent === x.agent && s.id === x.session)
+    const s = bySession.get(sessionKey({ agent: x.agent, id: x.session }))
     if (!s) continue
-    if (
-      h.tasks.some(
-        (t) =>
-          t.title.trim() === x.title &&
-          ((t.driver_agent === x.agent && t.session_ref === x.session) ||
-            l.links.some((m) => m.task === t.id && m.agent === x.agent && m.session === x.session)),
-      )
+    const existing = h.tasks.find(
+      (t) =>
+        t.title.trim() === x.title &&
+        ((t.driver_agent === x.agent && t.session_ref === x.session) ||
+          l.links.some((m) => m.task === t.id && m.agent === x.agent && m.session === x.session)),
     )
-      continue
     const id = 'auto:' + JSON.stringify([x.agent, x.session, x.key])
     const localState = l.flags[id]
+    if (x.topic_order && localState !== 'hidden') {
+      const orders = topics.get(s) || new Map<string, number>()
+      const taskId = existing?.id ?? id
+      orders.set(taskId, Math.max(orders.get(taskId) || 0, x.topic_order))
+      topics.set(s, orders)
+    }
+    if (existing) continue
     const status = (localState !== 'hidden' && localState) || x.status || 'unsure'
     const task: Task = {
       id,
@@ -369,11 +386,65 @@ export function index(data: Data) {
   const pinned = (s: Session) => !!markOf(s)?.pinned
   const seen = (s: Session) => markOf(s)?.seen === stamp(s)
   const explicit = (s: Session, t: Task) => s.agent === t.driver_agent && s.id === t.session_ref
+  const manual = new Map<string, Set<Session>>()
+  for (const link of l.links) {
+    const s = bySession.get(sessionKey({ agent: link.agent, id: link.session }))
+    if (!s) continue
+    const refs = manual.get(link.task) || new Set<Session>()
+    refs.add(s)
+    manual.set(link.task, refs)
+  }
+  const taskSessions = (t: Task) => {
+    const refs = new Set(manual.get(t.id))
+    if (t.driver_agent && t.session_ref) {
+      const s = bySession.get(sessionKey({ agent: t.driver_agent, id: t.session_ref }))
+      if (s) refs.add(s)
+    }
+    return [...refs].sort((a, b) => order(a.updated_at, b.updated_at))
+  }
   const linked = (s: Session, t: Task) =>
-    explicit(s, t) || l.links.some((m) => m.agent === s.agent && m.session === s.id && m.task === t.id)
-  const taskSessions = (t: Task) => sessions.filter((s) => linked(s, t))
-  const sessionTasks = (s: Session) =>
-    recent.filter((t) => linked(s, t)).sort((a, b) => Number(!!a.found) - Number(!!b.found))
+    explicit(s, t) || taskSessions(t).some((ref) => ref.agent === s.agent && ref.id === s.id)
+  const grouped = new Map<string, Task[]>()
+  for (const t of recent) {
+    for (const s of taskSessions(t)) {
+      const key = sessionKey(s)
+      const rows = grouped.get(key) || []
+      rows.push(t)
+      grouped.set(key, rows)
+    }
+  }
+  const sessionTasks = (s: Session) => grouped.get(sessionKey(s)) || []
+  for (const s of sessions) {
+    const rows = sessionTasks(s)
+    const orders = topics.get(s)
+    // A local status change or an old blocked checklist must not become the
+    // subject of a newer request. Ranks only have meaning within one thread.
+    const rank = (t: Task) => orders?.get(t.id) || 0
+    rows.sort((a, b) => rank(b) - rank(a) || Number(!!a.found) - Number(!!b.found))
+    let latest = rows.find((t) => rank(t) > 0)
+    if (!latest) {
+      // Feeds that supply no user-turn order can still report distinct tasks
+      // with real timestamps. Ignore manually linked work from other sessions.
+      const timed = rows
+        .filter(
+          (t) =>
+            explicit(s, t) &&
+            !t.found?.key.startsWith('session-title') &&
+            Number.isFinite(Date.parse(t.updated_at)),
+        )
+        .sort((a, b) => order(a.updated_at, b.updated_at))
+      if (timed.length > 1 && order(timed[0].updated_at, timed[1].updated_at) < 0) {
+        latest = timed[0]
+        rows.splice(rows.indexOf(latest), 1)
+        rows.unshift(latest)
+      }
+    }
+    if (latest) {
+      s.topic = latest.title.trim()
+      s.topicTask = latest.id
+      s.multipleTopics = orders ? new Set(orders.values()).size > 1 : true
+    }
+  }
   const taskAgent = (t: Task) => t.driver_agent || l.links.find((m) => m.task === t.id)?.agent
   const inAgent = (t: Task, id: string) =>
     !id || t.driver_agent === id || l.links.some((m) => m.task === t.id && m.agent === id)
@@ -529,7 +600,10 @@ export function index(data: Data) {
   }
 }
 const key = document.querySelector<HTMLMetaElement>('meta[name=desk]')!.content
-export async function request<T = Record<string, unknown>>(op: string, p: unknown = {}): Promise<T> {
+export async function request<T = Record<string, unknown>>(
+  op: string,
+  p: unknown = {},
+): Promise<T> {
   const res = await fetch('/desk/' + op, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Trellis': key },

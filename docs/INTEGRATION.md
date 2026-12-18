@@ -11,15 +11,16 @@
 
 ## 只读查看
 
-MyAgents、DSH 和 Codex 已有内置适配器。第一次使用可打开一段已知会话，在工作台核对标题、来源与更新时间。新客户端可指定本地文件或目录，在接入助手中试读 JSON、JSONL、标准 SQLite 或 UTF-8 文本。核对标题、编号、状态与所属会话，再保存映射。
+MyAgents、DSH、Codex、Claude Code、Gemini CLI 和 OpenCode 已有内置适配器。它们在「接入设置」中默认可见，首次本地识别不需要 MCP，也不会启动客户端。第一次使用可打开一段已知会话，在工作台核对标题、来源与更新时间。新客户端可指定本地文件或目录，在接入助手中试读 JSON、JSONL、标准 SQLite 或 UTF-8 文本。核对标题、编号、状态与所属会话，再保存映射。
 
 把识别出的任务关联到中枢任务后，后续查询和交接可以沿关联返回源记录。字段不全、同名会话或客户端格式变更时，先核对任务详情里的依据。详见[读取范围、映射和原会话定位](DESKTOP.md)。
 
 ## 连接 MCP
 
 1. 启动 Trellis。正式地址默认为 `http://127.0.0.1:17873/mcp`，演示地址为 `http://127.0.0.1:17874/mcp`。协议为 Streamable HTTP。无需 MCP 时可以跳过以下全部步骤。
-2. 在解压目录运行 `.\hub-ui.exe --page agents`。如果当前运行的是演示版，改用 `.\hub-ui.exe --hub http://127.0.0.1:17874 --page agents`。源码开发时可使用 `.\run.ps1 -Classic -Page agents`，演示模式另加 `-Demo`。
-3. 在经典版「Agent」中找到相应客户端，点「查看接入配置」。按该客户端显示的格式填写端点和请求头。每个来源都有自己的令牌，请分开保管。
+2. 正式版在「接入设置」选择对应来源的「接入说明」，点「复制私密 MCP 配置」。复制操作会使用系统剪贴板，请注意剪贴板历史和跨设备同步。配置只用于选定的客户端。若后台仍是旧版 Hub，请先重新启动配套的新版 Hub。
+3. 也可使用 Windows 经典版。在解压目录运行 `.\hub-ui.exe --page agents`。如果当前运行的是演示版，改用 `.\hub-ui.exe --hub http://127.0.0.1:17874 --page agents`。源码开发时可使用 `.\run.ps1 -Classic -Page agents`，演示模式另加 `-Demo`。
+   在经典版「Agent」中找到相应客户端，点「查看接入配置」。按该客户端显示的格式填写端点和请求头。每个来源都有自己的令牌，请分开保管。
 4. 保存前备份客户端设置，保留其他已启用的 MCP 服务。重新载入客户端配置或启动新会话。先让 Agent 调用 `get_context`，核对结果与当前工作区是否一致。只有在你准备好让该 Agent 上报任务时才允许写入。
 
 | 客户端 | 如何应用工作台生成的配置 |
@@ -27,6 +28,9 @@ MyAgents、DSH 和 Codex 已有内置适配器。第一次使用可打开一段�
 | MyAgents | 在 MCP 工具设置里添加 HTTP 服务，核对 URL 和请求头。把服务同时加入全局可用列表与目标 Agent 的工具列表。 |
 | DeepSeek Harness | 按配置页说明，将显示的两个文件保存到独立的本地目录，通过客户端的插件管理启用。 |
 | Codex | 将配置片段合并到本机 MCP 配置，已有 `[mcp_servers.trellis]` 时请修改该段，避免重复。使用客户端提供的审批设置。 |
+| [Claude Code](https://code.claude.com/docs/en/mcp) | 在用户级 `~/.claude.json` 的 `mcpServers` 下合并 `trellis`，使用 HTTP 传输。在 Claude Code 里用 `/mcp` 检查。 |
+| [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/) | 合并到 `~/.gemini/settings.json` 的 `mcpServers`。使用 `httpUrl` 连接本机服务。 |
+| [OpenCode](https://opencode.ai/docs/mcp-servers/) | 合并到 `~/.config/opencode/opencode.json` 的 `mcp`，保留 `type` 为 `remote` 和专用请求头。 |
 
 客户端版本不同，入口可能变化。生成的片段可能含完整的 `Authorization` 请求头。**不要把配置片段、令牌或截图贴到 Issue、公开仓库或聊天里。** 本机 Hub 的管理接口面向同一台受信任电脑上的程序，请勿将其转发到公网或局域网。
 

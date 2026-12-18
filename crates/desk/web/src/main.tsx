@@ -76,13 +76,13 @@ function App() {
     setMsg(text)
     notice.current = window.setTimeout(() => setMsg(''), 3200)
   }, [])
-  const sync = useCallback(async () => {
+  const refresh = useCallback(async (rescan = false) => {
     polling.current = true
     lastPoll.current = Date.now()
     const n = ++round.current
     setLoading(true)
     try {
-      const d = await request<Data>('state', { rev: current.current?.rev })
+      const d = await request<Data>('state', { rev: current.current?.rev, rescan })
       if (n !== round.current) return
       d.hub.memory_docs ??= current.current?.hub.memory_docs || []
       current.current = d
@@ -98,6 +98,7 @@ function App() {
       }
     }
   }, [])
+  const sync = useCallback(() => refresh(), [refresh])
   const save: Desk['save'] = async (op, p, msg, after) => {
     if (busy) return false
     setBusy(true)
@@ -298,7 +299,7 @@ function App() {
             <div className="spacer" />
             <button
               className="sync"
-              onClick={sync}
+              onClick={() => refresh(true)}
               disabled={loading}
               title="每 15 秒同步，点击立即刷新"
             >

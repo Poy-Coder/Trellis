@@ -259,18 +259,6 @@ nav button {
   vertical-align: middle;
   object-fit: contain;
 }
-.logo.mark {
-  display: inline-grid;
-  place-items: center;
-  color: white;
-  background: linear-gradient(135deg, #028788, #05635f);
-}
-.logo.myagents {
-  background: linear-gradient(135deg, #9753df, #6d3cbe);
-}
-.logo.dsh {
-  background: linear-gradient(135deg, #507ffc, #254bc6);
-}
 .generic,
 .square,
 .dbIcon,
@@ -355,7 +343,7 @@ nav button {
   overflow: auto;
   scrollbar-width: thin;
 }
-@media (max-height: 875px) {
+@media (max-height: 980px) {
   .sidebar .brand {
     height: 69px;
   }
@@ -363,10 +351,24 @@ nav button {
     gap: 2px;
   }
   .navScroll nav button {
-    height: 38px;
+    height: clamp(31px, calc((100vh - 304px) / 15), 42px);
   }
   .navScroll .sep {
     margin: 14px 25px 10px;
+  }
+}
+@media (max-height: 765px) {
+  .sidebar .brand {
+    height: 56px;
+  }
+  .navScroll nav {
+    gap: 1px;
+  }
+  .sidebar .bottom {
+    padding-bottom: 6px;
+  }
+  .sidebar .hubStatus {
+    padding-block: 10px;
   }
 }
 nav {
@@ -613,6 +615,15 @@ h2 {
 }
 .ac-dsh {
   --chart: #348ef0;
+}
+.ac-claude-code {
+  --chart: #cb6845;
+}
+.ac-gemini-cli {
+  --chart: #4179e5;
+}
+.ac-opencode {
+  --chart: #59647d;
 }
 .agentHead {
   width: 100%;
@@ -1209,6 +1220,70 @@ em {
 .configRow p {
   margin-top: 2px;
 }
+.configRow > .btn {
+  flex-shrink: 0;
+  min-height: 32px;
+  padding: 0 12px;
+}
+.clientPicker {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.clientPicker button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 49px;
+  font-weight: 500;
+  font-size: 13px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.clientPicker button:hover {
+  background: var(--hover);
+}
+.clientPicker button[aria-pressed='true'] {
+  border-color: var(--primary);
+  color: var(--accent);
+  background: var(--tint);
+}
+.clientSetup {
+  background: #f8f9fc;
+  border-radius: 12px;
+  padding: 17px 19px;
+  display: grid;
+  justify-items: start;
+  gap: 7px;
+  margin-bottom: 22px;
+}
+.clientSetup strong + p {
+  margin: 0;
+}
+.clientSetup strong:not(:first-child) {
+  margin-top: 9px;
+}
+.clientSetup code {
+  color: #474f6b;
+}
+.clientSetup + h2 + button {
+  margin: 12px 0;
+}
+@media (max-width: 900px) {
+  .configRow {
+    flex-wrap: wrap;
+  }
+  .configRow > .grow {
+    min-width: 145px;
+  }
+}
+@media (max-width: 630px) {
+  .clientPicker {
+    grid-template-columns: 1fr 1fr;
+  }
+}
 .info p {
   margin-bottom: 14px;
 }
@@ -1366,6 +1441,14 @@ dd {
 }
 .group .linked .taskRow {
   min-width: 0;
+}
+.latestTopic {
+  flex: none;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: #efedff;
+  color: #5444c7;
+  font-size: 12px;
 }
 .sheet .group .section {
   gap: 16px;

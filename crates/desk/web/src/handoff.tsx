@@ -84,7 +84,13 @@ function related(d: Desk, session: Session | undefined, title: string, task?: Ta
   const notes: string[] = []
   const exact = task ? d.data.local.notes.filter((m) => m.task === task.id) : []
   const direct = session
-    ? d.docs.filter((m) => !m.task && m.source_id === session.agent && m.session === session.id)
+    ? d.docs.filter(
+        (m) =>
+          !m.task &&
+          m.source_id === session.agent &&
+          m.session === session.id &&
+          (!task || !session.multipleTopics || relevant(m.title)),
+      )
     : []
   const local = d.docs.filter(
     (m) =>
@@ -257,7 +263,10 @@ export function prepareHandoff(d: Desk, p: Panel) {
   const session = base.sessions[0]
   const { notes, siblings } = related(d, session, base.title, task)
   const folder = workspace(job?.workspace || session?.workspace)
-  const sessionTitle = safe(session?.title, 80)
+  // In a reused conversation the first title and latest excerpt can both
+  // concern a different task. Keep explicit task notes and opt-in history.
+  const shared = !!task && !!session?.multipleTopics
+  const sessionTitle = shared ? '' : safe(session?.title, 80)
   return {
     ...base,
     taskId: task?.id,
@@ -267,7 +276,8 @@ export function prepareHandoff(d: Desk, p: Panel) {
     folder,
     agent: base.who ? safe(d.agentName(base.who), 40) : '',
     sessionTitle: sessionTitle !== session?.id && sessionTitle !== base.title ? sessionTitle : '',
-    sessionDetail: safe(session?.detail, 130),
+    sessionDetail: shared ? '' : safe(session?.detail, 130),
+    shared,
     demo: d.h.server.demo,
   }
 }
@@ -556,7 +566,7 @@ function Composer({ source: f }: { source: Facts }) {
   const [path, setPath] = useState(true)
   const s = f.session
   const available = !f.demo && !!s && ['myagents', 'codex', 'dsh'].includes(s.agent)
-  const [history, setHistory] = useState(available && !f.summary)
+  const [history, setHistory] = useState(available && !f.summary && !f.shared)
   const [fragments, setFragments] = useState<string[]>()
   const [edited, setEdited] = useState<string>()
   const [outputs, setOutputs] = useState<Output[]>([])
@@ -697,6 +707,7 @@ function Composer({ source: f }: { source: Facts }) {
             {!!f.notes.length && choose('关联记忆', memory, setMemory)}
             {!!f.siblings.length && choose('相关任务', linked, setLinked)}
             {available && choose('近期会话', history, setHistory)}
+            {available && f.shared && <small>会话包含多个任务，近期摘录可能涉及其他任务。</small>}
             {available && history && !fragments?.length && (
               <small>{fragments ? '无可用片段' : '读取本机摘要…'}</small>
             )}

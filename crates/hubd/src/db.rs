@@ -276,6 +276,42 @@ fn ensure_agents(conn: &Connection) -> Result<()> {
             transport: "HTTP MCP",
             ord: 2,
         },
+        AgentSeed {
+            id: "claude-code",
+            name: "Claude Code",
+            kind: "claude-code",
+            tagline: "Anthropic Claude Code",
+            description: "按项目跟进本地会话、任务清单与项目记忆。",
+            accent: "#CE674B",
+            capabilities: &["会话记录", "任务清单", "项目记忆", "MCP 工具"],
+            model_hint: "Claude Code",
+            transport: "HTTP MCP",
+            ord: 3,
+        },
+        AgentSeed {
+            id: "gemini-cli",
+            name: "Gemini CLI",
+            kind: "gemini-cli",
+            tagline: "Google Gemini CLI",
+            description: "查看各工作区的会话、用户请求与执行清单。",
+            accent: "#4279E7",
+            capabilities: &["会话记录", "任务清单", "MCP 工具"],
+            model_hint: "Gemini CLI",
+            transport: "HTTP MCP",
+            ord: 4,
+        },
+        AgentSeed {
+            id: "opencode",
+            name: "OpenCode",
+            kind: "opencode",
+            tagline: "OpenCode",
+            description: "从本地会话库跟进多模型任务和待办状态。",
+            accent: "#4D5265",
+            capabilities: &["会话记录", "任务清单", "MCP 工具"],
+            model_hint: "OpenCode",
+            transport: "HTTP MCP",
+            ord: 5,
+        },
     ];
     for seed in &seeds {
         insert_agent_if_missing(conn, seed)?;
@@ -744,6 +780,27 @@ impl Store {
                     "启用后，新会话可以发现 Trellis 工具。保留客户端的审批设置，先用 get_context 核对连接。".into(),
                 ],
             ),
+            "claude-code" | "gemini-cli" | "opencode" => {
+                let headers = serde_json::json!({"Authorization":format!("Bearer {token}")});
+                let (config, hint) = match kind.as_str() {
+                    "claude-code" => (
+                        serde_json::json!({"mcpServers":{"trellis":{"type":"http","url":endpoint,"headers":headers}}}),
+                        "合并到用户级 ~/.claude.json 的 mcpServers。进入 Claude Code 后用 /mcp 核对连接。",
+                    ),
+                    "gemini-cli" => (
+                        serde_json::json!({"mcpServers":{"trellis":{"httpUrl":endpoint,"headers":headers}}}),
+                        "合并到 ~/.gemini/settings.json 的 mcpServers。进入 Gemini CLI 后用 /mcp list 核对连接。",
+                    ),
+                    _ => (
+                        serde_json::json!({"mcp":{"trellis":{"type":"remote","url":endpoint,"headers":headers,"enabled":true}}}),
+                        "合并到用户级 ~/.config/opencode/opencode.json 的 mcp。用 opencode mcp list 核对连接。",
+                    ),
+                };
+                ("json", serde_json::to_string_pretty(&config)?, vec![
+                    hint.into(),
+                    "仅添加 trellis 条目，保留其他设置。配置含本机专用凭据，请勿上传或发到聊天中。".into(),
+                ])
+            }
             other => bail!("unsupported agent kind: {other}"),
         };
         Ok(AgentSetup {
@@ -2586,6 +2643,34 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("hub.db"), false).unwrap();
         (store, dir)
+    }
+
+    #[test]
+    fn cli_setup_and_inbox_are_isolated_on_upgrade() {
+        let (db, dir) = test_store();
+        let endpoint = "http://127.0.0.1:9412/mcp";
+        let existing = db.agent_setup("codex", endpoint).unwrap().snippet;
+        // Simulate a Hub last opened before the three CLI readers shipped.
+        db.lock().execute_batch("DELETE FROM agents WHERE ord >= 3; DELETE FROM memory_sources WHERE ord >= 4;").unwrap();
+        drop(db);
+        let db = Store::open(&dir.join("hub.db"), false).unwrap();
+        assert!(db.agent_setup("codex", endpoint).unwrap().snippet == existing);
+        for id in ["claude-code", "gemini-cli", "opencode"] {
+            let setup = db.agent_setup(id, endpoint).unwrap();
+            let cfg: Value = serde_json::from_str(&setup.snippet).unwrap();
+            let key = if id == "opencode" { "mcp" } else { "mcpServers" };
+            let item = &cfg[key]["trellis"];
+            let url = if id == "gemini-cli" { "httpUrl" } else { "url" };
+            assert_eq!(item[url], endpoint);
+            let token = item["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap();
+            let agent = db.authenticate(token).unwrap();
+            assert_eq!(agent.id, id);
+            let memory = db.submit_memory(&agent, &json!({"summary": "每周复核进度"})).unwrap();
+            db.resolve_inbox(&memory.id, true, None).unwrap();
+            let count: i64 = db.lock().query_row("SELECT snapshot_count FROM memory_sources WHERE id=?1", [id], |r| r.get(0)).unwrap();
+            assert_eq!(count, 1);
+        }
+        cleanup(db, dir);
     }
 
     fn cleanup(store: Store, dir: std::path::PathBuf) {

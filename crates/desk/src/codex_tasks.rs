@@ -1,12 +1,40 @@
-//! Prefer structured goals and checklist snapshots. A user request is only
-//! a fallback, and a completed chat turn never marks a request as done.
-use super::{codex_home, database, rollout_tail, Session, EVENT_LIMIT, LIMIT};
+//! Keep independent requests across turns, even when the same thread has
+//! a goal or a plan. A completed chat turn never marks a request as done.
+use super::{codex_home, database, open_rollout, tail, Session, EVENT_LIMIT, LIMIT};
 use crate::{extract::request_titles, Extracted};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use std::hash::{DefaultHasher, Hasher};
+
+const MIB: u64 = 1024 * 1024;
+// Preserve a tail for every selected session (20 MiB in total). Spend at
+// most another 44 MiB on long user threads, newest first. A single turn's
+// tool output can exceed the original 1 MiB and bury the request entirely.
+const EXTRA_BYTES: u64 = 44 * MIB;
+const REQUEST_LIMIT: usize = 48;
+
+fn task_tail(
+    file: &mut std::fs::File,
+    rank: usize,
+    child: bool,
+    extra: &mut u64,
+) -> Option<Vec<u8>> {
+    let (base, cap) = if rank < 10 {
+        (MIB, 16 * MIB)
+    } else {
+        (MIB / 4, MIB)
+    };
+    let mut limit = base;
+    if !child && *extra > 0 {
+        let size = file.metadata().ok()?.len();
+        let more = size.min(cap).saturating_sub(base).min(*extra);
+        *extra -= more;
+        limit += more;
+    }
+    tail(file, limit).ok()
+}
 
 pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
     let mut selected: Vec<_> = sessions.iter().filter(|s| s.agent == "codex").collect();
@@ -29,6 +57,7 @@ pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
     let goals = database(&home, "goals_").ok().flatten();
     let root = home.join("sessions");
     let mut out = Vec::new();
+    let mut extra = EXTRA_BYTES;
     let Ok(mut query) =
         index.prepare("SELECT rollout_path FROM threads WHERE id=?1 AND archived=0")
     else {
@@ -39,11 +68,11 @@ pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
             continue;
         };
         let mut batch = Batch::default();
-        // At most 20 MiB across all sessions. Never follow arbitrary file paths
-        // from a feed or open an archived rollout.
+        let child = s.title.starts_with("子 Agent · ");
         if i < EVENT_LIMIT {
-            let bytes = if i < 10 { 1024 * 1024 } else { 256 * 1024 };
-            if let Some(tail) = rollout_tail(&root, &path, &s.id, bytes) {
+            if let Some(tail) = open_rollout(&root, &path, &s.id)
+                .and_then(|mut file| task_tail(&mut file, i, child, &mut extra))
+            {
                 batch = events(s, &tail);
             }
         }
@@ -51,23 +80,11 @@ pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
             // The current row overrides historical events, including a cleared goal.
             batch.goal = indexed_goal(db, s);
         }
-        if !s.title.starts_with("子 Agent · ") {
+        if !child {
+            batch.add_first(first_requests(&index, s).unwrap_or_default());
             batch.mark_unfinished(s);
-            if batch.goal.is_none() && batch.steps.is_empty() {
-                for first in first_requests(&index, s).unwrap_or_default() {
-                    if batch.requests.iter().all(|r| r.key != first.key) {
-                        out.push(first);
-                    }
-                }
-            }
-            // A later user request can start a new task after an older plan.
-            out.extend(batch.requests.into_iter().filter(|r| {
-                batch
-                    .goal
-                    .iter()
-                    .chain(&batch.steps)
-                    .all(|step| r.updated_at > step.updated_at && r.title != step.title)
-            }));
+            batch.merge_topics();
+            out.extend(batch.requests);
         }
         out.extend(batch.goal);
         out.extend(batch.steps);
@@ -105,6 +122,11 @@ fn task(s: &Session, kind: &str, name: &str, status: &str, at: DateTime<Utc>) ->
         }
         .into(),
         updated_at: at.to_rfc3339_opts(SecondsFormat::Millis, true),
+        topic_order: if kind == "request" {
+            at.timestamp_millis().max(1) as u64
+        } else {
+            0
+        },
     })
 }
 
@@ -155,9 +177,13 @@ struct Batch {
     goal: Option<Extracted>,
     requests: Vec<Extracted>,
     progress: Option<Progress>,
-    // Requests are read newest first. Only the most recent user message
-    // belonging to the open turn can provide its task(s).
+    // The latest direct request in the open turn, or the single request
+    // referred to by an explicit "continue" in a subsequent turn.
     current: Option<std::ops::Range<usize>>,
+    planned: bool,
+    // Only a sole request immediately before the latest complete plan
+    // in the same turn can be represented by a differently worded step.
+    completed_by_plan: bool,
 }
 
 struct Progress {
@@ -186,6 +212,51 @@ impl Progress {
 }
 
 impl Batch {
+    fn add_first(&mut self, first: Vec<Extracted>) {
+        // Imported databases can have a creation stamp later than the
+        // recorded turns. The index fallback cannot outrank a real request.
+        let first_event = self.requests.iter().map(|r| r.topic_order).min();
+        for mut row in first {
+            if let Some(order) = first_event {
+                row.topic_order = row.topic_order.min(order.saturating_sub(1));
+            }
+            if self.requests.iter().all(|r| r.key != row.key) {
+                self.requests.push(row);
+            }
+        }
+    }
+
+    // A matching goal or plan supplies the status and stable task key. Its
+    // update time is not evidence that the user just changed the subject.
+    fn merge_topics(&mut self) {
+        let structured = self.goal.iter_mut().chain(&mut self.steps);
+        for row in structured {
+            if let Some(request) = self.requests.iter().find(|r| r.title == row.title) {
+                row.topic_order = request.topic_order;
+            }
+        }
+        // Only a single-topic conversation can safely use a differently
+        // worded plan as a fallback. Later updates may refer to an old topic.
+        if self.completed_by_plan
+            && self.requests.len() == 1
+            && self.goal.is_none()
+            && self
+                .steps
+                .iter()
+                .all(|step| step.topic_order == 0 && step.status == "done")
+        {
+            if let Some(step) = self.steps.first_mut() {
+                step.topic_order = self.requests.remove(0).topic_order;
+            }
+        }
+        self.requests.retain(|r| {
+            self.goal
+                .iter()
+                .chain(&self.steps)
+                .all(|t| t.title != r.title)
+        });
+    }
+
     fn mark_unfinished(&mut self, s: &Session) {
         let Some(p) = self.progress.take() else {
             return;
@@ -194,11 +265,11 @@ impl Batch {
         if let Some(range) = self.current.take().filter(|r| !r.is_empty()) {
             let stamp = p.at.to_rfc3339_opts(SecondsFormat::Millis, true);
             for task in &mut self.requests[range] {
-                // A distinct request can follow a finished plan. Do not use
-                // its activity to reopen any of the earlier steps.
-                if structured().any(|t| {
-                    t.status != "done" || t.updated_at >= task.updated_at || t.title == task.title
-                }) {
+                // An unrelated older goal can still be active. Its status
+                // says nothing about the request made in this turn.
+                if self.planned
+                    || structured().any(|t| t.updated_at > task.updated_at || t.title == task.title)
+                {
                     continue;
                 }
                 task.status = p.status.into();
@@ -220,6 +291,9 @@ impl Batch {
         } else {
             "未结束的 Codex 会话"
         };
+        if self.requests.iter().any(|r| r.title == title) {
+            return;
+        }
         if let Some(mut row) = task(s, "turn", title, p.status, p.at) {
             row.key = "session-title".into();
             row.source = p.source.into();
@@ -303,6 +377,26 @@ fn request_body(text: &str) -> Option<&str> {
     (body.len() <= 4096).then_some(body)
 }
 
+fn resume_request(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches(['。', '！', '!', '.'])
+            .to_ascii_lowercase()
+            .as_str(),
+        "继续"
+            | "继续做"
+            | "请继续"
+            | "继续执行"
+            | "继续刚才的任务"
+            | "继续上面的任务"
+            | "继续之前的任务"
+            | "请继续上面的任务"
+            | "请继续之前的任务"
+            | "continue"
+            | "please continue"
+    )
+}
+
 fn events(s: &Session, bytes: &[u8]) -> Batch {
     let now = Utc::now();
     let turn = super::latest_turn(&s.id, bytes, now);
@@ -312,10 +406,25 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
     };
     let mut in_turn = batch.progress.is_some();
     let mut terminal_seen = false;
-    let mut found_plan = false;
+    let mut resume = false;
+    let mut previous_end = false;
+    let user_thread = !s.title.starts_with("子 Agent · ");
+    // Traversing backwards, take just the newest snapshot between distinct
+    // user requests. Never resurrect dropped steps from earlier revisions.
+    let mut last_plan_at = None;
+    let mut older_steps = Vec::new();
+    let mut within_plan_turn = false;
+    let mut plan_turn = None;
     for line in bytes.rsplit(|&b| b == b'\n') {
-        // The type field can follow a large inline image. Decode just the
-        // header before applying size limits, independent of JSON key order.
+        // Large tool output dominates rollout files. Skip it before decoding.
+        // An image attachment may precede the UserMessage type field.
+        if line.len() > 32 * 1024
+            && !std::str::from_utf8(line).is_ok_and(|text| {
+                text.contains("\"UserMessage\"") || text.contains("\"user_message\"")
+            })
+        {
+            continue;
+        }
         let Ok(record) = serde_json::from_slice::<Record>(line) else {
             continue;
         };
@@ -341,31 +450,44 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
         // Do not inspect role=user response items. They also carry environment
         // context, injected instructions, and messages from other agents.
         match (record.kind, h.kind) {
-            ("event_msg", "task_started" | "turn_started" | "task_complete" | "turn_complete") => {
+            ("event_msg", "task_started" | "turn_started") => {
+                within_plan_turn = false;
+                if !in_turn {
+                    resume = false;
+                }
+                in_turn = false;
+            }
+            ("event_msg", "task_complete" | "turn_complete") => {
+                within_plan_turn = false;
+                previous_end = true;
                 in_turn = false;
             }
             ("event_msg", "turn_aborted" | "turn_failed") => {
                 // Traversing backwards, the latest interruption belongs to
                 // this turn. An earlier one delimits a different request.
                 in_turn &= !terminal_seen && turn.as_ref().is_some_and(|t| t.at == at);
+                within_plan_turn = false;
+                previous_end |= !in_turn;
                 terminal_seen = true;
             }
-            ("event_msg", "plan_update") if !found_plan => {
-                if let Ok(data) = serde_json::from_str::<Value>(raw) {
-                    found_plan = read_plan(&mut batch, s, &data, at);
+            ("event_msg", "plan_update") | ("response_item", "function_call")
+                if last_plan_at != Some(batch.requests.len()) =>
+            {
+                let from_call = record.kind == "response_item";
+                if from_call && h.name != Some("update_plan") {
+                    continue;
                 }
-            }
-            ("response_item", "function_call") if !found_plan && h.name == Some("update_plan") => {
-                let Ok(data) = serde_json::from_str::<Value>(raw) else {
+                let Some(steps) = read_plan(s, raw, from_call, at) else {
                     continue;
                 };
-                if let Some(args) = data["arguments"].as_str() {
-                    if let Ok(plan) = serde_json::from_str::<Value>(args) {
-                        found_plan = read_plan(&mut batch, s, &plan, at);
-                    }
+                if last_plan_at.is_none() {
+                    batch.steps = steps;
+                    within_plan_turn = true;
+                    plan_turn = h.turn_id;
                 } else {
-                    found_plan = read_plan(&mut batch, s, &data["arguments"], at);
+                    older_steps = steps;
                 }
+                last_plan_at = Some(batch.requests.len());
             }
             ("event_msg", "thread_goal_updated") if batch.goal.is_none() => {
                 let Ok(data) = serde_json::from_str::<Value>(raw) else {
@@ -381,14 +503,15 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
                 }
             }
             ("event_msg", "user_message" | "item_completed")
-                if !found_plan
-                    && batch.goal.is_none()
-                    && batch.requests.len() < 48
-                    && is_request =>
+                if user_thread && batch.requests.len() < REQUEST_LIMIT && is_request =>
             {
                 let start = batch.requests.len();
-                if let Some(text) = user_text(raw, h.kind == "user_message") {
-                    for title in request_titles(&text) {
+                let text = user_text(raw, h.kind == "user_message");
+                if let Some(text) = text.as_deref() {
+                    for title in request_titles(text) {
+                        if batch.requests.len() >= REQUEST_LIMIT {
+                            break;
+                        }
                         if let Some(row) = task(s, "request", &title, "", at) {
                             if !batch.requests.iter().any(|r| r.key == row.key) {
                                 batch.requests.push(row);
@@ -396,15 +519,50 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
                         }
                     }
                 }
-                if in_turn
-                    && batch.current.is_none()
-                    && !turn
-                        .as_ref()
-                        .and_then(|t| t.id)
-                        .zip(h.turn_id)
-                        .is_some_and(|(a, b)| a != b)
-                {
-                    batch.current = Some(start..batch.requests.len());
+                let range = start..batch.requests.len();
+                // For previous topics retain only explicit progress for a
+                // matching request, never a second copy of the checklist.
+                if !range.is_empty() {
+                    for step in older_steps.drain(..) {
+                        if batch.requests[range.clone()]
+                            .iter()
+                            .any(|r| r.title == step.title)
+                            && !batch.steps.iter().any(|r| r.key == step.key)
+                        {
+                            batch.steps.push(step);
+                        }
+                    }
+                }
+                if within_plan_turn {
+                    if range.len() == 1 && !plan_turn.zip(h.turn_id).is_some_and(|(a, b)| a != b) {
+                        batch.completed_by_plan = true;
+                    }
+                    within_plan_turn = false;
+                }
+                if batch.current.is_some() {
+                    continue;
+                }
+                let belongs = !turn
+                    .as_ref()
+                    .and_then(|t| t.id)
+                    .zip(h.turn_id)
+                    .is_some_and(|(a, b)| a != b);
+                if in_turn && belongs {
+                    if range.is_empty() && text.as_deref().is_some_and(resume_request) {
+                        resume = true;
+                    } else {
+                        batch.current = Some(range);
+                    }
+                } else if resume {
+                    // Only an explicit continuation, a real turn boundary and
+                    // one unambiguous preceding request can carry progress.
+                    if previous_end && range.len() == 1 {
+                        batch.current = Some(range);
+                    }
+                    resume = false;
+                }
+                if batch.current.is_some() {
+                    batch.planned = !batch.steps.is_empty();
                 }
             }
             _ => {}
@@ -413,10 +571,16 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
     batch
 }
 
-fn read_plan(batch: &mut Batch, s: &Session, data: &Value, at: DateTime<Utc>) -> bool {
-    let Some(steps) = data["plan"].as_array() else {
-        return false;
-    };
+fn read_plan(s: &Session, raw: &str, from_call: bool, at: DateTime<Utc>) -> Option<Vec<Extracted>> {
+    let mut data = serde_json::from_str::<Value>(raw).ok()?;
+    if from_call {
+        data = match data.get_mut("arguments")?.take() {
+            Value::String(args) => serde_json::from_str(&args).ok()?,
+            args => args,
+        };
+    }
+    let steps = data["plan"].as_array()?;
+    let mut rows: Vec<Extracted> = Vec::new();
     for step in steps.iter().take(64) {
         let state = match step["status"].as_str() {
             Some("completed") => "done",
@@ -428,12 +592,12 @@ fn read_plan(batch: &mut Batch, s: &Session, data: &Value, at: DateTime<Utc>) ->
             .as_str()
             .and_then(|t| task(s, "plan", t, state, at))
         {
-            if !batch.steps.iter().any(|r| r.key == row.key) {
-                batch.steps.push(row)
+            if !rows.iter().any(|r| r.key == row.key) {
+                rows.push(row)
             }
         }
     }
-    true
+    Some(rows)
 }
 
 #[cfg(test)]
@@ -457,6 +621,7 @@ mod tests {
             .join("\n");
         let mut batch = events(s, lines.as_bytes());
         batch.mark_unfinished(s);
+        batch.merge_topics();
         batch
     }
 
@@ -529,6 +694,7 @@ mod tests {
         ];
         let b = follow(&s, &lines);
         assert!(b.requests.is_empty());
+        assert!(b.steps[0].topic_order > 0);
         assert_eq!(b.steps[0].status, "done");
         let older =
             json!({"type":"event_msg","timestamp":"2020-01-01T00:00:00Z","payload":lines[2]});
@@ -541,6 +707,178 @@ mod tests {
         b.mark_unfinished(&s);
         assert_eq!(b.steps[0].status, "done");
         assert_eq!(b.requests[0].status, "todo");
+    }
+
+    #[test]
+    fn older_unfinished_plan_and_goal_do_not_mask_new_requests() {
+        let s = demo();
+        let lines = [
+            json!({"type":"user_message","message":"起草培训通知"}),
+            json!({"type":"user_message","message":"制作年度经营报表"}),
+            json!({"type":"plan_update","plan":[{"step":"制作年度经营报表","status":"in_progress"}]}),
+            json!({"type":"thread_goal_updated","goal":{"objective":"复核采购清单","status":"active"}}),
+            json!({"type":"task_complete","turn_id":"first"}),
+            json!({"type":"task_started","turn_id":"second"}),
+            json!({"type":"item_completed","turn_id":"second","item":{"type":"UserMessage",
+                "content":[{"type":"text","text":"设计春季展会海报"}]}}),
+            json!({"type":"turn_aborted","turn_id":"second"}),
+        ];
+        let b = follow(&s, &lines);
+        assert_eq!(b.requests.len(), 2);
+        assert_eq!(b.requests[0].title, "设计春季展会海报");
+        assert_eq!(b.requests[0].status, "todo");
+        assert_eq!(b.requests[0].source, "本轮中断");
+        assert_eq!(b.requests[1].title, "起草培训通知");
+        assert!(b.requests[1].status.is_empty());
+        assert!(b.steps[0].topic_order > 0);
+        assert_eq!(b.steps[0].status, "doing");
+        assert!(b.steps[0].key.starts_with("plan-"));
+        assert_eq!(b.goal.unwrap().topic_order, 0);
+    }
+
+    #[test]
+    fn a_plan_refresh_cannot_replace_a_more_recent_topic() {
+        let s = demo();
+        let bytes = [
+            json!({"type":"user_message","message":"复核采购清单"}),
+            json!({"type":"task_complete"}),
+            json!({"type":"user_message","message":"撰写年度总结"}),
+            json!({"type":"plan_update","plan":[{"step":"复核采购清单","status":"completed"}]}),
+            json!({"type":"thread_goal_updated","goal":{"objective":"归档会议记录","status":"complete"}}),
+            json!({"type":"task_complete"}),
+        ].into_iter().enumerate().map(|(i,payload)| {
+            json!({"type":"event_msg","payload":payload,"timestamp":format!("2020-02-01T00:00:0{i}Z")}).to_string()
+        }).collect::<Vec<_>>().join("\n");
+        let mut batch = events(&s, bytes.as_bytes());
+        batch.add_first(vec![
+            task(&s, "request", "准备调研方案", "", Utc::now()).unwrap()
+        ]);
+        batch.mark_unfinished(&s);
+        batch.merge_topics();
+        let latest = &batch.requests[0];
+        assert_eq!(latest.title, "撰写年度总结");
+        assert!(latest.topic_order > batch.steps[0].topic_order);
+        assert!(batch.steps[0].topic_order > batch.requests[1].topic_order);
+        assert!(batch.requests.iter().all(|r| r.status.is_empty()));
+        assert!(batch.steps[0].updated_at > latest.updated_at);
+        assert_eq!(batch.steps[0].status, "done");
+    }
+
+    #[test]
+    fn reworded_old_plan_cannot_consume_a_different_request() {
+        let b = follow(
+            &demo(),
+            &[
+                json!({"type":"user_message","message":"复核上个月的采购清单"}),
+                json!({"type":"task_complete"}),
+                json!({"type":"user_message","message":"撰写年度总结"}),
+                json!({"type":"plan_update","plan":[{"step":"复核采购清单","status":"completed"}]}),
+                json!({"type":"task_complete"}),
+            ],
+        );
+        assert_eq!(b.requests[0].title, "撰写年度总结");
+        assert!(b.requests[0].topic_order > b.steps[0].topic_order);
+        assert_eq!(b.steps[0].status, "done");
+    }
+
+    #[test]
+    fn switching_plans_preserves_only_matching_historical_steps() {
+        let s = demo();
+        let mut lines = vec![
+            json!({"type":"user_message","message":"复核采购清单"}),
+            json!({"type":"plan_update","plan":[{"step":"复核采购清单","status":"in_progress"}]}),
+            json!({"type":"plan_update","plan":[
+                {"step":"整理单据","status":"completed"},
+                {"step":"复核采购清单","status":"completed"}
+            ]}),
+            json!({"type":"task_complete"}),
+        ];
+        let original = follow(&s, &lines);
+        lines.extend([
+            json!({"type":"user_message","message":"撰写年度总结"}),
+            json!({"type":"plan_update","plan":[{"step":"撰写年度总结","status":"in_progress"}]}),
+        ]);
+        let b = follow(&s, &lines);
+        assert!(b.requests.is_empty());
+        assert_eq!(b.steps.len(), 2);
+        assert_eq!(b.steps[0].title, "撰写年度总结");
+        assert_eq!(b.steps[0].status, "doing");
+        assert_eq!(b.steps[1].key, original.steps[1].key);
+        assert_eq!(b.steps[1].status, "done");
+        assert!(b.steps[1].topic_order > 0);
+    }
+
+    #[test]
+    fn explicit_resume_reuses_the_last_single_request_not_the_thread_title() {
+        let mut s = demo();
+        s.title = "起草培训通知".into();
+        let mut lines = vec![
+            json!({"type":"user_message","message":s.title}),
+            json!({"type":"task_complete"}),
+            json!({"type":"task_started","turn_id":"second"}),
+            json!({"type":"user_message","turn_id":"second","message":"整理季度采购清单"}),
+            json!({"type":"task_complete","turn_id":"second"}),
+        ];
+        let original = follow(&s, &lines);
+        lines.extend([
+            json!({"type":"task_started","turn_id":"third"}),
+            json!({"type":"user_message","turn_id":"third","message":"继续"}),
+        ]);
+        let b = follow(&s, &lines);
+        assert_eq!(b.requests.len(), 2);
+        assert_eq!(b.requests[0].key, original.requests[0].key);
+        assert_eq!(b.requests[0].title, "整理季度采购清单");
+        assert_eq!(b.requests[0].status, "doing");
+        assert!(b.requests[1].status.is_empty());
+        lines[3]["message"] = json!("整理季度采购清单；撰写年度总结");
+        let ambiguous = follow(&s, &lines);
+        assert_eq!(ambiguous.requests.len(), 3);
+        assert!(ambiguous.requests.iter().all(|r| r.status.is_empty()));
+    }
+
+    #[test]
+    fn long_tool_output_preserves_the_next_topic_without_keeping_private_data() {
+        let s = demo();
+        let path = std::env::temp_dir().join(format!("trellis-{}.jsonl", uuid::Uuid::new_v4()));
+        let text = [
+            row(
+                "event_msg",
+                json!({"type":"user_message","message":"整理会议纪要"}),
+            ),
+            row("event_msg", json!({"type":"task_complete"})),
+            row(
+                "event_msg",
+                json!({"type":"user_message","message":"设计展会宣传海报"}),
+            ),
+            row(
+                "response_item",
+                json!({"type":"function_call_output","output":"x".repeat(2 * MIB as usize)}),
+            ),
+            row(
+                "response_item",
+                json!({"type":"message","role":"user","content":"帮我制作伪造报表"}),
+            ),
+            row("event_msg", json!({"type":"task_complete"})),
+        ]
+        .join("\n");
+        std::fs::write(&path, &text).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let mut budget = EXTRA_BYTES;
+        let bytes = task_tail(&mut file, 0, false, &mut budget).unwrap();
+        let batch = events(&s, &bytes);
+        let clipped = task_tail(&mut file, 0, true, &mut budget).unwrap();
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(budget, EXTRA_BYTES - (text.len() as u64 - MIB));
+        assert!(clipped.len() < MIB as usize);
+        assert_eq!(batch.requests.len(), 2);
+        assert_eq!(batch.requests[0].title, "设计展会宣传海报");
+        assert_eq!(batch.requests[1].title, "整理会议纪要");
+        assert!(batch
+            .requests
+            .iter()
+            .all(|r| r.status.is_empty() && r.topic_order > 0));
+        assert!(batch.progress.is_none());
     }
 
     #[test]
