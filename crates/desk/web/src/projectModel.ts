@@ -1,4 +1,5 @@
 import type { Alert, Doc, Task } from './store'
+import { projectConstraints } from './execution'
 import { localDay } from './upkeepModel'
 import { safe } from './recall'
 import { waitingForInput, type Signal } from './attention'
@@ -13,7 +14,13 @@ import {
 } from './projectLinks'
 
 type Sample = { id: string; progress: string; reason: string; pending: boolean; changed: number }
-export type Tracking = { revision: number; since: number; rules: Rule[]; samples: Sample[] }
+export type Tracking = {
+  views?: Record<string, { at: number; hashes: Record<string, string> }>
+  revision: number
+  since: number
+  rules: Rule[]
+  samples: Sample[]
+}
 type Trigger = { id: string; reason: string; request: string; changed: number }
 export type FollowUp = {
   triggers: Trigger[]
@@ -142,6 +149,7 @@ export function buildProjects(input: Inputs, alerts: Alert[], now = Date.now()) 
   const rules = new Map(state.rules.map((r) => [r.id, r]))
   const prior = new Map(state.samples.map((s) => [s.id, s]))
   const graph = connectProjects(input, rules)
+  const policies = projectConstraints(data, graph.threads.values())
   const notes = new Map<string, Doc[]>()
   for (const n of data.local.notes)
     if (n.task) {
@@ -206,7 +214,7 @@ export function buildProjects(input: Inputs, alerts: Alert[], now = Date.now()) 
     const open = !!note || current(t)
     if (!open && !previous && !rules.has(id)) continue
     const tracking = open && rule.state === 'auto'
-    const waiting = t.waiting_on || waitingForInput(t)
+    const waiting = t.hold || t.waiting_on || waitingForInput(t)
     const evidence = receipts.get(id)
     const partial =
       errors.has(owner || '') ||
@@ -270,6 +278,14 @@ export function buildProjects(input: Inputs, alerts: Alert[], now = Date.now()) 
       previous ? now : observed,
       !note && (client.has(source) || original.has(t.id)),
     )
+    if (!note)
+      observe(
+        digest('after-test', id),
+        '测试有完成记录，请确认是否发布',
+        t.afterTest ? digest(t.afterTest.id, t.afterTest.requested) : '',
+        t.afterTest?.at || observed,
+        original.has(t.id),
+      )
     observe(digest('due', id), '约定到期', due ? rule.due : '', now)
     const pending = triggers.length > 0,
       request = triggers[0]?.request || '',
@@ -349,7 +365,7 @@ export function buildProjects(input: Inputs, alerts: Alert[], now = Date.now()) 
     changes.length || !state.since
       ? { action: 'scan', revision: state.revision, samples: changes }
       : undefined
-  return { ...graph, state, rules, items, groups, active, scan, notes }
+  return { ...graph, policies, state, rules, items, groups, active, scan, notes }
 }
 export type Projects = ReturnType<typeof buildProjects>
 

@@ -66,7 +66,7 @@ pub(super) fn target(c: &Connection, demo: bool, p: &Value) -> Result<Value> {
         "来源包含不适合转交的内容"
     );
     Ok(
-        json!({"entry":e.id,"agent":e.agent,"name":e.name,"kind":e.kind,"origin":e.origin,"scope":scope,
+        json!({"entry":e.id,"agent":e.agent,"name":e.name,"kind":e.kind,"origin":e.origin,"scope":scope,"scope_ref":e.scope,
         "version":e.version,"mode":e.mode,"fingerprint":e.fingerprint,"action":action,
         "protected":protected,"dependents":dependents}),
     )
@@ -75,37 +75,40 @@ pub(super) fn target(c: &Connection, demo: bool, p: &Value) -> Result<Value> {
 pub(super) fn handle(app: &App, op: &str, p: &Value) -> Result<Value> {
     let id = val(p, "id");
     let body = match op {
+        "work-dispatch" | "artifact-dispatch" => crate::delegation::delegate(app, op, p)?,
+        "order-lookup" => json!({"op":"lookup","request_id":p["request_id"]}),
         "capability-dispatch" => {
             json!({"op":"create","target":target(&app.local.lock().unwrap(),app.demo,p)?})
         }
         "capability-copy" | "capability-open" => json!({"op":"get","id":id}),
         "capability-restore" => json!({"op":"restore","id":id}),
         "capability-resolve" => {
-            json!({"op":"resolve","id":id,"decision":p["decision"],"revision":p["revision"]})
+            json!({"op":"resolve","id":id,"decision":p["decision"],"revision":p["revision"],"reason":val(p,"reason")})
         }
         _ => bail!("不支持的工单操作"),
+    };
+    let body = if matches!(
+        val(&body, "op"),
+        "create" | "delegate" | "restore" | "resolve"
+    ) && p["request_id"].is_string()
+    {
+        json!({"op":"submit","request_id":p["request_id"],"expires":p["expires"],"command":body})
+    } else {
+        body
     };
     let result = app.hub_request("capability-orders", Some(&body))?;
     if op == "capability-open" {
         ensure!(
-            matches!(
-                val(&result["order"], "status"),
-                "todo" | "doing" | "blocked"
-            ),
+            result["order"]["status"] == "todo",
             "该工单已关闭或等待验收"
         );
         if app.demo || app.preview {
             return Ok(json!({"mode":"demo"}));
         }
         #[cfg(any(windows, target_os = "macos"))]
-        let mode = crate::navigate::open_order(
-            val(&result["order"]["target"], "agent"),
-            val(&result, "prompt"),
-        )
-        .unwrap_or("manual");
+        return crate::delegation::navigate(app, &result);
         #[cfg(not(any(windows, target_os = "macos")))]
-        let mode = "manual";
-        return Ok(json!({"mode":mode}));
+        return Ok(json!({"mode":"manual"}));
     }
     Ok(result)
 }

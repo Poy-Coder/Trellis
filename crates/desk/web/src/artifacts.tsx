@@ -1,3 +1,6 @@
+import { ArtifactDrawer, artifactGroups, SpaceSummary } from './artifactDrawers'
+import { WorkQueue } from './workOrders'
+import type { Policy } from './orderDelivery'
 import { useEffect, useMemo, useState } from 'react'
 import {
   Archive,
@@ -38,18 +41,31 @@ import { evidence, type Upkeep } from './upkeepModel'
 import './artifacts.css'
 
 type Source = {
-  kind: 'memory' | 'session' | 'task' | 'event'
+  kind: 'memory' | 'session' | 'task' | 'event' | 'cache' | 'output'
   id: string
   title: string
   agent: string
   session: string
   task: string
 }
-type Artifact = {
+export type Artifact = {
+  kept?: boolean
+  group_ref?: string
+  thread?: string
+  owner?: string
+  project?: string
+  disk?: string
+  system?: boolean
+  share_name?: boolean
+  dispatchable?: boolean
+  stamp?: string
+  shared?: boolean
+  policy?: Policy
+  assessment?: string
   id: string
   path: string
   name: string
-  kind: 'output' | 'script' | 'log' | 'temp' | 'other'
+  kind: 'output' | 'script' | 'log' | 'temp' | 'other' | 'cache'
   exists: boolean
   size: number | null
   modified_at: string | null
@@ -57,15 +73,29 @@ type Artifact = {
   reason: string
   sources: Source[]
 }
-export type Snapshot = { items: Artifact[]; truncated: boolean; partial?: string[]; checked?: number }
+export type Snapshot = {
+  checked_at?: string
+  items: Artifact[]
+  truncated: boolean
+  partial?: string[]
+  checked?: number
+}
 const kinds = {
   output: '工作产物',
   script: '脚本',
   log: '日志',
   temp: '临时文件',
+  cache: '构建缓存',
   other: '其他文件',
 }
-const origins = { memory: '记忆', session: '会话', task: '任务', event: '任务事件' }
+const origins = {
+  memory: '记忆',
+  session: '会话',
+  task: '任务',
+  event: '任务事件',
+  cache: '构建目录',
+  output: '产物目录',
+}
 const cards = [
   { id: 'all', title: '全部文件', icon: Files, hint: '已在本机核实存在的文件，同一路径只计一次。' },
   {
@@ -84,7 +114,7 @@ const cards = [
     id: 'candidate',
     title: '清理候选',
     icon: Archive,
-    hint: '仅列出符合条件的日志和临时文件，清理前请核对是否仍在使用。',
+    hint: '仅列出待核对的日志、临时文件和构建缓存，清理前请核对是否仍在使用。',
   },
   {
     id: 'old',
@@ -114,10 +144,13 @@ function bytes(n: number | null) {
 function sizeOf(rows: Artifact[]) {
   const known = rows.filter((r) => r.size !== null)
   if (!known.length && rows.length) return '大小未知'
-  return (known.length < rows.length ? '≥ ' : '') + bytes(known.reduce((n, r) => n + (r.size || 0), 0))
+  return (
+    (known.length < rows.length ? '≥ ' : '') + bytes(known.reduce((n, r) => n + (r.size || 0), 0))
+  )
 }
 const stamp = (row: Artifact) => (row.modified_at ? Date.parse(row.modified_at) : NaN)
-const toReview = (row: Artifact) => row.candidate && (row.kind === 'log' || row.kind === 'temp')
+const toReview = (row: Artifact) =>
+  row.candidate && (row.kind === 'log' || row.kind === 'temp' || row.kind === 'cache')
 function reviewGroup(row: Artifact, now: number) {
   const modified = stamp(row)
   if (!Number.isFinite(modified) || now - modified < 90 * 86400000) return
@@ -135,24 +168,29 @@ const sessionId = (s: Source) => s.session || (s.kind === 'session' ? s.id : '')
 // Use the same current snapshot IDs as the maintenance detail. Never accept a
 // filename substring or an unrelated source attached to the same physical file.
 export function upkeepArtifacts(rows: Artifact[], d: Desk, u: Upkeep) {
-  const tasks = new Set<string>(), sessions = new Set<string>(), memories = new Set<string>()
-  const key = (agent:string,id:string) => JSON.stringify([agent,id])
-  for (const {ref, panel, children} of evidence(d,u)) {
-    if (ref.kind === 'memory' && panel?.id) memories.add(key(ref.agent,panel.id))
-    if (ref.kind === 'session') sessions.add(key(ref.agent,ref.id))
+  const tasks = new Set<string>(),
+    sessions = new Set<string>(),
+    memories = new Set<string>()
+  const key = (agent: string, id: string) => JSON.stringify([agent, id])
+  for (const { ref, panel, children } of evidence(d, u)) {
+    if (ref.kind === 'memory' && panel?.id) memories.add(key(ref.agent, panel.id))
+    if (ref.kind === 'session') sessions.add(key(ref.agent, ref.id))
     if (ref.kind === 'task') tasks.add(ref.id)
     for (const t of children || []) tasks.add(t.id)
     if (ref.kind === 'job') {
-      const job = d.jobs.find(j => j.id === ref.id && j.agent === ref.agent)
-      for (const id of job?.sessions || []) sessions.add(key(ref.agent,id))
+      const job = d.jobs.find((j) => j.id === ref.id && j.agent === ref.agent)
+      for (const id of job?.sessions || []) sessions.add(key(ref.agent, id))
     }
   }
-  return rows.flatMap(row => {
+  return rows.flatMap((row) => {
     if (!row.exists) return []
-    const sources = row.sources.filter(s => tasks.has(taskId(s)) ||
-      (s.kind === 'memory' && memories.has(key(s.agent,s.id))) ||
-      sessions.has(key(s.agent,sessionId(s))))
-    return sources.length ? [{...row,sources}] : []
+    const sources = row.sources.filter(
+      (s) =>
+        tasks.has(taskId(s)) ||
+        (s.kind === 'memory' && memories.has(key(s.agent, s.id))) ||
+        sessions.has(key(s.agent, sessionId(s))),
+    )
+    return sources.length ? [{ ...row, sources }] : []
   })
 }
 
@@ -235,7 +273,8 @@ function SourceLinks({ source: s }: { source: Source }) {
   const ses = d.sessions.find((x) => x.agent === s.agent && x.id === sid)
   const task = d.recent.find((x) => x.id === taskId(s))
   const doc =
-    s.kind === 'memory' && d.docs.find((x) => x.id === s.id && (!s.agent || x.source_id === s.agent))
+    s.kind === 'memory' &&
+    d.docs.find((x) => x.id === s.id && (!s.agent || x.source_id === s.agent))
   const links: { text: string; panel: Panel }[] = []
   if (doc) links.push({ text: doc.title || '打开记忆', panel: { type: 'memory', id: doc.id } })
   if (task) links.push({ text: task.title, panel: { type: 'task', id: task.id } })
@@ -254,7 +293,9 @@ function SourceLinks({ source: s }: { source: Source }) {
         {s.title && !links.some((l) => l.text === s.title) && <span>{s.title}</span>}
         {links.map(({ text, panel }) => (
           <button key={panel.type} onClick={() => d.open(panel)}>
-            <span>{panel.type === 'task' ? '任务' : panel.type === 'session' ? '会话' : '记忆'}</span>
+            <span>
+              {panel.type === 'task' ? '任务' : panel.type === 'session' ? '会话' : '记忆'}
+            </span>
             {text}
             <ArrowUpRight size={14} />
           </button>
@@ -280,20 +321,18 @@ function FileRow({
   revealing: string
   now: number
 }) {
-  const { toast, agentName } = useDesk()
+  const { toast, agentName, save, busy } = useDesk()
   const Icon = fileIcon(row)
   const s = row.sources[0]
   const review = toReview(row)
   const old = reviewGroup(row, now)
-  const badge = review
-    ? '清理候选'
-    : old
-      ? old === 'old-script'
-        ? '旧脚本复核'
-        : '旧产物复核'
-      : row.kind === 'script' || row.kind === 'other'
-        ? '手动复核'
-        : kinds[row.kind]
+  const badge = row.kept
+    ? '手动保留'
+    : review
+      ? '清理候选'
+      : row.policy === 'keep'
+        ? '建议保留'
+        : '用途待核实'
   return (
     <article className={'afEntry' + (expanded ? ' afOpen' : '')}>
       <div className="afLine">
@@ -325,9 +364,11 @@ function FileRow({
             </small>
           </span>
           <span className="afAssessment">
-            <span className={review ? 'afTag afCheck' : old ? 'afTag afOld' : 'afTag'}>{badge}</span>
+            <span className={review ? 'afTag afCheck' : old ? 'afTag afOld' : 'afTag'}>
+              {badge}
+            </span>
             <small className="ellipsis" title={row.reason}>
-              {row.kind === 'output' && !old ? '路径已核实' : kinds[row.kind]}
+              {old ? (old === 'old-script' ? '旧脚本复核' : '旧产物复核') : kinds[row.kind]}
             </small>
           </span>
           <span className="afSize">
@@ -354,7 +395,11 @@ function FileRow({
             disabled={!!revealing}
             onClick={reveal}
           >
-            {revealing === row.id ? <RefreshCw size={16} className="spin" /> : <FolderOpen size={17} />}
+            {revealing === row.id ? (
+              <RefreshCw size={16} className="spin" />
+            ) : (
+              <FolderOpen size={17} />
+            )}
           </button>
         </div>
       </div>
@@ -369,11 +414,27 @@ function FileRow({
           </div>
           <div className="afPath">{row.path}</div>
           <div className="afReason">
-            <strong>判断依据</strong> {row.reason || '仅找到文件引用，请手动核对用途。'}
+            <strong>判断依据</strong>{' '}
+            {row.assessment || row.reason || '仅找到文件引用，请手动核对用途。'}
             {old && ' 距上次修改已满 90 天。'}
             {old === 'old-script' && ' 请手动核对定时计划和脚本依赖。'}
             {review && ' 清理前请确认任务已结束且文件无需保留。'}
           </div>
+          {row.stamp && (
+            <button
+              className="textBtn"
+              disabled={busy}
+              onClick={() =>
+                save(
+                  'artifact-keep',
+                  { id: row.id, stamp: row.stamp, expected: !!row.kept },
+                  row.kept ? '已恢复按用途判断' : '已保留此文件，后续盘点继续生效',
+                )
+              }
+            >
+              {row.kept ? '撤销手动保留' : '保留此文件'}
+            </button>
+          )}
           {row.sources.map((src, i) => (
             <SourceLinks key={i} source={src} />
           ))}
@@ -383,7 +444,16 @@ function FileRow({
   )
 }
 
-function FilesPage({ data, now }: { data: Snapshot; now: number }) {
+type PriorSizes = ReadonlyMap<string, number | null>
+function FilesPage({
+  data,
+  now,
+  previous,
+}: {
+  data: Snapshot
+  now: number
+  previous?: PriorSizes
+}) {
   const d = useDesk()
   const { artifactFilter: filter, scope } = d
   const [query, setQuery] = useState(filter?.query || '')
@@ -416,7 +486,21 @@ function FilesPage({ data, now }: { data: Snapshot; now: number }) {
     if (!query.trim()) return items
     return items.filter(
       (r) =>
-        matches(query, r.name, r.path, kinds[r.kind], r.reason) ||
+        matches(
+          query,
+          r.name,
+          r.path,
+          kinds[r.kind],
+          r.reason,
+          r.assessment,
+          r.kept
+            ? '手动保留'
+            : r.policy === 'keep'
+              ? '建议保留'
+              : r.policy === 'candidate'
+                ? '清理候选'
+                : '用途待核实',
+        ) ||
         r.sources.some((s) =>
           matches(
             query,
@@ -434,9 +518,10 @@ function FilesPage({ data, now }: { data: Snapshot; now: number }) {
     () => artifactResults(rows, group, kind, sort, now),
     [rows, group, kind, sort, now],
   )
+  const groups = useMemo(() => artifactGroups(list, d.sessions), [list, d.sessions])
   const active = stats.find((s) => s.id === group)!
   const options = Object.entries(kinds).filter(
-    ([k]) => group === 'all' || (group === 'candidate' && ['log', 'temp'].includes(k)),
+    ([k]) => group === 'all' || (group === 'candidate' && ['log', 'temp', 'cache'].includes(k)),
   )
   function resetRows() {
     setLimit(40)
@@ -511,6 +596,16 @@ function FilesPage({ data, now }: { data: Snapshot; now: number }) {
           </button>
         ))}
       </div>
+      <WorkQueue
+        kind="artifacts"
+        snapshot={data}
+        ids={
+          filter?.task || filter?.session || filter?.upkeep || filter?.memory
+            ? new Set(rows.map((r) => r.id))
+            : undefined
+        }
+        thread={session ? session.desk_thread : undefined}
+      />
       <section className="box afResults" aria-label="文件列表">
         <div className="afTools">
           <Filter
@@ -534,6 +629,8 @@ function FilesPage({ data, now }: { data: Snapshot; now: number }) {
             <option value="memory">记忆引用</option>
             <option value="task">任务与事件</option>
             <option value="session">会话引用</option>
+            <option value="cache">构建目录</option>
+            <option value="output">产物目录</option>
           </select>
           {options.length > 0 && (
             <select
@@ -570,13 +667,14 @@ function FilesPage({ data, now }: { data: Snapshot; now: number }) {
         </div>
         <div className="afSummary">
           <span role="status">
-            {list.length} 个文件 · {total}
+            {groups.length} 组 · {list.length} 个文件 · {total}
           </span>
           <span className="afCaption">
             <Info size={14} />
             {active.hint}
           </span>
         </div>
+        <SpaceSummary rows={list} bytes={bytes} previous={previous} />
         {!list.length ? (
           <Empty title={data.items.length ? '没有匹配的文件' : '暂无可核实的本机文件'}>
             {data.items.length ? (
@@ -601,23 +699,42 @@ function FilesPage({ data, now }: { data: Snapshot; now: number }) {
             )}
           </Empty>
         ) : (
-          list
+          groups
             .slice(0, limit)
-            .map((row) => (
-              <FileRow
-                key={row.id}
-                row={row}
-                now={now}
-                expanded={row.id === expanded}
-                toggle={() => expand(expanded === row.id ? '' : row.id)}
-                reveal={() => reveal(row)}
-                revealing={revealing}
+            .map((g) => (
+              <ArtifactDrawer
+                key={JSON.stringify([
+                  g.id,
+                  scope,
+                  source,
+                  group,
+                  kind,
+                  query,
+                  filter?.session,
+                  filter?.task,
+                  filter?.upkeep,
+                  filter?.memory,
+                ])}
+                group={g}
+                data={data}
+                initial={!!(filter?.task || filter?.session || query)}
+                sizeOf={sizeOf}
+                render={(row) => (
+                  <FileRow
+                    row={row}
+                    now={now}
+                    expanded={row.id === expanded}
+                    toggle={() => expand(expanded === row.id ? '' : row.id)}
+                    reveal={() => reveal(row)}
+                    revealing={revealing}
+                  />
+                )}
               />
             ))
         )}
-        {list.length > limit && (
+        {groups.length > limit && (
           <button className="more" onClick={() => setLimit(limit + 40)}>
-            继续显示 · 还有 {list.length - limit} 个文件
+            继续显示 · 还有 {groups.length - limit} 组
           </button>
         )}
       </section>
@@ -626,8 +743,23 @@ function FilesPage({ data, now }: { data: Snapshot; now: number }) {
 }
 
 export function Artifacts() {
-  const { page } = useDesk()
-  const [state, set] = useState<{ data?: Snapshot; now: number; loading: boolean; error: string }>({
+  const { page, h, scope, data } = useDesk()
+  const kept = (data.local.kept_files || []).join(',')
+  const reports = (h.work_orders || [])
+    .filter(
+      (o) =>
+        o.target.goal.kind === 'artifacts' && o.reported_at && (!scope || scope === o.target.agent),
+    )
+    .map((o) => o.id + o.reported_at)
+    .sort()
+    .join(',')
+  const [state, set] = useState<{
+    data?: Snapshot
+    previous?: PriorSizes
+    now: number
+    loading: boolean
+    error: string
+  }>({
     loading: true,
     now: 0,
     error: '',
@@ -640,7 +772,14 @@ export function Artifacts() {
     request<Snapshot>('artifacts', {})
       .then((data) => {
         if (!Array.isArray(data.items)) throw Error('没有收到文件清单，请确认工作台版本')
-        if (mounted) set({ data, loading: false, now: Date.now(), error: '' })
+        if (mounted)
+          set((old) => ({
+            data,
+            loading: false,
+            now: Date.now(),
+            error: '',
+            previous: old.data ? new Map(old.data.items.map((f) => [f.id, f.size])) : undefined,
+          }))
       })
       .catch((e) => {
         if (mounted) set((old) => ({ ...old, loading: false, error: (e as Error).message }))
@@ -648,13 +787,17 @@ export function Artifacts() {
     return () => {
       mounted = false
     }
-  }, [page, refresh])
+  }, [page, refresh, reports, kept])
   if (page !== 'artifacts') return null
   return (
     <div className="af">
       <Title
         title="产物与清理"
-        sub={<div className="sub">核对记忆、任务和会话中提到的本机文件。仅提供定位，不会删除文件。</div>}
+        sub={
+          <div className="sub">
+            展开会话核对文件，勾选后可派回原会话或原 Agent。Trellis 不会删除文件。
+          </div>
+        }
       >
         <AgentSelect />
         <button
@@ -680,7 +823,7 @@ export function Artifacts() {
           正在核对已记录的本机路径…
         </div>
       )}
-      {state.data && <FilesPage data={state.data} now={state.now} />}
+      {state.data && <FilesPage data={state.data} now={state.now} previous={state.previous} />}
     </div>
   )
 }

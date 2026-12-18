@@ -370,6 +370,22 @@ fn rule(c: &mut Connection, p: &Value, demo: bool) -> Result<()> {
     );
     for (k, v) in next.as_object().unwrap() {
         let valid = match k.as_str() {
+            "feedback" => v.as_array().is_some_and(|items| {
+                items.len() <= 64
+                    && items.iter().all(|item| {
+                        item.as_object().is_some_and(|x| x.len() == 5)
+                            && ["phase", "project", "version"].iter().all(|k| {
+                                let key = val(item, k);
+                                !key.is_empty()
+                                    && key.len() <= 64
+                                    && key.bytes().all(|b| {
+                                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b':')
+                                    })
+                            })
+                            && matches!(val(item, "signal"), "useful" | "skip" | "keep")
+                            && val(item, "at").parse::<chrono::DateTime<Utc>>().is_ok()
+                    })
+            }),
             "protect" | "mute" => v.is_boolean(),
             "aliases" => v.as_str().is_some_and(|s| {
                 s.chars().count() <= 180 && safe_text(s) && !s.chars().any(char::is_control)

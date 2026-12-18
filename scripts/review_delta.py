@@ -127,8 +127,10 @@ def merge(history, patch, state, protected):
             history.setdefault(group, {})[key] = explanation
             if group == "receipts":
                 dates[key] = day
+                history.setdefault("receipt_times", {})[key] = through
             else:
                 dates.pop(key, None)
+                history.get("receipt_times", {}).pop(key, None)
             history.get("rechecks" if group == "receipts" else "receipts", {}).pop(key, None)
     if patch.get("items") or patch.get("receipts") or patch.get("rechecks"):
         history["as_of"] = max(day, history["as_of"])

@@ -1,4 +1,4 @@
-import type { Alert, Desk, Task } from './store'
+import type { Alert, Desk, Task, Data } from './store'
 import type { Inputs, Thread } from './projectLinks'
 import { localDay, stable } from './upkeepModel'
 
@@ -64,6 +64,7 @@ export type Usage = {
   chars?: number | null
   tokens?: number | null
   duration_ms?: number | null
+  model?: string
   relevant: boolean
   report: boolean
 }
@@ -80,7 +81,15 @@ type Source = {
   indexed?: number
   overrides?: Record<string, string>
 }
+type Feedback = {
+  phase: string
+  project: string
+  version: string
+  signal: 'useful' | 'skip' | 'keep'
+  at: string
+}
 export type Preference = {
+  feedback?: Feedback[]
   aliases?: string
   mute?: boolean
   protect?: boolean
@@ -120,11 +129,19 @@ export type Order = {
   created_at: string
   updated_at: string
   restores?: string
+  attempt?: number
+  claim_id?: string
+  reported_at?: string
+  returned?: string
+  decision?: string
+  note?: string
+  request_id?: string
   target: Pick<
     Entry,
     'name' | 'agent' | 'scope' | 'kind' | 'mode' | 'origin' | 'version' | 'fingerprint'
   > & {
     entry: string
+    scope_ref?: string
     action: Operation
     protected: boolean
     dependents: number
@@ -140,14 +157,30 @@ export function suggestedAction(e: Capability): Operation {
 export const pending = (o: Order) => o.status !== 'done' && o.status !== 'cancelled'
 export function compareOrder(o: Order, e: Capability | undefined, sources: Source[]) {
   const t = o.target
+  if (
+    e &&
+    (e.id !== t.entry ||
+      e.agent !== t.agent ||
+      e.origin !== t.origin ||
+      (t.scope_ref !== undefined && e.scope !== t.scope_ref))
+  )
+    return '安装来源不一致，等待核对原位置'
   const source = sources.find(
     (s) =>
       s.kind === 'inventory' &&
       s.agent === t.agent &&
-      (e ? s.scope === e.scope : !s.scope && !t.scope),
+      (t.scope_ref !== undefined
+        ? s.scope === t.scope_ref
+        : e
+          ? s.scope === e.scope
+          : !s.scope && !t.scope),
   )
   if (!source || source.error || source.partial) return '来源尚未完整核对'
-  if (Date.parse(source.at) <= Date.parse(o.created_at)) return '等待下一次盘点'
+  const since = o.reported_at || (o.status === 'review' ? o.updated_at : o.created_at)
+  if (!(Date.parse(source.at) > Date.parse(since)))
+    return o.reported_at || o.status === 'review'
+      ? '最近盘点早于本次回报，等待重新核对'
+      : '等待下一次盘点'
   if (!e) return '原位置未再发现，请核对是否迁移或移除'
   const diff = [
     e.mode !== t.mode && '开关或登记状态变化',
@@ -217,6 +250,30 @@ const aliases = (r: Preference) =>
     .map(lower)
     .filter((x) => x.length >= 2) || []
 const phase = (t: Task) => stable(key(t.id, t.status, t.next_action || ''))
+export function feedbackKey(e: Capability, t: Task, project: string) {
+  return {
+    phase: phase(t),
+    project: stable(project || t.id),
+    version: stable(key(e.agent, e.scope, e.origin, e.version, e.fingerprint)),
+  }
+}
+export function feedbackFor(e: Capability, t: Task, project: string) {
+  const current = feedbackKey(e, t, project)
+  return e.rule.feedback?.find(
+    (f) =>
+      f.phase === current.phase && f.project === current.project && f.version === current.version,
+  )
+}
+export function withFeedback(e: Capability, t: Task, project: string, signal: Feedback['signal']) {
+  const prev = feedbackFor(e, t, project)
+  const feedback = [
+    { ...feedbackKey(e, t, project), signal, at: new Date().toISOString() },
+    ...(e.rule.feedback || []).filter((r) => r !== prev),
+  ].slice(0, 64)
+  return signal === 'keep' && project
+    ? { feedback, projects: [...new Set([...(e.rule.projects || []), project])] }
+    : { feedback }
+}
 const day = 86_400_000
 
 export function buildCapabilities(
@@ -596,6 +653,7 @@ export function suggestions(d: Desk, t: Task, target = d.taskAgent(t), handoff =
     if (
       (target && e.agent !== target) ||
       !canRecommend(e, project, chosen) ||
+      feedbackFor(e, t, project)?.signal === 'skip' ||
       e.rule.dismissed?.includes(phase(t))
     )
       continue
@@ -714,4 +772,80 @@ export function capabilityQuestion(d: Desk, agent: string, q: string) {
         .join(' · '),
     })),
   }
+}
+
+// Only compare direct observations for matching tasks. A listing is never
+// counted as loading. A missing token meter is never converted to zero.
+export function maintenanceSample(d: Desk, e: Capability, o: Order) {
+  const cutoff = Date.parse(o.reported_at || (o.status === 'review' ? o.updated_at : ''))
+  const start = Date.parse(o.created_at)
+  if (!Number.isFinite(cutoff) || e.id !== o.target.entry || e.agent !== o.target.agent || e.stale)
+    return
+  const groups = new Map<string, { before: Map<string, number>; after: Map<string, number> }>()
+  let missing = 0
+  const later = d.capabilities.orders.filter(
+    (x) => x.id !== o.id && x.target.entry === o.target.entry && Date.parse(x.created_at) > cutoff,
+  )
+  const end = Math.min(cutoff + 30 * day, ...later.map((x) => Date.parse(x.created_at)))
+  for (const v of e.events) {
+    if (!v.report || v.agent !== e.agent || v.action !== 'read') continue
+    const at = Date.parse(v.at)
+    const before = at < start && at >= start - 30 * day
+    if (!before && !(at > cutoff && at <= end)) continue
+    const t = d.capabilities.eventTask(v),
+      p = t && d.projects.byTask.get(t.id)
+    const tags = t && words(t.title).sort()
+    if (
+      !p ||
+      p.solo ||
+      !tags?.length ||
+      !v.model ||
+      !v.session ||
+      !v.version ||
+      v.ref_id !== e.id ||
+      v.version !== (before ? o.target.version : e.version) ||
+      v.tokens == null
+    ) {
+      missing++
+      continue
+    }
+    const id = key(p.id, v.model, ...tags)
+    if (!groups.has(id)) groups.set(id, { before: new Map(), after: new Map() })
+    const bucket = groups.get(id)![before ? 'before' : 'after']
+    bucket.set(v.session, (bucket.get(v.session) || 0) + v.tokens)
+  }
+  const pairs = Array.from(groups.values()).flatMap((g) => {
+    for (const s of g.before.keys())
+      if (g.after.has(s)) {
+        g.before.delete(s)
+        g.after.delete(s)
+        missing += 2
+      }
+    if (!g.before.size || !g.after.size) {
+      missing += g.before.size + g.after.size
+      return []
+    }
+    const avg = (a: Map<string, number>) =>
+      Math.round([...a.values()].reduce((p, n) => p + n, 0) / a.size)
+    return [{ before: avg(g.before), after: avg(g.after), n: g.before.size, m: g.after.size }]
+  })
+  return { pairs, missing }
+}
+
+export function pendingRescans(data: Data, seen: Set<string>) {
+  if (data.hub.server.demo || !data.capabilities) return []
+  const keys: string[] = []
+  for (const o of data.hub.capability_orders || []) {
+    const at = o.reported_at || (o.status === 'review' ? o.updated_at : '')
+    const id = o.id + '/' + o.revision + '/' + at
+    if (!at || o.status !== 'review' || seen.has(id)) continue
+    const entry = data.capabilities.items.find((v) => v.id === o.target.entry)
+    const scope = o.target.scope_ref ?? entry?.scope ?? (o.target.scope ? undefined : '')
+    const src = data.capabilities.sources.find(
+      (s) => s.kind === 'inventory' && s.agent === o.target.agent && s.scope === scope,
+    )
+    if (src && Date.parse(src.at) > Date.parse(at)) continue
+    keys.push(id)
+  }
+  return keys
 }

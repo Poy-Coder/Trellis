@@ -146,6 +146,7 @@ def verify_public(version, folder, *, commit=None, latest=False):
         print("已验证", name, flush=True)
     check_assets(result, version, folder)
     print(f'公开下载验证通过  {result["html_url"]}  {tag_sha[:10]}')
+    return tag_sha, {name: digest for digest, name in (line.split("  ", 1) for line in expected)}
 
 
 def publish(version, commit, folder, notes):

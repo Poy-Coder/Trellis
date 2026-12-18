@@ -23,6 +23,8 @@ pub(super) struct Event {
     tool: String,
     task: String,
     version: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    model: String,
     code: String,
     chars: Option<u64>,
     tokens: Option<u64>,
@@ -97,7 +99,7 @@ pub(super) fn report(base: &Path, p: &Profile, prev: &Source) -> Result<Source> 
                     || (e.task.len() <= 384
                         && safe_text(&e.task)
                         && !e.task.chars().any(char::is_control)))
-                && [&e.tool, &e.version]
+                && [&e.tool, &e.version, &e.model]
                     .into_iter()
                     .all(|s| s.is_empty() || named(s))
                 && matches!(

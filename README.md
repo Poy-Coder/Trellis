@@ -28,14 +28,14 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 
 ## 下载与试用
 
-[Trellis v0.12.1](https://github.com/Poy-Coder/Trellis/releases/tag/v0.12.1) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/SHA256SUMS.txt) 核对文件。
+[Trellis v0.13.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.13.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/SHA256SUMS.txt) 核对文件。
 
 | 电脑 | 下载文件 |
 | --- | --- |
-| Windows x64 安装与升级，推荐 | [Trellis-v0.12.1-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/Trellis-v0.12.1-windows-x64-setup.exe) |
-| Windows x64 便携版 | [Trellis-v0.12.1-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/Trellis-v0.12.1-windows-x64.zip) |
-| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.12.1-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/Trellis-v0.12.1-macos-arm64.zip) |
-| Intel Mac，macOS 14 或更新 | [Trellis-v0.12.1-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/Trellis-v0.12.1-macos-x86_64.zip) |
+| Windows x64 安装与升级，推荐 | [Trellis-v0.13.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/Trellis-v0.13.0-windows-x64-setup.exe) |
+| Windows x64 便携版 | [Trellis-v0.13.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/Trellis-v0.13.0-windows-x64.zip) |
+| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.13.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/Trellis-v0.13.0-macos-arm64.zip) |
+| Intel Mac，macOS 14 或更新 | [Trellis-v0.13.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/Trellis-v0.13.0-macos-x86_64.zip) |
 
 **Windows 升级不用先删旧版。** 下载区有 `-setup.exe` 时，双击它，核对旧版所在文件夹，保存工作后点「升级并打开」。以前用 ZIP 解压的版本也可以原地升级。没有自动找到时，点「选择文件夹」，选择原来的 `Trellis.exe` 所在目录。原来的任务、设置和快捷方式会保留。[了解备份与恢复](docs/DESKTOP.md#安装与升级)
 
@@ -70,7 +70,7 @@ v0.12.0 及更早版本的 Windows 下载只提供 ZIP。手动升级请退出�
 | 哪些项目需要长期维护？ | 「长期维护」根据多次修复、迭代和发布记录推荐项目。纳入后自动关联新任务、会话、记忆和产物，单次交付完成后仍可持续跟进。 |
 | 交给另一位 Agent，需要复制整段聊天吗？ | 「交接工单」生成可编辑的精简文本。接入同一 Hub 的 Agent 还可用 MCP 短指令按需取回上下文。 |
 | 上次用过哪个技能？插件该不该更新？ | [技能与插件](docs/AGENT_CAPABILITIES.md)按用途找回能力、查看调用依据和上下文影响。点「派发」把更新、清理或优化交给原 Agent，再核对回报。 |
-| 文档、脚本和日志落在哪了？ | 「产物与清理」按记录中的路径找文件，核对来源、大小与清理建议。文件由你自行处理。 |
+| 文档、脚本和日志落在哪了？ | 「产物与清理」按会话展开文件，核对占用和保留建议，可[派回原会话或 Agent 核对](docs/DESKTOP.md#把产物交给原会话或-agent)，实际清理需另行授权。 |
 | 哪些任务还在等我？ | 「管理助手」支持本机查询，结果可点回来源。任务变更需要确认，交接内容由你决定何时发给谁。 |
 
 ![长期维护中的网站、服务、进程和待确认建议，使用演示数据](docs/screenshots/desk-upkeep.png)

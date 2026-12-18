@@ -203,6 +203,10 @@ export function prepareHandoff(d: Desk, p: Panel) {
   return {
     ...base,
     taskId: task?.id,
+    restrictions: [
+      ...(task?.constraints || []),
+      ...(task?.conflict ? ['回执有冲突，核对完成与返工依据后再推进'] : []),
+    ],
     session,
     notes,
     siblings,
@@ -272,6 +276,7 @@ export function buildHandoff(f: Facts, options: Settings = {}) {
   const missing: string[] = []
   const lines: string[] = []
   if (target) lines.push('交给 ' + target)
+  for (const constraint of f.restrictions || []) lines.push('当前约束　' + constraint)
   if (f.pause) {
     const at = /^\d{4}-\d\d-\d\d/.test(f.pause.at) ? '于 ' + f.pause.at.slice(0, 10) : ''
     lines.push(
@@ -383,7 +388,11 @@ export function Handoff({ p }: { p: Panel }) {
   const d = useDesk()
   // Keep the preview stable across background refreshes while a user is editing.
   const [source] = useState(() => prepareHandoff(d, p))
-  return source ? <Composer source={source} initial={p.capability} /> : <p>找不到这项任务，请刷新后再试。</p>
+  return source ? (
+    <Composer source={source} initial={p.capability} />
+  ) : (
+    <p>找不到这项任务，请刷新后再试。</p>
+  )
 }
 
 function OutputPicker({
@@ -494,12 +503,20 @@ function Composer({ source: f, initial }: { source: Facts; initial?: string }) {
   const d = useDesk()
   const [target, setTarget] = useState(initial ? d.capabilities.byId.get(initial)?.agent || '' : '')
   const [chosen, setChosen] = useState(initial || '')
-  const task = f.taskId && d.recent.find(t => t.id === f.taskId)
+  const task = f.taskId && d.recent.find((t) => t.id === f.taskId)
   const options = task && target && target !== ':custom' ? suggestions(d, task, target, true) : []
-  const selected = options.find(r => r.e.id === chosen)?.e
-  const capability = selected && safe(selected.name, 70)
-    ? [capabilityKinds[selected.kind], selected.name, selected.topics.slice(0,2).join('、'), modes[selected.mode]].filter(Boolean).join(' · ')
-    : ''
+  const selected = options.find((r) => r.e.id === chosen)?.e
+  const capability =
+    selected && safe(selected.name, 70)
+      ? [
+          capabilityKinds[selected.kind],
+          selected.name,
+          selected.topics.slice(0, 2).join('、'),
+          modes[selected.mode],
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : ''
   const [custom, setCustom] = useState('')
   const [extra, setExtra] = useState('')
   const [mcp, setMcp] = useState(false)
@@ -662,14 +679,26 @@ function Composer({ source: f, initial }: { source: Facts; initial?: string }) {
         )}
         {task && target && d.capabilities.inventory.length > 0 && (
           <div className="capFlex capOffer">
-            {options.length ? <>
-              <span>可选能力</span>
-              <select aria-label="工单附带能力" value={selected?.id || ''} onChange={ev=>setChosen(ev.target.value)}>
-                <option value="">不附带</option>
-                {options.map(({e})=><option key={e.id} value={e.id}>{e.name} · {modes[e.mode]}</option>)}
-              </select>
-              <small>仅附一行说明</small>
-            </> : <small>没有可核对的匹配项，接手方能力待确认。</small>}
+            {options.length ? (
+              <>
+                <span>可选能力</span>
+                <select
+                  aria-label="工单附带能力"
+                  value={selected?.id || ''}
+                  onChange={(ev) => setChosen(ev.target.value)}
+                >
+                  <option value="">不附带</option>
+                  {options.map(({ e }) => (
+                    <option key={e.id} value={e.id}>
+                      {e.name} · {modes[e.mode]}
+                    </option>
+                  ))}
+                </select>
+                <small>仅附一行说明</small>
+              </>
+            ) : (
+              <small>没有可核对的匹配项，接手方能力待确认。</small>
+            )}
             {chosen && !capability && <span>原建议已失效，请重新核对工单。</span>}
           </div>
         )}

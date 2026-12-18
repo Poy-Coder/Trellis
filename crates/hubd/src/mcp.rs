@@ -167,7 +167,7 @@ pub(crate) fn handle_tool_call(
     ) {
         if let Some(id) = args["task_id"]
             .as_str()
-            .filter(|id| id.starts_with("cap-") && id.len() == 36)
+            .filter(|id| (id.starts_with("cap-") || id.starts_with("job-")) && id.len() == 36)
         {
             return ctx
                 .store
@@ -183,6 +183,11 @@ pub(crate) fn handle_tool_call(
                 .map_err(|error| error.to_string())?;
             let mut context = context_value(&state, agent);
             let orders = ctx.store.pending_orders(agent).map_err(|error|error.to_string())?;
+            let (jobs,orders):(Vec<_>,Vec<_>)=orders.into_iter().partition(|o|o["task_id"].as_str().is_some_and(|id|id.starts_with("job-")));
+            if !jobs.is_empty(){
+                context["work_orders"]=json!(jobs);
+                context["workflow"]["work_orders"]=json!("仅按用户明确选择的单号核对。get_resume_packet 获取范围，claim_task 保存 claim_id，report_progress 带回本次编号。产物逐项核对，工单不授予删除、发布或代验收权限。");
+            }
             if !orders.is_empty() {
                 context["capability_orders"] = json!(orders);
                 context["workflow"]["capability_orders"] = json!("仅在用户要处理技能或插件工单时，按 task_id 用 get_resume_packet 查看要求，claim_task 接手，report_progress 回报。不要在无关会话执行维护。");
@@ -696,6 +701,7 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "task_id": { "type": "string" },
+                    "revision": { "type":"integer","description":"认领工单时带上最近查看的版本" },
                     "session_ref": { "type": "string", "description": "可选：当前会话引用，便于用户回到原会话" }
                 },
                 "required": ["task_id"]
@@ -706,7 +712,7 @@ fn tool_definitions() -> Vec<Value> {
             "description": "释放当前 Agent 正在执行的任务，让任务等待下一位执行者接手。被阻塞或结束本轮工作前调用。",
             "inputSchema": {
                 "type": "object",
-                "properties": { "task_id": { "type": "string" } },
+                "properties": { "task_id": { "type": "string" }, "claim_id":{"type":"string","description":"仅工单，传入本次认领编号"} },
                 "required": ["task_id"]
             }
         }),
@@ -717,6 +723,8 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "task_id": { "type": "string" },
+                    "claim_id":{"type":"string","description":"仅工单，传入本次认领编号"},
+                    "outcomes":{"type":"array","maxItems":16,"items":{"type":"object","properties":{"id":{"type":"string"},"result":{"type":"string","enum":["handled","kept","failed","unknown"]},"note":{"type":"string","maxLength":100}},"required":["id","result"]},"description":"仅产物核对工单，按原清单引用逐项回报"},
                     "status": {
                         "type": "string",
                         "enum": ["todo", "doing", "blocked", "review", "done"],

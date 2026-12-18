@@ -1,3 +1,4 @@
+import { independent } from './execution'
 import type { Alert, Data, Session, Task } from './store'
 import { localDay, stable, upkeepRefs, type Upkeep } from './upkeepModel'
 
@@ -81,7 +82,7 @@ export function buildPlan(input: Inputs, now = Date.now()) {
     const before = tasks.get(dep.depends_on_task_id)
     if (before?.status === 'done' || tasks.get(dep.task_id)?.status === 'done') continue
     const list = pending.get(dep.task_id) || []
-    list.push(before)
+    if (!before || !list.includes(before)) list.push(before)
     pending.set(dep.task_id, list)
   }
   for (const deps of pending.values()) {
@@ -263,31 +264,57 @@ export function buildPlan(input: Inputs, now = Date.now()) {
       continue
     older.add(t.id)
   }
+  const available = (t: Task) => {
+    if (
+      t.pause ||
+      t.hold ||
+      t.conflict ||
+      t.blocked ||
+      t.waiting_on ||
+      older.has(t.id) ||
+      awaiting.has(t.id) ||
+      byTask.has(t.id) ||
+      !['doing', 'todo'].includes(t.status)
+    )
+      return false
+    const thread = threads.get(sessionId(t.driver_agent, t.session_ref))
+    if (thread && ['active', 'waiting', 'failed'].includes(thread.state)) return false
+    return !taskSessions(t).some((s) => s.state === 'active' && s.agent === taskAgent(t))
+  }
+  const newlyReady = new Map<string, Task[]>()
+  const busyAgents = new Set(sessions.filter((s) => s.state === 'active').map((s) => s.agent))
+  for (const [key, conditions] of pending) {
+    const parent = conditions.length === 1 ? conditions[0] : undefined
+    const child = tasks.get(key)
+    if (
+      !parent ||
+      !child ||
+      parent === child ||
+      !available(child) ||
+      busyAgents.has(taskAgent(child) || '')
+    )
+      continue
+    const list = newlyReady.get(parent.id) || []
+    list.push(child)
+    newlyReady.set(parent.id, list)
+  }
+  const benefit = new Map(
+    [...newlyReady].map(([id, children]) => [
+      id,
+      independent(children, new Set(), [], false).selected,
+    ]),
+  )
   const rank = (t: Task) => [
     Number(t.due === today),
     priority(t),
+    benefit.get(t.id)?.length || 0,
     unlock.get(t.id) || 0,
     Number(t.status === 'doing'),
     Number(!!t.localState || !!data.local.meta?.[t.id]),
     Number(!!t.next_action),
   ]
   const ready = recent
-    .filter((t) => {
-      if (
-        t.pause ||
-        t.blocked ||
-        t.waiting_on ||
-        older.has(t.id) ||
-        awaiting.has(t.id) ||
-        byTask.has(t.id) ||
-        pending.has(t.id) ||
-        !['doing', 'todo'].includes(t.status)
-      )
-        return false
-      const thread = threads.get(sessionId(t.driver_agent, t.session_ref))
-      if (thread && ['active', 'waiting', 'failed'].includes(thread.state)) return false
-      return !taskSessions(t).some((s) => s.state === 'active' && s.agent === taskAgent(t))
-    })
+    .filter((t) => available(t) && !pending.has(t.id))
     .map((t) => ({ t, rank: rank(t) }))
     .sort((a, b) => {
       for (let i = 0; i < a.rank.length; i++)
@@ -306,6 +333,7 @@ export function buildPlan(input: Inputs, now = Date.now()) {
     byTask,
     pending,
     unlock,
+    benefit,
     signature,
     today,
     retired,
@@ -333,6 +361,8 @@ export function choices(plan: Plan, owner: Inputs['taskAgent'], scope = ''): Cho
 }
 
 export function instruction(plan: Plan, t: Task, scope = '') {
+  if (t.conflict) return '完成与返工记录有冲突，先核对两条依据'
+  if (t.hold) return t.afterTest ? '测试有完成记录，发布仍暂停，等待本人确认' : t.hold
   const before = plan.pending.get(t.id)
   const followUp = plan.byTask.get(t.id)?.primary
   if (followUp?.followUp) return scope ? '请核对待处理中的这条约定' : followUp.why
@@ -375,6 +405,7 @@ export function describe(plan: Plan, choice: Choice, scope = '') {
     t?.due && t.due === plan.today && '今天截止',
     t?.priority === 'urgent' ? '紧急' : t?.priority === 'high' && '高优先级',
     unlock && '是 ' + unlock + ' 项工作的最后一项前置任务',
+    unlock && t && '完成后可开始 ' + (plan.benefit.get(t.id)?.length || 0) + ' 项',
   ]
     .filter(Boolean)
     .join(' · ')
@@ -390,11 +421,13 @@ export function describe(plan: Plan, choice: Choice, scope = '') {
 export function notifications(previous: Set<string> | undefined, plan: Plan) {
   // Acknowledging one of two changes on the same task must not re-announce
   // the other one. Preserve the last good sample through partial source reads.
-  const values = plan.waiting.flatMap((g) =>
-    g.alerts.every((a) => a.followUp)
-      ? g.alerts.map((a) => a.key + '/' + a.reasonKey)
-      : [g.id + '/' + g.signature],
-  )
+  const values = plan.waiting
+    .filter((g) => !g.alerts.length || !g.alerts.every((a) => a.historical))
+    .flatMap((g) =>
+      g.alerts.every((a) => a.followUp)
+        ? g.alerts.map((a) => a.key + '/' + a.reasonKey)
+        : [g.id + '/' + g.signature],
+    )
   if (plan.current) return { notify: false, baseline: previous || new Set(values) }
   const baseline = new Set(values)
   if (previous && plan.incomplete) for (const id of previous) baseline.add(id)

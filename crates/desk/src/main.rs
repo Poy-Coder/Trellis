@@ -4,6 +4,7 @@ mod capabilities;
 mod claude;
 mod cli;
 mod codex;
+mod delegation;
 mod discovery;
 mod doubao;
 mod dsh;
@@ -24,9 +25,9 @@ mod review;
 #[cfg(windows)]
 mod shortcuts;
 mod sources;
-mod workbuddy;
 #[cfg(any(windows, target_os = "macos"))]
 mod window;
+mod workbuddy;
 
 use anyhow::{bail, ensure, Context, Result};
 use axum::{
@@ -44,8 +45,8 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use uuid::Uuid;
 use trellis_diagnostics as diagnostics;
+use uuid::Uuid;
 
 struct App {
     client: ureq::Agent,
@@ -149,7 +150,19 @@ impl App {
                 capabilities::read(&self.local.lock().unwrap(), self.demo, &p["capRev"])?;
         }
         if !self.demo {
-            out["activity"] = self.review.lock().unwrap().clone();
+            let review = self.review.lock().unwrap();
+            out["activity"] = review
+                .as_object()
+                .map(|data| {
+                    Value::Object(
+                        data.iter()
+                            .filter(|(k, _)| k.as_str() != "file_links")
+                            .map(|(key, v)| (key.clone(), v.clone()))
+                            .collect(),
+                    )
+                })
+                .unwrap_or(Value::Null);
+            drop(review);
             match history::load(&self.dir) {
                 Ok(review) => out["review"] = review,
                 Err(e) => {
@@ -159,6 +172,7 @@ impl App {
                 }
             }
         }
+        delegation::annotate(&mut out);
         Ok(out)
     }
 
@@ -175,14 +189,18 @@ impl App {
             "capability-scan"
             | "capability-rule"
             | "capability-project"
+            | "work-dispatch"
+            | "artifact-dispatch"
+            | "order-lookup"
             | "capability-dispatch"
             | "capability-resolve"
             | "capability-open"
             | "capability-copy"
             | "capability-restore" => capabilities::command(self, op, &p),
-            "artifacts" | "artifact-reveal" => self.artifacts(op, &p),
+            "artifacts" | "artifact-reveal" | "artifact-keep" => self.artifacts(op, &p),
             "pause" => local::pause(&self.local.lock().unwrap(), &p),
             "attention" => local::attention(&mut self.local.lock().unwrap(), &p),
+            "review-rescan" => review::rescan(self, &p),
             "project-sync" => projects::update(&mut self.local.lock().unwrap(), &p),
             "upkeep" => local::upkeep(&self.local.lock().unwrap(), &p),
             "source-search" | "source-inspect" | "source-preview" | "source-save"
@@ -211,9 +229,22 @@ impl App {
             "state" => self.state(&p),
             // Setup includes the per-client MCP credential. Only a deliberate
             // copy action in the native UI may request it, never a state poll.
-            "agent-setup" if !self.demo && !self.preview && matches!(id,
-                "claude-code" | "gemini-cli" | "opencode" | "codex" | "dsh" | "myagents" | "workbuddy") =>
-                self.hub_request(&format!("agents/{id}/setup"), None),
+            "agent-setup"
+                if !self.demo
+                    && !self.preview
+                    && matches!(
+                        id,
+                        "claude-code"
+                            | "gemini-cli"
+                            | "opencode"
+                            | "codex"
+                            | "dsh"
+                            | "myagents"
+                            | "workbuddy"
+                    ) =>
+            {
+                self.hub_request(&format!("agents/{id}/setup"), None)
+            }
             "pin" | "seen" | "link" | "unlink" | "note" | "remove-note" => {
                 local::update(&self.local.lock().unwrap(), op, &p)
             }
@@ -383,12 +414,12 @@ fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
                 diagnostics::event("hub_ready");
                 // Observe only the child we launched. Do not kill a shared Hub
                 // on tray exit or override an operator's intentional shutdown.
-                let _ = std::thread::Builder::new().name("hub-exit".into()).spawn(move || {
-                    match child.wait() {
+                let _ = std::thread::Builder::new()
+                    .name("hub-exit".into())
+                    .spawn(move || match child.wait() {
                         Ok(status) => diagnostics::code("hub_exited", status.code()),
                         Err(_) => diagnostics::event("hub_wait_failed"),
-                    }
-                });
+                    });
             }
             return Ok(());
         }
@@ -419,7 +450,10 @@ async fn run() -> Result<()> {
         }
     }
     let port = port.unwrap_or(if demo { 17874 } else { 17873 });
-    ensure!(!review_once || (!demo && preview.is_none()), "复盘不能在演示或预览中运行");
+    ensure!(
+        !review_once || (!demo && preview.is_none()),
+        "复盘不能在演示或预览中运行"
+    );
     #[cfg(any(windows, target_os = "macos"))]
     let instance = if preview.is_none() && !review_once {
         let Some(instance) = window::claim()? else {

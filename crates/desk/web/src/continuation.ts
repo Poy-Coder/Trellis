@@ -20,6 +20,7 @@ const clean = (s: string) =>
     .replace(/^(?:[-+•]|\d+[、.)])\s*/, '')
     .trim()
 export type ReviewItem = {
+  desk_ref?: string
   key: string
   agent: string
   session: string
@@ -73,7 +74,8 @@ export function reviewedWork(
   }
 }
 
-export function memoryWork(m: Doc): Continuation[] {
+export type MemoryClosure = { step: Continuation; date: string; reason: string }
+export function memoryWork(m: Doc, history?: MemoryClosure[]): Continuation[] {
   if (!m.id || !m.source_id || !m.title || !m.content || !safe(m.title)) return []
   // Daily journals often describe a superseded step; only consume curated
   // records, notes and current feed documents for the task board.
@@ -102,6 +104,10 @@ export function memoryWork(m: Doc): Continuation[] {
   const name = label.includes('佳明') ? label : label.replace(/\bGarmin\b/i, '佳明 Garmin')
   if (!name) return []
   const work = new Map<string, Continuation & { stage: string }>()
+  // Older explicit requests survive unrelated sections. A stage-specific
+  // waiting note is retired only by the corresponding completion.
+  const implicitChecks = new Set<string>()
+  let ignored = 0
   let section = '',
     parent = '',
     date = '',
@@ -115,16 +121,39 @@ export function memoryWork(m: Doc): Continuation[] {
     const header = raw.match(/^(#{1,6})\s+(.+)/)
     if (header) {
       const text = strip(header[2])
+      const depth = header[1].length
+      if (ignored && depth > ignored) continue
+      ignored =
+        /^(?:历史归档|归档|旧方案|示例|模板|已废弃|仅供参考|archive|examples?)(?:$|[\s：:（(])/i.test(
+          text.replace(/^20\d\d-\d\d-\d\d\s*/, '').trim(),
+        )
+          ? depth
+          : 0
+      if (ignored) continue
       if (header[1].length <= 2) {
         parent = text
         parentDate = day(text) || ''
       }
       date = day(text) || parentDate
       if (date > newest) newest = date
+      if (
+        /(?:真机|实机)(?:验收|实测|验证|测试)(?:通过|已完成)/.test(text) &&
+        implicitChecks.size === 1
+      ) {
+        for (const id of implicitChecks) {
+          const step = work.get(id)
+          if (step && !/\bv?\d+\.\d+/i.test(step.title + text)) {
+            history?.push({ step, date, reason: '真机验收记录' })
+            work.delete(id)
+          }
+        }
+        implicitChecks.clear()
+      }
       section = heading.test(text) && !closed.test(text) ? text : ''
       first = true
       continue
     }
+    if (ignored) continue
     const line = clean(raw)
     if (!line || /^[-=]+$/.test(line)) continue
     if (
@@ -132,11 +161,31 @@ export function memoryWork(m: Doc): Continuation[] {
         line,
       )
     ) {
-      work.clear()
+      const whole = /^(?:项目|全部|所有待办|已全部完成|无待办)/.test(line)
+      const current = Array.from(work.entries()).filter(
+        ([, step]) => whole || step.stage === (date || newest),
+      )
+      if (whole || current.length === 1)
+        for (const [id, step] of current) {
+          history?.push({ step, date, reason: line.slice(0, 64) })
+          work.delete(id)
+          implicitChecks.delete(id)
+        }
       section = ''
       continue
     }
     if (!safe(raw)) continue
+    const retired = line.match(
+      /^(?:已取消|已作废|已完成|已放弃|不再需要|改为不做|已由新方案替代)[：:\s]*(.+?)[。！!]?$/,
+    )
+    if (retired) {
+      const id = stable(JSON.stringify([m.source_id, m.workspace, m.rel_path || m.id, retired[1]]))
+      const step = work.get(id)
+      if (step) history?.push({ step, date, reason: line.slice(0, 72) })
+      work.delete(id)
+      implicitChecks.delete(id)
+      continue
+    }
     const box = line.match(/^\[([ xX])\]\s*(.+)/)
     const action =
       box?.[2] ||
@@ -156,7 +205,10 @@ export function memoryWork(m: Doc): Continuation[] {
       continue
     const key = stable(JSON.stringify([m.source_id, m.workspace, m.rel_path || m.id, action]))
     if ((box && box[1] !== ' ') || closed.test(action)) {
+      const step = work.get(key)
+      if (step) history?.push({ step, date, reason: box ? '清单已勾选' : '原文已结束该步' })
       work.delete(key)
+      implicitChecks.delete(key)
       continue
     }
     const pending = waiting.test(section + ' ' + action)
@@ -173,6 +225,7 @@ export function memoryWork(m: Doc): Continuation[] {
         ? new Date(stamp + 'T12:00:00').toISOString()
         : m.captured_at
     const test = pending && /等我测|待真机|待实测/.test(section + action)
+    if (test && !box) implicitChecks.add(key)
     const title =
       name +
       ' · ' +
@@ -193,9 +246,7 @@ export function memoryWork(m: Doc): Continuation[] {
       next: (test ? '等待本人实测。' : '') + action.slice(0, 135),
     })
   }
-  // Historical checklist entries preceding a newer dated project section can
-  // be obsolete. Never use re-import time to revive them.
-  return [...work.values()].filter((x) => x.stage === newest).slice(-12)
+  return [...work.values()]
 }
 
 export function sessionWork(s: Session): Continuation | undefined {

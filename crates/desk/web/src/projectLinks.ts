@@ -102,6 +102,7 @@ export function connectProjects(input: Inputs, rules: Map<string, Rule>) {
         ? hub.get(refs[0].id)!
         : register({ id: digest('maintained', u.id), name: u.title, basis: '已保存的维护项目' })
     saved.set(link.id, link)
+    for (const alias of u.aliases || []) if (label(alias)) add(names, normalize(alias), link.id)
     for (const r of upkeepRefs(u)) {
       if (r.kind === 'task') add(u.refs.includes(r) ? assigned : suggested, r.id, link.id)
       if (r.kind === 'session' && u.refs.includes(r))

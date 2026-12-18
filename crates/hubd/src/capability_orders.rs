@@ -1,15 +1,28 @@
-//! Explicitly delegated maintenance only. These orders never enter the shared
+//! Explicitly delegated work only. These orders never enter the shared
 //! task feed, memory, model messages or the inventory of a different client.
 use super::{now_iso, Store};
+#[path = "assignments.rs"]
+mod assignments;
+#[path = "decisions.rs"]
+mod decisions;
 use anyhow::{bail, ensure, Context, Result};
+use assignments::{Destination, Job, Outcome};
+use decisions::{Grant, Intent};
 use hub_core::Agent;
+use rusqlite::Transaction;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub(super) fn init(c: &Connection) -> Result<()> {
+    decisions::init(c)?;
     c.execute_batch(
         "
+        CREATE TABLE IF NOT EXISTS order_events_v1(
+            id TEXT NOT NULL, revision INTEGER NOT NULL, attempt TEXT NOT NULL,
+            kind TEXT NOT NULL, at TEXT NOT NULL, detail TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS order_history ON order_events_v1(id);
         CREATE TABLE IF NOT EXISTS capability_orders (
             id TEXT PRIMARY KEY, agent TEXT NOT NULL REFERENCES agents(id),
             entry TEXT NOT NULL, status TEXT NOT NULL,
@@ -32,6 +45,8 @@ pub(crate) struct Target {
     pub name: String,
     pub origin: String,
     pub scope: String,
+    #[serde(default)]
+    pub scope_ref: String,
     pub version: String,
     pub mode: String,
     pub fingerprint: String,
@@ -42,7 +57,23 @@ pub(crate) struct Target {
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub(crate) struct Order {
     pub id: String,
-    pub target: Target,
+    target: Destination,
+    #[serde(default)]
+    attempt: u32,
+    #[serde(default)]
+    claim_id: String,
+    #[serde(default)]
+    reported_at: String,
+    #[serde(default)]
+    returned: String,
+    #[serde(default)]
+    outcomes: Vec<Outcome>,
+    #[serde(default)]
+    decision: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    request_id: String,
     pub status: String,
     pub summary: String,
     pub created_at: String,
@@ -51,9 +82,20 @@ pub(crate) struct Order {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restores: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Request {
+    Submit {
+        request_id: String,
+        expires: i64,
+        command: Box<Request>,
+    },
+    Delegate {
+        target: Job,
+    },
+    Lookup {
+        request_id: String,
+    },
     Create {
         target: Target,
     },
@@ -61,6 +103,8 @@ pub(crate) enum Request {
         id: String,
         revision: u32,
         decision: String,
+        #[serde(default)]
+        reason: String,
     },
     Get {
         id: String,
@@ -76,6 +120,30 @@ fn label(s: &str, max: usize, path: bool) -> bool {
         && !s.starts_with('/')
         && !s.contains(":/")
         && !s.split('/').any(|c| c == "..")
+}
+fn safe_summary(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    !s.trim().is_empty()
+        && s.chars().count() <= 500
+        && ![
+            "bearer ",
+            "api_key",
+            "token=",
+            "password",
+            "-----begin",
+            "authorization:",
+            "sk-",
+            "secret=",
+            "access_key",
+            "private_key",
+            ":\\",
+            "://",
+            "/users/",
+            "/home/",
+        ]
+        .iter()
+        .any(|x| lower.contains(x))
+        && !s.chars().any(|c| c.is_control() && !c.is_whitespace())
 }
 fn kind(s: &str) -> Option<&'static str> {
     Some(match s {
@@ -118,6 +186,7 @@ impl Target {
                 && !self.origin.trim().is_empty()
                 && label(&self.origin, 768, true)
                 && label(&self.scope, 192, false)
+                && label(&self.scope_ref, 256, false)
                 && label(&self.version, 192, false)
                 && label(&self.mode, 24, false),
             "工单包含不支持的对象或操作"
@@ -128,7 +197,23 @@ impl Target {
 
 impl Order {
     pub(crate) fn prompt(&self) -> String {
-        let t = &self.target;
+        let mut body = match &self.target {
+            Destination::Assignment(job) => job.prompt(&self.id, &self.outcomes),
+            Destination::Maintenance(t) => self.maintenance_prompt(t),
+        };
+        if !self.returned.is_empty() {
+            body.push_str(&format!(" 上次退回意见（仅供核对）「{}」。", self.returned))
+        }
+        if !self.summary.is_empty() && self.status == "todo" {
+            body.push_str(&format!(" 上次回报（仅供核对）「{}」。", self.summary))
+        }
+        body.push_str(" 认领后保存 claim_id，回报或释放须带回本次编号。");
+        body
+    }
+    pub(crate) fn is_job(&self) -> bool {
+        matches!(self.target, Destination::Assignment(_))
+    }
+    fn maintenance_prompt(&self, t: &Target) -> String {
         let version = if t.version.is_empty() {
             String::new()
         } else {
@@ -158,7 +243,7 @@ impl Order {
     fn advance(&mut self, status: &str) {
         self.status = status.into();
         self.revision += 1;
-        self.updated_at = now_iso();
+        self.updated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     }
 }
 
@@ -176,20 +261,76 @@ fn one(c: &Connection, id: &str, agent: Option<&str>) -> Result<Order> {
 fn save(c: &Connection, o: &Order) -> Result<()> {
     c.execute("INSERT INTO capability_orders(id,agent,entry,status,body,updated_at) VALUES(?1,?2,?3,?4,?5,?6)
         ON CONFLICT(id) DO UPDATE SET status=excluded.status, body=excluded.body, updated_at=excluded.updated_at",
-        params![o.id,o.target.agent,o.target.entry,o.status,serde_json::to_string(o)?,o.updated_at])?;
+        params![o.id,o.target.agent(),o.target.entry(),o.status,serde_json::to_string(o)?,o.updated_at])?;
+    event(
+        c,
+        o,
+        &o.status,
+        &o.claim_id,
+        &json!({"summary":o.summary,"reason":o.note,"decision":o.decision,"outcomes":o.outcomes,"attempt":o.attempt}),
+    )?;
     Ok(())
 }
-fn enqueue(c: &Connection, t: Target, demo: bool, restores: Option<String>) -> Result<Order> {
+fn event(c: &Connection, o: &Order, kind: &str, claim: &str, detail: &Value) -> Result<()> {
+    c.execute(
+        "INSERT INTO order_events_v1 VALUES (?1,?2,?3,?4,?5,?6)",
+        params![
+            o.id,
+            o.revision,
+            claim,
+            kind,
+            now_iso(),
+            serde_json::to_string(detail)?
+        ],
+    )?;
+    Ok(())
+}
+fn enqueue(
+    c: &Connection,
+    t: Destination,
+    demo: bool,
+    restores: Option<String>,
+    request_id: &str,
+) -> Result<(Order, bool)> {
     t.validate(demo)?;
     if let Some(id)=c.query_row("SELECT id FROM capability_orders WHERE agent=?1 AND entry=?2 AND status NOT IN ('done','cancelled')",
-        params![t.agent,t.entry],|r|r.get::<_,String>(0)).optional()?{
+        params![t.agent(),t.entry()],|r|r.get::<_,String>(0)).optional()?{
         let active=one(c,&id,None)?;
-        ensure!(active.target.action==t.action&&active.restores==restores,"已经有一张处理中工单，请先核对进度");
-        return Ok(active)
+        ensure!(active.target.action()==t.action() && active.target.fingerprint()==t.fingerprint() && active.restores==restores,"已经有一张处理中工单，请先核对进度");
+        return Ok((active,true))
+    }
+    if let Some(files) = t.files() {
+        let mut q=c.prepare("SELECT body FROM capability_orders WHERE entry LIKE 'artifacts:%' AND status NOT IN ('done','cancelled')")?;
+        for row in q.query_map([], |r| r.get::<_, String>(0))? {
+            let active: Order = serde_json::from_str(&row?)?;
+            ensure!(
+                !active
+                    .target
+                    .files()
+                    .is_some_and(|prior| prior.iter().any(|f| files.iter().any(|b| b.id == f.id))),
+                "部分产物已在另一张核对单中，请先核对进度"
+            )
+        }
     }
     let at = now_iso();
     let order = Order {
-        id: format!("cap-{}", uuid::Uuid::new_v4().simple()),
+        id: format!(
+            "{}-{}",
+            if matches!(t, Destination::Assignment(_)) {
+                "job"
+            } else {
+                "cap"
+            },
+            uuid::Uuid::new_v4().simple()
+        ),
+        claim_id: String::new(),
+        attempt: 0,
+        reported_at: String::new(),
+        returned: String::new(),
+        outcomes: vec![],
+        decision: String::new(),
+        note: String::new(),
+        request_id: request_id.to_owned(),
         target: t,
         status: "todo".into(),
         summary: String::new(),
@@ -199,56 +340,176 @@ fn enqueue(c: &Connection, t: Target, demo: bool, restores: Option<String>) -> R
         restores,
     };
     save(c, &order)?;
-    Ok(order)
+    Ok((order, false))
+}
+
+fn execute(tx: &Transaction<'_>, request: Request, demo: bool, request_id: &str) -> Result<Value> {
+    let (order, existing) = match request {
+        Request::Create { target } => {
+            ensure!(target.action != "restore", "恢复操作需要已验收的原单");
+            enqueue(tx, Destination::Maintenance(target), demo, None, request_id)?
+        }
+        Request::Delegate { target } => {
+            enqueue(tx, Destination::Assignment(target), demo, None, request_id)?
+        }
+        Request::Get { id } => (one(tx, &id, None)?, false),
+        Request::Lookup { request_id } => {
+            let result:Option<String>=tx.query_row(
+                "SELECT result FROM order_decisions_v1 WHERE principal='desktop' AND request_id=?1",
+                [&request_id],|r|r.get(0)).optional()?;
+            let Some(result) = result else {
+                return Ok(json!({"missing":true}));
+            };
+            let value: Value = serde_json::from_str(&result)?;
+            (
+                one(
+                    tx,
+                    value["order"]["id"].as_str().context("无对应工单")?,
+                    None,
+                )?,
+                true,
+            )
+        }
+        Request::Restore { id } => {
+            let prior = one(tx, &id, None)?;
+            let Destination::Maintenance(t) = prior.target else {
+                bail!("只允许恢复技能维护工单")
+            };
+            ensure!(
+                prior.status == "done" && t.action != "check",
+                "请选择已验收的调整工单"
+            );
+            enqueue(
+                tx,
+                Destination::Maintenance(Target {
+                    action: "restore".into(),
+                    ..t
+                }),
+                demo,
+                Some(id),
+                request_id,
+            )?
+        }
+        Request::Resolve {
+            id,
+            revision,
+            decision,
+            reason,
+        } => {
+            let mut o = one(tx, &id, None)?;
+            ensure!(o.revision == revision, "工单已更新，请核对新回报");
+            ensure!(
+                reason.is_empty() || reason.chars().count() <= 180 && safe_summary(&reason),
+                "请使用 180 字以内的简短依据，不含私密信息或路径"
+            );
+            let next = match (decision.as_str(), o.status.as_str()) {
+                ("accept", "review") => "done",
+                ("manual", "todo" | "doing" | "blocked") => "done",
+                ("retry", "review" | "blocked") => {
+                    ensure!(
+                        !o.target.files().is_some_and(|files| files.iter().all(|f| o
+                            .outcomes
+                            .iter()
+                            .any(
+                                |r| r.id == f.id && matches!(r.result.as_str(), "handled" | "kept")
+                            ))),
+                        "已全部核对，变更清单需重新盘点"
+                    );
+                    o.returned = if reason.is_empty() {
+                        "请核实上次未解决的项目，附上新的核对依据".into()
+                    } else {
+                        reason.clone()
+                    };
+                    o.reported_at.clear();
+                    o.claim_id.clear();
+                    "todo"
+                }
+                ("cancel", "todo" | "doing" | "blocked" | "review") => "cancelled",
+                _ => bail!("该工单状态已改变，请刷新核对"),
+            };
+            o.note = reason;
+            o.decision = decision;
+            o.advance(next);
+            save(tx, &o)?;
+            (o, false)
+        }
+        Request::Submit { .. } => bail!("不能嵌套提交"),
+    };
+    let history = if request_id.is_empty() {
+        let mut q=tx.prepare("SELECT at,kind,revision,detail FROM order_events_v1 WHERE id=?1 ORDER BY rowid DESC LIMIT 32")?;
+        let events = q.query_map([&order.id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u32>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        events.map(|row|{let (at,kind,revision,detail)=row?; Ok(json!({"at":at,"kind":kind,"revision":revision,"detail":serde_json::from_str::<Value>(&detail)?}))}).collect::<Result<Vec<_>>>()?
+    } else {
+        vec![]
+    };
+    Ok(json!({"order":order,"prompt":order.prompt(),"existing":existing,"history":history}))
 }
 
 impl Store {
     pub(crate) fn desk_order(&self, request: Request) -> Result<Value> {
         let mut db = self.lock();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let order = match request {
-            Request::Create { target } => enqueue(&tx, target, self.demo, None)?,
-            Request::Get { id } => one(&tx, &id, None)?,
-            Request::Restore { id } => {
-                let prior = one(&tx, &id, None)?;
-                ensure!(
-                    prior.status == "done" && prior.target.action != "check",
-                    "请选择已验收的调整工单"
-                );
-                enqueue(
-                    &tx,
-                    Target {
-                        action: "restore".into(),
-                        ..prior.target
-                    },
-                    self.demo,
-                    Some(id),
-                )?
-            }
-            Request::Resolve {
-                id,
-                revision,
-                decision,
-            } => {
-                let mut o = one(&tx, &id, None)?;
-                ensure!(o.revision == revision, "工单已更新，请核对新回报");
-                let next = match (decision.as_str(), o.status.as_str()) {
-                    ("accept", "review") => "done",
-                    ("manual", "todo" | "doing" | "blocked") => {
-                        o.summary = "用户已在原端核实处理结果".into();
-                        "done"
-                    }
-                    ("retry", "review" | "blocked") => "todo",
-                    ("cancel", "todo" | "doing" | "blocked" | "review") => "cancelled",
-                    _ => bail!("该工单状态已改变，请刷新核对"),
-                };
-                o.advance(next);
-                save(&tx, &o)?;
-                o
-            }
+        let result = if let Request::Submit {
+            request_id,
+            expires,
+            command,
+        } = request
+        {
+            let body = serde_json::to_value(command.as_ref())?;
+            let (subject, action, round, current) = match command.as_ref() {
+                Request::Create { target } => (target.entry.as_str(), "create", 0, 0),
+                Request::Delegate { target } => (target.entry.as_str(), "delegate", 0, 0),
+                Request::Restore { id } => (id.as_str(), "restore", 0, 0),
+                Request::Resolve {
+                    id,
+                    decision,
+                    revision,
+                    ..
+                } => (
+                    id.as_str(),
+                    decision.as_str(),
+                    *revision,
+                    one(&tx, id, None)?.revision,
+                ),
+                _ => bail!("只可提交一次工单操作"),
+            };
+            // Only the authenticated desktop can enter here. A future client
+            // needs its own project and verb grant, never this local one.
+            let subject = subject.to_owned();
+            let action = action.to_owned();
+            decisions::submit(
+                &tx,
+                chrono::Utc::now().timestamp(),
+                Grant {
+                    principal: "desktop",
+                    scope: "local",
+                    action: &action,
+                    valid_until: i64::MAX,
+                },
+                Intent {
+                    request_id: &request_id,
+                    scope: "local",
+                    subject: &subject,
+                    action: &action,
+                    round,
+                    expires,
+                    payload: &body,
+                },
+                current,
+                || execute(&tx, *command, self.demo, &request_id),
+            )?
+        } else {
+            execute(&tx, request, self.demo, "")?
         };
         tx.commit()?;
-        Ok(json!({"order":order,"prompt":order.prompt()}))
+        Ok(result)
     }
     pub(crate) fn desk_orders(&self) -> Result<Vec<Order>> {
         let db = self.lock();
@@ -265,7 +526,7 @@ impl Store {
         let rows = q.query_map([&agent.id], |r| r.get::<_, String>(0))?;
         rows.map(|r|{
             let o:Order=serde_json::from_str(&r?)?;
-            Ok(json!({"task_id":o.id,"kind":o.target.kind,"name":o.target.name,"action":o.target.action,"status":o.status}))
+            Ok(json!({"task_id":o.id,"kind":o.target.kind(),"name":o.target.name(),"action":o.target.action(),"status":o.status,"revision":o.revision}))
         }).collect()
     }
     pub(crate) fn agent_order(
@@ -278,6 +539,22 @@ impl Store {
         let mut db = self.lock();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut o = one(&tx, id, Some(&agent.id))?;
+        if matches!(tool, "report_progress" | "release_task") {
+            let incoming = args["claim_id"].as_str().unwrap_or("");
+            let legacy = incoming.is_empty() && o.attempt <= 1 && !o.is_job();
+            if !matches!(o.status.as_str(), "doing" | "blocked")
+                || !legacy && (incoming.is_empty() || incoming != o.claim_id)
+            {
+                if let Some(s) = args["summary"]
+                    .as_str()
+                    .filter(|s| tool == "report_progress" && safe_summary(s) && o.attempt > 0)
+                {
+                    event(&tx, &o, "late", "", &json!({"summary":s}))?;
+                    tx.commit()?;
+                }
+                bail!("认领编号失效或轮次不明，不能更新当前工单")
+            }
+        }
         let message = match tool {
             "get_resume_packet" => {
                 "请先核对工单状态。仅可认领待接手工单，已撤回或已完成的不得执行。"
@@ -287,14 +564,23 @@ impl Store {
                     o.status == "todo",
                     "工单已被认领、已撤回或已进入复核，请勿重复处理"
                 );
+                ensure!(
+                    args.get("revision").is_none_or(|r| r == o.revision),
+                    "工单轮次已更新，请重新查看"
+                );
+                o.attempt = o.attempt.max(if o.revision > 1 { 1 } else { 0 }) + 1;
+                o.claim_id = uuid::Uuid::new_v4().simple().to_string();
+                o.decision.clear();
+                o.note.clear();
                 o.advance("doing");
-                "已接手。仅处理本工单对象，遇到需要用户确认的变更先回报 blocked。"
+                "已接手。请保存本次 claim_id，释放和回报均须携带。只处理本工单对象，需要用户确认时先回报 blocked。"
             }
             "release_task" => {
                 ensure!(
                     matches!(o.status.as_str(), "doing" | "blocked"),
                     "当前工单无法释放"
                 );
+                o.claim_id.clear();
                 o.advance("todo");
                 "已退回原 Agent 的待接手队列。"
             }
@@ -310,27 +596,21 @@ impl Store {
                     _ => bail!("请使用 doing、blocked、review 或 done"),
                 };
                 let summary = args["summary"].as_str().unwrap_or_default().trim();
-                let lower = summary.to_ascii_lowercase();
                 ensure!(
-                    !summary.is_empty()
-                        && summary.chars().count() <= 500
-                        && ![
-                            "bearer ",
-                            "api_key",
-                            "token=",
-                            "password",
-                            "-----begin",
-                            "authorization:",
-                            "sk-",
-                            "secret="
-                        ]
-                        .iter()
-                        .any(|x| lower.contains(x)),
-                    "请给出 500 字以内的处理与验证摘要，不含密钥或日志"
+                    safe_summary(summary),
+                    "请给出 500 字以内的处理与验证摘要，不含路径、密钥或日志"
                 );
+                let results = if let Some(value) = args.get("outcomes") {
+                    serde_json::from_value(value.clone())?
+                } else {
+                    vec![]
+                };
+                o.target
+                    .merge_outcomes(&mut o.outcomes, results, next == "review")?;
                 o.summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
                 o.advance(next);
                 if next == "review" {
+                    o.reported_at = o.updated_at.clone();
                     "处理结果已提交，等待用户验收。"
                 } else {
                     "工单进度已更新。"
@@ -348,8 +628,9 @@ impl Store {
             None
         };
         Ok(
-            json!({"ok":true,"message":message,"task":{"id":o.id,"status":o.status,"driver_agent":o.target.agent,
-            "summary":o.summary,"instruction":prompt,"fingerprint":o.target.fingerprint,"mode":o.target.mode}}),
+            json!({"ok":true,"message":message,"task":{"id":o.id,"status":o.status,"driver_agent":o.target.agent(),
+            "attempt":o.attempt,"revision":o.revision,"claim_id":if tool=="claim_task"{Some(&o.claim_id)}else{None},
+            "summary":o.summary,"instruction":prompt,"fingerprint":o.target.fingerprint(),"mode":o.target.mode()}}),
         )
     }
 }
@@ -369,6 +650,7 @@ mod tests {
             mode: "enabled".into(),
             origin: "skills/doc/SKILL.md".into(),
             scope: String::new(),
+            scope_ref: String::new(),
             version: "1.0".into(),
             fingerprint: "a".repeat(64),
             action: "optimize".into(),
@@ -456,6 +738,7 @@ mod tests {
                 id: id.into(),
                 revision,
                 decision: "accept".into(),
+                reason: String::new(),
             })
         };
         assert!(resolve(1).is_err());
@@ -474,6 +757,7 @@ mod tests {
                 id: undo.into(),
                 revision: 1,
                 decision: "cancel".into(),
+                reason: String::new(),
             })
             .unwrap();
         assert!(call("codex", "claim_task", json!({"task_id":undo})).is_err());
@@ -481,6 +765,101 @@ mod tests {
         let fresh = store.get_state(&ctx.server).unwrap();
         assert_eq!(fresh.tasks.len(), state.tasks.len());
         assert!(!serde_json::to_string(&fresh).unwrap().contains(id));
+    }
+    #[test]
+    fn distinct_artifact_claims_and_partial_return_survive_replay() {
+        let store = Store::open(Path::new(":memory:"), true).unwrap();
+        let state = store
+            .get_state(&ServerInfo {
+                name: "test".into(),
+                version: "0".into(),
+                port: 0,
+                endpoint: "".into(),
+                demo: true,
+            })
+            .unwrap();
+        let agent = state.agents.iter().find(|a| a.id == "codex").unwrap();
+        let submit = |key: &str, command: Value| {
+            let req =
+                json!({"op":"submit","expires":4102444800_i64,"request_id":key,"command":command});
+            store.desk_order(serde_json::from_value(req).unwrap())
+        };
+        let a = "file-aaaaaaaaaaaaaaaa";
+        let b = "file-bbbbbbbbbbbbbbbb";
+        let demo = |id: &str, name: &str| json!({"id":id,"name":name,"size":155,"modified_at":"2026-12-13T01:02:03Z","policy":"candidate"});
+        let job = json!({"op":"delegate","target":{"agent":"codex","entry":"b".repeat(64),"name":"复核两份产物",
+            "scope":"测试工作区","fingerprint":"c".repeat(64),"goal":{"kind":"artifacts","files":[demo(a,"a.tmp"),demo(b,"b.log")],"checked_at":"2026-12-14T01:02:03Z"}}});
+        let lookup = || {
+            store
+                .desk_order(Request::Lookup {
+                    request_id: "request-1".to_string(),
+                })
+                .unwrap()
+        };
+        assert_eq!(lookup()["missing"], true);
+        let opened = submit("request-1", job.clone()).unwrap();
+        assert_eq!(lookup()["order"]["id"], opened["order"]["id"]);
+        let id = opened["order"]["id"].as_str().unwrap();
+        assert!(id.starts_with("job-"));
+        assert_eq!(submit("request-1", job.clone()).unwrap()["replayed"], true);
+        assert_eq!(submit("request-2", job.clone()).unwrap()["existing"], true);
+        let mut other = job.clone();
+        other["target"]["entry"] = json!("a".repeat(64));
+        assert!(submit("request-3", other).is_err());
+        let call = |tool: &str, args: Value| store.agent_order(agent, tool, id, &args);
+        let claim = || call("claim_task", json!({})).unwrap()["task"]["claim_id"].clone();
+        let old = claim();
+        call("release_task", json!({"claim_id":old})).unwrap();
+        let current = claim();
+        assert_ne!(old, current);
+        assert!(call(
+            "report_progress",
+            json!({"claim_id":old,"status":"done","summary":"上次迟到回执"})
+        )
+        .is_err());
+        assert!(call("release_task", json!({})).is_err());
+        assert!(call(
+            "report_progress",
+            json!({"status":"done","summary":"轮次不清"})
+        )
+        .is_err());
+        let get = || store.desk_order(Request::Get { id: id.into() }).unwrap();
+        assert_eq!(get()["order"]["status"], "doing");
+        assert_eq!(get()["history"][0]["kind"], "late");
+        let report = |claim_id: &Value, id: &str| {
+            call(
+                "report_progress",
+                json!({"status":"done","summary":"核实清单","claim_id":claim_id,
+            "outcomes":[{"id":id,"result":"kept","note":"仍在使用"}]}),
+            )
+        };
+        assert!(report(&current, "file-0000000000000000").is_err());
+        report(&current, a).unwrap();
+        let review = get();
+        assert_eq!(review["order"]["status"], "review");
+        assert_eq!(review["order"]["outcomes"][1]["result"], "unknown");
+        let retry = json!({"op":"resolve","id":id,"decision":"retry","revision":review["order"]["revision"],"reason":"请再核对编译日志"});
+        let r = submit("request-4", retry.clone()).unwrap();
+        assert!(r["prompt"].as_str().unwrap().contains("b.log"));
+        assert!(!r["prompt"].as_str().unwrap().contains("a.tmp"));
+        let next = claim();
+        assert!(report(&current, b).is_err());
+        assert!(report(&next, a).is_err());
+        report(&next, b).unwrap();
+        let accept = json!({"op":"resolve","id":id,"decision":"accept","revision":get()["order"]["revision"]});
+        assert!(submit("request-4", accept.clone()).is_err());
+        assert_eq!(
+            submit("request-5", accept.clone()).unwrap()["order"]["status"],
+            "done"
+        );
+        assert_eq!(submit("request-5", accept).unwrap()["replayed"], true);
+        assert_eq!(submit("request-4", retry).unwrap()["replayed"], true);
+        assert_eq!(get()["order"]["status"], "done");
+        assert!(store
+            .desk_order(Request::Restore { id: id.into() })
+            .is_err());
+        assert!(store.pending_orders(agent).unwrap().is_empty());
+        assert_eq!(store.desk_orders().unwrap().len(), 1);
     }
     #[test]
     fn reject_untrusted_fields_and_absolute_origins() {

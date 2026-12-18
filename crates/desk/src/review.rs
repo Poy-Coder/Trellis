@@ -15,6 +15,10 @@ use std::{
     time::Duration,
 };
 
+#[path = "review_index.rs"]
+mod archive;
+#[path = "release_evidence.rs"]
+mod delivery;
 const PERIOD: u64 = 120;
 
 // Transcripts also mention running services, databases and virtual disks.
@@ -84,12 +88,20 @@ struct Checkpoint {
     events: Vec<Value>,
     #[serde(default)]
     changes: BTreeMap<String, String>,
+    #[serde(default)]
+    coverage: archive::Coverage,
+    #[serde(default)]
+    rotation: usize,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct Cursor {
     stamp: String,
     hashes: Vec<u64>,
+    #[serde(default)]
+    indexed: bool,
+    #[serde(default)]
+    partial: bool,
 }
 
 fn hash(s: impl Hash) -> u64 {
@@ -189,6 +201,7 @@ fn action(line: &str) -> Option<(&'static str, String)> {
 
 #[derive(Default)]
 struct Evidence {
+    partial: bool,
     parts: Vec<Value>,
     paths: Vec<String>,
 }
@@ -210,27 +223,73 @@ impl Evidence {
     fn memory(content: &str) -> Self {
         let mut evidence = Self::default();
         let mut code = false;
+        let mut day = None;
+        let mut ignored = 0;
         for line in content.lines() {
             if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
                 code = !code;
                 continue;
             }
-            if !code && !line.trim_start().starts_with('>') {
+            if !code && line.starts_with('#') {
+                let depth = line.chars().take_while(|c| *c == '#').count();
+                if ignored > 0 && depth > ignored {
+                    continue;
+                }
+                let heading = line[depth..].trim();
+                ignored = if [
+                    "示例",
+                    "模板",
+                    "归档",
+                    "历史归档",
+                    "旧方案",
+                    "已废弃",
+                    "仅供参考",
+                ]
+                .iter()
+                .any(|x| heading.contains(x))
+                {
+                    depth
+                } else {
+                    0
+                };
+                let date = heading
+                    .as_bytes()
+                    .windows(10)
+                    .filter_map(|chunk| std::str::from_utf8(chunk).ok())
+                    .find_map(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+                if date.is_some() || depth <= 2 {
+                    day = date;
+                }
+            }
+            if !code && ignored == 0 && !line.trim_start().starts_with('>') {
+                let before = evidence.parts.len();
                 evidence.line(line, "");
+                if let (Some(d), Some(part)) = (day, evidence.parts.get_mut(before)) {
+                    part["at"] = json!(format!("{d}T12:00:00"));
+                    part["precision"] = json!("day");
+                }
             }
         }
         evidence
     }
-    fn session(s: &Value) -> Self {
+    fn session(s: &Value, index: Option<&handoff::MyAgentIndex>) -> Self {
         let agent = field(s, "agent");
         let id = field(s, "id");
-        let (messages, paths) = handoff::review_lines(agent, id);
+        let (messages, paths) = handoff::review_lines(agent, id, index);
+        Self::from_lines(s, messages, paths)
+    }
+    fn from_lines(s: &Value, messages: Vec<handoff::ReviewLine>, paths: Vec<String>) -> Self {
         let mut evidence = Self {
+            partial: !messages.iter().any(|(_, text, _)| !text.is_empty()),
             paths,
             ..Self::default()
         };
         let mut request = String::new();
-        for (user, message) in messages {
+        let mut request_at = None;
+        for (user, message, at) in messages {
+            if user {
+                request_at = at.clone();
+            }
             if user {
                 let titles = crate::extract::request_titles(&message);
                 request = if titles.len() == 1 {
@@ -242,10 +301,144 @@ impl Evidence {
             // A user can explicitly confirm a result. Never interpret their
             // prompt as the answer to a different request in the same turn.
             if !user || !message.contains(['？', '?']) {
-                evidence.line(&message, if user { "" } else { &request });
+                let before = evidence.parts.len();
+                // Only explicit, short human directives can affect maintenance
+                // or hold a release. Never promote an assistant echo to intent.
+                let directive = user
+                    && ![
+                        "是否",
+                        "如果",
+                        "例如",
+                        "能否",
+                        "假设",
+                        "讨论",
+                        "考虑",
+                        "建议",
+                        "也许",
+                        "可能",
+                        "计划",
+                        "怎么",
+                        "如何",
+                        "为什么",
+                    ]
+                    .iter()
+                    .any(|v| message.contains(v))
+                    && [
+                        "持续维护",
+                        "长期维护",
+                        "停止维护",
+                        "不再维护",
+                        "暂停发布",
+                        "先别发",
+                        "暂不发布",
+                        "先不要发布",
+                        "先不发布",
+                        "先不发版",
+                        "不要发版",
+                        "等我确认再发",
+                        "测完叫我确认",
+                        "测完提醒我确认",
+                        "测试通过后提醒我",
+                        "测试后叫我确认",
+                        "测试完通知我",
+                        "不用提醒我",
+                        "无需提醒我",
+                        "不必提醒我",
+                        "允许发布",
+                        "可以发布了",
+                        "解除暂停",
+                        "恢复发布",
+                        "避开系统盘",
+                        "不要写系统盘",
+                        "取消磁盘限制",
+                        "可以使用系统盘",
+                    ]
+                    .iter()
+                    .any(|v| message.contains(v));
+                let closed = if user
+                    && at.is_some()
+                    && ![
+                        "如果",
+                        "考虑",
+                        "例如",
+                        "是否",
+                        "可能",
+                        "假设",
+                        "不要取消",
+                        "别取消",
+                    ]
+                    .iter()
+                    .any(|w| message.contains(w))
+                {
+                    [
+                        "取消：",
+                        "取消:",
+                        "已取消：",
+                        "停止执行：",
+                        "停止：",
+                        "暂缓：",
+                        "暂存：",
+                        "先暂停：",
+                        "暂时不做：",
+                    ]
+                    .iter()
+                    .find_map(|prefix| {
+                        let subject = text(message.trim().strip_prefix(prefix)?.trim())?;
+                        if subject.is_empty() {
+                            return None;
+                        }
+                        let kind = if prefix.contains("取消") {
+                            "cancel"
+                        } else if prefix.contains("停止") {
+                            "stop"
+                        } else {
+                            "defer"
+                        };
+                        Some(json!({"kind":kind,"text":subject,"request":""}))
+                    })
+                } else {
+                    None
+                };
+                if let Some(part) = closed {
+                    evidence.parts.push(part);
+                } else if let Some(intent) = text(&message).filter(|_| directive) {
+                    evidence
+                        .parts
+                        .push(json!({"kind":"decision","text":intent,"request":""}));
+                } else {
+                    evidence.line(&message, if user { "" } else { &request });
+                    if user
+                        && s.is_null()
+                        && at.is_some()
+                        && before == evidence.parts.len()
+                        && !request.is_empty()
+                        && !message.contains("Trellis 增量复盘")
+                        && request.chars().count() >= 5
+                    {
+                        evidence
+                            .parts
+                            .push(json!({"kind":"request","text":request,"request":request}));
+                    }
+                }
+                if let Some(part) = evidence.parts.get_mut(before) {
+                    part["role"] = json!(if user { "user" } else { "assistant" });
+                    if let Some(time) = at {
+                        part["at"] = json!(time);
+                        part["precision"] = json!("event");
+                    }
+                    if !user && !request.is_empty() {
+                        part["request_at"] = json!(request_at);
+                    }
+                }
             }
         }
-        evidence.line(field(s, "detail"), "");
+        if evidence.parts.is_empty() {
+            // Keep a contrary summary visible, without using it as a receipt.
+            evidence.line(field(s, "detail"), "");
+            for part in &mut evidence.parts {
+                part["summary_only"] = json!(true);
+            }
+        }
         evidence
     }
 }
@@ -253,10 +446,11 @@ impl Evidence {
 struct Batch<'a> {
     db: &'a mut Checkpoint,
     first: bool,
-    sweep: bool,
+    requested: HashSet<String>,
     now: String,
     touched: HashSet<String>,
     paths: HashSet<String>,
+    index: archive::Updates,
 }
 
 impl Batch<'_> {
@@ -271,10 +465,22 @@ impl Batch<'_> {
             return;
         }
         let old = self.db.sources.get(&key);
-        if !self.sweep && old.is_some_and(|c| c.stamp == stamp) {
+        if !self.requested.contains(&key) && old.is_some_and(|c| c.stamp == stamp && c.indexed) {
             return;
         }
-        let Some(evidence) = read() else { return };
+        let Some(evidence) = read() else {
+            self.db.coverage.unreadable += 1;
+            return;
+        };
+        // A temporary failure can otherwise replace a usable snapshot with
+        // only the session title. Keep the old stamp so this source is retried.
+        if evidence.partial && old.is_some_and(|c| c.indexed && !c.partial) {
+            self.db.coverage.unreadable += 1;
+            return;
+        }
+        let backfill = self.first
+            || (old.is_some_and(|c| !c.indexed) && old.is_some_and(|c| c.stamp == stamp))
+            || origin["historical"] == true;
         let changed = old.is_none_or(|c| c.stamp != stamp);
         let previous: HashSet<_> = old
             .into_iter()
@@ -283,7 +489,11 @@ impl Batch<'_> {
         let mut hashes = Vec::new();
         let mut seen = HashSet::new();
         let mut references = vec![];
+        let mut linked = Vec::new();
         for raw in evidence.paths.into_iter().take(64) {
+            if let Some(path) = artifacts::published_file(&raw) {
+                linked.push(path)
+            }
             if let Some(path) = artifacts::published_file(&raw).filter(|p| reviewable(p)) {
                 if self.db.files.len() < 4096 || self.db.files.contains_key(&path) {
                     self.paths.insert(path.clone());
@@ -293,38 +503,43 @@ impl Batch<'_> {
                 }
             }
         }
-        if changed && !self.first {
+        if changed && !backfill {
             self.db.changed += 1;
             self.db.changes.insert(key.clone(), self.now.clone());
         }
         let source = format!("{:016x}", hash(&key));
-        origin["source"] = json!(source);
+        origin["source"] = json!(&source);
         origin["files"] = json!(references);
-        for part in evidence
-            .parts
-            .into_iter()
-            .rev()
-            .take(256)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
-            let digest = hash(part.to_string());
-            if !seen.insert(digest) {
-                continue;
-            }
-            hashes.push(digest);
-            if self.first || previous.contains(&digest) {
-                continue;
-            }
-            let mut event = origin.clone();
-            event["kind"] = part["kind"].clone();
-            event["text"] = part["text"].clone();
-            event["request"] = part["request"].clone();
-            event["seen"] = json!(self.now);
-            self.db.events.push(event);
+        let mut snapshot = Vec::new();
+        if !linked.is_empty() && origin["session"].is_string() {
+            snapshot.push(json!({"kind":"reference","source":source,"session":origin["session"],"agent":origin["agent"],"context":origin["context"],"workspace":origin["workspace"],"files":linked}));
         }
-        self.db.sources.insert(key, Cursor { stamp, hashes });
+        for (position, part) in evidence.parts.into_iter().enumerate() {
+            let digest = hash(part.to_string());
+            let mut event = origin.clone();
+            for (name, value) in part.as_object().unwrap() {
+                event[name] = value.clone();
+            }
+            event["sequence"] = json!(position);
+            event["seen"] = json!(self.now);
+            if seen.insert(digest) {
+                hashes.push(digest);
+                if !backfill && !previous.contains(&digest) {
+                    self.db.events.push(event.clone());
+                }
+            }
+            snapshot.push(event);
+        }
+        self.index.snapshots.insert(source, snapshot);
+        self.db.sources.insert(
+            key,
+            Cursor {
+                stamp,
+                hashes,
+                indexed: true,
+                partial: evidence.partial,
+            },
+        );
     }
 
     fn state(&mut self, state: &Value) {
@@ -360,25 +575,49 @@ impl Batch<'_> {
                     ||Some(Evidence::memory(field(d,"content"))));
             }
         }
+        let myagents = if rows(&state["sessions"])
+            .iter()
+            .any(|s| s["agent"] == "myagents")
+        {
+            handoff::MyAgentIndex::load()
+        } else {
+            None
+        };
         for s in rows(&state["sessions"]) {
             let agent = field(s, "agent");
             let id = field(s, "id");
             let updated = field(s, "updated_at");
+            if field(s, "title").contains("Trellis 增量复盘") {
+                continue;
+            }
             if field(s, "title").starts_with("子 Agent · ")
                 || field(s, "detail").starts_with("来自 MCP 任务引用")
             {
                 continue;
             }
             let k = json!(["session", agent, id]).to_string();
-            let stamp = hash((
+            let access = if agent == "myagents" {
+                myagents
+                    .as_ref()
+                    .map(|idx| idx.access(id))
+                    .unwrap_or(handoff::Access::Unknown)
+            } else {
+                handoff::Access::Unknown
+            };
+            let mut stamp = hash((
                 updated,
                 field(s, "state"),
                 field(s, "detail"),
                 &s["messages"],
             ))
             .to_string();
-            // Avoid importing distant history as fresh evidence on the first
-            // pass or when an old archive enters a client's display window.
+            // The V2 body can be restored without changing the session date.
+            let legacy_stamp = stamp.clone();
+            match access {
+                handoff::Access::Missing => stamp.push_str(":absent"),
+                handoff::Access::Restricted => stamp.push_str(":restricted"),
+                _ => {}
+            }
             let recent = updated.parse::<DateTime<Utc>>().is_ok_and(|t| {
                 t >= Utc::now() - chrono::Duration::days(2)
                     || self
@@ -387,26 +626,59 @@ impl Batch<'_> {
                         .parse::<DateTime<Utc>>()
                         .is_ok_and(|last| t >= last)
             });
-            if !recent && !self.db.sources.contains_key(&k) {
-                self.db.sources.insert(
-                    k.clone(),
-                    Cursor {
-                        stamp: stamp.clone(),
-                        hashes: vec![],
-                    },
-                );
+            if stamp != legacy_stamp {
+                if let Some(cursor) = self
+                    .db
+                    .sources
+                    .get_mut(&k)
+                    .filter(|c| c.indexed && c.partial && c.stamp == legacy_stamp)
+                {
+                    // Adding a reason to an old summary is not new project activity.
+                    cursor.stamp = stamp.clone();
+                }
             }
-            if !recent && self.db.sources.get(&k).is_some_and(|c| c.stamp == stamp) {
+            let old = self.db.sources.get(&k);
+            if !self.requested.contains(&k) && old.is_some_and(|c| c.stamp == stamp && c.indexed) {
                 self.touched.insert(k);
+                if old.is_some_and(|c| c.partial) {
+                    self.db.coverage.summary(access)
+                } else {
+                    self.db.coverage.checked += 1
+                }
                 continue;
             }
+            let historical = !recent && old.is_none_or(|c| !c.indexed);
+            let needs_body = historical
+                && !matches!(
+                    access,
+                    handoff::Access::Missing | handoff::Access::Restricted
+                );
+            if needs_body && self.index.budget == 0 {
+                self.touched.insert(k);
+                self.db.coverage.pending += 1;
+                continue;
+            }
+            if needs_body {
+                self.index.budget -= 1;
+            }
             let context = text(field(s, "title")).unwrap_or_default();
+            let unreadable = self.db.coverage.unreadable;
             self.observe(
-                k,
+                k.clone(),
                 stamp,
-                json!({"agent":agent,"session":id,"at":updated,"context":context}),
-                || Some(Evidence::session(s)),
+                json!({"agent":agent,"session":id,"workspace":s["workspace"],"at":updated,"context":context,"precision":"session","historical":historical}),
+                || Some(Evidence::session(s,myagents.as_ref())),
             );
+            if self.db.coverage.unreadable > unreadable {
+                continue;
+            }
+            if let Some(c) = self.db.sources.get(&k) {
+                if c.partial {
+                    self.db.coverage.summary(access)
+                } else {
+                    self.db.coverage.checked += 1
+                }
+            }
         }
         for tasks in [&state["extracted"], &state["hub"]["tasks"]] {
             for t in rows(tasks) {
@@ -461,8 +733,8 @@ impl Batch<'_> {
         self.paths.extend(self.db.files.keys().cloned());
         for path in self.paths.drain() {
             let Some((_, size, modified)) = artifacts::review_file(&path) else {
-                if self.db.files.len() < 4096 {
-                    self.db.files.entry(path).or_default();
+                if self.db.files.len() < 4096 || self.db.files.contains_key(&path) {
+                    self.db.files.insert(path, String::new());
                 }
                 continue;
             };
@@ -546,6 +818,11 @@ fn project_files(
                         | "png"
                         | "zip"
                         | "prg"
+                        | "iq"
+                        | "apk"
+                        | "msi"
+                        | "dmg"
+                        | "exe"
                 ) {
                     if let Some(p) = path.to_str().and_then(artifacts::published_file) {
                         outputs.insert(p);
@@ -586,20 +863,22 @@ fn project_files(
 }
 
 impl Checkpoint {
-    fn begin(&mut self, now: String, sweep: bool) -> Batch<'_> {
+    fn begin(&mut self, now: String, _sweep: bool) -> Batch<'_> {
         self.changed = 0;
+        self.coverage = archive::Coverage::default();
         let first = self.last.is_empty();
         Batch {
             db: self,
             first,
-            sweep,
+            requested: HashSet::new(),
             now,
             touched: HashSet::new(),
             paths: HashSet::new(),
+            index: archive::Updates::default(),
         }
     }
     fn public(&self) -> Value {
-        json!({"last":self.last,"sweep":self.sweep,"changed":self.changed,"sources":self.sources.len(),"files":self.files.len(),"events":self.events})
+        json!({"last":self.last,"sweep":self.sweep,"changed":self.changed,"sources":self.sources.len(),"files":self.files.len(),"events":self.events,"coverage":self.coverage})
     }
     fn load(c: &Connection) -> Result<Self> {
         c.execute_batch("CREATE TABLE IF NOT EXISTS review_checkpoint (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")?;
@@ -623,6 +902,26 @@ impl Checkpoint {
 }
 
 pub(crate) fn tick(app: &App) -> Result<()> {
+    review(app, HashSet::new())
+}
+pub(crate) fn rescan(app: &App, p: &Value) -> Result<Value> {
+    ensure!(!app.preview && !app.demo, "只支持本机正式工作台");
+    let items = rows(&p["sessions"]);
+    ensure!(items.len() <= 128, "请分批补查会话");
+    let mut requested = HashSet::new();
+    for row in items {
+        let agent = field(row, "agent");
+        let id = field(row, "id");
+        ensure!(
+            !agent.is_empty() && agent.len() <= 128 && !id.is_empty() && id.len() <= 256,
+            "无效会话"
+        );
+        requested.insert(json!(["session", agent, id]).to_string());
+    }
+    review(app, requested)?;
+    Ok(json!({"message":"已补查本批记录，余下部分会自动继续"}))
+}
+fn review(app: &App, requested: HashSet<String>) -> Result<()> {
     // The two checkpoints are independent. A missing client or a malformed
     // manifest must never prevent ordinary task reconciliation.
     let _ = crate::capabilities::refresh(app, false);
@@ -643,8 +942,15 @@ pub(crate) fn tick(app: &App) -> Result<()> {
     }
     let state = app.state(&json!({"capRev":"skip"}))?;
     let mut batch = cache.begin(now.clone(), sweep);
+    batch.requested = requested;
     batch.paths.extend(outputs);
     batch.state(&state);
+    // A busy or incompatible historical index must not discard the latest
+    // human messages and memory changes from the other sources.
+    if batch.extend_codex(app, &state).is_err() {
+        batch.db.coverage.total_unknown = true;
+        batch.db.coverage.unreadable += 1;
+    }
     for (agent, path, stamp) in files {
         let parent = path.parent().unwrap_or(&path);
         let base = if parent.ends_with("memory/topics") {
@@ -674,6 +980,8 @@ pub(crate) fn tick(app: &App) -> Result<()> {
                 Cursor {
                     stamp,
                     hashes: vec![],
+                    indexed: true,
+                    partial: false,
                 },
             );
             continue;
@@ -692,7 +1000,22 @@ pub(crate) fn tick(app: &App) -> Result<()> {
         );
     }
     batch.check_files();
-    if sweep {
+    if sweep && !batch.db.coverage.total_unknown && batch.db.coverage.unreadable == 0 {
+        // The session list is bounded. Historical Codex pages retire only
+        // when the unbounded client index also confirms their removal.
+        for key in batch
+            .db
+            .sources
+            .keys()
+            .filter(|k| !batch.touched.contains(*k))
+        {
+            if key.starts_with("[\"doc\",") || key.starts_with("disk:") {
+                batch
+                    .index
+                    .snapshots
+                    .insert(format!("{:016x}", hash(key)), vec![]);
+            }
+        }
         batch.db.sources.retain(|k, _| batch.touched.contains(k));
         batch.db.sweep = today;
         let keep = Utc::now() - chrono::Duration::days(45);
@@ -701,6 +1024,7 @@ pub(crate) fn tick(app: &App) -> Result<()> {
             .changes
             .retain(|_, stamp| stamp.parse::<DateTime<Utc>>().is_ok_and(|t| t >= keep));
     }
+    let index = std::mem::take(&mut batch.index);
     let last = std::mem::replace(&mut cache.last, now);
     if cache.events.len() > 2048 {
         cache.events.drain(..cache.events.len() - 2048);
@@ -712,13 +1036,44 @@ pub(crate) fn tick(app: &App) -> Result<()> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let stored = Checkpoint::load(&tx)?;
         if stored.last == last {
+            index.commit(&tx)?;
             cache.save(&tx)?;
         } else {
             cache = stored;
         }
         tx.commit()?;
     }
-    *app.review.lock().unwrap() = cache.public();
+    let mut view = cache.public();
+    let products = cache
+        .files
+        .iter()
+        .filter_map(|(path, stamp)| {
+            let (size, at) = stamp.split_once(':')?;
+            if size == "0"
+                || !matches!(
+                    Path::new(path)
+                        .extension()?
+                        .to_str()?
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "prg" | "iq" | "apk" | "msi" | "exe" | "dmg"
+                )
+            {
+                return None;
+            }
+            Some(json!({"path":path,"at":at}))
+        })
+        .collect::<Vec<_>>();
+    view["products"] = json!(products);
+    match delivery::read(&app.dir) {
+        Ok(v) => view["deliveries"] = v,
+        Err(_) => {
+            view["delivery_error"] = json!("本机发布回执未能核实，暂时保留上次结果");
+            view["deliveries"] = app.review.lock().unwrap()["deliveries"].clone();
+        }
+    }
+    archive::attach(&app.local.lock().unwrap(), &mut view)?;
+    *app.review.lock().unwrap() = view;
     Ok(())
 }
 
@@ -744,6 +1099,67 @@ pub(crate) fn start(app: &Arc<App>) {
 mod tests {
     use super::*;
     const TIME: &str = "2026-12-18T04:00:00.000Z";
+    #[test]
+    fn a_summary_alone_cannot_close_a_stage() {
+        let summary = json!({"detail":"已完成：核对预算报表"});
+        let e = Evidence::from_lines(&summary, vec![], vec![]);
+        assert!(e.partial);
+        assert_eq!(e.parts[0]["summary_only"], true);
+        let mut c = archive::Coverage::default();
+        for a in [
+            handoff::Access::Missing,
+            handoff::Access::Restricted,
+            handoff::Access::Unknown,
+        ] {
+            c.summary(a)
+        }
+        assert_eq!(
+            (c.partial, c.summary_missing, c.summary_restricted),
+            (3, 1, 1)
+        );
+    }
+    #[test]
+    fn an_unreadable_change_keeps_the_last_good_source_and_retries() {
+        let mut cache = Checkpoint::default();
+        let mut batch = cache.begin(TIME.into(), false);
+        batch.observe("s".into(), "a".into(), json!({}), || {
+            Some(Evidence::default())
+        });
+        drop(batch);
+        let mut again = cache.begin(TIME.into(), false);
+        again.observe("s".into(), "b".into(), json!({}), || {
+            Some(Evidence {
+                partial: true,
+                ..Evidence::default()
+            })
+        });
+        assert_eq!(again.db.coverage.unreadable, 1);
+        assert!(again.index.snapshots.is_empty());
+        assert_eq!(again.db.sources["s"].stamp, "a");
+    }
+    #[test]
+    fn historical_actions_and_directives_are_attributed_to_the_author() {
+        let msg = |user: bool, body: &str| (user, body.to_owned(), Some(TIME.to_owned()));
+        let e = Evidence::from_lines(
+            &Value::Null,
+            vec![
+                msg(true, "生成星河预算报表"),
+                msg(true, "取消：生成星河预算报表"),
+                msg(true, "暂存：调整星河报表封面"),
+                msg(true, "本次先不发布"),
+                msg(false, "先不发布"),
+                msg(true, "可以发布了吗？"),
+            ],
+            vec![],
+        );
+        let kinds = e.parts.iter().map(|v| field(v, "kind")).collect::<Vec<_>>();
+        assert_eq!(kinds, vec!["request", "cancel", "defer", "decision"]);
+        assert!(e
+            .parts
+            .iter()
+            .all(|v| v["role"] == "user" && v["at"] == TIME));
+        assert_eq!(e.parts[1]["text"], "生成星河预算报表");
+    }
     #[test]
     fn ignore_runtime_files_even_when_previously_indexed() {
         let mut cache = Checkpoint::default();

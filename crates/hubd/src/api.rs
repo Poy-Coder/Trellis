@@ -108,6 +108,8 @@ struct StateResponse {
     state: AppState,
     #[serde(skip_serializing_if = "Option::is_none")]
     capability_orders: Option<Vec<crate::db::capability_orders::Order>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    work_orders: Option<Vec<crate::db::capability_orders::Order>>,
 }
 async fn get_state(
     State(ctx): State<AppCtx>,
@@ -119,9 +121,13 @@ async fn get_state(
         .then(|| ctx.store.desk_orders())
         .transpose()
         .map_err(api_error)?;
+    let (work_orders, capability_orders) = capability_orders
+        .map(|orders| orders.into_iter().partition(|o| o.is_job()))
+        .unzip();
     Ok(Json(StateResponse {
         state,
         capability_orders,
+        work_orders,
     }))
 }
 
@@ -220,10 +226,7 @@ async fn delete_project(
     Ok(Json(project))
 }
 
-async fn delete_task(
-    State(ctx): State<AppCtx>,
-    Path(task_id): Path<String>,
-) -> ApiResult<Task> {
+async fn delete_task(State(ctx): State<AppCtx>, Path(task_id): Path<String>) -> ApiResult<Task> {
     let task = ctx.store.delete_task(&task_id).map_err(api_error)?;
     Ok(Json(task))
 }
@@ -323,10 +326,7 @@ async fn release_task_driver(
     State(ctx): State<AppCtx>,
     Path(task_id): Path<String>,
 ) -> ApiResult<Task> {
-    let task = ctx
-        .store
-        .release_task_driver(&task_id)
-        .map_err(api_error)?;
+    let task = ctx.store.release_task_driver(&task_id).map_err(api_error)?;
     Ok(Json(task))
 }
 
@@ -486,11 +486,12 @@ async fn assistant_chat(
     // 传完整 state，不做 scope_to_project 裁剪；project_id 仅用于默认归属与系统提示。
     let state = ctx.store.get_state(&ctx.server).map_err(api_error)?;
     let store = ctx.store.clone();
-    let response =
-        tokio::task::spawn_blocking(move || crate::model::chat(&request, &state, Some(store.as_ref())))
-        .await
-        .map_err(|error| api_error(format!("模型调用任务异常：{error}")))?
-        .map_err(api_error)?;
+    let response = tokio::task::spawn_blocking(move || {
+        crate::model::chat(&request, &state, Some(store.as_ref()))
+    })
+    .await
+    .map_err(|error| api_error(format!("模型调用任务异常：{error}")))?
+    .map_err(api_error)?;
     if let Some(user_message) = last_user_message {
         if !user_message.trim().is_empty() {
             if let Err(error) = ctx
@@ -629,12 +630,9 @@ async fn assistant_chat_stream(
             }
             tx.send(event).is_ok()
         };
-        if let Err(error) = crate::model::chat_stream_controlled(
-            &request,
-            &state,
-            Some(store.as_ref()),
-            &mut emit,
-        ) {
+        if let Err(error) =
+            crate::model::chat_stream_controlled(&request, &state, Some(store.as_ref()), &mut emit)
+        {
             // 客户端断开时 channel 已关闭，这里 send 失败会被忽略；流随之结束。
             let _ = tx_after.send(crate::model::StreamEvent::Error(format!("{error:#}")));
         }

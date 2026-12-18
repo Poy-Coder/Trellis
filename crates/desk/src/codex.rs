@@ -86,6 +86,12 @@ pub fn scan() -> Result<Vec<Session>> {
 }
 
 pub(crate) fn from_db(conn: &Connection) -> Result<Vec<(Session, String)>> {
+    indexed_sessions(conn, LIMIT as i64)
+}
+
+// Review rotates over the local, non-archived index without expanding the
+// live session list or bulk-loading transcripts.
+pub(crate) fn indexed_sessions(conn: &Connection, limit: i64) -> Result<Vec<(Session, String)>> {
     let mut cols = conn.prepare("SELECT name FROM pragma_table_info('threads')")?;
     let cols: Vec<String> = cols
         .query_map([], |r| r.get(0))?
@@ -127,7 +133,7 @@ pub(crate) fn from_db(conn: &Connection) -> Result<Vec<(Session, String)>> {
                 cwd, {stamp}, {rollout} FROM threads
          WHERE archived = 0 ORDER BY updated_at DESC, id LIMIT ?1"
     ))?;
-    let mut rows = query.query([LIMIT as i64])?;
+    let mut rows = query.query([limit])?;
     let mut sessions = Vec::new();
     while let Some(row) = rows.next()? {
         let Ok(stamp) = row.get::<_, i64>(3) else {

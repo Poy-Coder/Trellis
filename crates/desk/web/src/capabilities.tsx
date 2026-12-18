@@ -28,6 +28,8 @@ import {
   actions,
   suggestions,
   dismissPhase,
+  feedbackFor,
+  withFeedback,
   matchesCapability,
   type Capability,
   type Preference,
@@ -698,6 +700,25 @@ export function CapabilityDetail({ id, task }: { id: string; task?: string }) {
           保存别名
         </button>
       </div>
+      {!!r.feedback?.length && (
+        <div className="capBlock">
+          <small>
+            本机反馈 {r.feedback.length} 次 · 有用{' '}
+            {r.feedback.filter((f) => f.signal === 'useful').length} 次 · 本次不适用{' '}
+            {r.feedback.filter((f) => f.signal === 'skip').length} 次。反馈不计作实际调用。
+          </small>
+          {r.feedback.some((f) => f.signal === 'skip') && (
+            <button
+              className="textBtn"
+              onClick={() =>
+                save(d, e, { feedback: r.feedback!.filter((f) => f.signal !== 'skip') })
+              }
+            >
+              恢复本次不适用的建议
+            </button>
+          )}
+        </div>
+      )}
       {r.dismissed?.length ? (
         <button className="textBtn" onClick={() => save(d, e, { dismissed: [] })}>
           恢复已略过的 {r.dismissed.length} 个任务阶段
@@ -762,14 +783,80 @@ export function CapabilityDetail({ id, task }: { id: string; task?: string }) {
   )
 }
 
+function Feedback({ e, t }: { e: Capability; t: Task }) {
+  const d = useDesk(),
+    p = d.projects.byTask.get(t.id)
+  const project = p && !p.solo ? p.id : ''
+  const current = feedbackFor(e, t, project)
+  const mark = (value: 'useful' | 'skip' | 'keep') =>
+    save(
+      d,
+      e,
+      withFeedback(e, t, project, value),
+      value === 'keep'
+        ? '此项目已保留该能力'
+        : value === 'skip'
+          ? '仅本次建议已收起'
+          : '已记录本次反馈，不计入实际调用次数',
+    )
+  return (
+    <div className="capFlex">
+      <button
+        className="textBtn"
+        disabled={d.busy || current?.signal === 'useful'}
+        onClick={() => mark('useful')}
+      >
+        {current?.signal === 'useful' ? '已记为有用' : '这次有用'}
+      </button>
+      <button
+        className="textBtn"
+        disabled={d.busy || current?.signal === 'skip'}
+        onClick={() => mark('skip')}
+      >
+        {current?.signal === 'skip' ? '已略过本次' : '这次不适用'}
+      </button>
+      {project && !e.rule.excluded?.includes(project) && !e.contrary.has(project) && (
+        <button
+          className="textBtn"
+          disabled={d.busy || e.rule.projects?.includes(project)}
+          onClick={() => mark('keep')}
+        >
+          {e.rule.projects?.includes(project) ? '项目已保留' : '此项目保留'}
+        </button>
+      )}
+    </div>
+  )
+}
 export function TaskCapabilities({ t }: { t: Task }) {
   const d = useDesk(),
     [more, setMore] = useState(false)
   const list = suggestions(d, t)
+  const used = d.capabilities.inventory.filter(
+    (e) =>
+      (!d.scope || d.scope === e.agent) &&
+      e.events.some(
+        (v) =>
+          ['read', 'invoke', 'ok', 'fail'].includes(v.action) &&
+          d.capabilities.eventTask(v)?.id === t.id,
+      ),
+  )
   const blocked = d.capabilities.inventory.filter(
     (e) => e.dependencies.includes(t) && (e.fault || e.mode === 'disabled' || e.stale),
   )
-  if (t.status === 'done' || t.pause || (!list.length && !blocked.length)) return null
+  if (t.pause) return null
+  if (t.status === 'done' || (!list.length && !blocked.length))
+    return used.length ? (
+      <div className="capSuggestion">
+        {used.slice(0, 4).map((e) => (
+          <div key={e.id}>
+            <small>
+              有读取或调用记录 · {e.name} · {d.agentName(e.agent)}
+            </small>
+            <Feedback e={e} t={t} />
+          </div>
+        ))}
+      </div>
+    ) : null
   return (
     <div className="capSuggestion">
       {blocked.map((e) => (
@@ -822,6 +909,7 @@ export function TaskCapabilities({ t }: { t: Task }) {
               加入交接工单
             </button>
           </div>
+          <Feedback e={e} t={t} />
         </div>
       ))}
       {list.length > 1 && (

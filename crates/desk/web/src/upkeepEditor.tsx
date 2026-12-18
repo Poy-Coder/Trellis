@@ -69,7 +69,8 @@ function choices(d: Desk) {
     if (path) locations.set(path, locations.has(path) ? null : item)
   }
   for (const t of d.recent) add({ kind: 'task', id: t.id, agent: d.taskAgent(t) || '' }, t.title)
-  for (const project of d.h.projects) add({ kind: 'project', id: project.id, agent: '' }, project.name)
+  for (const project of d.h.projects)
+    add({ kind: 'project', id: project.id, agent: '' }, project.name)
   for (const s of d.sessions) add({ kind: 'session', id: s.id, agent: s.agent }, s.topic || s.title)
   for (const m of d.docs) add(memoryRef(m), m.title)
   for (const j of d.jobs) add({ kind: 'job', id: j.id, agent: j.agent }, j.name)
@@ -263,7 +264,21 @@ export function UpkeepEditor({ p }: { p: Panel }) {
   const [kind, setKind] = useState<Upkeep['kind']>(
     initial?.kind || (p.ref?.kind === 'project' ? 'project' : 'other'),
   )
-  const [agent, setAgent] = useState(initial?.agent ?? preselected?.ref.agent ?? p.ref?.agent ?? d.scope)
+  const [agent, setAgent] = useState(
+    initial?.agent ?? preselected?.ref.agent ?? p.ref?.agent ?? d.scope,
+  )
+  const [aliasText, setAliases] = useState(initial?.aliases?.join('，') || '')
+  const aliases = Array.from(
+    new Set(
+      aliasText
+        .split(/[,，、]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  )
+  const aliasError =
+    kind === 'project' &&
+    (aliases.length > 8 || aliases.some((a) => a.length < 2 || a.length > 60 || /[\\/@]/.test(a)))
   const [owner, setOwner] = useState(initial?.owner || '')
   const [note, setNote] = useState(initial?.note || '')
   const [last, setLast] = useState(initial?.last || '')
@@ -274,9 +289,10 @@ export function UpkeepEditor({ p }: { p: Panel }) {
     return [...new Map(normalized.map((r) => [keyOf(r), r])).values()]
   })
   if (p.id && !initial) return <div className="ueNone">维护项已变化，请返回后重新选择。</div>
-  const secret = [title, owner, note].some((value) => credential.test(value))
+  const secret = [title, owner, note, aliasText].some((value) => credential.test(value))
   const disabled =
     d.busy ||
+    aliasError ||
     !title.trim() ||
     secret ||
     days === '' ||
@@ -292,6 +308,7 @@ export function UpkeepEditor({ p }: { p: Panel }) {
         action: 'save',
         id,
         title: title.trim(),
+        aliases: kind === 'project' ? aliases : [],
         kind,
         agent,
         owner: owner.trim(),
@@ -328,7 +345,11 @@ export function UpkeepEditor({ p }: { p: Panel }) {
         </label>
         <label>
           类型
-          <select name="kind" value={kind} onChange={(e) => setKind(e.target.value as Upkeep['kind'])}>
+          <select
+            name="kind"
+            value={kind}
+            onChange={(e) => setKind(e.target.value as Upkeep['kind'])}
+          >
             {Object.entries(kinds).map(([k, v]) => (
               <option key={k} value={k}>
                 {v}
@@ -337,6 +358,22 @@ export function UpkeepEditor({ p }: { p: Panel }) {
           </select>
         </label>
       </div>
+      {kind === 'project' && (
+        <label>
+          项目别名（可选）
+          <input
+            value={aliasText}
+            onChange={(e) => setAliases(e.target.value)}
+            placeholder="例如 佳明表盘，Garmin Watch"
+            maxLength={490}
+          />
+          <small>
+            {aliasError
+              ? '最多 8 个，每个 2 至 60 字，不含路径'
+              : '用逗号分隔。仅匹配完整项目名，存在重名时不自动关联。'}
+          </small>
+        </label>
+      )}
       <div className="ueGrid">
         <label>
           来源 Agent

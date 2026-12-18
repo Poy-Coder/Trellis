@@ -1,8 +1,10 @@
+import { OrderTimeline } from './workOrders'
 import { useState } from 'react'
 import { ArrowUpRight, Check, Clipboard, RefreshCw, Send, Undo2 } from 'lucide-react'
 import { request, copy, time, useDesk } from './store'
 import {
   compareOrder,
+  maintenanceSample,
   operations,
   pending,
   progress,
@@ -15,76 +17,25 @@ import { Logo, Section, Empty } from './common'
 
 type Ticket = { order: Order; prompt: string }
 
-function useDelivery() {
-  const d = useDesk(),
-    [running, setRunning] = useState(false)
-  async function send(op: string, params: object) {
-    if (running) return
-    setRunning(true)
-    try {
-      const { order, prompt } = await request<Ticket>(op, params)
-      const agent = order.target.agent
-      const prefix = d.agentName(agent) + ' · ' + progress[order.status]
-      if (d.h.server.demo) {
-        d.toast('演示工单已保存 · ' + prefix)
-        return
-      }
-      if (order.status !== 'todo') {
-        d.toast(prefix + '，无需重复派发')
-        return
-      }
-      async function prepare() {
-        try {
-          await navigator.clipboard.writeText(prompt)
-          return true
-        } catch {
-          return false
-        }
-      }
-      let copied = agent !== 'codex' && (await prepare())
-      let mode = 'manual'
-      if (agent === 'codex' || copied) {
-        try {
-          mode = (await request<{ mode: string }>('capability-open', { id: order.id })).mode
-        } catch {
-          /* The ticket is already durable. */
-        }
-      }
-      if (mode !== 'draft' && !copied) copied = await prepare()
-      if (mode === 'draft') d.toast(prefix + ' · 已请求预填新对话，请确认发送')
-      else if (copied)
-        d.toast(
-          prefix +
-            (mode === 'activated'
-              ? ' · 已请求打开原端，请粘贴发送'
-              : ' · 已复制工单，请在原端粘贴发送'),
-        )
-      else {
-        d.toast(prefix + ' · 未能自动复制，请从处理记录取用工单')
-        d.open({ type: 'capability', id: order.target.entry })
-      }
-    } catch (err) {
-      d.toast((err as Error).message)
-    } finally {
-      await d.sync()
-      setRunning(false)
-    }
-  }
-  return { send, running }
-}
+import { useDelivery, orderRequest } from './orderDelivery'
 
 function OrderEntry({ o, details = false }: { o: Order; details?: boolean }) {
   const d = useDesk(),
     { send, running } = useDelivery()
   const [text, setText] = useState(''),
+    [reason, setReason] = useState(''),
     [confirm, setConfirm] = useState('')
   const t = o.target,
     e = d.capabilities.byId.get(t.entry)
   const active = pending(o)
+  const sample = e && o.target.action === 'optimize' ? maintenanceSample(d, e, o) : undefined
   const busy = d.busy || running
   const update = (decision: string, msg: string) =>
-    d.save('capability-resolve', { id: o.id, revision: o.revision, decision }, msg, () =>
-      setConfirm(''),
+    d.save(
+      'capability-resolve',
+      { id: o.id, revision: o.revision, decision, reason: reason.trim(), ...orderRequest() },
+      msg,
+      () => setConfirm(''),
     )
   async function prepare() {
     try {
@@ -132,6 +83,35 @@ function OrderEntry({ o, details = false }: { o: Order; details?: boolean }) {
       </button>
       {o.summary && <p className="capReply">{o.summary}</p>}
       {active && <p>{compareOrder(o, e, d.capabilities.sources)}</p>}
+      {o.returned && <p>退回意见 · {o.returned}</p>}
+      {o.decision === 'manual' && <p>本人已在原端核实{o.note ? ' · ' + o.note : ''}</p>}
+      {o.status === 'cancelled' && !!o.attempt && <p>工单已撤回，原端是否停止仍需核对。</p>}
+      {!!o.reported_at && (
+        <small>
+          原端回报 {time(o.reported_at)} · 最近盘点{' '}
+          {time(
+            d.capabilities.sources.find(
+              (s) =>
+                s.agent === t.agent &&
+                s.scope === (t.scope_ref ?? e?.scope ?? '') &&
+                s.kind === 'inventory',
+            )?.at || '',
+          ) || '未知'}
+        </small>
+      )}
+      {sample && (
+        <div className="capBlock">
+          <small>同项目、任务类型和模型，按会话对照读取量 · 缺少可比记录 {sample.missing} 次</small>
+          {!sample.pairs.length && <p>没有可比样本，实际 token 变化未知。</p>}
+          {sample.pairs.map((item, i) => (
+            <p key={i}>
+              处理前 {item.n} 个会话，平均 {item.before} token · 回报后 {item.m} 个会话，平均{' '}
+              {item.after} token
+            </p>
+          ))}
+        </div>
+      )}
+      <OrderTimeline o={o} />
       {active && o.status === 'todo' && (
         <p>已加入原 Agent 的队列。原端可通过 Trellis MCP 接手，尚未确认执行。</p>
       )}
@@ -147,11 +127,7 @@ function OrderEntry({ o, details = false }: { o: Order; details?: boolean }) {
           </button>
         )}
         {['review', 'blocked'].includes(o.status) && (
-          <button
-            className="btn"
-            disabled={busy}
-            onClick={() => update('retry', '已重新交给原 Agent')}
-          >
+          <button className="btn" disabled={busy} onClick={() => setConfirm('retry')}>
             退回重办
           </button>
         )}
@@ -216,16 +192,34 @@ function OrderEntry({ o, details = false }: { o: Order; details?: boolean }) {
         <div className="capWarn">
           {confirm === 'cancel'
             ? '撤回会关闭本机工单。已发到客户端的内容、执行中的操作和实际改动需在原端处理。'
-            : '请确认已经在原端核对处理结果和影响范围。'}
+            : confirm === 'retry'
+              ? '请写下需补充的差异或验收要求。'
+              : '请确认已经在原端核对处理结果和影响范围。'}
+          {confirm !== 'cancel' && (
+            <input
+              value={reason}
+              maxLength={180}
+              aria-label="处理依据"
+              placeholder={confirm === 'retry' ? '补充核对要求' : '可选，说明原端核实结果'}
+              onChange={(e) => setReason(e.target.value)}
+            />
+          )}
           <div className="capFlex">
             <button
               className="btn"
-              disabled={busy}
+              disabled={busy || (confirm === 'retry' && !reason.trim())}
               onClick={() =>
-                update(confirm, confirm === 'cancel' ? '已撤回工单' : '已记录人工验收')
+                update(
+                  confirm,
+                  confirm === 'cancel'
+                    ? '已撤回工单'
+                    : confirm === 'retry'
+                      ? '已退回原端'
+                      : '已记录人工验收',
+                )
               }
             >
-              {confirm === 'cancel' ? '确认撤回' : '确认验收'}
+              {confirm === 'cancel' ? '确认撤回' : confirm === 'retry' ? '确认退回' : '确认验收'}
             </button>
             <button className="textBtn" onClick={() => setConfirm('')}>
               返回

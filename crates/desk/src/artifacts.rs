@@ -12,6 +12,10 @@ use std::{
     path::Path,
 };
 
+#[path = "artifact_check.rs"]
+mod check;
+#[path = "artifact_roots.rs"]
+mod roots;
 const PATH_LIMIT: usize = 2048;
 const FILE_LIMIT: usize = 8192;
 const SOURCE_LIMIT: usize = 32;
@@ -573,10 +577,34 @@ impl<'a> Index<'a> {
             }
         }
         if demo.is_none() {
+            // Include previously indexed public answers even when the native
+            // client no longer lists the thread in its short recent window.
+            for link in rows(&state["activity"]["file_links"]) {
+                let sid = field(link, "session");
+                let agent = field(link, "agent");
+                if sid.is_empty() || agent.is_empty() {
+                    continue;
+                }
+                let source = Source {
+                    kind: "session",
+                    id: sid.into(),
+                    agent: agent.into(),
+                    title: format!("历史产物 · {}", field(link, "context")),
+                    session: sid.into(),
+                    task: String::new(),
+                };
+                let paths = rows(&link["files"])
+                    .iter()
+                    .filter_map(|raw| published_file(raw.as_str()?))
+                    .collect();
+                index.references(&source, field(link, "workspace"), paths);
+            }
             let mut office: Vec<_> = sessions
                 .iter()
-                .filter(|s| matches!(field(s, "agent"), "workbuddy" | "doubao")
-                    && !field(s, "detail").starts_with("来自 MCP 任务引用"))
+                .filter(|s| {
+                    matches!(field(s, "agent"), "workbuddy" | "doubao")
+                        && !field(s, "detail").starts_with("来自 MCP 任务引用")
+                })
                 .collect();
             office.sort_by_key(|s| std::cmp::Reverse(field(s, "updated_at")));
             // These clients record actual exports. Keep their I/O budget
@@ -626,13 +654,27 @@ impl<'a> Index<'a> {
                 continue;
             };
             let name = path.rsplit(['/', '\\']).next().unwrap_or("");
-            let (kind, reason) = kind(name);
+            let (mut kind, mut reason) = kind(name);
+            if kind == "other"
+                && sources.iter().any(|s| s.kind == "cache")
+                && matches!(
+                    name.rsplit('.')
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "obj" | "o" | "rmeta" | "pch" | "ilk" | "cache" | "pyc" | "d" | "class"
+                )
+            {
+                kind = "cache";
+                reason = "来自指定构建目录的中间文件，需核对是否仍被本次构建使用。";
+            }
             let mut hash = DefaultHasher::new();
             key.hash(&mut hash);
             items.push(json!({
                 "id": format!("file-{:016x}",hash.finish()),
                 "path": path, "name": name, "kind":kind, "reason":reason,
-                "candidate":matches!(kind,"log"|"temp"), "size":size, "exists":true,
+                "candidate":matches!(kind,"log"|"temp"|"cache"), "size":size, "exists":true,
                 "modified_at":modified,"sources":sources
             }));
         }
@@ -750,6 +792,31 @@ fn show_parent(path: &str) -> Result<()> {
 
 impl App {
     pub fn artifacts(&self, op: &str, p: &Value) -> Result<Value> {
+        if op == "artifact-keep" {
+            ensure!(!self.preview || self.demo, "预览模式不更改真实保留项");
+            let verified = self.artifacts("artifacts", &json!({}))?;
+            let mut files = rows(&verified["items"])
+                .iter()
+                .filter(|f| f["id"] == p["id"]);
+            let file = files.next().context("文件未核实，请重新盘点")?;
+            ensure!(
+                files.next().is_none()
+                    && file["stamp"] == p["stamp"]
+                    && file["kept"] == p["expected"],
+                "文件或保留条件已变化，请重新核对"
+            );
+            let pin = check::pin_ref(field(file, "path"));
+            let sql = if p["expected"] == true {
+                "DELETE FROM kept_files_v1 WHERE reference=?1"
+            } else {
+                "INSERT OR IGNORE INTO kept_files_v1 VALUES(?1)"
+            };
+            ensure!(
+                self.local.lock().unwrap().execute(sql, [pin])? == 1,
+                "保留条件已变化，请刷新"
+            );
+            return Ok(json!({"ok":true}));
+        }
         let reveal = op == "artifact-reveal";
         ensure!(reveal || op == "artifacts", "未知的文件操作");
         let id = field(p, "id");
@@ -770,9 +837,17 @@ impl App {
         } else {
             None
         };
-        let state = self.state(&json!({}))?;
-        let snapshot = Index::collect(&state, demo).snapshot(metadata);
+        let mut state = self.state(&json!({"capRev":"skip"}))?;
+        if !self.demo && !self.preview {
+            state["activity"]["file_links"] = self.review.lock().unwrap()["file_links"].clone();
+        }
+        let mut index = Index::collect(&state, demo);
+        if !self.demo && !self.preview && roots::add(&self.dir, &mut index).is_err() {
+            index.partial.insert("项目目录配置");
+        }
+        let mut snapshot = index.snapshot(metadata);
         if !reveal {
+            check::enrich(&mut snapshot, &state);
             return Ok(snapshot);
         }
         let mut found = rows(&snapshot["items"]).iter().filter(|v| v["id"] == id);
@@ -790,14 +865,28 @@ mod tests {
 
     #[test]
     fn explicit_office_files_are_single_local_references() {
-        assert_eq!(published_file("file:///D:/demo/Q1%20final%2C%20Q2.pdf").as_deref(),
-            Some(r"D:\demo\Q1 final, Q2.pdf"));
-        assert_eq!(published_file("file:///Users/demo/文档%20A.pdf").as_deref(),
-            Some("/Users/demo/文档 A.pdf"));
-        assert_eq!(published_file("D:/demo/导出.pptx").as_deref(), Some(r"D:\demo\导出.pptx"));
-        for entry in ["https://other/hello.pdf", "file://host/secret.txt", "file:////host/docs",
-            "file:///D:/demo/%2e%2e/report.pdf", "file:///Users/demo/.ssh/id_rsa", "../test.csv",
-            "file:///D:/demo/test#1", "file:///D:/demo/%00.png"] {
+        assert_eq!(
+            published_file("file:///D:/demo/Q1%20final%2C%20Q2.pdf").as_deref(),
+            Some(r"D:\demo\Q1 final, Q2.pdf")
+        );
+        assert_eq!(
+            published_file("file:///Users/demo/文档%20A.pdf").as_deref(),
+            Some("/Users/demo/文档 A.pdf")
+        );
+        assert_eq!(
+            published_file("D:/demo/导出.pptx").as_deref(),
+            Some(r"D:\demo\导出.pptx")
+        );
+        for entry in [
+            "https://other/hello.pdf",
+            "file://host/secret.txt",
+            "file:////host/docs",
+            "file:///D:/demo/%2e%2e/report.pdf",
+            "file:///Users/demo/.ssh/id_rsa",
+            "../test.csv",
+            "file:///D:/demo/test#1",
+            "file:///D:/demo/%00.png",
+        ] {
             assert!(published_file(entry).is_none(), "{entry}");
         }
     }
@@ -972,13 +1061,15 @@ mod tests {
             "files":["D:/demo/out.prg","D:/demo/a, b.mp4","D:/demo/missing.docx",
                      "D:/demo/../escape.pdf","https://example.org/report.pdf"]
         }]}});
-        let snap = Index::collect(&state, Some("D:/demo")).snapshot(|path| {
-            (!path.ends_with("missing.docx")).then_some((128, None))
-        });
+        let snap = Index::collect(&state, Some("D:/demo"))
+            .snapshot(|path| (!path.ends_with("missing.docx")).then_some((128, None)));
         let items = rows(&snap["items"]);
         assert_eq!(items.len(), 2);
         for item in items {
-            assert_eq!(item["sources"][0]["task"], r#"auto:["agent","","review-device"]"#);
+            assert_eq!(
+                item["sources"][0]["task"],
+                r#"auto:["agent","","review-device"]"#
+            );
             assert_eq!(item["sources"][0]["session"], "new-session");
         }
     }

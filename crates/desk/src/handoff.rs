@@ -59,6 +59,7 @@ struct Snippets(Vec<(Speaker, String)>);
 
 trait PublicText {
     fn add(&mut self, who: Speaker, text: &str);
+    fn timestamp(&mut self, _at: Option<&str>) {}
 }
 
 impl PublicText for Snippets {
@@ -219,6 +220,7 @@ struct Event<'a> {
     #[serde(alias = "threadId")]
     thread_id: Option<&'a str>,
     phase: Option<&'a str>,
+    timestamp: Option<&'a str>,
     payload: Option<&'a RawValue>,
     item: Option<&'a RawValue>,
     content: Option<&'a RawValue>,
@@ -256,6 +258,7 @@ fn codex_events(data: &[u8], id: &str, out: &mut impl PublicText) {
         if event.thread_id.is_some_and(|v| v != id) {
             continue;
         }
+        out.timestamp(record.timestamp);
         let public = |phase| matches!(phase, None | Some("commentary" | "final_answer"));
         match event.kind {
             "user_message" => {
@@ -390,22 +393,68 @@ fn dsh_outline(data: &[u8], out: &mut impl PublicText) -> Option<()> {
     Some(())
 }
 
-fn read_myagents(id: &str, out: &mut impl PublicText) -> Option<()> {
-    let home = myagents::home_dir()?;
-    let root = home.join("sessions-v2");
-    let index = home.join("sessions.json");
-    if !regular_path(&home, true) || !regular_path(&root, true) || !regular_path(&index, false) {
-        return None;
+/// Read only the public session index once per review batch. No messages
+/// from automated maintenance, inboxes or channels are eligible.
+pub(crate) struct MyAgentIndex {
+    root: std::path::PathBuf,
+    desktop: HashMap<String, bool>,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Access {
+    Desktop,
+    Restricted,
+    Missing,
+    Unknown,
+}
+
+impl MyAgentIndex {
+    pub(crate) fn load() -> Option<Self> {
+        let home = myagents::home_dir()?;
+        let index = home.join("sessions.json");
+        if !regular_path(&home, true) || !regular_path(&index, false) {
+            return None;
+        }
+        let data = myagents::read_index(index).ok()?;
+        let mut desktop = HashMap::new();
+        for s in myagents::parse(&data, "", "").ok()? {
+            let allowed = s.agent == "myagents" && s.detail == "桌面会话";
+            desktop
+                .entry(s.id)
+                .and_modify(|v| *v = false)
+                .or_insert(allowed);
+        }
+        Some(Self {
+            root: home.join("sessions-v2"),
+            desktop,
+        })
     }
-    let data = myagents::read_index(index).ok()?;
-    let known = myagents::parse(&data, "", "")
-        .ok()?
-        .into_iter()
-        .find(|s| s.agent == "myagents" && s.id == id && s.detail == "桌面会话")?;
-    let mut file = myagents::open_v2(&root, &known.id)?;
-    let data = codex::tail(&mut file, TAIL).ok()?;
-    myagent_events(&data, out);
-    Some(())
+    pub(crate) fn access(&self, id: &str) -> Access {
+        match self.desktop.get(id) {
+            None => Access::Unknown,
+            Some(false) => Access::Restricted,
+            Some(true) if id.len() != 36 || uuid::Uuid::parse_str(id).is_err() => Access::Unknown,
+            Some(true)
+                if !regular_path(&self.root, true)
+                    || !regular_path(&self.root.join(format!("{id}.jsonl")), false) =>
+            {
+                Access::Missing
+            }
+            Some(true) => Access::Desktop,
+        }
+    }
+    fn read(&self, id: &str, out: &mut impl PublicText) -> Option<()> {
+        if self.access(id) != Access::Desktop {
+            return None;
+        }
+        let mut file = myagents::open_v2(&self.root, id)?;
+        let data = codex::tail(&mut file, TAIL).ok()?;
+        myagent_events(&data, out);
+        Some(())
+    }
+}
+
+fn read_myagents(id: &str, out: &mut impl PublicText) -> Option<()> {
+    MyAgentIndex::load()?.read(id, out)
 }
 
 #[derive(Deserialize)]
@@ -622,37 +671,102 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
 // display text, which must pass the same privacy filter as handoffs.
 #[derive(Default)]
 struct ReviewText {
-    rows: Vec<(bool, String)>,
+    rows: Vec<ReviewLine>,
+    at: Option<String>,
     files: Vec<String>,
 }
+pub(crate) type ReviewLine = (bool, String, Option<String>);
 impl PublicText for ReviewText {
+    fn timestamp(&mut self, at: Option<&str>) {
+        self.at = at
+            .and_then(|v| v.parse::<chrono::DateTime<chrono::Utc>>().ok())
+            .map(|v| v.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    }
     fn add(&mut self, who: Speaker, text: &str) {
         if who == User {
             // Even a filtered prompt is a turn boundary.
-            self.rows.push((true, String::new()));
+            self.rows.push((true, String::new(), self.at.clone()));
         }
         if text.len() > MAX_TEXT || !safe_text(text) {
             return;
         }
         if who == Assistant && text.contains('.') {
-            self.files.extend(crate::artifacts::paths(text).into_iter().take(16));
+            self.files
+                .extend(crate::artifacts::paths(text).into_iter().take(16));
         }
         let mut safe = Snippets::default();
         safe.add(who, text);
         if let Some((_, line)) = safe.0.pop() {
-            self.rows.push((who == User, line));
+            // Screen the whole message first. Keep a prompt as one turn,
+            // then allow separate short receipts within a public answer.
+            if who == User || !text.contains('\n') {
+                if !line.contains("```") && !line.contains("~~~") {
+                    self.rows.push((who == User, line, self.at.clone()));
+                }
+                return;
+            }
+            let mut fenced = false;
+            let mut examples = false;
+            for raw in text.lines().take(256) {
+                let body = raw.trim();
+                if body.starts_with("```") || body.starts_with("~~~") {
+                    fenced = !fenced;
+                    continue;
+                }
+                if fenced || body.is_empty() || body.starts_with('>') {
+                    continue;
+                }
+                if body.starts_with('#') {
+                    examples = ["示例", "模板", "举例", "假设", "历史归档", "参考"]
+                        .iter()
+                        .any(|k| body.contains(k));
+                    continue;
+                }
+                if examples
+                    || body.starts_with("例如")
+                    || body.starts_with("示例")
+                    || body.starts_with("假设")
+                {
+                    continue;
+                }
+                if body.chars().count() <= 180 {
+                    self.rows.push((false, body.to_owned(), self.at.clone()))
+                }
+            }
         }
     }
 }
 
-pub(crate) fn review_lines(agent: &str, id: &str) -> (Vec<(bool, String)>, Vec<String>) {
+pub(crate) fn review_codex_window(bytes: &[u8], id: &str) -> (Vec<ReviewLine>, Vec<String>) {
     let mut out = ReviewText::default();
-    if !id.is_empty() && id.len() <= 256 &&
-        id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+    codex_events(bytes, id, &mut out);
+    (out.rows, out.files)
+}
+
+pub(crate) fn review_lines(
+    agent: &str,
+    id: &str,
+    index: Option<&MyAgentIndex>,
+) -> (Vec<ReviewLine>, Vec<String>) {
+    let mut out = ReviewText::default();
+    if !id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
         match agent {
-            "codex" if uuid::Uuid::parse_str(id).is_ok() => { read_codex(id, &mut out); }
-            "myagents" if uuid::Uuid::parse_str(id).is_ok() => { read_myagents(id, &mut out); }
-            "dsh" => { read_dsh(id, &mut out); }
+            "codex" if uuid::Uuid::parse_str(id).is_ok() => {
+                read_codex(id, &mut out);
+            }
+            "myagents" if uuid::Uuid::parse_str(id).is_ok() => {
+                if let Some(index) = index {
+                    index.read(id, &mut out);
+                }
+            }
+            "dsh" => {
+                read_dsh(id, &mut out);
+            }
             "workbuddy" | "doubao" | "claude-code" => {
                 let rows = match agent {
                     "workbuddy" => crate::workbuddy::snippets(id),
@@ -921,6 +1035,19 @@ mod tests {
         data["record"]["rows"]["subagent"] = Value::Null;
         data["record"]["rows"]["sessionListMetadata"]["val"]["blank"] = json!(true);
         assert!(read(&data).is_empty());
+    }
+
+    #[test]
+    fn review_access_distinguishes_protected_threads_from_missing_files() {
+        let a = "e07404ca-b91a-4c78-adec-8d1a104d865d";
+        let b = "ae089c7f-226f-4a6e-8c04-4f38847d828a";
+        let idx = MyAgentIndex {
+            root: std::path::PathBuf::new(),
+            desktop: HashMap::from([(a.into(), false), (b.into(), true)]),
+        };
+        assert_eq!(idx.access(a), Access::Restricted);
+        assert_eq!(idx.access(b), Access::Missing);
+        assert_eq!(idx.access("other"), Access::Unknown);
     }
 
     #[test]

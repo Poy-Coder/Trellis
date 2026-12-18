@@ -200,3 +200,145 @@
     padding: 15px;
   }
 }
+
+.projectDigest {
+  padding: 16px;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 15px;
+  margin: 16px 0;
+  box-shadow: var(--shadow);
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+  font-size: 13px;
+}
+.digestTop,
+.digestTop strong,
+.digestPrior,
+.digestBottom,
+.digestDelta > button,
+.stepImpact,
+.reviewCoverage {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.digestTop {
+  justify-content: space-between;
+}
+.digestTop strong {
+  font-size: 15px;
+}
+.digestTop svg,
+.digestChanges {
+  color: var(--primary);
+}
+.digestPrior,
+.digestDelta > button,
+.digestRow {
+  display: flex;
+  width: 100%;
+  gap: 8px;
+  margin-top: 7px;
+  text-align: left;
+  align-items: center;
+  color: var(--text);
+  background: none;
+  white-space: normal;
+  font-size: 13px;
+  padding: 5px 0;
+  border: 0;
+}
+.digestPrior > span,
+.digestDelta > button span {
+  color: #256b60;
+  flex-shrink: 0;
+}
+.digestPrior svg {
+  flex-shrink: 0;
+}
+.digestDelta {
+  margin-top: 10px;
+  color: var(--muted);
+}
+.digestDelta button:hover,
+.digestPrior:hover,
+.digestRow:hover {
+  color: var(--primary);
+}
+.digestNext {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  padding: 13px 15px;
+  margin: 12px 0;
+  border-radius: 11px;
+  background: linear-gradient(115deg, #f0efff, #f6f7fc);
+}
+.digestNext small {
+  color: #594dba;
+  font-weight: 600;
+}
+.digestNext strong {
+  font-size: 15px;
+}
+.digestNext p,
+.reviewCoverage p,
+.reviewConflict p {
+  margin: 2px 0 5px;
+}
+.digestNext .btn {
+  margin-top: 4px;
+}
+.digestRule,
+.reviewConflict {
+  border-left: 3px solid #df984e;
+  padding: 10px 13px;
+  background: #fff8ed;
+  margin: 12px 0;
+  color: #835618;
+  border-radius: 0 9px 9px 0;
+}
+.reviewConflict > div {
+  margin-top: 8px;
+}
+.projectDigest details {
+  border-top: 1px solid var(--line);
+  padding: 10px 0;
+}
+.projectDigest summary {
+  cursor: pointer;
+  color: #535f76;
+  font-weight: 500;
+}
+.digestRow {
+  flex-direction: column;
+  gap: 2px;
+  align-items: flex-start;
+}
+.digestBottom:empty {
+  display: none;
+}
+.digestBottom {
+  justify-content: space-between;
+}
+.stepImpact {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid #e1dcfb;
+}
+.reviewCoverage {
+  justify-content: space-between;
+  background: white;
+  border: 1px solid var(--border);
+  padding: 14px 18px;
+  border-radius: 12px;
+  margin-bottom: 15px;
+}
+.resumeBrief {
+  max-width: 100%;
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}

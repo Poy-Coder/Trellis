@@ -39,7 +39,8 @@ test('work recorded only in project memory appears once with its original date a
   data.hub.memory_docs = [m]
   const tasks = () => index(data).recent.filter((t) => t.continuation)
   const [t] = tasks()
-  assert.equal(tasks().length, 1)
+  assert.equal(tasks().length, 2)
+  assert.equal(tasks()[1].next_action, '准备样机')
   assert.match(t.title, /佳明.*设备验证.*等待实测/)
   assert.match(t.next_action, /等待本人实测.*温度单位/)
   assert.equal(t.status, 'todo')
@@ -54,7 +55,8 @@ test('work recorded only in project memory appears once with its original date a
   data.local.flags[t.id] = 'done'
   assert.equal(tasks()[0].status, 'done')
   data.local.flags[t.id] = 'hidden'
-  assert.equal(tasks().length, 0)
+  assert.equal(tasks().length, 1)
+  assert.equal(tasks()[0].next_action, '准备样机')
   assert.equal(index(data).hidden[0].id, t.id)
   m.content += '\n## 2026-11-08 真机验收已完成'
   assert.equal(index(data).hidden.length, 0)

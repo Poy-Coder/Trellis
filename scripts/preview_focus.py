@@ -7,12 +7,15 @@ import shutil
 import tempfile
 import webbrowser
 
+from release import windows_build_env
 from smoke_desk import ROOT, feed, port, service
 
 
 @contextmanager
 def demo(bin_dir):
-    with tempfile.TemporaryDirectory(prefix="trellis-focus-") as tmp, ExitStack() as stack:
+    _, cache = windows_build_env()
+    temp = cache / "Temp" if cache else None
+    with tempfile.TemporaryDirectory(prefix="trellis-focus-", dir=temp) as tmp, ExitStack() as stack:
         folder = Path(tmp)
         for name in ("trellis.exe", "WebView2Loader.dll", "hubd.exe"):
             shutil.copyfile(bin_dir / name, folder / name)

@@ -2,11 +2,32 @@ import { createContext, useContext } from 'react'
 import { buildCapabilities, type Inventory, type Order } from './capabilityModel'
 import { buildPlan, type Timer } from './attention'
 import { buildProjects, projectSignals, type Tracking } from './projectModel'
-import { newActions, reconcile, type Activity, type Observation } from './autoReview'
-import { type Upkeep, type UpkeepRef, collectUpkeep, reviewDue, localDay, stable } from './upkeepModel'
-import { memoryWork, reviewedWork, sessionWork, type Continuation, type ReviewItem } from './continuation'
+import {
+  combineMirrors,
+  newActions,
+  reconcile,
+  type Activity,
+  type Observation,
+} from './autoReview'
+import {
+  type Upkeep,
+  type UpkeepRef,
+  collectUpkeep,
+  reviewDue,
+  localDay,
+  stable,
+} from './upkeepModel'
+import {
+  memoryWork,
+  reviewedWork,
+  sessionWork,
+  type Continuation,
+  type ReviewItem,
+  type MemoryClosure,
+} from './continuation'
 export type Agent = { id: string; name: string; kind: string; last_seen?: string }
 export type Session = {
+  desk_thread?: string
   agent: string
   id: string
   /** Keep the client's actual title intact for deep links and history search. */
@@ -21,7 +42,17 @@ export type Session = {
   messages?: number
 }
 export type Task = {
+  desk_ref?: string
+  retired?: { event: Observation; reason: string }
   proof?: Observation
+  corroboration?: Observation[]
+  otherOrigins?: import('./continuation').ReviewItem[]
+  conflict?: [Observation, Observation]
+  constraints?: string[]
+  policySources?: { agent?: string; session?: string; task?: string; at: string }[]
+  hold?: string
+  afterTest?: { id: string; at: number; requested: number }
+  receiptAt?: string
   fileUpdate?: Observation
   receipt?: string
   pause?: PauseRecord
@@ -48,6 +79,7 @@ export type Task = {
   labels: string[]
 }
 export type Extracted = {
+  desk_ref?: string
   agent: string
   session: string
   key: string
@@ -121,6 +153,7 @@ export type Data = {
     receipts?: Record<string, string>
     rechecks?: Record<string, string>
     receipt_dates?: Record<string, string>
+    receipt_times?: Record<string, string>
   } | null
   mappings?: { id: string; agent: string; profile: Profile; count?: number; error?: string }[]
   extracted: Extracted[]
@@ -133,6 +166,7 @@ export type Data = {
   errors: { id: string; error: string }[]
   hub: {
     capability_orders?: Order[]
+    work_orders?: import('./orderDelivery').WorkOrder[]
     server: { demo: boolean; endpoint: string }
     agents: Agent[]
     tasks: Task[]
@@ -148,6 +182,7 @@ export type Data = {
     reminders?: Timer[]
     focus?: Timer[]
     upkeep?: Upkeep[]
+    kept_files?: string[]
     pauses?: Record<string, PauseRecord>
     flags: Record<string, string>
     meta?: Record<string, { priority: string; labels: string[] }>
@@ -189,6 +224,7 @@ export type Panel = {
   task?: string
   type:
     | 'capability'
+    | 'order'
     | 'track'
     | 'thread'
     | 'checkpoint'
@@ -326,6 +362,7 @@ export const itemTitle = (s: Session) => s.topic || originalTitle(s)
 export type Alert = {
   followUp?: string
   reasonKey?: string
+  historical?: boolean
   key: string
   kind: string
   what: string
@@ -349,7 +386,7 @@ export function index(data: Data) {
   const docs = [...l.notes, ...data.feed_docs, ...h.memory_docs].sort((a, b) =>
     order(a.captured_at, b.captured_at),
   )
-  const found: Task[] = []
+  let found: Task[] = []
   const hidden: Task[] = []
   for (const x of data.extracted) {
     const s = bySession.get(sessionKey({ agent: x.agent, id: x.session }))
@@ -357,6 +394,10 @@ export function index(data: Data) {
     const existing = h.tasks.find(
       (t) =>
         t.title.trim() === x.title &&
+        !(
+          t.status === 'done' &&
+          (/:r[0-9a-f]{16}$/i.test(x.key) || Date.parse(x.updated_at) > Date.parse(t.updated_at))
+        ) &&
         ((t.driver_agent === x.agent && t.session_ref === x.session) ||
           l.links.some((m) => m.task === t.id && m.agent === x.agent && m.session === x.session)),
     )
@@ -370,10 +411,14 @@ export function index(data: Data) {
     }
     if (existing) continue
     const review = data.review
-    let receipt: string | undefined, recheck: string | undefined
+    let receipt: string | undefined, recheck: string | undefined, receiptAt: string | undefined
     if (
-      review && !localState && !l.pauses?.[id] && !x.blocked &&
-      Number.isFinite(Date.parse(x.updated_at)) && localDay(new Date(x.updated_at)) <= review.as_of
+      review &&
+      !localState &&
+      !l.pauses?.[id] &&
+      !x.blocked &&
+      Number.isFinite(Date.parse(x.updated_at)) &&
+      localDay(new Date(x.updated_at)) <= review.as_of
     ) {
       const ref = [x.agent, x.session, x.key, x.title]
       // For an explicit checklist step also lock the decision to the exact
@@ -381,7 +426,15 @@ export function index(data: Data) {
       if (!x.status || x.status === 'unsure') {
         const signature = stable(JSON.stringify(ref))
         const cutoff = review.receipt_dates?.[signature] || review.as_of
-        if (localDay(new Date(x.updated_at)) <= cutoff) receipt = review.receipts?.[signature]
+        // A legacy day alone cannot order two identical requests on the same day.
+        const at = review.receipt_times?.[signature]
+        const inScope = at
+          ? Date.parse(x.updated_at) <= Date.parse(at)
+          : localDay(new Date(x.updated_at)) < cutoff
+        if (inScope && localDay(new Date(x.updated_at)) <= cutoff) {
+          receipt = review.receipts?.[signature]
+          receiptAt = receipt ? at : undefined
+        }
       } else if (x.status === 'todo' || x.status === 'doing') {
         const signature = stable(JSON.stringify([...ref, x.status, x.updated_at]))
         receipt = review.receipts?.[signature]
@@ -392,6 +445,7 @@ export function index(data: Data) {
     const status = (localState !== 'hidden' && localState) || reviewed || x.status || 'unsure'
     const task: Task = {
       receipt,
+      receiptAt,
       next_action: recheck,
       id,
       title: x.title,
@@ -415,22 +469,41 @@ export function index(data: Data) {
   // Leave all manual decisions and all reported task states intact.
   const occupied = new Set<string>()
   const known = [...h.tasks, ...found, ...hidden]
+  const knownIds = new Set<string>()
+  const perSession = new Map<string, Task[]>()
+  const perAgent = new Map<string, Task[]>()
+  function track(t: Task) {
+    const agent = t.driver_agent || ''
+    const id = JSON.stringify([agent, t.session_ref])
+    knownIds.add(t.id)
+    if (!perSession.has(id)) perSession.set(id, [])
+    perSession.get(id)!.push(t)
+    if (!perAgent.has(agent)) perAgent.set(agent, [])
+    perAgent.get(agent)!.push(t)
+  }
   for (const t of known) {
+    track(t)
     if (t.session_ref) occupied.add(sessionKey({ agent: t.driver_agent || '', id: t.session_ref }))
   }
   for (const link of l.links) occupied.add(sessionKey({ agent: link.agent, id: link.session }))
   function include(x: Continuation) {
     const id = 'auto:' + JSON.stringify([x.agent, x.memory || x.review ? '' : x.session, x.key])
     if (
-      known.some(
+      knownIds.has(id) ||
+      (x.session
+        ? perSession.get(JSON.stringify([x.agent, x.session]))
+        : perAgent.get(x.agent)
+      )?.some(
         (t) =>
-          t.id === id ||
-          (t.driver_agent === x.agent &&
-            (!x.session || t.session_ref === x.session) &&
-            (!t.continuation?.memory || t.continuation.memory.workspace === x.memory?.workspace) &&
-            (t.title === x.title ||
-              t.title === x.next ||
-              (x.next.length > 7 && t.title.includes(x.next)))),
+          t.driver_agent === x.agent &&
+          !(x.topic_order && t.found?.topic_order && x.topic_order !== t.found.topic_order) &&
+          (!x.session || t.session_ref === x.session) &&
+          (!t.continuation?.memory ||
+            (t.continuation.memory.workspace === x.memory?.workspace &&
+              t.continuation.memory.path === x.memory?.path)) &&
+          (t.title === x.title ||
+            t.title === x.next ||
+            (x.next.length > 7 && t.title.includes(x.next))),
       )
     )
       return
@@ -456,6 +529,7 @@ export function index(data: Data) {
       localState,
     }
     ;(localState === 'hidden' ? hidden : found).push(task)
+    track(task)
     known.push(task)
     return task
   }
@@ -464,7 +538,7 @@ export function index(data: Data) {
     if (!x) continue
     if (!occupied.has(sessionKey(s))) include(x)
     else {
-      const linked = known.filter((t) => t.driver_agent === s.agent && t.session_ref === s.id)
+      const linked = perSession.get(JSON.stringify([s.agent, s.id])) || []
       const t = linked[0]
       if (linked.length === 1 && t.found && !t.localState && t.status === 'unsure') {
         t.status = 'todo'
@@ -473,9 +547,16 @@ export function index(data: Data) {
       }
     }
   }
-  const hints = docs.flatMap(memoryWork)
+  const memoryHistory: MemoryClosure[] = []
+  const hints = docs.flatMap((doc) => memoryWork(doc, memoryHistory))
   const covered = new Set<string>()
+  const closedMemory = new Set(
+    memoryHistory.map(({ step }) => JSON.stringify([step.agent, step.key])),
+  )
   for (const item of data.review?.items || []) {
+    const id = 'auto:' + JSON.stringify([item.agent, '', item.key])
+    if (closedMemory.has(JSON.stringify([item.agent, item.key])) && !l.flags[id] && !l.pauses?.[id])
+      continue
     const x = reviewedWork(item, docs, hints)
     if (!x) continue
     const t = include(x)
@@ -491,7 +572,10 @@ export function index(data: Data) {
   for (const x of hints) {
     if (!covered.has('auto:' + JSON.stringify([x.agent, '', x.key]))) include(x)
   }
+  found = combineMirrors(data, found)
   reconcile(data, found)
+  const retiredWork = found.filter((t) => t.retired)
+  found = found.filter((t) => !t.retired)
   const recent = [...h.tasks, ...found]
     .map((t) => ({ ...t, pause: l.pauses?.[t.id] }) as Task)
     .sort((a, b) => order(a.updated_at, b.updated_at))
@@ -545,8 +629,13 @@ export function index(data: Data) {
       const s = bySession.get(sessionKey({ agent: t.driver_agent, id: t.session_ref }))
       if (s) refs.add(s)
     }
-    if (t.proof?.session && t.proof.agent) {
-      const source = bySession.get(sessionKey({agent: t.proof.agent, id: t.proof.session}))
+    for (const proof of [
+      ...(t.otherOrigins || []),
+      ...(t.corroboration || []),
+      ...(t.conflict || (t.proof ? [t.proof] : [])),
+    ]) {
+      if (!proof.agent || !proof.session) continue
+      const source = bySession.get(sessionKey({ agent: proof.agent, id: proof.session }))
       if (source) refs.add(source)
     }
     return [...refs].sort((a, b) => order(a.updated_at, b.updated_at))
@@ -597,7 +686,10 @@ export function index(data: Data) {
   }
   const taskAgent = (t: Task) => t.driver_agent || l.links.find((m) => m.task === t.id)?.agent
   const inAgent = (t: Task, id: string) =>
-    !id || t.driver_agent === id || l.links.some((m) => m.task === t.id && m.agent === id)
+    !id ||
+    t.driver_agent === id ||
+    !!t.otherOrigins?.some((s) => s.agent === id) ||
+    l.links.some((m) => m.task === t.id && m.agent === id)
   const agentName = (id?: string) => nameOf(agents, id)
   const projectName = (id: string) => h.projects.find((p) => p.id === id)?.name
   const sessionMatch = (s: Session, q: string) =>
@@ -652,11 +744,21 @@ export function index(data: Data) {
       t.due &&
       /^\d{4}-\d\d-\d\d$/.test(t.due) &&
       +new Date(t.due + 'T23:59:59') < Date.now()
-    if (t.status !== 'done' && (t.blocked || t.status === 'review' || overdue)) {
+    if (t.status !== 'done' && (t.conflict || t.blocked || t.status === 'review' || overdue)) {
       alerts.push({
         key: 't' + t.id,
-        kind: t.blocked ? '已阻塞' : t.status === 'review' ? '待验收' : '已逾期',
+        kind: t.conflict
+          ? '回执冲突'
+          : t.blocked
+            ? '已阻塞'
+            : t.status === 'review'
+              ? '待验收'
+              : '已逾期',
         rank: t.blocked ? 0 : 2,
+        historical: t.conflict?.every((e) => e.historical === true),
+        reasonKey: t.conflict
+          ? stable(JSON.stringify(t.conflict.map((e) => [e.agent, e.session, e.at, e.text])))
+          : undefined,
         what: t.title,
         why: t.blocked_reason || t.next_action || t.summary || t.due || '',
         agent: taskAgent(t),
@@ -705,6 +807,26 @@ export function index(data: Data) {
       })
     }
   }
+  for (const o of h.work_orders || []) {
+    if (o.status !== 'review' && o.status !== 'blocked') continue
+    const file = o.target.goal.kind === 'artifacts'
+    alerts.push({
+      key: 'order:' + o.id,
+      reasonKey: 'order:' + o.id + ':' + o.revision,
+      kind: o.status === 'blocked' ? '工单受阻' : '工单待验收',
+      what: o.target.name,
+      why:
+        o.status === 'blocked'
+          ? '核对原端的受阻原因，再决定是否退回补充'
+          : file
+            ? '对照逐项回报和本机复查结果'
+            : '核对原端回报与待确认的差异',
+      agent: o.target.agent,
+      date: o.updated_at,
+      rank: 1,
+      panel: { type: 'order', id: o.id },
+    })
+  }
   const upkeep = collectUpkeep(
     l.upkeep || [],
     docs,
@@ -713,6 +835,7 @@ export function index(data: Data) {
     sessions,
     h.projects,
     taskSessions,
+    data.activity,
   )
   for (const u of upkeep) {
     const due = reviewDue(u)
@@ -741,6 +864,8 @@ export function index(data: Data) {
     upkeep,
     data,
     found,
+    memoryHistory,
+    retiredWork,
     hidden,
     jobs,
     jobSeen,

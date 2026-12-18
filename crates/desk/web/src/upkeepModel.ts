@@ -38,6 +38,8 @@ export type Upkeep = {
   updated: string
   history: { date: string; note: string }[]
   suggested?: boolean
+  aliases?: string[]
+  inferred?: boolean
 }
 export const upkeepModel = (d: Desk): Upkeep[] => d.upkeep
 export const upkeepRefs = (u: Upkeep) => (u.automatic ? [...u.refs, ...u.automatic] : u.refs)
@@ -156,9 +158,9 @@ function topics(m: Doc): Hint[] {
 
 // Read product and change signals from existing records only. A path, a finished
 // task or a new snapshot of the same file does not establish recurring work.
-const packaged = /安装包|启动器|代码包|\.(?:exe|msi|apk|dmg)\b/i
+const packaged = /安装包|启动器|代码包|\.(?:exe|msi|apk|dmg|prg|iq)\b/i
 const software =
-  /小程序|桌面应用|客户端|服务端|前端|后端|源码|代码仓库|开源项目|项目根|package\.json|Cargo\.toml/i
+  /小程序|桌面应用|客户端|服务端|前端|后端|源码|代码仓库|开源项目|项目根|表盘应用|Connect IQ|package\.json|Cargo\.toml/i
 const release = /发版|上线|部署|打包|发布版本|版本发布|发布[^\d\n]{0,24}\d+\.\d+|安装包|代码包/i
 const change = /修复|修补|迭代|升级|重构|回归测试|热更新|版本更新|功能更新|修正缺陷|bug\s*fix/i
 const ongoing = /长期维护|持续维护|持续迭代|定期维护/
@@ -186,7 +188,10 @@ const housekeeping = (s: Session) =>
   /Memory[-_ ](?:Gardener|Molt)\b|记忆园丁|自动维护记忆|自动整理记忆/i.test(
     s.title + ' ' + (s.topic || ''),
   )
-const rootPath = (path: string) => path.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
+const rootPath = (path: string) => {
+  const key = path.replaceAll('\\', '/').replace(/\/+$/, '')
+  return key.startsWith('/') ? key : key.toLowerCase()
+}
 type ProjectRecord = {
   ref: UpkeepRef
   product: 'package' | 'software' | ''
@@ -194,6 +199,8 @@ type ProjectRecord = {
   released: boolean
   days: string[]
   explicit: boolean
+  decision?: 'maintain' | 'stop'
+  decisionAt?: number
   versions: string[]
 }
 function releaseVersion(text: string) {
@@ -204,6 +211,7 @@ function projectRecords(
   sessions: Session[],
   tasks: Task[],
   projects: Desk['h']['projects'],
+  activity?: Desk['data']['activity'],
 ) {
   const groups = new Map<string, { name: string; records: ProjectRecord[] }>()
   // Memory providers may report only a folder name. Only resolve a short
@@ -217,7 +225,44 @@ function projectRecords(
   }
   for (const m of docs) register(m.source_id, m.workspace)
   for (const s of sessions) register(s.agent, s.workspace)
+  // A short folder label is only meaningful within its original client.
+  // A unique, dedicated absolute directory can contribute cross-client
+  // evidence for a suggestion. Shared portfolios and conflicting IDs veto it.
+  const shared = new Map<string, Set<string>>()
+  const assigned = new Map<string, Set<string>>()
+  const bySession = new Map(sessions.map((s) => [JSON.stringify([s.agent, s.id]), s]))
+  for (const s of sessions) {
+    const root = rootPath(s.workspace || '')
+    if (
+      !/^(?:[a-z]:|)\/[^/]+\/.+/i.test(root) ||
+      /(?:^|\/)\.{1,2}(?:\/|$)|\/\//.test(root) ||
+      /^(?:[a-z]:)?\/(?:users|home|volumes|mnt)\/[^/]+$/i.test(root) ||
+      /\/(?:desktop|documents|downloads|tmp|temp|projects|workspace|repos|桌面|文档|下载|项目|工作区)$/i.test(
+        root,
+      ) ||
+      !projectName(folderName(root)) ||
+      housekeeping(s)
+    )
+      continue
+    if (!shared.has(root)) shared.set(root, new Set())
+    shared.get(root)!.add(s.agent)
+  }
+  for (const t of tasks) {
+    const s = bySession.get(JSON.stringify([t.driver_agent, t.session_ref]))
+    if (!s || !t.project_id) continue
+    const k = rootPath(s.workspace || '')
+    if (!assigned.has(k)) assigned.set(k, new Set())
+    assigned.get(k)!.add(t.project_id)
+  }
+  for (const m of docs)
+    if (m.workspace && profile.test(m.title || '')) {
+      const k = rootPath(m.workspace)
+      if (projectName(m.title).toLowerCase() !== folderName(k).toLowerCase()) shared.delete(k)
+    }
   function scope(agent: string, path: string) {
+    const full = rootPath(path)
+    if ((shared.get(full)?.size || 0) > 1 && (assigned.get(full)?.size || 0) < 2)
+      return JSON.stringify(['root', full])
     const key = unit(agent, folderName(path))
     return (roots.get(key)?.size || 0) > 1 ? unit(agent, rootPath(path)) : key
   }
@@ -228,13 +273,14 @@ function projectRecords(
     text: string,
     date: string,
     archive = false,
+    decision?: ProjectRecord['decision'],
   ) {
-    if (!name || !ref.id || oneOff.test(text.slice(0, 300))) return
+    if (!name || !ref.id || (!decision && oneOff.test(text.slice(0, 300)))) return
     const product = packaged.test(text) ? 'package' : software.test(text) ? 'software' : ''
     const changed = change.test(text),
       released = release.test(text)
     const explicit = archive && ongoing.test(text)
-    if (!product && !changed && !released && !explicit) return
+    if (!product && !changed && !released && !explicit && !decision) return
     const days: string[] = [],
       versions: string[] = []
     function dated(day: string, body: string) {
@@ -249,12 +295,22 @@ function projectRecords(
         const day = section.match(/^#{1,6} [^\n]{0,50}?(20\d\d-\d\d-\d\d)/)?.[1]
         if (day && (change.test(section) || release.test(section))) dated(day, section)
       }
-    } else if (date && Number.isFinite(Date.parse(date))) {
+    } else if (!decision && date && Number.isFinite(Date.parse(date))) {
       dated(date.length === 10 ? date : localDay(new Date(date)), text)
     }
     days.sort()
     if (!groups.has(key)) groups.set(key, { name, records: [] })
-    groups.get(key)!.records.push({ ref, product, changed, released, days, explicit, versions })
+    groups.get(key)!.records.push({
+      ref,
+      product,
+      changed,
+      released,
+      days,
+      explicit,
+      versions,
+      decision,
+      decisionAt: decision ? Date.parse(date) : undefined,
+    })
   }
 
   const profiles = new Map<string, Set<string>>()
@@ -304,6 +360,20 @@ function projectRecords(
     if (!linked.has(key)) linked.set(key, [])
     linked.get(key)!.push(t.title)
   }
+  const intents = new Map<string, Array<{ text: string; at: string }>>()
+  for (const e of activity?.events || []) {
+    if (
+      e.kind !== 'decision' ||
+      e.role !== 'user' ||
+      !e.session ||
+      !Number.isFinite(Date.parse(e.at))
+    )
+      continue
+    const k = JSON.stringify([e.agent, e.session])
+    const items = intents.get(k) || []
+    items.push(e)
+    intents.set(k, items)
+  }
   for (const s of sessions) {
     if (
       !s.workspace ||
@@ -314,6 +384,39 @@ function projectRecords(
       continue
     const name = projectName(folderName(s.workspace))
     const titles = linked.get(JSON.stringify([s.agent, s.id])) || []
+    const root = rootPath(s.workspace)
+    const key = scope(s.agent, s.workspace)
+    if (!name || (assigned.get(root)?.size || 0) > 1) continue
+    const ref: UpkeepRef = { kind: 'session', agent: s.agent, id: s.id }
+    const direct = intents.get(JSON.stringify([s.agent, s.id])) || []
+    for (const hint of direct) {
+      const value = hint.text.trim()
+      if (!value.includes(name) && !/(?:这个|该|本)项目/.test(value)) continue
+      if (/(?:如果|假设|建议|考虑|比如|是否|怎么|例如|[?？])/.test(value)) continue
+      if (/停止维护|不再维护|无需长期维护/.test(value))
+        record(key, name, ref, '', hint.at, false, 'stop')
+      else if (
+        /(?:以后|今后|需要|纳入|加入|决定|请|要|将|确定|继续).{0,10}(?:长期维护|持续维护)/.test(
+          value,
+        )
+      )
+        record(key, name, ref, '', hint.at, false, 'maintain')
+    }
+    // A title can suppress an old *suggestion*, never change a saved choice.
+    if (
+      !direct.length &&
+      /^(?:现决定|已决定|现在|决定)?(?:停止维护|不再维护)(?:这个项目|本项目|该项目)?[。！! ]*$/.test(
+        s.title,
+      )
+    )
+      record(key, name, ref, '', s.updated_at, false, 'stop')
+    const artifact = activity?.products?.find(
+      (file) =>
+        root &&
+        rootPath(file.path).startsWith(root + '/') &&
+        s.title.toLowerCase().includes(folderName(file.path).toLowerCase()),
+    )
+    if (artifact) record(key, name, ref, '安装包', artifact.at)
     record(
       scope(s.agent, s.workspace),
       name,
@@ -345,6 +448,7 @@ export function collectUpkeep(
   sessions: Session[] = [],
   projects: Desk['h']['projects'] = [],
   taskSessions?: (t: Task) => Session[],
+  activity?: Desk['data']['activity'],
 ): Upkeep[] {
   const owners = new Map<string, Set<string>>(),
     hints = new Map<string, Upkeep>()
@@ -390,8 +494,23 @@ export function collectUpkeep(
       add(scope, h.name, h, memoryRef(m), scopeOwner((m.content || '').slice(0, 400)))
   }
   const projectSources = new Map<string, UpkeepRef[]>()
-  for (const [scope, { name, records }] of projectRecords(docs, sessions, tasks, projects)) {
+  for (const [scope, { name, records }] of projectRecords(
+    docs,
+    sessions,
+    tasks,
+    projects,
+    activity,
+  )) {
     records.sort((a, b) => (b.days.at(-1) || '').localeCompare(a.days.at(-1) || ''))
+    const decisions = records
+      .filter((r) => r.decision)
+      .sort((a, b) => (b.decisionAt || 0) - (a.decisionAt || 0))
+    const latest = decisions[0]
+    if (
+      latest &&
+      decisions.some((r) => r.decisionAt === latest.decisionAt && r.decision === 'stop')
+    )
+      continue
     const product = records.find((r) => r.product === 'package') || records.find((r) => r.product)
     const update = records.find((r) => r.changed)
     const launch = records.find((r) => r.released)
@@ -404,15 +523,21 @@ export function collectUpkeep(
       }
     }
     const repeated = days.size >= 2 && (update || releases.size >= 2)
-    if (!product || (!explicit && !repeated)) continue
+    if (!latest && (!product || (!explicit && !repeated))) continue
     const activity = releases.size >= 2 ? '多个版本的发布' : '迭代或修复'
-    const reason = repeated
-      ? '有 ' + days.size + ' 天的相关记录，涉及' + activity
-      : '项目档案提到持续维护'
+    const reason = latest
+      ? '用户明确要求持续维护'
+      : repeated
+        ? '有 ' + days.size + ' 天的相关记录，涉及' + activity
+        : '项目档案提到持续维护'
     const note =
       reason +
       '。' +
-      (product.product === 'package' ? '记录中提到程序文件或交付包。' : '记录中提到软件开发。')
+      (!product
+        ? '来自原始请求。'
+        : product.product === 'package'
+          ? '记录中提到程序文件或交付包。'
+          : '记录中提到软件开发。')
     const hint: Hint = { name, kind: 'project', note }
     projectSources.set(
       stable(JSON.stringify([scope, hint.kind, name.toLowerCase()])),
@@ -421,6 +546,7 @@ export function collectUpkeep(
     // Keep the decisive records visible even if a project has many updates.
     const session = records.find((r) => r.ref.kind === 'session')
     for (const r of [
+      latest,
       explicit,
       product,
       update,
@@ -430,6 +556,11 @@ export function collectUpkeep(
       ...records,
     ]) {
       if (r) add(scope, name.toLowerCase(), hint, r.ref)
+    }
+    const candidate = hints.get(stable(JSON.stringify([scope, hint.kind, name.toLowerCase()])))
+    if (latest && candidate) {
+      candidate.inferred = true
+      candidate.suggested = false
     }
   }
   const folders = new Map<string, Set<string>>()
@@ -497,7 +628,7 @@ export function collectUpkeep(
       !saved.some(
         (u) =>
           u.title === h.title &&
-          u.agent === h.agent &&
+          (u.agent === h.agent || (u.kind === 'project' && h.kind === 'project')) &&
           u.kind === h.kind &&
           u.refs.some((r) => h.refs.some((v) => sameRef(v, r))),
       ) &&

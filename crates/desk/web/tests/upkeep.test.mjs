@@ -126,12 +126,49 @@ test('one-off files, duplicate snapshots, repeated copies and same-day releases 
     [thread('a', '交付统计表.xlsx', old), thread('b', '修复公式并发布报告.pdf', recent)],
     [thread('a', '一次性交付安装包', old), thread('b', '修复笔误', recent)],
     [one, thread('b', '修复启动器', recent, 'E:/other/巡检台')],
-    [one, { ...two, title: '修复启动器', agent: 'beta' }],
+    [one, { ...two, workspace: 'D:/other/巡检台', title: '修复启动器', agent: 'beta' }],
+    [one, { ...two, workspace: '巡检台', title: '修复启动器', agent: 'beta' }],
   ])
     assert.deepEqual(collectUpkeep([], [], [], [], sessions), [])
   assert.deepEqual(
     collectUpkeep([], [first, { ...first, id: 'copy', captured_at: recent }], [], []),
     [],
+  )
+})
+
+test('same dedicated root can suggest maintenance across clients without re-enabling a saved decision', () => {
+  const rows = [
+    thread('a', '导出 demo.prg 和 demo.iq', old),
+    { ...thread('b', '修复字体遮挡', recent), agent: 'beta' },
+  ]
+  const suggest = (sessions, saved = [], activity) =>
+    collectUpkeep(saved, [], [], [], sessions, [], undefined, activity)
+  const [candidate] = suggest(rows)
+  assert.equal(candidate?.refs.length, 2)
+  assert.equal(candidate.suggested, true)
+  assert.equal(suggest([rows[0], { ...rows[1], workspace: 'D:/other/巡检台' }]).length, 0)
+  assert.equal(suggest([...rows, thread('stop', '现决定停止维护这个项目', recent)]).length, 0)
+  const stop = { ...candidate, state: 'ignored', suggested: false }
+  assert.deepEqual(suggest(rows, [stop]), [stop])
+  const directive = {
+    kind: 'decision',
+    agent: 'alpha',
+    session: 'a',
+    role: 'user',
+    at: recent,
+    text: '这个项目以后持续维护',
+  }
+  const [automatic] = suggest([rows[0]], [], { events: [directive] })
+  assert.equal(automatic.inferred, true)
+  assert.equal(automatic.suggested, false)
+  assert.equal(suggest([rows[0]], [], { events: [{ ...directive, role: 'assistant' }] }).length, 0)
+  assert.equal(
+    suggest(rows, [], { events: [{ ...directive, text: '现在停止维护这个项目' }] }).length,
+    0,
+  )
+  assert.equal(
+    suggest(rows, [], { events: [{ ...directive, text: '如果停止维护这个项目' }] }).length,
+    1,
   )
 })
 

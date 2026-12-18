@@ -12,6 +12,8 @@ pub fn init(db: &Connection) -> Result<()> {
         INSERT OR IGNORE INTO project_clock VALUES(1,0,0);
         CREATE TABLE IF NOT EXISTS project_rules(
             id TEXT PRIMARY KEY, state TEXT NOT NULL, target TEXT NOT NULL, name TEXT NOT NULL, due TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS project_reads(
+            id TEXT PRIMARY KEY, seen INTEGER NOT NULL, hashes TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS project_samples(
             id TEXT PRIMARY KEY, progress TEXT NOT NULL, reason TEXT NOT NULL, pending INTEGER NOT NULL, changed INTEGER NOT NULL);")?;
     Ok(())
@@ -34,7 +36,25 @@ pub fn read(db: &Connection) -> Result<Value> {
         "id":r.get::<_,String>(0)?, "progress":r.get::<_,String>(1)?, "reason":r.get::<_,String>(2)?,
         "pending":r.get::<_,bool>(3)?, "changed":r.get::<_,i64>(4)?
     })))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!({"revision":revision, "since":since, "rules":rules, "samples":samples}))
+    let mut q =
+        db.prepare("SELECT id,seen,hashes FROM project_reads ORDER BY seen DESC LIMIT 1024")?;
+    let views = q
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .map(|row| -> Result<_> {
+            let (id, at, hashes) = row?;
+            Ok((
+                id,
+                json!({"at":at,"hashes":serde_json::from_str::<Value>(&hashes)?}),
+            ))
+        })
+        .collect::<Result<serde_json::Map<_, _>>>()?;
+    Ok(json!({"revision":revision, "since":since, "rules":rules, "samples":samples,"views":views}))
 }
 
 fn digest(v: &str) -> bool {
@@ -112,6 +132,22 @@ pub fn update(db: &mut Connection, p: &Value) -> Result<Value> {
                 tx.execute("UPDATE project_clock SET since=?1 WHERE singleton=1", [now])?;
             }
         }
+        Some("view") => {
+            let id = p["id"].as_str().unwrap_or_default();
+            let seen = p["hashes"].as_object().context("接续简报格式无效")?;
+            ensure!(
+                digest(id)
+                    && seen.len() <= 4096
+                    && seen
+                        .iter()
+                        .all(|(key, v)| digest(key) && v.as_str().is_some_and(digest)),
+                "只能保存简报的变化标识"
+            );
+            tx.execute(
+                "INSERT OR REPLACE INTO project_reads(id,seen,hashes) VALUES(?1,?2,?3)",
+                params![id, now, p["hashes"].to_string()],
+            )?;
+        }
         Some("ack") => {
             let id = p["id"].as_str().unwrap_or_default();
             let reason = p["reason"].as_str().unwrap_or_default();
@@ -169,6 +205,22 @@ mod tests {
     use super::*;
     const ID: &str = "hint:0123456789abcdef";
     const NEXT: &str = "hint:abcdef0123456789";
+    #[test]
+    fn reading_brief_does_not_acknowledge_or_accept_work() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        init(&db)?;
+        let id = "hint:0000000000000001";
+        let key = "hint:1111111111111111";
+        let mut p = json!({"action":"view","id":id,"hashes":{key:id},"revision":0});
+        let state = update(&mut db, &p)?;
+        assert_eq!(state["views"][id]["hashes"][key], id);
+        assert_eq!(state["samples"], json!([]));
+        assert!(update(&mut db, &p).is_err());
+        p["revision"] = json!(1);
+        p["hashes"][key] = json!("raw content");
+        assert!(update(&mut db, &p).is_err());
+        Ok(())
+    }
     fn scan(revision: i64, reason: &str) -> Value {
         json!({"action":"scan","revision":revision,
          "samples":[{"id":ID,"progress":ID,"reason":reason,"observed":0}]})

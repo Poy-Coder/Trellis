@@ -1,3 +1,4 @@
+import { WorkQueue } from './workOrders'
 import { useState } from 'react'
 import {
   ArrowUpRight,
@@ -192,6 +193,8 @@ function Entry({ t }: { t: Task }) {
         </div>
         <TaskStatus t={t} />
       </div>
+      {t.hold && <small className="waitInput">发布已暂停</small>}
+      {t.conflict && <small className="waitInput">回执冲突 · 查看依据</small>}
       {d.plan.awaiting.has(t.id) && <small className="waitInput">下一步需等待反馈</small>}
       <button
         className="resumeTitle"
@@ -199,6 +202,15 @@ function Entry({ t }: { t: Task }) {
       >
         {t.title}
       </button>
+      {d.projects.byTask.get(t.id) && !d.projects.byTask.get(t.id)!.solo && (
+        <button
+          className="textBtn resumeBrief"
+          onClick={() => d.open({ type: 'thread', id: d.projects.byTask.get(t.id)!.id })}
+        >
+          项目简报 · {d.projects.byTask.get(t.id)!.name}
+          <ArrowUpRight size={13} />
+        </button>
+      )}
       <p className="resumeNote">
         {pause?.note ||
           t.blocked_reason ||
@@ -264,11 +276,17 @@ function Entry({ t }: { t: Task }) {
 }
 
 function Entries({ items }: { items: Task[] }) {
+  const [limit, more] = useState(36)
   return (
     <div className="resumeGrid">
-      {items.map((t) => (
+      {items.slice(0, limit).map((t) => (
         <Entry key={t.id} t={t} />
       ))}
+      {limit < items.length && (
+        <button className="textBtn" onClick={() => more(limit + 36)}>
+          继续查看 · 还有 {items.length - limit} 项
+        </button>
+      )}
     </div>
   )
 }
@@ -288,9 +306,26 @@ export function Resume() {
   const inferred = current.filter((t) => t.continuation)
   const reviewed = d.recent.filter((t) => t.continuation?.review && filter(t))
   const activity = d.data.activity
+  const coverage = activity?.coverage
+  const restricted = coverage?.summary_restricted || 0
+  const missing = coverage?.summary_missing || 0
+  const other = Math.max(0, (coverage?.partial || 0) - restricted - missing)
+  const retired = d.retiredWork.filter(filter)
+  const closures = d.memoryHistory.filter(
+    (h) =>
+      (!d.scope || h.step.agent === d.scope) && matches(q, h.step.title, h.step.next, h.reason),
+  )
+  const conflicts = d.recent.filter((t) => t.conflict && filter(t) && !t.continuation?.review)
   const receipts = d.recent.filter((t) => t.receipt && !t.continuation?.review && filter(t))
-  const showReview = tab === 'review' && (reviewed.length > 0 || receipts.length > 0)
+  const showReview =
+    tab === 'review' &&
+    (reviewed.length > 0 ||
+      receipts.length > 0 ||
+      closures.length > 0 ||
+      conflicts.length > 0 ||
+      retired.length > 0)
   const groups = [
+    { name: '回执冲突', items: conflicts },
     { name: '需要推进', items: reviewed.filter((t) => !['done', 'unsure'].includes(t.status)) },
     { name: '待确认', items: reviewed.filter((t) => t.status === 'unsure') },
     { name: '已完成', items: reviewed.filter((t) => t.status === 'done') },
@@ -315,6 +350,7 @@ export function Resume() {
       >
         <AgentSelect />
       </Title>
+      <WorkQueue kind="followup" />
       <div className="resumeFilter">
         <Tabs
           active={tab}
@@ -364,6 +400,42 @@ export function Resume() {
             ' · 上次上下文复核 ' + time(d.data.review.checked_through)}
         </p>
       )}
+      {tab === 'review' && coverage && (
+        <div className="reviewCoverage">
+          <div>
+            <strong>本机历史补查{d.scope ? ' · 全部来源' : ''}</strong>
+            <p>
+              已查会话 {coverage.checked} · 待补查 {coverage.pending} · 仅摘要 {coverage.partial} ·
+              暂不可读 {coverage.unreadable}
+            </p>
+            {!!coverage.partial && (
+              <details>
+                <summary>哪些会话只有摘要？</summary>
+                {!!restricted && (
+                  <p>MyAgents 自动维护、自动化、收件箱或频道 {restricted} 条 · 不提取正文。</p>
+                )}
+                {!!missing && (
+                  <p>MyAgents 缺少可读取的本机正文 {missing} 条 · 文件恢复后自动重查。</p>
+                )}
+                {!!other && <p>其他仅有摘要的会话 {other} 条 · 未提取到可用于判断的公开正文。</p>}
+                <small>仅有摘要或暂不可读，都不会据此判定工作完成。</small>
+              </details>
+            )}
+            <small>
+              按本机来源分批核对，
+              {coverage.total_unknown
+                ? '部分来源离线，总量未知'
+                : coverage.pending
+                  ? '待补查包括长会话的剩余部分'
+                  : '当前没有排队中的补查'}
+              。保留原日期，不向客户端写入。
+            </small>
+          </div>
+          <button className="btn" disabled={d.busy} onClick={() => d.save('review-rescan', {})}>
+            继续补查
+          </button>
+        </div>
+      )}
       {showReview && (
         <>
           <p className="reviewHint">
@@ -383,9 +455,42 @@ export function Resume() {
                 </section>
               ),
           )}
+          {retired.length > 0 && (
+            <details className="reviewReceipts">
+              <summary>已取消、停止或暂缓 {retired.length} 条</summary>
+              {retired.map((t) => (
+                <p key={t.id}>
+                  {time(t.retired!.event.at)} · {t.retired!.reason} · {t.title}{' '}
+                  <button className="textBtn" onClick={() => d.mark(t, 'todo')}>
+                    恢复为待办
+                  </button>
+                </p>
+              ))}
+            </details>
+          )}
+          {closures.length > 0 && (
+            <details className="reviewReceipts">
+              <summary>记忆里已结束的步骤 {closures.length} 条</summary>
+              {closures.map(({ step, date, reason }, i) => (
+                <p key={i}>
+                  {date} · {step.title} · {reason}
+                  {step.memory && (
+                    <button
+                      className="textBtn"
+                      onClick={() =>
+                        d.open({ type: 'memory', id: step.memory!.id, ref: step.memory })
+                      }
+                    >
+                      查看依据
+                    </button>
+                  )}
+                </p>
+              ))}
+            </details>
+          )}
           {receipts.length > 0 && (
             <details className="reviewReceipts">
-              <summary>已核实完成的原始请求 {receipts.length} 条</summary>
+              <summary>有完成回执的原始请求 {receipts.length} 条</summary>
               <p className="reviewHint">
                 同一阶段可能对应多条请求或多个客户端的记录。这里按原始记录列出，未重复计入阶段数。
               </p>

@@ -26,6 +26,7 @@ fn init(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS focus_history(
             id TEXT PRIMARY KEY, started_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL,
             signature TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS kept_files_v1(reference TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS upkeep(id TEXT PRIMARY KEY, record TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS task_meta(id TEXT PRIMARY KEY, priority TEXT NOT NULL, labels TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS marks(
@@ -99,11 +100,15 @@ pub fn read(c: &Connection) -> Result<Value> {
         .map(|record| Ok(serde_json::from_str::<Value>(&record?)?))
         .collect::<Result<Vec<_>>>()?;
     let now = chrono::Utc::now().timestamp_millis();
+    let kept = c
+        .prepare("SELECT reference FROM kept_files_v1 ORDER BY reference")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let reminders = read_timing(c, false, now)?;
     let focus = read_timing(c, true, now)?;
     Ok(
         json!({"marks":marks,"links":links,"notes":notes,"flags":flags,"meta":meta,
-        "pauses":pauses,"upkeep":upkeep,"reminders":reminders,"focus":focus,
+        "pauses":pauses,"upkeep":upkeep,"kept_files":kept,"reminders":reminders,"focus":focus,
         "tracking":crate::projects::read(c)?}),
     )
 }
@@ -216,6 +221,8 @@ struct UpkeepForm {
     last: String,
     state: String,
     refs: Vec<UpkeepRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    aliases: Vec<String>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -265,6 +272,15 @@ fn upkeep_form(p: &Value) -> Result<Value> {
     ensure!(
         form.last.is_empty() || upkeep_date(&form.last),
         "上次复核日期无效"
+    );
+    ensure!(
+        form.aliases.len() <= 8
+            && form
+                .aliases
+                .iter()
+                .all(|a| (2..=60).contains(&a.trim().chars().count())
+                    && !a.contains(['/', '\\', '@', '\r', '\n'])),
+        "别名最多 8 个，每个 2 至 60 字，不含路径"
     );
     ensure!(form.refs.len() <= 60, "最多关联 60 个来源");
     for link in &form.refs {

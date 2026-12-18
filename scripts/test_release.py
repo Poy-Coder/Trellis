@@ -1,5 +1,6 @@
 """Exercise the release plan and Git push against two disposable local repos."""
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -27,6 +28,27 @@ class ReleasePlanTests(unittest.TestCase):
             shutil.copyfile(release.ROOT / name, dest)
         self.enterContext(patch.object(release, "ROOT", self.checkout))
         self.enterContext(patch.object(release, "OUT", self.checkout / "target"))
+
+    def test_build_cache_is_optional_and_scoped_to_children(self):
+        original = dict(os.environ)
+        self.assertEqual(release.windows_build_env(), (original, None))
+        setting = self.checkout / ".tools/build-cache.txt"
+        setting.parent.mkdir()
+        for path in ("", "relative", str(self.checkout), str(setting.parent)):
+            setting.write_text(path, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                release.windows_build_env()
+        cache = self.checkout.parent.resolve() / "本机 cache"
+        cache.mkdir()
+        setting.write_text(f"{cache}\n", encoding="utf-8-sig")
+        env, root = release.windows_build_env()
+        self.assertEqual(root, cache)
+        for key, folder in {"TEMP": "Temp", "TMP": "Temp", "TMPDIR": "Temp", "CARGO_HOME": "cargo",
+                            "NPM_CONFIG_CACHE": "npm", "ZIG_GLOBAL_CACHE_DIR": "zig",
+                            "ZIG_LOCAL_CACHE_DIR": "zig-local", "PIP_CACHE_DIR": "pip"}.items():
+            self.assertEqual(Path(env[key]), cache / folder)
+            self.assertTrue(Path(env[key]).is_dir())
+        self.assertEqual(dict(os.environ), original)
 
     def test_plan_leaves_sources_untouched_and_updates_only_desktop(self):
         old = {n: (self.checkout / n).read_bytes() for n in release.FILES}
@@ -75,6 +97,27 @@ class ReleasePlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.screen("README.md", str(Path.home()).encode())
 
+    def test_local_receipts_separate_candidates_publication_and_lookup(self):
+        commit = "d" * 40
+        path = self.checkout / "data" / "release-evidence.json"
+        assets = {k: "b" * 64 for k in release.github.filenames(self.new)[:-1]}
+        windows = {k: v for k, v in assets.items() if "-windows-" in k}
+        release.record_delivery(self.new, commit, "candidate", windows)
+        first = path.read_bytes()
+        release.record_delivery(self.new, commit, "candidate", windows)
+        self.assertEqual(path.read_bytes(), first)
+        with patch.object(release.github, "verify_public", return_value=(commit, assets)):
+            release.verify_delivery(self.new, self.checkout, commit=commit, latest=True)
+            release.verify_delivery(self.new, self.checkout)
+        items = json.loads(path.read_bytes())
+        self.assertEqual([item["stage"] for item in items], ["candidate", "published", "verified"])
+        self.assertEqual(items[-1]["assets"], assets)
+        self.assertNotIn(str(self.checkout), path.read_text())
+        with patch.object(release.github, "verify_public", side_effect=ValueError("private-marker")):
+            with self.assertRaises(ValueError):
+                release.verify_delivery(self.new, self.checkout)
+        self.assertNotIn("private-marker", path.read_text())
+
     def test_local_release_and_retry_only_push_once(self):
         git = release.git
         git("init", "-q", "--initial-branch=main")
@@ -115,6 +158,9 @@ class ReleasePlanTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "failed test"):
             release.deliver(self.new, edited, changed, initial, state)
         self.assertEqual(git("rev-parse", "origin/main"), initial)
+        failure = json.loads((self.checkout / "data" / "release-evidence.json").read_bytes())[-1]
+        self.assertEqual(failure["stage"], "build_failed")
+        self.assertNotIn("failed test", str(failure))
         publish.assert_not_called()
         build.side_effect = None
         current = git("rev-parse", "HEAD")

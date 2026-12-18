@@ -18,6 +18,8 @@ struct Review {
     rechecks: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     receipt_dates: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    receipt_times: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]

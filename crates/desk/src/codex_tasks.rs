@@ -230,9 +230,15 @@ impl Batch {
     // update time is not evidence that the user just changed the subject.
     fn merge_topics(&mut self) {
         let structured = self.goal.iter_mut().chain(&mut self.steps);
+        let mut matched = std::collections::HashSet::new();
         for row in structured {
-            if let Some(request) = self.requests.iter().find(|r| r.title == row.title) {
+            if let Some(request) = self
+                .requests
+                .iter()
+                .find(|r| r.title == row.title && r.updated_at <= row.updated_at)
+            {
                 row.topic_order = request.topic_order;
+                matched.insert(request.key.clone());
             }
         }
         // Only a single-topic conversation can safely use a differently
@@ -249,12 +255,7 @@ impl Batch {
                 step.topic_order = self.requests.remove(0).topic_order;
             }
         }
-        self.requests.retain(|r| {
-            self.goal
-                .iter()
-                .chain(&self.steps)
-                .all(|t| t.title != r.title)
-        });
+        self.requests.retain(|r| !matched.contains(&r.key));
     }
 
     fn mark_unfinished(&mut self, s: &Session) {
@@ -415,6 +416,10 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
     let mut older_steps = Vec::new();
     let mut within_plan_turn = false;
     let mut plan_turn = None;
+    // A single user turn can be serialized as both user_message and
+    // item_completed. Only another actual turn starts a new occurrence.
+    let mut occurrences = std::collections::HashMap::<String, (usize, Option<&str>, usize)>::new();
+    let mut boundary = 0usize;
     for line in bytes.rsplit(|&b| b == b'\n') {
         // Large tool output dominates rollout files. Skip it before decoding.
         // An image attachment may precede the UserMessage type field.
@@ -458,6 +463,7 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
                 in_turn = false;
             }
             ("event_msg", "task_complete" | "turn_complete") => {
+                boundary += 1;
                 within_plan_turn = false;
                 previous_end = true;
                 in_turn = false;
@@ -513,9 +519,34 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
                             break;
                         }
                         if let Some(row) = task(s, "request", &title, "", at) {
-                            if !batch.requests.iter().any(|r| r.key == row.key) {
-                                batch.requests.push(row);
+                            if let Some(&(idx, newer_turn, newer_boundary)) =
+                                occurrences.get(&row.key)
+                            {
+                                let distinct = match newer_turn.zip(h.turn_id) {
+                                    Some((a, b)) => a != b,
+                                    None => newer_boundary != boundary,
+                                };
+                                if !distinct {
+                                    continue;
+                                }
+                                // Preserve the first occurrence's key and any existing manual
+                                // choice. Suffix newer ones by their own immutable turn identity.
+                                let previous = &mut batch.requests[idx];
+                                let mut digest = DefaultHasher::new();
+                                if let Some(turn_id) = newer_turn {
+                                    digest.write(turn_id.as_bytes());
+                                } else {
+                                    digest.write(previous.updated_at.as_bytes());
+                                }
+                                previous
+                                    .key
+                                    .push_str(&format!(":r{:016x}", digest.finish()));
                             }
+                            occurrences.insert(
+                                row.key.clone(),
+                                (batch.requests.len(), h.turn_id, boundary),
+                            );
+                            batch.requests.push(row);
                         }
                     }
                 }
@@ -623,6 +654,26 @@ mod tests {
         batch.mark_unfinished(s);
         batch.merge_topics();
         batch
+    }
+
+    #[test]
+    fn repeat_delivery_in_another_turn_keeps_distinct_identity() {
+        let s = demo();
+        let first = json!({"type":"user_message","turn_id":"A","message":"发布星河桌面版本"});
+        let second = json!({"type":"user_message","turn_id":"B","message":"发布星河桌面版本"});
+        let original = follow(&s, std::slice::from_ref(&first));
+        let repeated = follow(
+            &s,
+            &[
+                first,
+                json!({"type":"task_complete","turn_id":"A"}),
+                second.clone(),
+                second,
+            ],
+        );
+        assert_eq!(repeated.requests.len(), 2);
+        assert_eq!(repeated.requests[1].key, original.requests[0].key);
+        assert!(repeated.requests[0].key.contains(":r"));
     }
 
     #[test]

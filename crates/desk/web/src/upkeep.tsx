@@ -396,7 +396,9 @@ function LinkRow({ e }: { e: Evidence }) {
       {link}
       <TaskStatus t={linked} compact />
     </div>
-  ) : link
+  ) : (
+    link
+  )
 }
 function UpkeepFiles({ u }: { u: Upkeep }) {
   const d = useDesk()
@@ -473,7 +475,7 @@ export function UpkeepDetail({ p }: { p: Panel }) {
       </div>
       <h3>{u.title}</h3>
       <p className="upFull">{u.note || '还没有维护备注'}</p>
-      {active && !suggested && u.kind==='project' && <ProjectCapabilities upkeep={u} />}
+      {active && !suggested && u.kind === 'project' && <ProjectCapabilities upkeep={u} />}
       <dl>
         <dt>负责人</dt>
         <dd>
@@ -500,6 +502,13 @@ export function UpkeepDetail({ p }: { p: Panel }) {
           </>
         )}
       </dl>
+      {!!u.aliases?.length && <p>项目别名 · {u.aliases.join('、')}</p>}
+      {u.inferred && (
+        <div className="upInfo">
+          <ShieldCheck size={16} />
+          根据本人要求自动纳入。固定后可设置复核周期，也可以撤销本次判断。
+        </div>
+      )}
       {suggested && (
         <div className="upInfo">
           <ShieldCheck size={16} />
@@ -558,7 +567,20 @@ export function UpkeepDetail({ p }: { p: Panel }) {
         </form>
       ) : (
         <div className="statusActions">
-          {suggested ? (
+          {u.inferred ? (
+            <>
+              <button className="btn primary" onClick={edit}>
+                固定并编辑
+              </button>
+              <button
+                className="btn"
+                disabled={d.busy}
+                onClick={() => change('ignored', '自动归类已撤销，可在已忽略中恢复')}
+              >
+                撤销自动归类
+              </button>
+            </>
+          ) : suggested ? (
             <>
               <button className="btn primary" onClick={edit}>
                 纳入维护

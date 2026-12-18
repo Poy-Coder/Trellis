@@ -1,3 +1,4 @@
+import { pendingRescans } from './capabilityModel'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
@@ -110,7 +111,11 @@ function App() {
     const n = ++round.current
     setLoading(true)
     try {
-      const d = await request<Data>('state', { rev: current.current?.rev, rescan, capRev: current.current?.capabilities?.revision })
+      const d = await request<Data>('state', {
+        rev: current.current?.rev,
+        rescan,
+        capRev: current.current?.capabilities?.revision,
+      })
       if (n !== round.current) return
       d.capabilities ??= current.current?.capabilities
       const latest = current.current?.local.tracking
@@ -130,6 +135,23 @@ function App() {
     }
   }, [])
   const sync = useCallback(() => refresh(), [refresh])
+  const verified = useRef(new Set<string>()),
+    verifying = useRef(false)
+  useEffect(() => {
+    if (!data || verifying.current) return
+    const batch = pendingRescans(data, verified.current)
+    if (!batch.length) return
+    batch.forEach((key) => verified.current.add(key))
+    verifying.current = true
+    void request('capability-scan', {})
+      .catch(() => {
+        toast('本次回报尚未核实，请稍后重新盘点')
+      })
+      .finally(() => {
+        verifying.current = false
+        void sync()
+      })
+  }, [data, sync])
   // The local flag is the entire effect of classify. Apply it after the
   // database confirms the write, without waiting for a full client scan.
   function showMark({ id, state }: MarkChange) {

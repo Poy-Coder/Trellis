@@ -1,6 +1,7 @@
 """Prepare and publish Trellis from the Windows checkout. Default to a read-only plan."""
 import argparse
 import datetime
+import json
 import os
 from pathlib import Path
 import re
@@ -193,14 +194,37 @@ def push_main(commit):
     raise RuntimeError("无法确认 Git 推送结果，请检查网络和仓库权限")
 
 
+def windows_build_env():
+    """Keep this checkout's build and test settings local to child processes."""
+    env = os.environ.copy()
+    setting = ROOT / ".tools/build-cache.txt"
+    if not setting.is_file():
+        return env, None
+    cache = Path(setting.read_text(encoding="utf-8-sig").strip())
+    check(cache.is_absolute() and cache.is_dir(), "请检查本机 .tools/build-cache.txt 中的缓存目录")
+    cache = cache.resolve()
+    # The desktop detects a source checkout from any ancestor of its EXE.
+    # Demo copies and installer tests must be outside it.
+    check(not cache.is_relative_to(ROOT.resolve()), "请将测试临时目录放在源码树以外")
+    for subdir in ("Temp", "cargo", "npm", "zig", "zig-local", "pip"):
+        (cache / subdir).mkdir(exist_ok=True)
+    temp = str(cache / "Temp")
+    env.update(TEMP=temp, TMP=temp, TMPDIR=temp, CARGO_HOME=str(cache / "cargo"),
+               NPM_CONFIG_CACHE=str(cache / "npm"), PIP_CACHE_DIR=str(cache / "pip"),
+               ZIG_GLOBAL_CACHE_DIR=str(cache / "zig"), ZIG_LOCAL_CACHE_DIR=str(cache / "zig-local"))
+    return env, cache
+
+
 def build_windows(version, folder):
     exe = shutil.which("pwsh") or shutil.which("powershell")
     check(exe and os.name == "nt", "请在 Windows 上执行打包")
-    env = os.environ.copy()
+    env, cache = windows_build_env()
     env["CARGO_TARGET_DIR"] = str(OUT / "build")
     # Use the encoded form to support workspaces containing spaces.
     flags = [f"--remap-path-prefix={p}={to}" for p, to in
              ((Path.home(), "/build/home"), (ROOT, "/build/trellis"))]
+    if cache:
+        flags.insert(0, f"--remap-path-prefix={cache}=/build/cache")
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
     env.setdefault("npm_config_prefer_offline", "true")
     binaries = folder / "bin"
@@ -217,21 +241,69 @@ def build_windows(version, folder):
         return
     run(exe, "-NoProfile", "-File", "scripts/build-desk.ps1", "-RebuildWeb",
         "-OutputDirectory", str(binaries), env=env)
-    run("node", "--test", f"{WEB}/tests/*.test.mjs")
+    run("node", "--test", f"{WEB}/tests/*.test.mjs", env=env)
     run("cargo", "test", "--locked", "--release", "-p", "trellis", "-p", "hubd", "-p", "hub-core",
         "-p", "trellis-diagnostics", env=env)
     python = (sys.executable, "-X", "utf8")
-    run(*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py")
+    run(*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py", env=env)
     for suite in ("desk", "upkeep", "upgrade", "mcp", "clients", "codex", "office", "manager",
-                  "focus", "projects", "capabilities", "windows"):
-        run(*python, f"scripts/smoke_{suite}.py", "--bin-dir", str(binaries))
-    run(*python, "scripts/package_windows.py", "--bin-dir", str(binaries), "--output-dir", str(folder))
+                  "focus", "projects", "capabilities", "delegation", "windows"):
+        run(*python, f"scripts/smoke_{suite}.py", "--bin-dir", str(binaries), env=env)
+    run(*python, "scripts/package_windows.py", "--bin-dir", str(binaries), "--output-dir", str(folder), env=env)
     digests = [verify_archive(archive, version, "windows-x64", bin_dir=binaries)]
     if has_setup(version):
-        run(*python, "scripts/package_setup.py", "--archive", str(archive), "--output-dir", str(folder))
-        run(*python, "scripts/smoke_setup.py", "--folder", str(folder), "--hub", str(binaries / "hubd.exe"))
+        run(*python, "scripts/package_setup.py", "--archive", str(archive), "--output-dir", str(folder), env=env)
+        run(*python, "scripts/smoke_setup.py", "--folder", str(folder), "--hub", str(binaries / "hubd.exe"), env=env)
         digests.append(verify_setup(setup, archive, version))
     write_asset(marker, "\n".join(digests).encode("ascii"))
+
+
+def record_delivery(version, commit, stage, assets=None):
+    """Small local, bounded receipts. Never include command output or paths."""
+    assets = assets or {}
+    target = ROOT / "data" / "release-evidence.json"
+    try:
+        version_key(version)
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise ValueError("提交标识无效")
+        expected = set(github.filenames(version)[:-1])
+        if stage == "candidate":
+            expected = {name for name in expected if "-windows-" in name}
+        elif stage in ("build_failed", "publication_unverified"):
+            expected = set()
+        elif stage not in ("published", "verified"):
+            raise ValueError("未知发布阶段")
+        if set(assets) != expected or not all(re.fullmatch(r"[a-f0-9]{64}", v) for v in assets.values()):
+            raise ValueError("缺少对应阶段的附件摘要")
+        target.parent.mkdir(exist_ok=True)
+        for node in (target.parent, target):
+            if node.is_symlink() or (hasattr(node, "is_junction") and node.is_junction()):
+                raise OSError("回执目录不能是链接")
+        previous = []
+        if target.exists():
+            if target.stat().st_size > 128 * 1024:
+                raise ValueError("回执文件超过限制")
+            previous = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(previous, list) or not all(isinstance(o, dict) for o in previous):
+                raise ValueError("旧回执格式有误")
+        row = {"repo": github.REPO, "version": version, "commit": commit, "stage": stage,
+               "assets": assets, "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")}
+        # Rechecking an identical release preserves the original delivery time.
+        if previous and all(previous[-1].get(k) == row[k] for k in ("version", "commit", "stage", "assets")):
+            return
+        body = json.dumps([*previous[-63:], row], separators=(",", ":")).encode("ascii")
+        if len(body) > 128 * 1024:
+            raise ValueError("回执文件超过限制")
+        write_asset(target, body)
+    except (OSError, ValueError, TypeError, RuntimeError):
+        print("未能保存本机交付回执，请单独核对发布记录。", file=sys.stderr)
+
+
+def verify_delivery(version, folder, *, commit=None, latest=False):
+    result = github.verify_public(version, folder, commit=commit, latest=latest)
+    if isinstance(result, tuple):
+        tag_sha, assets = result
+        record_delivery(version, tag_sha, "published" if latest else "verified", assets)
 
 
 def preflight(version):
@@ -244,7 +316,7 @@ def preflight(version):
     if existing and not existing["draft"]:
         check(existing["target_commitish"] == git("rev-parse", "HEAD") and not inspect_changes(),
               f"{tag} 已发布，不能覆盖。核对现有版本可运行 --verify。")
-        github.verify_public(version, OUT / tag / "downloaded", commit=git("rev-parse", "HEAD"))
+        verify_delivery(version, OUT / tag / "downloaded", commit=git("rev-parse", "HEAD"))
         return False
     if existing:
         check(existing["target_commitish"] == git("rev-parse", "HEAD") and not inspect_changes(),
@@ -288,19 +360,31 @@ def deliver(version, edits, changed, previous, before, *, candidate=False):
     folder.mkdir(parents=True, exist_ok=True)
     note_file = folder / "notes.md"
     write_asset(note_file, notes(version, (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")).encode())
-    build_windows(version, folder)
-    check(not inspect_changes() and git("rev-parse", "HEAD") == commit, "构建期间代码有变动，已停止推送")
+    try:
+        build_windows(version, folder)
+        check(not inspect_changes() and git("rev-parse", "HEAD") == commit, "构建期间代码有变动，已停止推送")
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, BadZipFile):
+        record_delivery(version, commit, "build_failed")
+        raise
+    marker = folder / "windows.ok"
+    if marker.is_file():
+        names = [name for name in github.filenames(version) if "-windows-" in name]
+        record_delivery(version, commit, "candidate", dict(zip(names, marker.read_text(encoding="ascii").splitlines())))
     if candidate:
         print(f"本地候选包已通过测试  {folder / github.filenames(version)[0]}")
         if has_setup(version):
             print(f"Windows 安装与升级  {folder / setup_name(version)}")
         print(f"尚未推送。确认后可用 python -X utf8 scripts/release.py {version} --publish 发布同一提交。")
         return
-    push_main(commit)
-    github.download_macos(commit, version, folder)
-    write_checksums(folder, version, bin_dir=folder / "bin")
-    github.publish(version, commit, folder, note_file)
-    github.verify_public(version, folder / "downloaded", commit=commit, latest=True)
+    try:
+        push_main(commit)
+        github.download_macos(commit, version, folder)
+        write_checksums(folder, version, bin_dir=folder / "bin")
+        github.publish(version, commit, folder, note_file)
+        verify_delivery(version, folder / "downloaded", commit=commit, latest=True)
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, BadZipFile, KeyError):
+        record_delivery(version, commit, "publication_unverified")
+        raise
     run("git", "fetch", "origin", "tag", f"v{version}")
 
 
@@ -326,7 +410,7 @@ def main():
     version = (args.version or old).removeprefix("v")
     version_key(version)
     if args.verify:
-        github.verify_public(version, OUT / f"v{version}" / "downloaded")
+        verify_delivery(version, OUT / f"v{version}" / "downloaded")
         return
     if args.interactive and version != old:
         args.message = [input("更新说明 > ").strip()]

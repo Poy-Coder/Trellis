@@ -21,6 +21,10 @@ const {
   dismissPhase,
   runTool,
   compareOrder,
+  pendingRescans,
+  withFeedback,
+  feedbackFor,
+  maintenanceSample,
   suggestedAction,
 } = await import(
   'data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64')
@@ -318,4 +322,76 @@ test('one explicit source can resolve a duplicate, two choices stay ambiguous', 
   )
   f.capabilities.rules.copy = { tasks: [t.id] }
   assert.equal(suggestions(index(f), t).length, 0)
+})
+
+test('inventory after the actual report, one rescan per revision, no other source or pre-report proof', () => {
+  const data = fixture()
+  data.hub.server = { demo: false }
+  const o = {
+    id: 'cap-one',
+    revision: 4,
+    status: 'review',
+    created_at: when(4),
+    reported_at: when(1),
+    updated_at: when(1),
+    target: { ...entry('e'), entry: 'e', scope_ref: '', action: 'update' },
+  }
+  const s = { kind: 'inventory', agent: 'codex', scope: '', at: when(3) }
+  data.capabilities.sources = [s]
+  data.hub.capability_orders = [o]
+  const e = index(data).capabilities.byId.get('e')
+  const first = pendingRescans(data, new Set())
+  assert.equal(first.length, 1)
+  assert.equal(pendingRescans(data, new Set(first)).length, 0)
+  assert.match(compareOrder(o, e, [s]), /回报/)
+  assert.match(compareOrder(o, { ...e, agent: 'dsh' }, [s]), /来源不一致/)
+  s.at = when()
+  assert.equal(pendingRescans(data, new Set()).length, 0)
+  assert.match(compareOrder(o, e, [s]), /未发现/)
+})
+test('feedback is scoped to source, stage, project and version, without simulated use', () => {
+  const data = fixture(),
+    t = data.hub.tasks[0],
+    d = index(data),
+    e = d.capabilities.byId.get('e')
+  const project = d.projects.byTask.get(t.id).id
+  data.capabilities.rules.e = withFeedback(e, t, project, 'skip')
+  const after = index(data)
+  assert.equal(suggestions(after, t).length, 0)
+  assert.equal(suggestions(after, { ...t, status: 'doing' }).length, 1)
+  const saved = after.capabilities.byId.get('e')
+  assert.equal(feedbackFor(saved, t, 'elsewhere'), undefined)
+  assert.equal(feedbackFor({ ...saved, version: '2' }, t, project), undefined)
+  assert.equal(saved.calls.length, 0)
+  assert.deepEqual(withFeedback(saved, t, project, 'keep').projects, [project])
+})
+test('optimization samples require same project, model, task type, version and measured reads', () => {
+  const data = fixture(),
+    d = index(data),
+    e = d.capabilities.byId.get('e')
+  const o = {
+    id: 'cap-one',
+    created_at: when(6),
+    reported_at: when(4),
+    target: { ...entry('e'), entry: 'e' },
+  }
+  const row = {
+    ...event('read'),
+    ref_id: 'e',
+    task: 'today',
+    model: 'A',
+    version: '1',
+    report: true,
+    tokens: 128,
+  }
+  const view = { ...d, capabilities: { ...d.capabilities, eventTask: () => data.hub.tasks[0] } }
+  e.events = [
+    { ...row, session: 'old', at: when(8) },
+    { ...row, session: 'new', tokens: 64, model: 'B' },
+  ]
+  assert.deepEqual(maintenanceSample(view, e, o).pairs, [])
+  e.events[1].model = 'A'
+  assert.deepEqual(maintenanceSample(view, e, o).pairs, [{ before: 128, after: 64, n: 1, m: 1 }])
+  delete e.events[1].tokens
+  assert.deepEqual(maintenanceSample(view, e, o).pairs, [])
 })

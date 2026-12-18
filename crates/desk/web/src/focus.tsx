@@ -1,3 +1,4 @@
+import { WorkAction } from './workOrders'
 import { useMemo, useState } from 'react'
 import {
   ArrowRight,
@@ -424,6 +425,50 @@ export function Checkpoint({ id }: { id: string }) {
               : '建议下一步'}
         </strong>
         <div>{step}</div>
+        {t.constraints?.map((rule, i) => {
+          const ref = t.policySources?.[i]
+          return (
+            <p key={rule}>
+              {rule !== step && <>{rule} </>}
+              {ref && (
+                <small className="sub">
+                  {time(ref.at)} ·{' '}
+                  {ref.agent && ref.session && (!d.scope || ref.agent === d.scope) ? (
+                    <button
+                      className="textBtn"
+                      onClick={() =>
+                        d.open({ type: 'session', agent: ref.agent, sid: ref.session })
+                      }
+                    >
+                      {d.agentName(ref.agent)} 中的决定
+                    </button>
+                  ) : ref.task ? (
+                    '本地决定'
+                  ) : (
+                    '项目决定'
+                  )}
+                </small>
+              )}
+            </p>
+          )
+        })}
+        {!!d.plan.unlock.get(t.id) && !d.scope && (
+          <div className="stepImpact">
+            <span>
+              完成后可开始 {d.plan.benefit.get(t.id)?.length || 0} 项 · 共 {d.plan.unlock.get(t.id)}{' '}
+              项依赖这一步
+            </span>
+            {d.plan.benefit
+              .get(t.id)
+              ?.slice(0, 3)
+              .map((item) => (
+                <button key={item.id} className="textBtn" onClick={() => show(d, item)}>
+                  {item.title}
+                  <ChevronRight size={14} />
+                </button>
+              ))}
+          </div>
+        )}
         {before.map((dep, i) =>
           dep ? (
             <button className="textBtn" key={dep.id} onClick={() => show(d, dep)}>
@@ -527,6 +572,7 @@ export function Checkpoint({ id }: { id: string }) {
           <FileSearch size={15} />
           找产物
         </button>
+        <WorkAction t={t} />
         <button className="btn" onClick={() => d.open({ type: 'handoff', id })}>
           <Clipboard size={15} />
           交接工单

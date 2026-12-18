@@ -27,6 +27,7 @@ import { customId, defaultRule, watchId, type Thread, type Rule } from './projec
 import type { FollowUp } from './projectModel'
 import { safe } from './recall'
 import './projects.css'
+import { ProjectBrief, projectBrief } from './projectBrief'
 import { ProjectCapabilities } from './capabilities'
 
 const view = (d: Desk, p: Thread) => d.open({ type: 'thread', id: p.id })
@@ -282,6 +283,7 @@ export function ProjectsPage() {
                   : w.active),
           )
           const done = lastDone(p)
+          const summary = projectBrief(d, p)
           const first = rows.find((w) => w.active && visibleSignal(d, w)) || rows[0]
           const notice = byProject.get(p.id)?.[0]?.primary
           const owners = new Set(
@@ -298,6 +300,9 @@ export function ProjectsPage() {
                       ? '单独跟进'
                       : p.sessions.length + ' 个会话 · ' + owners.size + ' 个来源'}{' '}
                     · {p.tasks.length} 项任务
+                    {!!summary.changes.length && (
+                      <b className="digestChanges"> · {summary.changes.length} 项变化</b>
+                    )}
                   </div>
                 </div>
                 {rows.length > 1 && <span>共 {rows.length} 项</span>}
@@ -380,6 +385,7 @@ export function ThreadView({ id }: { id: string }) {
         {[...p.bases].join(' · ')}
       </div>
       <p className="sub">原任务、会话和进度分别保留。可在跟进设置中手动调整关联。</p>
+      <ProjectBrief key={p.id} project={p} />
       {!p.solo && <ProjectCapabilities id={id} />}
       {separate.map((g) => (
         <AlertRow key={g.id} a={g.primary} />

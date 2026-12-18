@@ -1,3 +1,4 @@
+import { independent } from './execution'
 import type { Brief, Source } from './brief'
 import { choices, describe, instruction } from './attention'
 import { checkpoint, internal, sensitive, progressEvidence } from './recall'
@@ -545,12 +546,12 @@ export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Pane
     const focused = d.plan.current?.task
     const busy = focused && d.taskAgent(focused)
     if (busy) used.add(busy)
-    const picks = d.plan.ready.filter((t) => {
-      const id = t.driver_agent
-      if (!eligible.has(t) || !id || used.has(id)) return false
-      used.add(id)
-      return true
-    })
+    const active = tasks.filter((t) => t.status === 'doing' && used.has(t.driver_agent || ''))
+    const { selected: picks, conflicts } = independent(
+      d.plan.ready.filter((t) => eligible.has(t)),
+      used,
+      active,
+    )
     const items = picks.slice(0, Math.min(3, limit)).map((t) => ({
       ...taskSource(t),
       detail: clean(instruction(d.plan, t, agent), 132) || '先核对任务详情',
@@ -561,7 +562,10 @@ export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Pane
         : picks.length
           ? '只找到 1 项候选，暂时凑不出两项独立工作。'
           : '没有找到适合并行推进的候选。') +
-        '已排除有未完成前置任务或 Agent 正忙的工作。请再核对是否会改动同一文件，尚未派发。',
+        (conflicts.size
+          ? '暂缓 ' + conflicts.size + ' 项。' + [...new Set(conflicts.values())].join('。') + '。'
+          : '') +
+        '已排除前置未完成或 Agent 正忙的工作。未声明的目标仍需核对，尚未派发。',
       picks.length,
       items,
     )
@@ -744,7 +748,11 @@ export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Pane
   }
   const alerts = d.plan.waiting.flatMap((group) => {
     const match = group.alerts.find(
-      (a) => a.panel.type !== 'capability' && within(a.agent) && inRange(a.date) && matches(query, a.what, a.why, a.kind),
+      (a) =>
+        a.panel.type !== 'capability' &&
+        within(a.agent) &&
+        inRange(a.date) &&
+        matches(query, a.what, a.why, a.kind),
     )
     return match ? [match] : []
   })

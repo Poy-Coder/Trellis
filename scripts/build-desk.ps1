@@ -29,8 +29,28 @@ function Invoke-TrellisBuild([string[]]$CargoArguments) {
     return $files
 }
 
+$previousBuildEnv = @{}
 Push-Location -LiteralPath $root
 try {
+    # The optional per-checkout cache is shared with release.py.
+    $setting = Join-Path $root '.tools\build-cache.txt'
+    if (Test-Path -LiteralPath $setting -PathType Leaf) {
+        $cache = ([string](Get-Content -LiteralPath $setting -Encoding UTF8 -Raw)).Trim()
+        if ($cache -notmatch '^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)' -or -not (Test-Path -LiteralPath $cache -PathType Container)) {
+            throw 'Check the local cache folder in .tools\build-cache.txt'
+        }
+        $cache = (Resolve-Path -LiteralPath $cache).ProviderPath
+        if ($cache -eq $root -or $cache.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'The cache must be outside the Trellis checkout.'
+        }
+        $buildDirs = @{ TEMP='Temp'; TMP='Temp'; TMPDIR='Temp'; CARGO_HOME='cargo'; NPM_CONFIG_CACHE='npm'
+                        ZIG_GLOBAL_CACHE_DIR='zig'; ZIG_LOCAL_CACHE_DIR='zig-local'; PIP_CACHE_DIR='pip' }
+        foreach ($name in $buildDirs.Keys) {
+            $previousBuildEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            $path = [IO.Directory]::CreateDirectory((Join-Path $cache $buildDirs[$name])).FullName
+            [Environment]::SetEnvironmentVariable($name, $path, 'Process')
+        }
+    }
     if ($RebuildWeb -or -not (Test-Path -LiteralPath 'crates\desk\web\dist\app.js')) {
         Push-Location -LiteralPath 'crates\desk\web'
         try {
@@ -57,4 +77,13 @@ try {
     Copy-TrellisComponent $built['hubd'] 'hubd.exe'
     Copy-TrellisComponent $built['trellis'] 'Trellis.exe'
     Write-Host "Trellis is ready: $dest\Trellis.exe"
-} finally { Pop-Location }
+} finally {
+    foreach ($name in $previousBuildEnv.Keys) {
+        if ($null -eq $previousBuildEnv[$name]) {
+            Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($name, $previousBuildEnv[$name], 'Process')
+        }
+    }
+    Pop-Location
+}

@@ -61,22 +61,20 @@ def main() -> int:
             return exercise(base, args.agent, maintenance=True)
 
 
-def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
+def demo_session(base: str, agent: str):
+    """Connect only to a demo server used by a local smoke test."""
     request = client(base)
     status, health = request("GET", "/api/health")
     if (status != 200 or health.get("name") != "Trellis Hub"
             or health.get("demo") is not True or health.get("ok") is not True):
-        print("Refusing to modify a non-demo Hub.", file=sys.stderr)
-        return 1
+        raise RuntimeError("Refusing to modify a non-demo Hub.")
 
     status, setup = request("GET", f"/api/agents/{agent}/setup")
     if status != 200:
-        print("setup failed", status)
-        return 1
+        raise RuntimeError(f"demo setup failed ({status})")
     match = re.search(r"th_[0-9a-f]+", setup["snippet"])
     if not match:
-        print("no token found in setup snippet")
-        return 1
+        raise RuntimeError("demo setup unavailable")
     token = match.group(0)
     headers = {"Authorization": "Bearer " + token}
 
@@ -118,6 +116,11 @@ def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
     assert status == 202, status
     print("notifications/initialized ->", status)
 
+    return request, rpc, call
+
+
+def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
+    request, rpc, call = demo_session(base, agent)
     status, listed = rpc("tools/list", request_id=3)
     tools = [tool["name"] for tool in listed["result"]["tools"]]
     assert len(tools) == 9, tools

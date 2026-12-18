@@ -16,6 +16,118 @@ from preview_focus import demo
 from smoke_desk import BIN, HOST, port
 
 
+def verify_history(codex, data, scan):
+    """Cover a public turn outside both the last 300 threads and the 2 MiB tail."""
+    from datetime import datetime, timezone
+    from uuid import uuid4
+    from smoke_codex import append, snapshot, user
+
+    day = datetime(2025, 1, 2, tzinfo=timezone.utc)
+    folder = codex / "sessions" / day.strftime("%Y/%m/%d")
+    folder.mkdir(parents=True, exist_ok=True)
+    sid = str(uuid4())
+    path = folder / f"rollout-2025-01-02T00-00-00-{sid}.jsonl"
+    append(path, day, "old", user("生成星河预算报表"))
+    # This placeholder is neither a conversation nor an allowed source of work.
+    with path.open("a", encoding="utf-8") as stream:
+        filler = json.dumps({"type":"response_item", "payload":{"text":"PRIVATE-FILLER" + "x"*110000}})
+        for _ in range(21):
+            stream.write(filler + "\n")
+    append(path, day, "later", user("本次先不发布"))
+    stamp = int(day.timestamp())
+    with closing(sqlite3.connect(codex / "state_5.sqlite")) as db:
+        db.execute("CREATE TABLE threads(id TEXT, title TEXT, cwd TEXT, updated_at INTEGER, rollout_path TEXT, archived INTEGER)")
+        db.executemany("INSERT INTO threads VALUES (?,?,?,?,?,0)",
+                       [(str(uuid4()), "近期记录", str(codex), stamp + i + 1, "") for i in range(300)])
+        db.execute("INSERT INTO threads VALUES (?,?,?,?,?,0)", (sid, "星河项目", str(codex), stamp, str(path)))
+        db.commit()
+    original = snapshot(codex)
+
+    def replay():
+        scan()
+        with closing(sqlite3.connect(data / "desk.db")) as db:
+            position = db.execute("SELECT position FROM review_windows").fetchone()[0]
+            sections = [json.loads(row[0]) for row in db.execute(
+                "SELECT body FROM review_observations WHERE segment>=0 UNION ALL SELECT body FROM review_incoming")]
+            observed = [x for part in sections for x in part if x.get("session") == sid]
+            coverage = json.loads(db.execute("SELECT body FROM review_checkpoint").fetchone()[0])["coverage"]
+            assert "PRIVATE-FILLER" not in json.dumps(sections)
+        return position, observed, coverage["windows"]
+
+    my = codex.parent / ".myagents"
+    bodies = my / "sessions-v2"
+    bodies.mkdir(parents=True)
+    direct, system = str(uuid4()), str(uuid4())
+    index = [{"id": direct, "createdAt": "2025-01-02T00:00:00Z"},
+             {"id": system, "createdAt": "2025-01-02T00:00:00Z", "origin":{"kind":"automation"}}]
+    (my / "sessions.json").write_text(json.dumps(index), encoding="utf-8")
+
+    def save_body(key):
+        message = {"id":"u", "role":"user", "metadata":{"source":"desktop"}, "content":"本项目需要长期维护"}
+        batch = {"batch":{"operations":[{"kind":"message-create","message":message}]}}
+        (bodies / (key + ".jsonl")).write_text(json.dumps(batch, ensure_ascii=False)+"\n", encoding="utf-8")
+
+    def summary_counts():
+        with closing(sqlite3.connect(data / "desk.db")) as db:
+            checkpoint = json.loads(db.execute("SELECT body FROM review_checkpoint").fetchone()[0])
+            coverage = checkpoint["coverage"]
+            # Other sessions are still being paged in. Check the restored
+            # session itself, independent of the changing aggregate.
+            source = json.dumps(["session", "myagents", direct], separators=(",", ":"))
+            cursor = checkpoint["sources"][source]
+            assert cursor["indexed"]
+            return coverage["summary_restricted"], coverage["summary_missing"], cursor.get("partial", False)
+
+    save_body(system)
+    pos, tail, count = replay()
+    initial = summary_counts()
+    assert initial == (1, 1, True), initial
+    save_body(direct)
+    restored = snapshot(my)
+    assert pos > 0 and count == 1 and {e["kind"] for e in tail} == {"decision"}
+    pos, all_parts, count = replay()
+    assert not pos and count == 1
+    after = summary_counts()
+    assert after == (1, 0, False), (initial, after)
+    assert sorted(e["kind"] for e in all_parts) == ["decision","request"]
+    assert all(e.get("historical") and e["at"].startswith("2025-01-02") for e in all_parts)
+    assert replay() == (0, all_parts, 0)
+    assert snapshot(codex) == original and snapshot(my) == restored
+    print("PASS MyAgents restricted sessions, missing local body and restoration without a timestamp change")
+    print("PASS 301 threads, 2 MiB boundary, restart, unchanged source skip, private filtering")
+
+    def advance():
+        with closing(sqlite3.connect(codex / "state_5.sqlite")) as db:
+            db.execute("UPDATE threads SET updated_at=updated_at+1 WHERE id=?", (sid,))
+            db.commit()
+        return snapshot(codex)
+
+    old_size = path.stat().st_size
+    append(path, day.replace(minute=1), "more", user("恢复发布"))
+    grown = advance()
+    pos, extended, count = replay()
+    assert pos == 0 and count == 1 and len(extended) == len(all_parts)+1, (pos, count, len(extended))
+    assert all(e in extended for e in all_parts)
+    assert any(e["sequence"] >= old_size and "恢复发布" in e["text"] for e in extended)
+    assert replay() == (0, extended, 0) and snapshot(codex) == grown
+
+    # An edited anchor forces a new scan, even if the file also grew.
+    original_title = "星河预算报表".encode()
+    revised_title = "星河进度报表".encode()
+    assert original_title in path.read_bytes()
+    path.write_bytes(path.read_bytes().replace(original_title, revised_title))
+    append(path, day.replace(minute=2), "edit", user("暂停发布"))
+    edited = advance()
+    pos, _, count = replay()
+    assert pos > 0 and count == 1
+    pos, replaced, count = replay()
+    assert not pos and count == 1 and len(replaced) == 4
+    evidence = json.dumps(replaced, ensure_ascii=False)
+    assert "星河进度报表" in evidence and "星河预算报表" not in evidence
+    assert snapshot(codex) == edited and snapshot(my) == restored
+    print("PASS append-only review, stable older steps, fallback for changed content and read-only profiles")
+
+
 def verify_review(bin_dir):
     """Run the release binaries in normal mode with an isolated synthetic home."""
     with tempfile.TemporaryDirectory(prefix="trellis-inventory-") as tmp:
@@ -86,6 +198,7 @@ def verify_review(bin_dir):
             assert not recovered["inventory"]["error"] and not recovered["report"]["error"]
             assert recovered["inventory"]["items"][0]["mode"] == "disabled"
             assert not recovered["report"]["events"]
+            verify_history(codex, data, scan)
             print("PASS isolated review, malformed client config, independent cursors, recovery and read-only files")
         finally:
             if proc.poll() is None:

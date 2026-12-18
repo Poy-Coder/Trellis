@@ -7,7 +7,8 @@ import { buildSync } from 'esbuild'
 const { outputFiles } = buildSync({
   stdin: {
     resolveDir: fileURLToPath(new URL('../src/', import.meta.url)),
-    contents: "export {artifactResults,scopedArtifacts,upkeepArtifacts} from './artifacts'",
+    contents:
+      "export {artifactResults,scopedArtifacts,upkeepArtifacts} from './artifacts';export {artifactGroups,spaceGroups} from './artifactDrawers';export {compareFiles} from './workOrders'",
   },
   bundle: true,
   write: false,
@@ -17,7 +18,14 @@ const { outputFiles } = buildSync({
     js: "const document={querySelector:()=>({content:'test'})};const fetch=()=>{throw Error('Unexpected network call')}",
   },
 })
-const { artifactResults, scopedArtifacts, upkeepArtifacts } = await import(
+const {
+  artifactResults,
+  scopedArtifacts,
+  upkeepArtifacts,
+  artifactGroups,
+  spaceGroups,
+  compareFiles,
+} = await import(
   'data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64')
 )
 const now = Date.parse('2026-12-17T00:00:00Z')
@@ -162,4 +170,102 @@ test('task references include events and verified linked sessions, dropping miss
     ['article', 'report', 'tool', 'draft', 'kept'],
   )
   assert.deepEqual(rows[0].sources, [first])
+})
+
+test('session drawers preserve exact owner, share a session across source types and count disk usage once', () => {
+  const a = {
+    ...row('a.log', 'log', 3, 200, [first], true),
+    policy: 'candidate',
+    disk: 'D:',
+    project: 'A',
+  }
+  const b = {
+    ...row('b.pdf', 'output', 2, 500, [{ ...first, kind: 'task', id: 't' }]),
+    policy: 'keep',
+    disk: 'D:',
+    project: 'A',
+  }
+  const c = {
+    ...row('c.tmp', 'temp', 1, 100, [second]),
+    policy: 'unknown',
+    disk: 'C:',
+    system: true,
+  }
+  const x = {
+    ...a,
+    id: 'x',
+    shared: true,
+    owner: '',
+    group_ref: 'shared',
+    sources: [first, second],
+    policy: 'keep',
+    candidate: false,
+  }
+  const sessions = [
+    { id: 's1', agent: 'writer', title: '原会话' },
+    { id: 's1', agent: 'other', title: '其他端' },
+  ]
+  const list = artifactGroups([a, a, b, c, x], sessions)
+  assert.deepEqual(
+    list.map((g) => [g.title, g.items.length]),
+    [
+      ['原会话', 2],
+      ['其他端', 1],
+      ['多个来源共同引用', 1],
+    ],
+  )
+  const filtered = artifactGroups(scopedArtifacts([a, x], 'writer'), sessions)
+  assert.equal(filtered[1].agent, '')
+  assert.equal(filtered[1].session, undefined)
+  const disk = spaceGroups([a, a, b, c, x])
+  assert.deepEqual(
+    disk.map((g) => [g.disk, g.total, g.review, g.keep, g.unknown]),
+    [
+      ['C:', 100, 0, 0, 100],
+      ['D:', 900, 200, 700, 0],
+    ],
+  )
+})
+test('order reports are compared against a later inventory, with missing files treated as unverified', () => {
+  const file = {
+    id: 'a',
+    name: 'a.tmp',
+    stamp: 'v1',
+    size: 20,
+    policy: 'candidate',
+    modified_at: '2026-12-13',
+  }
+  const job = {
+    updated_at: '2026-12-17',
+    status: 'review',
+    target: { goal: { kind: 'artifacts', files: [file] } },
+    outcomes: [{ id: 'a', result: 'kept' }],
+  }
+  const check = (date, items) => compareFiles(job, { checked_at: date, items })[0]
+  assert.match(check('2026-12-17', [file]).state, /等待/)
+  assert.match(check('2026-12-18', []).state, /未核实/)
+  assert.match(check('2026-12-18', [file]).state, /未变/)
+  assert.match(check('2026-12-18', [{ ...file, stamp: 'v2' }]).state, /身份或引用来源已变化/)
+  assert.match(check('2026-12-18', [{ ...file, size: 19 }]).state, /已变化/)
+  assert.equal(check('2026-12-18', [file]).outcome.result, 'kept')
+})
+
+test('storage change separates newly visible paths from growth and excludes duplicates or unknown sizes', () => {
+  const rows = [
+    { id: 'a', size: 100 },
+    { id: 'a', size: 100 },
+    { id: 'b', size: 200 },
+    { id: 'c', size: 100 },
+    { id: 'd', size: 200 },
+  ]
+  const prev = new Map([
+    ['a', 75],
+    ['c', null],
+    ['d', 300],
+  ])
+  assert.deepEqual(
+    spaceGroups(rows, prev).map((g) => [g.total, g.growth, g.added]),
+    [[600, 25, 200]],
+  )
+  assert.equal(spaceGroups(rows)[0].added, 0)
 })

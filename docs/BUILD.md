@@ -29,6 +29,8 @@ bash scripts/build-macos.sh --test
 
 Trellis 使用 Rust 2021、winit、wry、React 19 和 TypeScript。SQLite 通过 `rusqlite` 的 `bundled` 功能编译，无需自行安装数据库服务。Rust 和前端依赖分别由 `Cargo.lock` 和 `crates/desk/web/package-lock.json` 锁定。首次构建需要下载依赖。
 
+如需减少系统盘占用，可以在其他盘创建一个当前用户可写的专用目录，放在仓库外。将其绝对路径写入本机的 `.tools/build-cache.txt`，只写一行，不加引号。`scripts/build-desk.ps1` 和 `scripts/release.py` 会把构建及相关测试的临时文件和 Cargo、npm、Zig、pip 缓存放到该目录，不会修改系统环境变量。首次切换可能需要重新下载依赖。删除这个配置文件即可恢复默认设置。
+
 ## 第一次构建
 
 如果当前 Rust 工具链已是 x64 MSVC，可跳过下面前两行。目录覆盖仅影响当前仓库及其子目录。
@@ -145,7 +147,7 @@ python -X utf8 scripts/release.py 0.11.0 -m "优化看板筛选" --publish
 首次使用需要上文的 Windows 构建工具、Python 3.12、Playwright、Edge、Git、curl 和已登录 GitHub 的 `gh`。本机需有向 `Poy-Coder/Trellis` 的 `main` 推送代码、读取 Actions 构建和发布 Releases 的权限。脚本使用 Git 和 GitHub CLI 已有的登录配置。
 
 1. 脚本会提交已跟踪的改动、暂存区的新增文件、`crates/*` 下源码及测试目录里的新代码和 `scripts/` 下的新脚本。新资源和文档请先单独 `git add`。请在确认时检查是否混入无关改动。未提交的个人配置、数据库和本地安装目录应留在忽略列表里。
-2. 脚本更新桌面端和前端版本、锁文件、中英文下载链接和更新记录并创建本地提交。它会重新安装前端依赖、编译 Windows 程序、运行单元测试和十二组隔离测试。输出位于 `target/releases/`，不会替换正在使用的程序。
+2. 脚本更新桌面端和前端版本、锁文件、中英文下载链接和更新记录并创建本地提交。它会重新安装前端依赖、编译 Windows 程序、运行单元测试和十三组隔离测试。输出位于 `target/releases/`，不会替换正在使用的程序。
 3. Windows 安装版还会单独执行安装与升级测试。脚本核对安装包中嵌入的 ZIP 是否与便携包逐字节一致，两份文件的摘要都会写入本地构建记录。
 4. 本地验证通过后，脚本直接推送到 `main`，等待同一提交的 Apple 芯片和 Intel 构建。安装程序和三个压缩包全部通过检查后才会生成 `SHA256SUMS.txt`，上传五个附件，核对草稿，发布为最新正式版，再从公开链接下载校验。v0.12.0 及以前的版本仍按四个附件核对。
 
