@@ -6,7 +6,17 @@ Trellis is a local-first desktop app for Windows and macOS for tracking work acr
 
 ![Trellis dashboard with sample data](docs/screenshots/desk-overview.png)
 
-## Try the demo
+## Download and try the demo
+
+[Trellis v0.10.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.10.0) adds drag-and-drop task updates, automatic progress reviews and links between ongoing projects and new work. Verify the download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/SHA256SUMS.txt).
+
+| Platform | Download |
+| --- | --- |
+| Windows x64 | [Trellis-v0.10.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/Trellis-v0.10.0-windows-x64.zip) |
+| Apple Silicon, macOS 14 or later | [Trellis-v0.10.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/Trellis-v0.10.0-macos-arm64.zip) |
+| Intel, macOS 14 or later | [Trellis-v0.10.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/Trellis-v0.10.0-macos-x86_64.zip) |
+
+Before upgrading, quit Trellis and its Hub, back up `data/` and replace the application files together. If upgrading from before 0.9.0, rename any custom JSON feeds using `workbuddy` or `doubao`, including both the source ID and the file name. See the [integration guide](docs/INTEGRATION.md#workbuddy-和豆包工作).
 
 **macOS 14 or later** — Choose the `macos-arm64` archive for Apple Silicon or `macos-x86_64` for Intel. Verify the checksum in the release and drag `Trellis.app` to Applications. The bundles are ad-hoc signed and have no Apple notarization. See [Apple’s guide](https://support.apple.com/102445) or build from source.
 
@@ -22,12 +32,13 @@ Run `open -a Trellis --args --demo` to try it. Closing the window keeps the app 
 
 ## What you can do
 
-- Follow separate tasks within a single session. Review unclear requests, blocked work and pending decisions.
+- Drag a task to a column or to the status bar that appears during a drag. Press Esc to cancel. You have eight seconds to undo a local status change on an automatically detected task.
+- Pick up next steps from sessions and project notes. Trellis periodically checks for new evidence of completion, preserves manual decisions and leaves unclear requests for review.
 - Pause work with a next step, a date and relevant files. Find outputs, logs and scripts referenced in local records.
-- Track ongoing projects, websites, servers and processes independently of individual tasks. Review dates and reported job status are separate from live service health.
+- Track ongoing projects, websites, servers and processes independently of individual tasks. Trellis links new sessions, tasks, notes and output files to the projects you follow.
 - Prepare an editable handoff for another agent or use an MCP resume packet on the same Hub.
 - Read local records from MyAgents, DeepSeek Harness, Codex, Claude Code, Gemini CLI, OpenCode, WorkBuddy and Doubao Work. Built-in icons work offline. For the three CLI adapters, copy the session resume command and run it from the original project directory.
-- [Trellis v0.9.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.9.0) adds WorkBuddy session links and optional MCP reporting, plus local work tasks from both Doubao Work and Doubao desktop. For custom data folders, set `TRELLIS_WORKBUDDY_HOME` to the directory containing `workbuddy.db` or `TRELLIS_DOUBAO_HOME` to the work mode's `workspace` or `.sessions` directory. Restart Trellis after changing these. Ordinary Doubao chats, cloud-only sessions and Feishu data are outside this reader's scope.
+- Open WorkBuddy session links, configure optional MCP reporting or follow local tasks from Doubao Work and Doubao desktop. For custom data folders, set `TRELLIS_WORKBUDDY_HOME` to the directory containing `workbuddy.db` or `TRELLIS_DOUBAO_HOME` to the work mode's `workspace` or `.sessions` directory. Restart Trellis after changing these. Ordinary Doubao chats, cloud-only sessions and Feishu data are outside this reader's scope.
 
 ## Build
 
