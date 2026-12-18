@@ -26,15 +26,15 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 
 ## 下载与试用
 
-[Trellis v0.9.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.9.0) 新增 WorkBuddy 和豆包工作。请按系统和处理器选择压缩包，下载后可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.9.0/SHA256SUMS.txt) 核对文件。
+[Trellis v0.10.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.10.0) 支持拖动卡片改状态，自动复盘任务进度，并为长期维护项目关联新会话和产物。请按系统和处理器选择压缩包，下载后可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/SHA256SUMS.txt) 核对文件。
 
 | 电脑 | 压缩包 |
 | --- | --- |
-| Windows x64 | [Trellis-v0.9.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.9.0/Trellis-v0.9.0-windows-x64.zip) |
-| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.9.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.9.0/Trellis-v0.9.0-macos-arm64.zip) |
-| Intel Mac，macOS 14 或更新 | [Trellis-v0.9.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.9.0/Trellis-v0.9.0-macos-x86_64.zip) |
+| Windows x64 | [Trellis-v0.10.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/Trellis-v0.10.0-windows-x64.zip) |
+| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.10.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/Trellis-v0.10.0-macos-arm64.zip) |
+| Intel Mac，macOS 14 或更新 | [Trellis-v0.10.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/Trellis-v0.10.0-macos-x86_64.zip) |
 
-升级前请退出工作台和对应的 Hub，备份 `data/`，再成套替换程序。旧的 JSON 上报若使用 `workbuddy` 或 `doubao`，请按[接入说明](docs/INTEGRATION.md#workbuddy-和豆包工作)更换来源标识。
+升级前请退出工作台和对应的 Hub，备份 `data/`，再成套替换程序。从 0.9.0 之前的版本升级时，若旧的 JSON 上报使用 `workbuddy` 或 `doubao`，请按[接入说明](docs/INTEGRATION.md#workbuddy-和豆包工作)更换来源标识和文件名。
 
 ### macOS
 
@@ -56,8 +56,10 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 | 你想知道 | 去哪里看 |
 | --- | --- |
 | 上次写到哪了？ | 在「继续工作」查看暂存备注、下次继续日期和产物。到期后「待处理」会提醒你。 |
+| 哪些旧任务还要继续？ | 「继续工作 → 自动接续」汇总会话和项目记忆里明确的下一步。工作台会[定期复盘](docs/DESKTOP.md#自动复盘)，有明确完成依据时自动更新本地进度，保留手动标记。 |
+| 怎样快速改状态？ | 在「任务看板」把卡片拖到目标列或顶部状态区，也可以点状态标签选择。按 `Esc` 取消拖动。自动识别的任务可在手动标记后 8 秒内点「撤销」。 |
 | 同一会话里交代的三件事都做完了吗？ | 「任务看板」分开显示会话任务、中枢任务、客户端计划和待确认请求。完成一轮对话不会自动判定所有工作完成。 |
-| 谁在维护网站、服务器或常驻进程？ | 「长期维护」按维护对象关联项目、任务、计划、会话和记忆，分别显示计划状态、执行结果与人工复核日期。 |
+| 哪些项目需要长期维护？ | 「长期维护」根据多次修复、迭代和发布记录推荐项目。纳入后自动关联新任务、会话、记忆和产物，单次交付完成后仍可持续跟进。 |
 | 交给另一位 Agent，需要复制整段聊天吗？ | 「交接工单」生成可编辑的精简文本。接入同一 Hub 的 Agent 还可用 MCP 短指令按需取回上下文。 |
 | 文档、脚本和日志落在哪了？ | 「产物与清理」按记录中的路径找文件，核对来源、大小与清理建议。文件由你自行处理。 |
 | 哪些任务还在等我？ | 「管理助手」支持本机查询，结果可点回来源。任务变更需要确认，交接内容由你决定何时发给谁。 |

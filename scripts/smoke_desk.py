@@ -200,6 +200,32 @@ def exercise(page, folder, screenshots=False):
     expect(row(".lane.done .card", task)).to_be_visible()
     print("PASS cross-agent isolation, linking, persisted review, completion")
 
+    # Moving a Hub task back to todo would clear its assignee and progress.
+    # Both the picker and the drag handle must retain the same confirmation.
+    hub_card = row(".lane.done .card", task)
+    hub_status = hub_card.locator("select.taskStatusSelect")
+    for method in ("picker", "drag"):
+        if method == "picker":
+            hub_status.select_option("todo")
+        else:
+            hub_card.locator(".cardGrip").drag_to(page.locator(".lane.todo .laneTitle"))
+        expect(dialog).to_have_accessible_name("任务详情")
+        expect(dialog.get_by_role("button", name="确认移至待办", exact=True)).to_be_visible()
+        click("取消")
+        expect(dialog.locator(".confirm")).to_have_count(0)
+        expect(dialog.locator(".progress")).to_have_text("100%")
+        close()
+        expect(hub_status).to_have_value("done")
+        expect(row(".lane.todo .card", task)).to_have_count(0)
+    hub_status.select_option("doing")
+    reopened = row(".lane.doing .card", task)
+    expect(reopened).to_have_count(1)
+    expect(dialog).to_have_count(0)
+    expect(page.locator(".toast button")).to_have_count(0)
+    reopened.locator("select.taskStatusSelect").select_option("done")
+    expect(hub_status).to_have_value("done")
+    print("PASS board picker and drag preserve Hub confirmation and cancellation")
+
     search(task)
     expect(dialog.locator(".results .option")).to_have_count(3)
     page.keyboard.press("Escape")
@@ -288,6 +314,24 @@ def exercise(page, folder, screenshots=False):
     print("PASS reported task to source session in isolated demo")
 
     original = (folder / "demo-feeds" / "checker.json").read_bytes()
+
+    # A same-lane drop must not pin the source state. A cross-lane drop
+    # changes only this task, and undo must restore automatic tracking.
+    body = card.locator(".cardBody")
+    body.drag_to(page.locator(".lane.doing .laneTitle"))
+    expect(dialog).to_have_count(0)
+    expect(row(".lane.doing .card.fromSession", second)).to_have_count(1)
+    expect(card).not_to_contain_text("本地标记")
+    body.drag_to(page.locator(".lane.review .laneTitle"))
+    expect(row(".lane.review .card.fromSession", second)).to_contain_text("本地标记")
+    expect(row(".lane.doing .card.fromSession", second)).to_have_count(0)
+    expect(row(".lane.done .card.fromSession", first)).to_have_count(1)
+    expect(dialog).to_have_count(0)
+    page.locator(".toast").get_by_role("button", name="撤销", exact=True).click()
+    expect(row(".lane.doing .card.fromSession", second)).to_have_count(1)
+    expect(card).not_to_contain_text("本地标记")
+    assert (folder / "demo-feeds" / "checker.json").read_bytes() == original
+    print("PASS same-lane drop, cross-lane task isolation, undo and read-only source")
 
     def task_details():
         card.locator(".cardLinks").get_by_role("button", name="详情", exact=True).click()
@@ -394,11 +438,61 @@ def exercise(page, folder, screenshots=False):
     expect(filters.locator(".active")).to_have_text("全部 1")
     expect(request).to_be_visible()
     expect(page.locator(".resumeFilter ~ .box .empty")).to_have_count(0)
+
+    # Complete a manually classified candidate without opening a detail panel.
+    # Undo must restore that manual choice, while reset follows the source again.
+    editor_feed = folder / "demo-feeds" / "editor.json"
+    before = editor_feed.read_bytes()
+    status = request.locator("select.taskStatusSelect")
+    status.select_option("doing")
+    expect(row(".resumePending .resumeTitle", candidate)).to_have_count(0)
+    expect(status).to_have_value("doing")
+    expect(dialog).to_have_count(0)
+    request.locator(".taskFinish").click()
+    expect(request).to_have_count(0)
+    expect(dialog).to_have_count(0)
+    page.locator(".toast").get_by_role("button", name="撤销", exact=True).click()
+    expect(status).to_have_value("doing")
+    expect(row(".resumePending .resumeTitle", candidate)).to_have_count(0)
+    status.select_option("")
+    expect(row(".resumePending .resumeTitle", candidate)).to_have_count(1)
+    expect(request.locator(".resumeState")).to_have_text("待确认")
+    expect(dialog).to_have_count(0)
+    assert editor_feed.read_bytes() == before
+    print("PASS inline classification, one-click completion, undo and source reset")
+
     go("任务看板")
     expect(row(".lane .card", candidate)).to_have_count(0)
     tabs = page.locator(".taskViews")
     tabs.get_by_text("待确认").click()
     candidate_card = row(".fromSession", candidate)
+    # Pending-only and small windows must not require scrolling to a lane.
+    size = page.viewport_size
+    page.set_viewport_size({"width": 840, "height": 590})
+    grip = candidate_card.locator(".cardGrip")
+    for cancel in (True, False):
+        grip.hover()
+        pos = grip.bounding_box()
+        page.mouse.down()
+        page.mouse.move(pos["x"] + 40, pos["y"] + 30, steps=6)
+        drop = page.locator(".boardDropZone").filter(has_text="进行中")
+        expect(drop).to_be_visible()
+        dest = drop.bounding_box()
+        x, y = dest["x"] + dest["width"] / 2, dest["y"] + dest["height"] / 2
+        page.mouse.move(x, y, steps=10)
+        # Chromium can emit dragenter on arrival and dragover on the next move.
+        page.mouse.move(x + 1, y)
+        expect(drop).to_have_attribute("data-drop", "active")
+        if cancel:
+            page.keyboard.press("Escape")
+        page.mouse.up()
+        expect(page.locator(".boardDropBar")).to_have_count(0)
+        if not cancel:
+            expect(candidate_card).to_have_count(0)
+            page.locator(".toast button").click()
+        expect(grip).to_be_visible()
+    page.set_viewport_size(size)
+    print("PASS narrow pending board, drag cancel and drop bar undo")
     candidate_card.get_by_text("加入待办").click()
     expect(candidate_card).to_have_count(0)
     go("继续工作")

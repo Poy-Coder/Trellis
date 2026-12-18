@@ -32,7 +32,7 @@ fn rooted(s: &str) -> bool {
 
 // A structured file entry has exactly one path. Do not split on punctuation
 // or search its contents for additional file names as we do for prose.
-fn published_file(raw: &str) -> Option<String> {
+pub(crate) fn published_file(raw: &str) -> Option<String> {
     if raw.len() > PATH_LIMIT || raw.chars().any(char::is_control) {
         return None;
     }
@@ -53,6 +53,12 @@ fn published_file(raw: &str) -> Option<String> {
         return None;
     }
     resolve(&path, "", None)
+}
+
+pub(crate) fn review_file(raw: &str) -> Option<(String, u64, String)> {
+    let path = published_file(raw)?;
+    let (size, modified) = metadata(&path)?;
+    Some((path, size, modified?))
 }
 
 fn decode(s: &str) -> Option<String> {
@@ -496,6 +502,18 @@ impl<'a> Index<'a> {
             source.task = id.into();
             index.add(&source, t, &["title", "summary", "next_action"]);
             tasks.insert(id, source);
+        }
+        // Reviewed work keeps its identity across changes of source session.
+        // Resolve its files through the same local path and existence checks.
+        for t in rows(&state["review"]["items"]) {
+            let mut source = Source::new("task", t, field(t, "agent"), field(t, "session"));
+            source.id = format!("auto:{}", json!([t["agent"], "", t["key"]]));
+            source.task = source.id.clone();
+            for file in rows(&t["files"]) {
+                if let Some(path) = file.as_str().and_then(published_file) {
+                    index.references(&source, "", vec![path]);
+                }
+            }
         }
         for t in rows(&state["extracted"]) {
             let mut source = Source::new("task", t, field(t, "agent"), field(t, "session"));
@@ -945,6 +963,24 @@ mod tests {
             resolve(r"D:\demo\report.txt", "", Some(r"D:\demo")),
             Some(r"D:\demo\report.txt".into())
         );
+    }
+
+    #[test]
+    fn reviewed_artifacts_use_stable_task_identity_and_validate_each_path() {
+        let state = json!({"review":{"items":[{
+            "key":"review-device", "session":"new-session", "agent":"agent",
+            "files":["D:/demo/out.prg","D:/demo/a, b.mp4","D:/demo/missing.docx",
+                     "D:/demo/../escape.pdf","https://example.org/report.pdf"]
+        }]}});
+        let snap = Index::collect(&state, Some("D:/demo")).snapshot(|path| {
+            (!path.ends_with("missing.docx")).then_some((128, None))
+        });
+        let items = rows(&snap["items"]);
+        assert_eq!(items.len(), 2);
+        for item in items {
+            assert_eq!(item["sources"][0]["task"], r#"auto:["agent","","review-device"]"#);
+            assert_eq!(item["sources"][0]["session"], "new-session");
+        }
     }
 
     #[test]

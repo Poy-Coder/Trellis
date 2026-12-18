@@ -110,6 +110,60 @@ def exercise(page, screenshots):
     expect(button(channel, "纳入维护")).to_be_visible()
     print("PASS ignored suggestion can be found and restored without accepting it")
 
+    project = card("示例排班助手")
+    expect(project).to_have_count(1)
+    expect(project).to_contain_text("迭代或修复")
+    project.locator(".upTitle").click()
+    expect(dialog.locator('.upLink[data-kind="memory"]')).to_have_count(1)
+    change_suggestion(button(dialog, "忽略"))
+    expect(project).to_have_count(0)
+    page.get_by_text("已忽略", exact=True).click()
+    change_suggestion(button(project, "恢复建议"))
+    button(project, "纳入维护").click()
+    expect(dialog.locator("select[name=kind]")).to_have_value("project")
+    save()
+    page.reload()
+    go("长期维护")
+    expect(project).to_have_count(1)
+    expect(project).to_contain_text("未设复核周期")
+    print("PASS software project discovery, ignore, restore and adoption without duplicate hints")
+
+    project.locator(".upTitle").click()
+    expect(dialog).to_contain_text("自动关联")
+    task = dialog.locator(".upTask").filter(has_text="测试切换班次")
+    status = task.locator("select.taskStatusSelect")
+    expect(status).to_have_value("todo")
+    status.select_option("doing")
+    expect(status).to_have_value("doing")
+    page.keyboard.press("Control+z")
+    expect(status).to_have_value("todo")
+    expect(dialog).to_have_accessible_name("维护详情")
+    print("PASS linked task status and keyboard undo without leaving upkeep")
+    expect(dialog).to_contain_text("排班验收.pdf")
+    click("查看关联产物")
+    expect(page.locator(".afContext")).to_contain_text("示例排班助手")
+    expect(page.get_by_title("排班验收.pdf", exact=True)).to_have_count(1)
+    go("任务看板")
+    page.locator(".taskViews").get_by_text("记忆任务").click()
+    expect(page.locator(".lane.todo .card").filter(has_text="测试切换班次")).to_have_count(1)
+    go("继续工作")
+    entry = page.locator(".resumeEntry").filter(has_text="测试切换班次")
+    expect(entry).to_have_count(1)
+    entry.locator(".resumeTitle").click()
+    expect(button(dialog, "查看来源记忆")).to_be_visible()
+    close()
+    button(entry, "找产物").click()
+    expect(page.get_by_title("排班验收.pdf", exact=True)).to_have_count(1)
+    go("继续工作")
+    entry.locator(".resumeTitle").click()
+    click("已完成")
+    expect(entry).to_have_count(0)
+    page.reload()
+    go("继续工作")
+    expect(entry).to_have_count(0)
+    go("长期维护")
+    print("PASS memory task, both artifact links and durable local completion")
+
     # Mix an overdue server, a recently checked service and a first-time review.
     examples = [
         ("server", "素材归档服务器", "小林", 14, ago(17), "检查剩余空间，抽查上周的备份能否还原。"),
@@ -178,8 +232,14 @@ def main():
         feed(folder, "ops", "done", "--name", "运维助手", "--title", "核对消息投递",
              "--memory-id", "portfolio", "--memory-title", "飞书通道 — 状态通知",
              "--memory", "小岚负责维护飞书通道，定期核对运维提醒。")
+        output = folder / "排班验收.pdf"
+        output.write_bytes(b"%PDF-1.4\n%%EOF\n")
+        feed(folder, "builder", "done", "--name", "开发助手", "--title", "核对发布记录",
+             "--memory-id", "software", "--memory-title", "示例排班助手 — 项目档案",
+             "--memory", "## 2026-01-08 打包客户端安装包\n## 2026-02-19 修复切换班次时的显示问题"
+             f"\n{output}\n### 待办\n- [ ] 测试切换班次")
         originals = {p: p.read_bytes() for p in (folder / "demo-feeds").glob("*.json")}
-        assert len(originals) == 2
+        assert len(originals) == 3
         hub = port()
         stack.enter_context(service(folder, "hubd.exe", hub, "--port", hub))
         ui = port()
@@ -199,7 +259,7 @@ def main():
             assert not errors, errors
         for source, original in originals.items():
             assert source.read_bytes() == original, f"Unexpected change to {source.name}"
-        print("PASS isolated demo, both original feeds untouched")
+        print("PASS isolated demo, original feeds untouched")
 
 
 if __name__ == "__main__":

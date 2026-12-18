@@ -1,5 +1,7 @@
 import { createContext, useContext } from 'react'
-import { type Upkeep, type UpkeepRef, collectUpkeep, reviewDue, localDay } from './upkeepModel'
+import { newActions, reconcile, type Activity, type Observation } from './autoReview'
+import { type Upkeep, type UpkeepRef, collectUpkeep, reviewDue, localDay, stable } from './upkeepModel'
+import { memoryWork, reviewedWork, sessionWork, type Continuation, type ReviewItem } from './continuation'
 export type Agent = { id: string; name: string; kind: string; last_seen?: string }
 export type Session = {
   agent: string
@@ -16,9 +18,13 @@ export type Session = {
   messages?: number
 }
 export type Task = {
+  proof?: Observation
+  fileUpdate?: Observation
+  receipt?: string
   pause?: PauseRecord
   missing?: boolean
   found?: Extracted
+  continuation?: Continuation
   localState?: string
   id: string
   title: string
@@ -100,6 +106,15 @@ export type Item = {
   evidence: string[]
 }
 export type Data = {
+  activity?: Activity | null
+  review?: {
+    as_of: string
+    checked_through?: string
+    items: ReviewItem[]
+    receipts?: Record<string, string>
+    rechecks?: Record<string, string>
+    receipt_dates?: Record<string, string>
+  } | null
   mappings?: { id: string; agent: string; profile: Profile; count?: number; error?: string }[]
   extracted: Extracted[]
   jobs: Job[]
@@ -147,6 +162,8 @@ export type PauseRecord = {
   session: string
 }
 export type ArtifactFilter = {
+  upkeep?: string
+  memory?: string
   task?: string
   agent?: string
   session?: string
@@ -154,6 +171,7 @@ export type ArtifactFilter = {
   source?: string
 }
 export type Panel = {
+  confirmStatus?: string
   ref?: UpkeepRef
   task?: string
   type:
@@ -327,8 +345,30 @@ export function index(data: Data) {
       topics.set(s, orders)
     }
     if (existing) continue
-    const status = (localState !== 'hidden' && localState) || x.status || 'unsure'
+    const review = data.review
+    let receipt: string | undefined, recheck: string | undefined
+    if (
+      review && !localState && !l.pauses?.[id] && !x.blocked &&
+      Number.isFinite(Date.parse(x.updated_at)) && localDay(new Date(x.updated_at)) <= review.as_of
+    ) {
+      const ref = [x.agent, x.session, x.key, x.title]
+      // For an explicit checklist step also lock the decision to the exact
+      // source status and edit time. Any later revision wins automatically.
+      if (!x.status || x.status === 'unsure') {
+        const signature = stable(JSON.stringify(ref))
+        const cutoff = review.receipt_dates?.[signature] || review.as_of
+        if (localDay(new Date(x.updated_at)) <= cutoff) receipt = review.receipts?.[signature]
+      } else if (x.status === 'todo' || x.status === 'doing') {
+        const signature = stable(JSON.stringify([...ref, x.status, x.updated_at]))
+        receipt = review.receipts?.[signature]
+        recheck = review.rechecks?.[signature]
+      }
+    }
+    const reviewed = receipt ? 'done' : recheck ? 'unsure' : ''
+    const status = (localState !== 'hidden' && localState) || reviewed || x.status || 'unsure'
     const task: Task = {
+      receipt,
+      next_action: recheck,
       id,
       title: x.title,
       driver_agent: x.agent,
@@ -342,11 +382,92 @@ export function index(data: Data) {
       updated_at: x.updated_at,
       blocked: x.blocked && !localState,
       labels: l.meta?.[id]?.labels || [],
-      found: x,
+      found: reviewed ? { ...x, source: recheck || '历史复盘', status } : x,
       localState,
     }
     ;(localState === 'hidden' ? hidden : found).push(task)
   }
+  // Resolve clear next actions even when the client has no open checklist.
+  // Leave all manual decisions and all reported task states intact.
+  const occupied = new Set<string>()
+  const known = [...h.tasks, ...found, ...hidden]
+  for (const t of known) {
+    if (t.session_ref) occupied.add(sessionKey({ agent: t.driver_agent || '', id: t.session_ref }))
+  }
+  for (const link of l.links) occupied.add(sessionKey({ agent: link.agent, id: link.session }))
+  function include(x: Continuation) {
+    const id = 'auto:' + JSON.stringify([x.agent, x.memory || x.review ? '' : x.session, x.key])
+    if (
+      known.some(
+        (t) =>
+          t.id === id ||
+          (t.driver_agent === x.agent &&
+            (!x.session || t.session_ref === x.session) &&
+            (!t.continuation?.memory || t.continuation.memory.workspace === x.memory?.workspace) &&
+            (t.title === x.title ||
+              t.title === x.next ||
+              (x.next.length > 7 && t.title.includes(x.next)))),
+      )
+    )
+      return
+    const localState = l.flags[id]
+    const status = (localState !== 'hidden' && localState) || x.status
+    const task: Task = {
+      id,
+      title: x.title,
+      summary: x.source,
+      next_action: x.next,
+      driver_agent: x.agent,
+      session_ref: x.session || undefined,
+      project_id: '',
+      branch_id: '',
+      priority: l.meta?.[id]?.priority || 'medium',
+      progress: status === 'done' ? 100 : 0,
+      status,
+      updated_at: x.updated_at,
+      blocked: false,
+      labels: l.meta?.[id]?.labels || [],
+      found: x,
+      continuation: x,
+      localState,
+    }
+    ;(localState === 'hidden' ? hidden : found).push(task)
+    known.push(task)
+    return task
+  }
+  for (const s of sessions) {
+    const x = sessionWork(s)
+    if (!x) continue
+    if (!occupied.has(sessionKey(s))) include(x)
+    else {
+      const linked = known.filter((t) => t.driver_agent === s.agent && t.session_ref === s.id)
+      const t = linked[0]
+      if (linked.length === 1 && t.found && !t.localState && t.status === 'unsure') {
+        t.status = 'todo'
+        t.next_action = x.next
+        t.continuation = x
+      }
+    }
+  }
+  const hints = docs.flatMap(memoryWork)
+  const covered = new Set<string>()
+  for (const item of data.review?.items || []) {
+    const x = reviewedWork(item, docs, hints)
+    if (!x) continue
+    const t = include(x)
+    if (!t) continue
+    for (const key of item.covers) {
+      const id = 'auto:' + JSON.stringify([item.agent, '', key])
+      // A separate manual decision makes the subtask independently actionable.
+      if (!l.flags[id] && !l.pauses?.[id] && !l.meta?.[id] && !l.links.some((r) => r.task === id))
+        covered.add(id)
+    }
+  }
+  for (const x of newActions(data, docs, hints, known)) include(x)
+  for (const x of hints) {
+    if (!covered.has('auto:' + JSON.stringify([x.agent, '', x.key]))) include(x)
+  }
+  reconcile(data, found)
   const recent = [...h.tasks, ...found]
     .map((t) => ({ ...t, pause: l.pauses?.[t.id] }) as Task)
     .sort((a, b) => order(a.updated_at, b.updated_at))
@@ -400,6 +521,10 @@ export function index(data: Data) {
       const s = bySession.get(sessionKey({ agent: t.driver_agent, id: t.session_ref }))
       if (s) refs.add(s)
     }
+    if (t.proof?.session && t.proof.agent) {
+      const source = bySession.get(sessionKey({agent: t.proof.agent, id: t.proof.session}))
+      if (source) refs.add(source)
+    }
     return [...refs].sort((a, b) => order(a.updated_at, b.updated_at))
   }
   const linked = (s: Session, t: Task) =>
@@ -429,6 +554,7 @@ export function index(data: Data) {
         .filter(
           (t) =>
             explicit(s, t) &&
+            !t.continuation &&
             !t.found?.key.startsWith('session-title') &&
             Number.isFinite(Date.parse(t.updated_at)),
         )
@@ -469,6 +595,7 @@ export function index(data: Data) {
       t.title,
       t.summary,
       t.next_action,
+      t.receipt,
       t.id,
       t.blocked_reason,
       t.found?.source,
@@ -554,7 +681,15 @@ export function index(data: Data) {
       })
     }
   }
-  const upkeep = collectUpkeep(l.upkeep || [], docs, jobs, recent)
+  const upkeep = collectUpkeep(
+    l.upkeep || [],
+    docs,
+    jobs,
+    recent,
+    sessions,
+    h.projects,
+    taskSessions,
+  )
   for (const u of upkeep) {
     const due = reviewDue(u)
     if (due && due <= localDay())
@@ -630,6 +765,7 @@ export type Desk = ReturnType<typeof index> & {
   back: () => void
   toast: (msg: string) => void
   busy: boolean
+  mark: (task: Task, state: string, after?: () => void) => Promise<boolean>
   save: (op: string, p: unknown, msg?: string, after?: () => void) => Promise<boolean>
   sync: () => Promise<void>
   synced: string

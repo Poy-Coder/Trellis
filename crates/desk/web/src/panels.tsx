@@ -3,6 +3,7 @@ import { Handoff } from './handoff'
 import { clients, manualLookup, resumeCommand } from './clients'
 import { Discover } from './discover'
 import { PausePanel, FollowTools } from './resume'
+import { clearsHubState } from './taskStatus'
 import { UpkeepDetail, UpkeepAction } from './upkeep'
 import { UpkeepEditor } from './upkeepEditor'
 import { memoryRef, sameRef } from './upkeepModel'
@@ -576,26 +577,17 @@ function SessionJump({ s }: { s: Session }) {
   )
 }
 function RecognizedDetail({ t }: { t: Task }) {
-  const { agentName, taskSessions, open, save, busy, back } = useDesk()
+  const { data, agentName, taskSessions, open, mark, busy, back } = useDesk()
   const s = taskSessions(t)[0],
-    x = t.found!
-  if (!s) return <Missing />
-  const mark = (state: string) =>
-    save(
-      'classify',
-      { id: t.id, state },
-      state === 'hidden'
-        ? '已隐藏，可从任务看板恢复'
-        : state
-          ? '已标为' + lanes[state]
-          : '已恢复来源状态',
-      back,
-    )
+    x = t.continuation || t.found!
+  const memory = t.continuation?.memory
+  const review = t.continuation?.review
+  if (!s && !memory && !review && !t.proof) return <Missing />
   return (
     <>
       <div className="line">
-        <Logo id={s.agent} />
-        <strong>{agentName(s.agent)}</strong>
+        <Logo id={x.agent} />
+        <strong>{agentName(x.agent)}</strong>
         <State
           state={t.blocked ? 'failed' : t.status}
           label={t.blocked ? '已阻塞' : lanes[t.status]}
@@ -603,24 +595,69 @@ function RecognizedDetail({ t }: { t: Task }) {
         {t.localState && <small>本地标记</small>}
       </div>
       <h3>{t.title}</h3>
+      <div className="group">
+        <Section title="标记进度">
+          {t.localState && (
+            <button className="textBtn" disabled={busy} onClick={() => mark(t, '', back)}>
+              恢复来源状态
+            </button>
+          )}
+        </Section>
+        <div className="statusActions classification">
+          {Object.entries(tasks).map(([key, label]) => (
+            <button
+              disabled={busy || key === t.localState}
+              className={'btn ' + (key === t.localState ? 'marked' : '')}
+              key={key}
+              onClick={() => mark(t, key, back)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <p>手动标记仅在中枢生效，优先于客户端的后续更新。恢复来源状态后重新跟随同步。</p>
+      </div>
+      {t.continuation && <p>{t.next_action}</p>}
       <div className="statusActions">
-        <OpenSession s={s} />
+        {memory && (
+          <button
+            className="btn"
+            onClick={() => open({ type: 'memory', id: memory.id, ref: memory })}
+          >
+            查看来源记忆
+          </button>
+        )}
+        {s && <OpenSession s={s} />}
         <FollowTools t={t} />
-        <UpkeepAction link={{ kind: 'task', id: t.id, agent: s.agent }} />
+        <UpkeepAction link={{ kind: 'task', id: t.id, agent: x.agent }} />
         <button className="btn" onClick={() => open({ type: 'handoff', id: t.id })}>
           <Copy size={15} />
           生成交接工单
         </button>
-        <button className="btn" onClick={() => open(sessionPanel(s))}>
-          会话详情
-        </button>
+        {s && (
+          <button className="btn" onClick={() => open(sessionPanel(s))}>
+            会话详情
+          </button>
+        )}
       </div>
       <dl>
-        <dt>来源会话</dt>
-        <dd>{originalTitle(s)}</dd>
+        {s && (
+          <>
+            <dt>来源会话</dt>
+            <dd>{originalTitle(s)}</dd>
+          </>
+        )}
+        {review && (
+          <>
+            <dt>历史复盘</dt>
+            <dd>{t.proof ? '自动更新于 ' + time(t.proof.at) : '最近依据 ' + review.day}
+              {data.activity?.last && ' · 检查于 ' + time(data.activity.last)}</dd>
+          </>
+        )}
+        {t.fileUpdate && <><dt>关联产物更新</dt><dd>{t.fileUpdate.text} · {time(t.fileUpdate.at)}</dd></>}
         <dt>识别依据</dt>
         <dd>
-          {x.source} · {x.blocked ? '已阻塞' : lanes[x.status] || '无明确状态'}
+          {t.receipt || x.source} · {x.blocked ? '已阻塞' : lanes[x.status] || '无明确状态'}
         </dd>
         <dt>本地优先级</dt>
         <dd>{prio[t.priority]}</dd>
@@ -632,7 +669,7 @@ function RecognizedDetail({ t }: { t: Task }) {
         )}
         <dt>最近更新</dt>
         <dd>{time(t.updated_at)}</dd>
-        {s.workspace && (
+        {s?.workspace && (
           <>
             <dt>工作区</dt>
             <dd>{s.workspace}</dd>
@@ -640,29 +677,7 @@ function RecognizedDetail({ t }: { t: Task }) {
         )}
       </dl>
       <div className="group">
-        <Section title="标记进度">
-          {t.localState && (
-            <button className="textBtn" onClick={() => mark('')}>
-              恢复来源状态
-            </button>
-          )}
-        </Section>
-        <div className="statusActions classification">
-          {Object.entries(tasks).map(([key, label]) => (
-            <button
-              disabled={busy}
-              className={'btn ' + (key === t.localState ? 'marked' : '')}
-              key={key}
-              onClick={() => mark(key)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        <p>手动标记仅在中枢生效，优先于客户端的后续更新。恢复来源状态后重新跟随同步。</p>
-      </div>
-      <div className="group">
-        <button className="textBtn" disabled={busy} onClick={() => mark('hidden')}>
+        <button className="textBtn" disabled={busy} onClick={() => mark(t, 'hidden', back)}>
           <EyeOff size={15} />
           隐藏此项
         </button>
@@ -673,7 +688,7 @@ function RecognizedDetail({ t }: { t: Task }) {
 function TaskDetail({ p }: { p: Panel }) {
   const { h, recent, taskSessions, agentName, open, save, busy, projectName, toast } = useDesk()
   const t = recent.find((t) => t.id === p.id)
-  const [confirm, setConfirm] = useState('')
+  const [confirm, setConfirm] = useState(p.confirmStatus || '')
   if (!t) return <Missing />
   if (t.found) return <RecognizedDetail t={t} />
   const linked = taskSessions(t)
@@ -682,7 +697,7 @@ function TaskDetail({ p }: { p: Panel }) {
     h.task_dependencies.some((d) => d.task_id === t.id && d.depends_on_task_id === r.id),
   )
   const action = (k: string) => {
-    if ((k === 'todo' || k === 'release' || t.blocked) && confirm !== k) {
+    if ((k === 'release' || clearsHubState(t, k)) && confirm !== k) {
       setConfirm(k)
       return
     }
@@ -725,6 +740,42 @@ function TaskDetail({ p }: { p: Panel }) {
         </button>
       </div>
       <h3>{t.title}</h3>
+      <div className="statusActions">
+        {Object.entries(tasks)
+          .filter(([k]) => k !== t.status)
+          .map(([k, v]) => (
+            <button
+              className={'btn ' + (k === 'done' ? 'primary' : '')}
+              disabled={busy}
+              key={k}
+              onClick={() => action(k)}
+            >
+              {k === 'done' ? '确认完成' : '移至' + v}
+            </button>
+          ))}
+        {t.driver_agent && t.status !== 'done' && (
+          <button disabled={busy} className="btn" onClick={() => action('release')}>
+            释放执行者
+          </button>
+        )}
+      </div>
+      {confirm && (
+        <div className="confirm">
+          <p>
+            {confirm === 'release'
+              ? '此操作会解除当前执行者与上报会话的绑定。'
+              : confirm === 'todo'
+                ? '移回待办会清空进度、执行者、上报会话和阻塞信息。'
+                : '更改状态会清除阻塞和等待信息。'}
+          </p>
+          <button className="btn" onClick={() => setConfirm('')}>
+            取消
+          </button>{' '}
+          <button disabled={busy} className="btn primary" onClick={() => action(confirm)}>
+            确认{confirm === 'release' ? '释放' : '移至' + tasks[confirm]}
+          </button>
+        </div>
+      )}
       <div className="statusActions">
         {linked.length === 1 && <OpenSession s={linked[0]} />}
         <FollowTools t={t} />
@@ -778,42 +829,6 @@ function TaskDetail({ p }: { p: Panel }) {
           </button>
         </dd>
       </dl>
-      <div className="statusActions">
-        {Object.entries(tasks)
-          .filter(([k]) => k !== t.status)
-          .map(([k, v]) => (
-            <button
-              className={'btn ' + (k === 'done' ? 'primary' : '')}
-              disabled={busy}
-              key={k}
-              onClick={() => action(k)}
-            >
-              {k === 'done' ? '确认完成' : '移至' + v}
-            </button>
-          ))}
-        {t.driver_agent && t.status !== 'done' && (
-          <button disabled={busy} className="btn" onClick={() => action('release')}>
-            释放执行者
-          </button>
-        )}
-      </div>
-      {confirm && (
-        <div className="confirm">
-          <p>
-            {confirm === 'release'
-              ? '此操作会解除当前执行者与上报会话的绑定。'
-              : confirm === 'todo'
-                ? '移回待办会清空进度和当前执行者。'
-                : '更改状态会清除阻塞信息。'}
-          </p>
-          <button className="btn" onClick={() => setConfirm('')}>
-            取消
-          </button>{' '}
-          <button disabled={busy} className="btn primary" onClick={() => action(confirm)}>
-            确认{confirm === 'release' ? '释放' : '移至' + tasks[confirm]}
-          </button>
-        </div>
-      )}
       {!!before.length && (
         <div className="group">
           <Section title="前置任务" />

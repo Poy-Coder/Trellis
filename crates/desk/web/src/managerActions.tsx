@@ -63,6 +63,10 @@ function propose(d: Desk, scope: string, call: ToolCall): Result {
     return { ...report, name, summary: note, context: note + ' 没有生成修改。' }
   }
   const t = candidates[0]
+  if (t.continuation && field !== 'status') {
+    const note = '从接续记录识别的任务目前只支持标记进度。'
+    return { ...report, name, summary: note, context: note }
+  }
   const note = '已生成一项' + fields[field] + '修改预览，请核对后确认。尚未写入任何变更。'
   return { name, proposal: { task: t, field, value }, summary: note, items: [], context: note }
 }
@@ -279,7 +283,10 @@ export function ChangeCard({ plan, onDismiss }: { plan: Proposal; onDismiss: () 
       value: field === 'labels' ? labels : value,
       ...(t.found ? { source: t.found, flag: t.localState || '' } : {}),
     }
-    const done = await d.save('manager-change', payload, '任务已更新')
+    const done =
+      t.continuation && field === 'status'
+        ? await d.save('classify', { id: t.id, state: value }, '任务已更新')
+        : await d.save('manager-change', payload, '任务已更新')
     if (done) setSaved(true)
     else await d.sync()
   }
@@ -305,11 +312,13 @@ export function ChangeCard({ plan, onDismiss }: { plan: Proposal; onDismiss: () 
               setValue(k === 'labels' ? t.labels.join('，') : t[k])
             }}
           >
-            {Object.entries(fields).map(([k, v]) => (
-              <option key={k} value={k}>
-                {v}
-              </option>
-            ))}
+            {Object.entries(fields)
+              .filter(([k]) => !t.continuation || k === 'status')
+              .map(([k, v]) => (
+                <option key={k} value={k}>
+                  {v}
+                </option>
+              ))}
           </select>
           {field === 'labels' ? (
             <input

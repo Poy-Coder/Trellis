@@ -2,6 +2,8 @@ import { mac } from './platform'
 import { clients, supportsMcp } from './clients'
 import { useState } from 'react'
 import { UpkeepAction, UpkeepOverview } from './upkeep'
+import { TaskStatus } from './taskStatus'
+import { useBoardDrag } from './boardDrag'
 import {
   ArrowRight,
   ArrowUpRight,
@@ -13,6 +15,7 @@ import {
   ChevronRight,
   TriangleAlert,
   FolderPlus,
+  GripVertical,
 } from 'lucide-react'
 import {
   age,
@@ -231,7 +234,7 @@ export function Overview() {
             <Section title="任务进度" count={watching.length} action={() => go('tasks')} />
             {recent.some((t) => t.found) && (
               <button className="detectedTotals" onClick={() => go('tasks')}>
-                会话任务 {recent.filter((t) => t.found && t.status !== 'unsure').length} 项
+                自动识别 {recent.filter((t) => t.found && t.status !== 'unsure').length} 项
                 <span>待确认 {recent.filter((t) => t.status === 'unsure').length} 条</span>
                 <ChevronRight size={14} />
               </button>
@@ -348,18 +351,33 @@ export function Attention() {
     </>
   )
 }
-function Card({ t }: { t: Task }) {
-  const { open, agentName, taskAgent, taskSessions, projectName, busy, save } = useDesk()
+function Card({ t, drag }: { t: Task; drag: ReturnType<typeof useBoardDrag> }) {
+  const { open, agentName, taskAgent, taskSessions, projectName, busy, mark } = useDesk()
   const id = taskAgent(t),
     origins = taskSessions(t),
     n = origins.length
   const detail = () => open({ type: 'task', id: t.id })
   const jump = () =>
     n === 1 ? open({ type: 'locate', agent: origins[0].agent, sid: origins[0].id }) : detail()
+  const handle = {
+    draggable: !busy,
+    onDragStart: (e: React.DragEvent<HTMLElement>) => drag.start(e, t),
+    onDragEnd: drag.end,
+  }
   return (
-    <article className={'box card ' + (t.found ? 'fromSession' : '')}>
+    <article
+      className={'box card ' + (t.found ? 'fromSession' : '')}
+      data-dragging={drag.source === t.id || undefined}
+    >
+      <div className="cardStatus">
+        <span className="cardGrip" title="拖到其他列或顶部状态区，松开更改状态" {...handle}>
+          <GripVertical size={17} />
+        </span>
+        <TaskStatus t={t} />
+      </div>
       <button
         className="cardBody"
+        {...handle}
         onClick={n === 1 ? jump : detail}
         title={n === 1 ? '前往来源会话' : '任务详情'}
       >
@@ -432,16 +450,10 @@ function Card({ t }: { t: Task }) {
       </div>
       {t.status === 'unsure' && (
         <div className="quickClass">
-          <button
-            disabled={busy}
-            onClick={() => save('classify', { id: t.id, state: 'todo' }, '已加入本地待办')}
-          >
+          <button disabled={busy} onClick={() => mark(t, 'todo')}>
             加入待办
           </button>
-          <button
-            disabled={busy}
-            onClick={() => save('classify', { id: t.id, state: 'hidden' }, '已隐藏，可从看板恢复')}
-          >
+          <button disabled={busy} onClick={() => mark(t, 'hidden')}>
             隐藏
           </button>
         </div>
@@ -450,7 +462,8 @@ function Card({ t }: { t: Task }) {
   )
 }
 export function Board() {
-  const { scope, open, agentName, recent, h, inAgent, taskMatch, jobs, hidden, save } = useDesk()
+  const { scope, open, agentName, recent, h, inAgent, taskMatch, jobs, hidden, mark, busy } =
+    useDesk()
   const [view, setView] = useState('all')
   const native = jobs.filter((j) => !scope || j.agent === scope)
   const [q, setQ] = useState(''),
@@ -462,20 +475,26 @@ export function Board() {
       (!project || t.project_id === project) &&
       (view === 'all' ||
         (view === 'extracted'
-          ? t.found && t.status !== 'unsure'
-          : view === 'hub'
-            ? !t.found
-            : view === 'unsure'
-              ? t.status === 'unsure'
-              : false)),
+          ? t.found && !t.continuation?.memory && t.status !== 'unsure'
+          : view === 'memory'
+            ? !!t.continuation?.memory
+            : view === 'hub'
+              ? !t.found
+              : view === 'unsure'
+                ? t.status === 'unsure'
+                : false)),
   )
   const choices = matched.filter((t) => t.status === 'unsure')
+  const drag = useBoardDrag(items)
   const muted = hidden.filter((t) => inAgent(t, scope) && taskMatch(t, q))
   const hasTasks =
     recent.some((t) => t.found) || hidden.length > 0 || native.length > 0 || view !== 'all'
   return (
     <>
-      <Title title={scope ? agentName(scope) : '任务看板'}>
+      <Title
+        title={scope ? agentName(scope) : '任务看板'}
+        sub={items.some((t) => tasks[t.status]) && '拖动卡片到目标列即可更改状态，按 Esc 取消。'}
+      >
         <button className="btn" onClick={() => open({ type: 'project' })}>
           <FolderPlus size={16} />
           新建项目
@@ -489,7 +508,12 @@ export function Board() {
             items={{
               all: '全部任务',
               extracted:
-                '会话任务 ' + matched.filter((t) => t.found && t.status !== 'unsure').length,
+                '会话任务 ' +
+                matched.filter((t) => t.found && !t.continuation?.memory && t.status !== 'unsure')
+                  .length,
+              ...(view === 'memory' || matched.some((t) => t.continuation?.memory)
+                ? { memory: '记忆任务 ' + matched.filter((t) => t.continuation?.memory).length }
+                : {}),
               hub: '中枢任务',
               ...(native.length || view === 'plans' ? { plans: '客户端任务 ' + plans.length } : {}),
               unsure: '待确认 ' + choices.length,
@@ -522,6 +546,7 @@ export function Board() {
           </button>
         )}
       </div>
+      {drag.targets}
       {view === 'hidden' ? (
         <section className="box mainBox">
           {muted.map((t) => (
@@ -530,10 +555,8 @@ export function Board() {
               <span className="grow ellipsis">{t.title}</span>
               <button
                 className="btn"
-                onClick={() => {
-                  setView('all')
-                  save('classify', { id: t.id, state: '' }, '已恢复来源记录')
-                }}
+                disabled={busy}
+                onClick={() => mark(t, '', () => setView('all'))}
               >
                 恢复
               </button>
@@ -544,12 +567,12 @@ export function Board() {
       ) : view === 'unsure' ? (
         <>
           <p className="extractHint">
-            以下是从会话请求和标题中提取的事项。点标题回到来源会话，点详情可以标记进度或隐藏误识别的内容。
+            拖动卡片到顶部状态区，或点状态标签归类。隐藏的事项可在「已隐藏」中恢复。
           </p>
           {items.length ? (
             <div className="board suggestions">
               {items.map((t) => (
-                <Card t={t} key={t.id} />
+                <Card t={t} key={t.id} drag={drag} />
               ))}
             </div>
           ) : (
@@ -567,15 +590,17 @@ export function Board() {
             {Object.entries(tasks).map(([k, v]) => {
               const list = items.filter((t) => t.status === k)
               return (
-                <section key={k} className={'lane ' + k}>
+                <section key={k} className={'lane ' + k} {...drag.zone(k)}>
                   <div className="laneTitle">
                     <State state={k} label={v} />
                     <small>{list.length}</small>
                   </div>
                   {list.map((t) => (
-                    <Card key={t.id} t={t} />
+                    <Card key={t.id} t={t} drag={drag} />
                   ))}
-                  {list.length === 0 && <div className="noTasks">暂无任务</div>}
+                  {list.length === 0 && (
+                    <div className="noTasks">{drag.source ? '拖到此处' : '暂无任务'}</div>
+                  )}
                 </section>
               )
             })}

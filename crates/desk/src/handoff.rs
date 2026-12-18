@@ -195,7 +195,7 @@ impl Snippets {
     }
 }
 
-fn read_codex(id: &str, out: &mut Snippets) -> Option<()> {
+fn read_codex(id: &str, out: &mut impl PublicText) -> Option<()> {
     let home = codex::codex_home().ok()?;
     let sessions = home.join("sessions");
     if !regular_path(&home, true) || !regular_path(&sessions, true) {
@@ -304,7 +304,7 @@ fn codex_events(data: &[u8], id: &str, out: &mut impl PublicText) {
     }
 }
 
-fn read_dsh(id: &str, out: &mut Snippets) -> Option<()> {
+fn read_dsh(id: &str, out: &mut impl PublicText) -> Option<()> {
     let root = std::env::home_dir()?.join(".dsh/storages/session_projcache/sessions");
     if !regular_path(&root, true) {
         return None;
@@ -390,7 +390,7 @@ fn dsh_outline(data: &[u8], out: &mut impl PublicText) -> Option<()> {
     Some(())
 }
 
-fn read_myagents(id: &str, out: &mut Snippets) -> Option<()> {
+fn read_myagents(id: &str, out: &mut impl PublicText) -> Option<()> {
     let home = myagents::home_dir()?;
     let root = home.join("sessions-v2");
     let index = home.join("sessions.json");
@@ -616,6 +616,68 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
             out.add(who, &p.text);
         }
     }
+}
+
+// Reuse the public-message readers. Keep file references separate from
+// display text, which must pass the same privacy filter as handoffs.
+#[derive(Default)]
+struct ReviewText {
+    rows: Vec<(bool, String)>,
+    files: Vec<String>,
+}
+impl PublicText for ReviewText {
+    fn add(&mut self, who: Speaker, text: &str) {
+        if who == User {
+            // Even a filtered prompt is a turn boundary.
+            self.rows.push((true, String::new()));
+        }
+        if text.len() > MAX_TEXT || !safe_text(text) {
+            return;
+        }
+        if who == Assistant && text.contains('.') {
+            self.files.extend(crate::artifacts::paths(text).into_iter().take(16));
+        }
+        let mut safe = Snippets::default();
+        safe.add(who, text);
+        if let Some((_, line)) = safe.0.pop() {
+            self.rows.push((who == User, line));
+        }
+    }
+}
+
+pub(crate) fn review_lines(agent: &str, id: &str) -> (Vec<(bool, String)>, Vec<String>) {
+    let mut out = ReviewText::default();
+    if !id.is_empty() && id.len() <= 256 &&
+        id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        match agent {
+            "codex" if uuid::Uuid::parse_str(id).is_ok() => { read_codex(id, &mut out); }
+            "myagents" if uuid::Uuid::parse_str(id).is_ok() => { read_myagents(id, &mut out); }
+            "dsh" => { read_dsh(id, &mut out); }
+            "workbuddy" | "doubao" | "claude-code" => {
+                let rows = match agent {
+                    "workbuddy" => crate::workbuddy::snippets(id),
+                    "doubao" => crate::doubao::snippets(id),
+                    _ => crate::claude::review_lines(id),
+                };
+                for (user, text) in rows {
+                    out.add(if user { User } else { Assistant }, &text);
+                }
+                if agent == "workbuddy" {
+                    out.files.extend(crate::workbuddy::artifacts(id));
+                } else if agent == "doubao" {
+                    out.files.extend(crate::doubao::artifacts(id));
+                }
+            }
+            _ => {}
+        }
+    }
+    (out.rows, out.files)
+}
+
+pub(crate) fn review_safe(text: &str) -> bool {
+    let mut safe = Snippets::default();
+    safe.add(Assistant, text);
+    !safe.0.is_empty()
 }
 
 // Separate sink from the handoff snippets. The only output allowed to leave
