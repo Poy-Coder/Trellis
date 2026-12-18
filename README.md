@@ -92,7 +92,7 @@ macOS 上，Codex 可请求打开原会话，MyAgents 和 DSH 会尝试唤起客
 
 ## 面向开发者
 
-桌面端采用 Rust、winit、WebView2 或 WKWebView、React 和 TypeScript。`hubd` 提供本机 HTTP 与 MCP 服务，使用 SQLite 保存数据。在「管理助手 → 模型配置」添加和切换模型。首次授权后，问题和所选范围的工具查询结果会自动发送给该服务。Windows 包的经典版 egui 界面保留了 Agent 的 MCP 配置入口。
+桌面端采用 Rust、winit、WebView2 或 WKWebView、React 和 TypeScript。`hubd` 提供本机 HTTP 与 MCP 服务，使用 SQLite 保存数据。在「管理助手 → 模型配置」添加和切换模型。首次授权后，问题和所选范围的工具查询结果会自动发送给该服务。在「接入设置 → 接入说明」复制对应客户端的 MCP 配置。
 
 - [构建与测试](docs/BUILD.md) · [接入指南](docs/INTEGRATION.md) · [上报字段](docs/SESSION_FEED.md)
 - [贡献指南](CONTRIBUTING.md) · [问题反馈](https://github.com/Poy-Coder/Trellis/issues) · [发布记录](CHANGELOG.md)

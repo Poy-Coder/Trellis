@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/hub-core", "crates/hubd", "crates/hub-ui", "crates/desk"]
+default-members = ["crates/hub-core", "crates/hubd", "crates/desk"]
 
 [workspace.package]
 version = "0.1.0"

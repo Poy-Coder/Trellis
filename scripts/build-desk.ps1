@@ -1,7 +1,7 @@
+[CmdletBinding()]
 param(
     [switch]$RebuildWeb,
-    [string]$OutputDirectory = 'Trellis',
-    [switch]$Classic
+    [string]$OutputDirectory = 'Trellis'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -31,9 +31,6 @@ function Invoke-TrellisBuild([string[]]$CargoArguments) {
 
 Push-Location -LiteralPath $root
 try {
-    if ($Classic) {
-        return Invoke-TrellisBuild @('-p', 'hubd', '-p', 'hub-ui')
-    }
     if ($RebuildWeb -or -not (Test-Path -LiteralPath 'crates\desk\web\dist\app.js')) {
         Push-Location -LiteralPath 'crates\desk\web'
         try {

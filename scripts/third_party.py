@@ -69,10 +69,7 @@ def cargo(command, *args):
 
 def cargo_packages(target):
     # Metadata alone may unify optional features from other workspace members.
-    # The classic UI ships only in the Windows release.
     roots = ["-p", "trellis", "-p", "hubd"]
-    if not target.endswith("-apple-darwin"):
-        roots += ["-p", "hub-ui"]
     meta = json.loads(cargo("metadata", "--format-version", "1", "--filter-platform", target))
     tree = cargo("tree", *roots, "--target", target,
                  "--edges", "normal,build", "--prefix", "none", "--format", "{p}")
@@ -240,11 +237,10 @@ def main():
     }
     if "clipboard-win" in folders:
         standard["BSL-1.0"] = (folders["error-code"] / "LICENSE").read_text(encoding="utf-8").rstrip()
-    components = "desktop, Hub and build dependencies" if mac else "desktop, Hub, classic UI and build dependencies"
     sections = [
         "Trellis | Third-party licenses and notices\n"
         f"Target: {args.target}\n"
-        f"Cargo: {len(rust)} packages ({components})\n"
+        f"Cargo: {len(rust)} packages (desktop, Hub and build dependencies)\n"
         f"npm: {len(web)} packages (production dependency graph and Vite core)\n\n"
         "Some entries cover build-time components or unused portions of packages.\n"
         "SQLite is listed under libsqlite3-sys. Lucide includes Feather notices.\n\n"
@@ -257,8 +253,7 @@ def main():
     ]
     if not mac:
         sections[0] += (
-            "\nBundled egui fonts are listed under epaint_default_fonts.\n"
-            "For Microsoft WebView2Loader.dll, see Microsoft-WebView2-LICENSE.txt\n"
+            "\nFor Microsoft WebView2Loader.dll, see Microsoft-WebView2-LICENSE.txt\n"
             "and Microsoft-WebView2-NOTICE.txt alongside these notices.\n"
             "https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47/License"
         )

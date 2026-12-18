@@ -2,7 +2,7 @@
 
 **macOS 14 及更新版本**　从 [Releases](https://github.com/Poy-Coder/Trellis/releases/latest) 按「关于本机」里的芯片选择 Apple 芯片版 `arm64` 或 Intel 版 `x86_64`。解压后拖入「应用程序」。发行包只做了本地签名，未经 Apple 公证，请核对校验值和来源。演示模式可在终端运行 `open -a Trellis --args --demo`。关闭窗口或按 `⌘W` 会保留后台工作台。点击程序坞图标或再次启动可唤回，按 `⌘Q` 退出工作台后再切换模式。
 
-在 Mac 上，文中的 `data/` 指 `~/Library/Application Support/Trellis/data/`，`hubd` 位于应用包内的 `Contents/MacOS/`。工作台退出后，Hub 仍可接收本机上报。搜索用 `⌘K`，新建任务用 `⌘N`。接入助手会检查用户目录及资源库中的常见应用数据位置。产物可以在访达中选中，定位脚本不会执行它。经典版仅随 Windows 包提供。
+在 Mac 上，文中的 `data/` 指 `~/Library/Application Support/Trellis/data/`，`hubd` 位于应用包内的 `Contents/MacOS/`。工作台退出后，Hub 仍可接收本机上报。搜索用 `⌘K`，新建任务用 `⌘N`。接入助手会检查用户目录及资源库中的常见应用数据位置。产物可以在访达中选中，定位脚本不会执行它。
 
 **Windows x64**　从 [Releases](https://github.com/Poy-Coder/Trellis/releases/latest) 下载 Windows x64 便携包，完整解压到用户可写目录。第一次建议先在该目录的 PowerShell 里运行 `.\Trellis.exe --demo` 试用示例数据。双击 `Trellis.exe` 会进入正式模式，连接本机已运行的 Hub，或启动同目录下的 `hubd.exe`。源码用户请先阅读[构建说明](BUILD.md)。
 
@@ -181,7 +181,7 @@
 
 进入正式版「管理助手」，点右上角的「模型配置」，也可以从输入框下方「回答方式」的下拉列表进入。
 
-1. 已经配置过经典版的用户可以直接选择「经典版共享配置」。这项配置与经典版同步，修改会同时影响两边。
+1. 已在 Hub 中配置过模型的用户可选择「Hub 共享配置」沿用原有设置。修改后会同步更新本机 Hub 中的模型设置。
 2. 想单独保存其他服务或模型时，点「新增配置」。填写便于区分的名称、服务商给出的模型 ID、OpenAI 兼容接口地址和 API Key。填写基础地址或以 `/chat/completions` 结尾的完整地址，远程服务使用 HTTPS，本机回环地址可使用 HTTP。密钥存入 Windows 凭据管理器或 macOS 钥匙串，编辑时不回显。保留原地址时可留空沿用，更换地址时请填写对应的新密钥。
 3. 点「保存配置」后点「使用此模型」。首次启用时检查模型和目的地址，点「同意并启用」。工作台会记住这套配置的授权，重启后仍有效。再次切换时直接从输入框下方选择已保存的模型或「本机汇总」。每次启动默认使用本机汇总。
 4. 切回已授权的配置不会再次弹窗。可在「模型配置」撤销授权。撤销授权、更改模型或更改接口地址后，下次使用时需重新确认。自建配置可以删除，删除时也会清除该配置的密钥。
@@ -256,10 +256,9 @@
 ```powershell
 .\run.ps1                   # 正式工作台，默认使用 17873
 .\run.ps1 -Demo             # 隔离演示，默认使用 17874
-.\run.ps1 -Classic          # 旧版 egui，保留助手、工作线、迁移与恢复
 .\scripts\build-desk.ps1    # 使用已构建的 Web 资源重新打包
 .\scripts\build-desk.ps1 -RebuildWeb  # 修改前端源码后运行
-cargo test --workspace --locked
+cargo test --locked
 node --test "crates/desk/web/tests/*.test.mjs"
 python scripts/smoke_mcp.py --bin-dir Trellis
 python scripts/smoke_desk.py --bin-dir Trellis

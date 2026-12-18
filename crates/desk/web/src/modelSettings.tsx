@@ -243,7 +243,7 @@ export function ModelSettings({
               />
             </label>
           </div>
-          {shared && <p className="msShared">此配置与经典版共享，修改后两处同时生效。</p>}
+          {shared && <p className="msShared">保存后会同步更新本机 Hub 中的模型设置。</p>}
           <label>
             <span className="msLine">
               接口地址 <span className="msHint">OpenAI 兼容 · Chat Completions</span>

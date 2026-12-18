@@ -43,7 +43,7 @@ fn public_profile(c: &Connection, raw: &Value, shared: bool, ready: bool) -> Res
     let valid = model_endpoint::base_url(endpoint).is_ok();
     let model = model_endpoint::model(raw["model"].as_str().unwrap_or("")).unwrap_or_default();
     let name = if shared {
-        "经典版共享配置".to_owned()
+        "Hub 共享配置".to_owned()
     } else {
         model_endpoint::name(raw["name"].as_str().unwrap_or(""))?
     };
@@ -182,7 +182,7 @@ impl App {
             "manager-profile-save" if p["id"] == "hub" => self.save_shared(p)?,
             "manager-profile-save" | "manager-profile-remove" => {
                 let remove = op == "manager-profile-remove";
-                ensure!(p["id"] != "hub", "无法删除经典版共享配置");
+                ensure!(p["id"] != "hub", "无法删除 Hub 共享配置");
                 self.manager_once(
                     if remove {
                         "profile-remove"

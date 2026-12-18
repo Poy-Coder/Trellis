@@ -61,7 +61,6 @@ npm.cmd --version
 
 - **只改 Rust** 时，重新执行 `.\scripts\build-desk.ps1`。缺少前端产物时脚本会自动构建。
 - **改动前端** 后，执行 `.\scripts\build-desk.ps1 -RebuildWeb`。依赖未变时也可以在 `crates/desk/web` 中先执行 `npm.cmd run build`，再回到仓库根目录运行打包脚本。Rust 编译时会嵌入 `dist` 文件，单独刷新页面无法更新已编译的程序。
-- **调试经典版** 时，执行 `.\run.ps1 -Classic -Demo`。这个入口增量编译并启动 `hub-ui` 和 `hubd` 的 debug 版本。新版桌面窗口位于 `crates/desk`，经典版位于 `crates/hub-ui`。
 
 默认的桌面演示模式使用端口 `17874`，正式模式使用 `17873`。在仓库内启动，演示模式使用 `data/demo.db`、`data/desk-demo.db` 和 `data/demo-feeds/`。正式模式使用独立的数据库和上报目录。切换模式前先从系统托盘退出工作台，否则新启动只会唤回已有窗口。托盘退出后，Hub 可以继续运行。
 
@@ -87,7 +86,7 @@ $preview = Start-Process -FilePath .\Trellis\Trellis.exe -WindowStyle Hidden -Pa
 请先完成一次前端与桌面打包。Rust 测试会编译包含嵌入资源的桌面程序。
 
 ```powershell
-cargo test --locked --workspace
+cargo test --locked
 node --test "crates/desk/web/tests/*.test.mjs"
 python -X utf8 scripts/smoke_mcp.py --bin-dir Trellis
 python -X utf8 scripts/smoke_upgrade.py --bin-dir Trellis

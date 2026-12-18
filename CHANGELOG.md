@@ -6,6 +6,7 @@
 - 修复已有计划遮住后续请求、旧清单刷新后标题回退等问题。多主题会话生成工单时默认关闭近期摘录，避免混入其他任务。
 - 新增 Claude Code、Gemini CLI 和 OpenCode 本地只读接入，支持识别任务、查看本地记忆与全局指令、复制恢复会话命令和按需配置 MCP。
 - 六个内置来源使用离线图标，接入设置显示默认读取位置和配置说明。没有本地记录的来源保留在侧栏。
+- Windows 与 macOS 统一提供新版工作台。Windows 包只含一套界面，MCP 配置可在「接入设置 → 接入说明」复制。已有模型设置可在「Hub 共享配置」中继续使用。
 - JSON 上报新增保留标识 `claude-code`、`gemini-cli`、`opencode`。升级前请检查自定义来源是否同名，详见[会话上报协议](docs/SESSION_FEED.md)。
 
 ## [0.7.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.7.0) · 2026-12-17
