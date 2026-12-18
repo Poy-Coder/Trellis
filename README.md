@@ -26,15 +26,15 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 
 ## 下载与试用
 
-WorkBuddy 和豆包工作接入已包含在 0.9.0 源码中。下载 0.8.0 的用户请留意版本差异。
-
-在 [Releases](https://github.com/Poy-Coder/Trellis/releases/latest) 选择与你电脑匹配的压缩包。发行页附有 `SHA256SUMS.txt`。
+[Trellis v0.9.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.9.0) 新增 WorkBuddy 和豆包工作。请按系统和处理器选择压缩包，下载后可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.9.0/SHA256SUMS.txt) 核对文件。
 
 | 电脑 | 压缩包 |
 | --- | --- |
-| Windows x64 | `Trellis-v0.8.0-windows-x64.zip` |
-| Apple 芯片 Mac，macOS 14 或更新 | `Trellis-v0.8.0-macos-arm64.zip` |
-| Intel Mac，macOS 14 或更新 | `Trellis-v0.8.0-macos-x86_64.zip` |
+| Windows x64 | [Trellis-v0.9.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.9.0/Trellis-v0.9.0-windows-x64.zip) |
+| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.9.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.9.0/Trellis-v0.9.0-macos-arm64.zip) |
+| Intel Mac，macOS 14 或更新 | [Trellis-v0.9.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.9.0/Trellis-v0.9.0-macos-x86_64.zip) |
+
+升级前请退出工作台和对应的 Hub，备份 `data/`，再成套替换程序。旧的 JSON 上报若使用 `workbuddy` 或 `doubao`，请按[接入说明](docs/INTEGRATION.md#workbuddy-和豆包工作)更换来源标识。
 
 ### macOS
 
@@ -44,7 +44,7 @@ WorkBuddy 和豆包工作接入已包含在 0.9.0 源码中。下载 0.8.0 的�
 
 ### Windows
 
-1. 从 [Releases](https://github.com/Poy-Coder/Trellis/releases/latest) 下载 `Trellis-v0.8.0-windows-x64.zip`，完整解压到当前用户可写的目录。需要 Windows x64 和 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。请保留压缩包中同目录的程序和 DLL。
+1. 下载上表中的 Windows x64 压缩包，完整解压到当前用户可写的目录。需要 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。请保留压缩包中同目录的程序和 DLL。Windows 程序未签名。
 2. 在解压目录打开 PowerShell，运行 `.\Trellis.exe --demo`。演示库和正式库分开，演示模式跳过真实客户端扫描。
 3. 进入「任务看板」，打开一条任务，再点「生成交接工单」。先查看精简版，按需补充下一步、记忆和产物路径。
 4. 想接入自己的工作时，从系统托盘右键选择「退出 Trellis」，然后双击 `Trellis.exe`。直接关闭窗口会保留后台工作台。
