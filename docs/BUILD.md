@@ -108,6 +108,8 @@ python -X utf8 scripts/smoke_manager.py --bin-dir Trellis
 
 界面测试覆盖任务、会话、交接、日常办公、长期维护和管理助手。在真实桌面上仍需单独检查系统托盘、单实例唤回、资源管理器定位和第三方 Agent 跳转。
 
+如需核对本机安装的工作客户端，可显式执行 `cargo test --locked -p trellis local_office_counts -- --ignored --nocapture`。这项诊断只读访问当前用户的本机工作记录，打印会话、请求、清单、记忆、近期文件引用的数量和扫描耗时。默认测试不会执行。WorkBuddy 的 MCP 流程可在隔离演示库用 `python scripts/smoke_mcp.py --bin-dir Trellis --agent workbuddy` 验证。
+
 ## 常见问题
 
 | 现象 | 处理方法 |

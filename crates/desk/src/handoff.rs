@@ -31,6 +31,16 @@ pub fn context(probe: &Value, demo: bool) -> Result<Value> {
             Some("dsh") => {
                 read_dsh(id, &mut snippets);
             }
+            Some(client @ ("workbuddy" | "doubao")) => {
+                let messages = if client == "workbuddy" {
+                    crate::workbuddy::snippets(id)
+                } else {
+                    crate::doubao::snippets(id)
+                };
+                for (user, text) in messages {
+                    snippets.add(if user { User } else { Assistant }, &text);
+                }
+            }
             _ => {}
         }
     }

@@ -30,10 +30,14 @@ ORIGINAL = {"myagents": "MyAgents", "dsh": "DSH", "codex": "Codex"}
 # never rename the other or change which resume command its dialog offers.
 SHARED = str(uuid4())
 OPEN_ID = "ses_" + uuid4().hex
+DOUBAO_ID = "12345678900123456"
 CLIENTS = {
     "Claude Code": ("核对季度采购清单", "部署公司主页", "claude --resume " + SHARED),
     "Gemini CLI": ("整理访谈纪要", "设计招聘海报", "gemini --resume " + SHARED),
     "OpenCode": ("编制销售报表", "起草旅行攻略", "opencode -s " + OPEN_ID),
+    # Navigation in isolated previews falls back to the original title.
+    "WorkBuddy": ("撰写行业周报", "整理招聘计划", "选题讨论"),
+    "豆包工作": ("制作课程海报", "核对报销明细", "制作课程海报"),
 }
 
 
@@ -62,12 +66,19 @@ def fixture(home):
     claude = home / ".claude/projects/-demo" / f"{SHARED}.jsonl"
     gemini = home / ".gemini/tmp/demo/chats" / f"session-2026-01-01T10-01-{SHARED[:8]}.jsonl"
     opencode = home / ".local/share/opencode/opencode.db"
-    for path in (claude, gemini, opencode):
+    work = home / ".workbuddy"
+    project = work / "projects/local" / f"{SHARED}.jsonl"
+    # Another product, another profile. Do not assume the default user or drive.
+    session = home / "local/DoubaoWork/User Data/Profile 2/.doubaowork/agent_mode/workspace/.sessions" / DOUBAO_ID
+    assignment = session / "agents/m_local/system/assignment.md"
+    for path in (claude, gemini, opencode, project, assignment):
         path.parent.mkdir(parents=True)
     for name, path in [
         ("Claude Code", ".claude/CLAUDE.md"),
         ("Gemini CLI", ".gemini/GEMINI.md"),
         ("OpenCode", ".config/opencode/AGENTS.md"),
+        ("WorkBuddy", ".workbuddy/MEMORY.md"),
+        ("豆包工作", session / "memory/MEMORY.md"),
     ]:
         doc = home / path
         doc.parent.mkdir(parents=True, exist_ok=True)
@@ -75,6 +86,22 @@ def fixture(home):
 
     start = datetime.now(timezone.utc) - timedelta(minutes=2)
     workspace = str(home / "demo")
+    with closing(sqlite3.connect(work / "workbuddy.db")) as db:
+        db.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY,cwd TEXT,title TEXT,status TEXT,updated_at INTEGER)")
+        db.execute("INSERT INTO sessions VALUES(?,?,?,?,?)",
+                   (SHARED, workspace, "选题讨论", "completed", int(start.timestamp() * 1000)))
+        db.commit()
+    (work / "artifact-index").mkdir()
+    report = home / "行业 周报.pdf"
+    report.write_bytes(b"report")
+    append(work / "artifact-index" / f"{SHARED}.json", dict(artifacts=[dict(uri=report.as_uri())]))
+    poster = home / "课程海报.png"
+    poster.write_bytes(b"poster")
+    log = assignment.with_name("trajectory.jsonl")
+    args = json.dumps(dict(artifacts=[dict(source=str(poster))]))
+    append(log, dict(role="assistant", tool_calls=[dict(id="c1", function=dict(
+               name="present_files", arguments=args))]))
+    append(log, dict(role="tool", tool_call_id="c1", content="ok"))
     append(claude, dict(type="custom-title", sessionId=SHARED, customTitle="采购讨论"))
     append(gemini, dict(sessionId=SHARED, projectHash="demo", kind="main", startTime=start.isoformat()))
     (gemini.parent.parent / ".project_root").write_text(workspace, encoding="utf-8")
@@ -101,6 +128,12 @@ def fixture(home):
                             message=dict(role="user", content=prompt("Claude Code"))))
         append(gemini, dict(type="user", id=str(uuid4()), timestamp=stamp,
                             content=[dict(text=prompt("Gemini CLI"))]))
+        append(project, dict(type="message", sessionId=SHARED, role="user",
+                             timestamp=int(now.timestamp() * 1000),
+                             content=[dict(type="input_text",
+                                text=f"<user_query>{prompt('WorkBuddy')}</user_query>")]))
+        with assignment.open("a", encoding="utf-8") as f:
+            f.write(f"## [{stamp}] 需求\n{prompt('豆包工作')}\n\n")
         with closing(sqlite3.connect(opencode)) as db:
             ms = int(now.timestamp() * 1000)
             db.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?)",
@@ -128,7 +161,7 @@ def exercise(page, url, home, turn):
         row = page.locator(".sessionRow").filter(has_text=name)
         expect(row.locator(".rowTitle strong")).to_have_text(old)
     assert snapshot(home) == original, "Reading the initial client profiles changed source files"
-    print("PASS six offline client icons and automatic discovery with an older Hub")
+    print("PASS eight offline client icons and automatic discovery with an older Hub")
 
     turn(1)
     turn(2)
@@ -144,7 +177,7 @@ def exercise(page, url, home, turn):
         expect(sheet.locator(".latestTopic")).to_have_text("最近任务")
         # Open the older task: both jobs still belong to the same native session.
         sheet.locator(".linked .taskRow").last.click()
-        expect(sheet.locator("code").filter(has_text=command)).to_have_text(command)
+        expect(sheet.locator("code").filter(has_text=command).first).to_have_text(command)
         page.keyboard.press("Escape")
         expect(sheet.locator(".linked .taskRow")).to_have_count(2)
         page.keyboard.press("Escape")
@@ -157,11 +190,18 @@ def exercise(page, url, home, turn):
     assert snapshot(home) == updated, "Trellis modified source files or created SQLite sidecars"
     print("PASS dedicated client memory files and unchanged source profiles")
 
+    sidebar.get_by_title("产物与清理", exact=True).click()
+    for name in ("行业 周报.pdf", "课程海报.png"):
+        expect(page.locator(".afEntry").filter(has_text=name)).to_have_count(1)
+    assert snapshot(home) == updated
+    print("PASS WorkBuddy and Doubao Work file references from private local indexes")
+
     sidebar.get_by_title("接入设置", exact=True).click()
     page.get_by_role("button", name="Claude Code 接入说明").click()
     dialog = page.get_by_role("dialog")
     for name, location in [("Claude Code", ".claude/projects"), ("Gemini CLI", ".gemini/tmp"),
-                           ("OpenCode", "opencode.db")]:
+                           ("OpenCode", "opencode.db"), ("WorkBuddy", "workbuddy.db"),
+                           ("豆包工作", "DoubaoWork")]:
         button = dialog.get_by_role("button", name=name, exact=True)
         button.click()
         expect(button).to_have_attribute("aria-pressed", "true")
@@ -173,7 +213,7 @@ def exercise(page, url, home, turn):
         page.set_viewport_size(dict(width=1220, height=height))
         scroll = sidebar.locator(".navScroll")
         assert scroll.evaluate("n => n.scrollHeight <= n.clientHeight + 1"), height
-    print("PASS local setup hints for all CLI clients and six visible sidebar entries")
+    print("PASS local setup hints and eight visible sidebar entries")
 
 
 def main():
@@ -193,11 +233,14 @@ def main():
         stack.callback(stub.shutdown)
         ui = port()
         url = f"http://{HOST}:{ui}"
-        env = dict(os.environ, USERPROFILE=str(home), HOME=str(home), APPDATA=tmp, LOCALAPPDATA=tmp,
+        env = dict(os.environ, USERPROFILE=str(home), HOME=str(home), APPDATA=tmp,
+                   LOCALAPPDATA=str(home / "local"),
                    MYAGENTS_HOME=str(home / ".myagents"), CODEX_HOME=str(home / ".codex"),
                    CLAUDE_CONFIG_DIR=str(home / ".claude"), GEMINI_CLI_HOME=str(home),
                    XDG_DATA_HOME=str(home / ".local/share"), XDG_CONFIG_HOME=str(home / ".config"),
                    OPENCODE_DB="opencode.db")
+        for key in ("TRELLIS_WORKBUDDY_HOME", "TRELLIS_DOUBAO_HOME"):
+            env.pop(key, None)
         proc = subprocess.Popen(
             [exe, "--data-dir", root / "data", "--port", str(stub.server_port), "--preview", ui],
             cwd=root, env=env, creationflags=subprocess.CREATE_NO_WINDOW,

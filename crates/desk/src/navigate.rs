@@ -51,6 +51,11 @@ fn codex_url(id: &str) -> Result<String> {
     Ok(format!("codex://threads/{id}"))
 }
 
+fn workbuddy_url(id: &str) -> Result<String> {
+    ensure!(crate::workbuddy::valid_id(id), "WorkBuddy 会话 ID 无效");
+    Ok(format!("workbuddy://chat/{id}"))
+}
+
 #[cfg(target_os = "macos")]
 fn shell_open(url: &str) -> Result<()> {
     // Only codex_url() can supply a URL. Never pass a prompt or a file path.
@@ -66,6 +71,11 @@ fn activate_client(dsh: bool) -> &'static str {
     // DSH and MyAgents don't have a verified per-session link here. Only
     // activate a known application. The search string stays in Trellis.
     let name = if dsh { "DeepSeek Harness" } else { "MyAgents" };
+    activate_mac(name)
+}
+
+#[cfg(target_os = "macos")]
+fn activate_mac(name: &str) -> &'static str {
     if std::process::Command::new("/usr/bin/open")
         .args(["-a", name])
         .status()
@@ -95,13 +105,13 @@ fn shell_open(url: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn registered_myagents() -> Result<PathBuf> {
+fn registered_app(key: PCWSTR, executable: &str) -> Result<PathBuf> {
     let mut buf = [0u16; 2048];
     let mut len = (buf.len() * 2) as u32;
     unsafe {
         RegGetValueW(
             HKEY_CLASSES_ROOT,
-            w!("myagents\\shell\\open\\command"),
+            key,
             PCWSTR::null(),
             RRF_RT_REG_SZ,
             None,
@@ -115,15 +125,17 @@ fn registered_myagents() -> Result<PathBuf> {
     let path = PathBuf::from(
         raw.strip_prefix('"')
             .and_then(|s| s.split('"').next())
-            .context("未找到 MyAgents")?,
+            .context("未找到客户端程序")?,
     );
     ensure!(
         path.is_absolute()
+            && matches!(path.components().next(), Some(std::path::Component::Prefix(p))
+                if matches!(p.kind(), std::path::Prefix::Disk(_)))
             && path.is_file()
             && path
                 .file_name()
-                .is_some_and(|f| f.eq_ignore_ascii_case("myagents.exe")),
-        "未找到 MyAgents 程序"
+                .is_some_and(|f| f.eq_ignore_ascii_case(executable)),
+        "未找到客户端程序"
     );
     Ok(path)
 }
@@ -384,7 +396,7 @@ unsafe fn locate(dsh: bool, term: &str, title: &str, unique: bool) -> Result<&'s
     let registered = if dsh {
         None
     } else {
-        Some(registered_myagents()?)
+        Some(registered_app(w!("myagents\\shell\\open\\command"), exe)?)
     };
     let mut root = app_window(&ui, exe, registered.as_deref())?;
     if root.is_none() {
@@ -498,6 +510,53 @@ fn unique_title<'a>(titles: impl Iterator<Item = &'a str>, title: &str) -> bool 
             == 1
 }
 
+// Use a verified index entry only. Session titles are displayed in Trellis,
+// never interpolated into a shell command or placed on the clipboard here.
+fn office_client(agent: &str, id: &str, title: &str) -> Result<Value> {
+    let workbuddy = agent == "workbuddy";
+    let link = if workbuddy { Some(workbuddy_url(id)?) } else { None };
+    let standalone = !workbuddy && crate::doubao::standalone(id);
+    #[cfg(windows)]
+    let opened = {
+        let program = if workbuddy {
+            registered_app(w!("workbuddy\\shell\\open\\command"), "WorkBuddy.exe")
+        } else if standalone {
+            registered_app(w!("doubaoworkapp\\shell\\open\\command"), "DoubaoWork.exe")
+                .or_else(|_| registered_app(w!("doubaowork\\shell\\open\\command"), "DoubaoWork.exe"))
+        } else {
+            registered_app(w!("doubaoapp\\shell\\open\\command"), "Doubao.exe")
+        };
+        program.is_ok_and(|exe| {
+            let mut cmd = std::process::Command::new(exe);
+            if let Some(url) = &link {
+                cmd.arg(url);
+            }
+            cmd.spawn().is_ok()
+        })
+    };
+    #[cfg(target_os = "macos")]
+    let opened = if let Some(url) = &link {
+        std::process::Command::new("/usr/bin/open")
+            .args(["-a", "WorkBuddy", url])
+            .status()
+            .is_ok_and(|s| s.success())
+    } else if standalone {
+        activate_mac("DoubaoWork") == "activated" || activate_mac("豆包工作") == "activated"
+    } else {
+        activate_mac("Doubao") == "activated" || activate_mac("豆包") == "activated"
+    };
+    if workbuddy && opened {
+        return Ok(json!({"mode":"invoked","message":"已请求 WorkBuddy 打开原会话"}));
+    }
+    let term = if !title.is_empty() && crate::extract::safe_text(title)
+        && !title.chars().any(char::is_control) { title } else { id };
+    Ok(if opened {
+        json!({"mode":"activated","term":term,"message":"已请求打开客户端，请按原标题查找工作任务"})
+    } else {
+        json!({"mode":"manual","term":term,"message":"未找到匹配的桌面客户端，请在原客户端查找"})
+    })
+}
+
 pub fn jump(p: &Value) -> Result<Value> {
     static NAVIGATION: Mutex<()> = Mutex::new(());
     let _guard = NAVIGATION
@@ -509,12 +568,15 @@ pub fn jump(p: &Value) -> Result<Value> {
         "codex" => crate::codex::scan()?,
         "dsh" => crate::dsh::scan()?,
         "myagents" => crate::myagents::scan()?,
+        "workbuddy" => crate::workbuddy::scan()?.0,
+        "doubao" => crate::doubao::scan()?.0,
         _ => return Err(anyhow!("该来源未提供桌面跳转")),
     };
-    ensure!(
-        sessions.iter().any(|s| s.id == sid),
-        "客户端索引没有匹配此会话，请复制会话 ID 手动查找"
-    );
+    let source = sessions.iter().find(|s| s.id == sid)
+        .context("客户端索引没有匹配此会话，请复制会话 ID 手动查找")?;
+    if matches!(agent, "workbuddy" | "doubao") {
+        return office_client(agent, sid, &source.title);
+    }
     #[cfg(windows)]
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?
@@ -567,6 +629,10 @@ mod tests {
     use super::*;
     #[test]
     fn allow_only_thread_ids() {
+        let id = "00000000-0000-4000-9000-000000000000";
+        assert_eq!(workbuddy_url(id).unwrap(), format!("workbuddy://chat/{id}"));
+        assert!(workbuddy_url(&format!("{id}?prompt=run")).is_err());
+        assert!(workbuddy_url("../automation").is_err());
         assert!(codex_url("thread?prompt=run").is_err());
         assert_eq!(
             codex_url("00000000-0000-4000-9000-000000000000").unwrap(),

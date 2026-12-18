@@ -9,6 +9,7 @@ import {
   RotateCcw,
 } from 'lucide-react'
 import { scopedArtifacts, type Snapshot } from './artifacts'
+import { clients, supportsMcp } from './clients'
 import {
   type Desk,
   type Job,
@@ -565,7 +566,7 @@ function Composer({ source: f }: { source: Facts }) {
   const [linked, setLinked] = useState(true)
   const [path, setPath] = useState(true)
   const s = f.session
-  const available = !f.demo && !!s && ['myagents', 'codex', 'dsh'].includes(s.agent)
+  const available = !f.demo && !!s && !!clients.get(s.agent)?.history
   const [history, setHistory] = useState(available && !f.summary && !f.shared)
   const [fragments, setFragments] = useState<string[]>()
   const [edited, setEdited] = useState<string>()
@@ -630,7 +631,7 @@ function Composer({ source: f }: { source: Facts }) {
           </strong>
           <small className="ellipsis">{[f.agent, f.status].filter(Boolean).join(' · ')}</small>
         </div>
-        {f.mcp && (
+        {f.mcp && supportsMcp(target) && (
           <div className="tabs">
             <button
               disabled={locked}
@@ -657,7 +658,11 @@ function Composer({ source: f }: { source: Facts }) {
           <select
             aria-label="目标 Agent"
             value={target}
-            onChange={(e) => setTarget(e.target.value)}
+            onChange={(e) => {
+              const id = e.target.value
+              setTarget(id)
+              if (!supportsMcp(id)) setMcp(false)
+            }}
           >
             <option value="">任意 Agent</option>
             {d.agents.map((a) => (

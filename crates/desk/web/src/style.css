@@ -343,7 +343,7 @@ nav button {
   overflow: auto;
   scrollbar-width: thin;
 }
-@media (max-height: 980px) {
+@media (max-height: 1080px) {
   .sidebar .brand {
     height: 69px;
   }
@@ -351,18 +351,21 @@ nav button {
     gap: 2px;
   }
   .navScroll nav button {
-    height: clamp(31px, calc((100vh - 304px) / 15), 42px);
+    height: clamp(28px, calc((100vh - 304px) / var(--nav-rows)), 42px);
   }
   .navScroll .sep {
     margin: 14px 25px 10px;
   }
 }
-@media (max-height: 765px) {
+@media (max-height: 810px) {
   .sidebar .brand {
     height: 56px;
   }
   .navScroll nav {
     gap: 1px;
+  }
+  .navScroll nav button {
+    height: clamp(28px, calc((100vh - 252px) / var(--nav-rows)), 38px);
   }
   .sidebar .bottom {
     padding-bottom: 6px;
@@ -624,6 +627,12 @@ h2 {
 }
 .ac-opencode {
   --chart: #59647d;
+}
+.ac-workbuddy {
+  --chart: #147d94;
+}
+.ac-doubao {
+  --chart: #536cdb;
 }
 .agentHead {
   width: 100%;
@@ -1227,7 +1236,7 @@ em {
 }
 .clientPicker {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 14px;
 }
@@ -1235,7 +1244,7 @@ em {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 5px;
   height: 49px;
   font-weight: 500;
   font-size: 13px;
@@ -1616,6 +1625,10 @@ footer .btn {
 @media (max-width: 1320px) {
   .app:not(.small) {
     grid-template-columns: 197px minmax(0, 1fr);
+  }
+  .sources button {
+    gap: 9px;
+    padding-inline: 11px;
   }
   .agentCard {
     padding: 18px;

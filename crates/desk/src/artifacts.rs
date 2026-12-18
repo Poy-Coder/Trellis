@@ -30,6 +30,31 @@ fn rooted(s: &str) -> bool {
     drive(s) || unix_root(s)
 }
 
+// A structured file entry has exactly one path. Do not split on punctuation
+// or search its contents for additional file names as we do for prose.
+fn published_file(raw: &str) -> Option<String> {
+    if raw.len() > PATH_LIMIT || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let path = if let Some(tail) = raw.strip_prefix("file:///") {
+        if tail.starts_with('/') || tail.contains(['#', '?', '\\']) {
+            return None;
+        }
+        let decoded = decode(tail)?;
+        if drive(&decoded) {
+            decoded
+        } else {
+            format!("/{decoded}")
+        }
+    } else {
+        raw.to_string()
+    };
+    if !rooted(&path) || !crate::extract::safe_text(&path) {
+        return None;
+    }
+    resolve(&path, "", None)
+}
+
 fn decode(s: &str) -> Option<String> {
     let mut bytes = s.bytes();
     let mut out = Vec::with_capacity(s.len());
@@ -530,6 +555,30 @@ impl<'a> Index<'a> {
             }
         }
         if demo.is_none() {
+            let mut office: Vec<_> = sessions
+                .iter()
+                .filter(|s| matches!(field(s, "agent"), "workbuddy" | "doubao")
+                    && !field(s, "detail").starts_with("来自 MCP 任务引用"))
+                .collect();
+            office.sort_by_key(|s| std::cmp::Reverse(field(s, "updated_at")));
+            // These clients record actual exports. Keep their I/O budget
+            // separate from the older readers' recent-reply sampling.
+            if office.len() > 128 {
+                index.partial.insert("工作会话产物");
+            }
+            for session in office.into_iter().take(128) {
+                let agent = field(session, "agent");
+                let id = field(session, "id");
+                let files = if agent == "workbuddy" {
+                    crate::workbuddy::artifacts(id)
+                } else {
+                    crate::doubao::artifacts(id)
+                };
+                let mut source = Source::new("session", session, agent, id);
+                source.title = format!("会话产物 · {}", source.title);
+                let paths = files.iter().filter_map(|s| published_file(s)).collect();
+                index.references(&source, field(session, "workspace"), paths);
+            }
             let mut native: Vec<_> = sessions
                 .iter()
                 .filter(|s| {
@@ -720,6 +769,20 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_office_files_are_single_local_references() {
+        assert_eq!(published_file("file:///D:/demo/Q1%20final%2C%20Q2.pdf").as_deref(),
+            Some(r"D:\demo\Q1 final, Q2.pdf"));
+        assert_eq!(published_file("file:///Users/demo/文档%20A.pdf").as_deref(),
+            Some("/Users/demo/文档 A.pdf"));
+        assert_eq!(published_file("D:/demo/导出.pptx").as_deref(), Some(r"D:\demo\导出.pptx"));
+        for entry in ["https://other/hello.pdf", "file://host/secret.txt", "file:////host/docs",
+            "file:///D:/demo/%2e%2e/report.pdf", "file:///Users/demo/.ssh/id_rsa", "../test.csv",
+            "file:///D:/demo/test#1", "file:///D:/demo/%00.png"] {
+            assert!(published_file(entry).is_none(), "{entry}");
+        }
+    }
 
     #[test]
     fn mac_paths_support_workspaces_markdown_and_finder_uris() {

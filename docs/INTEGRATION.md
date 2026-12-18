@@ -11,9 +11,27 @@
 
 ## 只读查看
 
-MyAgents、DSH、Codex、Claude Code、Gemini CLI 和 OpenCode 已有内置适配器。它们在「接入设置」中默认可见，首次本地识别不需要 MCP，也不会启动客户端。第一次使用可打开一段已知会话，在工作台核对标题、来源与更新时间。新客户端可指定本地文件或目录，在接入助手中试读 JSON、JSONL、标准 SQLite 或 UTF-8 文本。核对标题、编号、状态与所属会话，再保存映射。
+MyAgents、DSH、Codex、Claude Code、Gemini CLI、OpenCode、WorkBuddy 和豆包工作已内置适配器。它们在「接入设置」中默认可见，首次本地识别不需要 MCP，也不会启动客户端。第一次使用可打开一段已知会话，在工作台核对标题、来源与更新时间。新客户端可指定本地文件或目录，在接入助手中试读 JSON、JSONL、标准 SQLite 或 UTF-8 文本。核对标题、编号、状态与所属会话，再保存映射。
 
 把识别出的任务关联到中枢任务后，后续查询和交接可以沿关联返回源记录。字段不全、同名会话或客户端格式变更时，先核对任务详情里的依据。详见[读取范围、映射和原会话定位](DESKTOP.md)。
+
+## WorkBuddy 和豆包工作
+
+在客户端里完成一次本地操作，等记录落盘后在 Trellis 点同步。进入「全部会话」按来源筛选，旧标题和当前任务都可用于搜索。进入「产物与清理」查看客户端明确记录且仍存在的文件。普通请求需要确认，执行轮次结束不会自动完成旧任务。
+
+| 来源 | Windows 常见数据根目录 | macOS 常见数据根目录 |
+| --- | --- | --- |
+| WorkBuddy | `%USERPROFILE%\.workbuddy` | `~/.workbuddy` |
+| 豆包工作独立客户端 | `%LOCALAPPDATA%\DoubaoWork\User Data` 或 `%APPDATA%\DoubaoWork` | `~/Library/Application Support/DoubaoWork` |
+| 豆包电脑版的工作模式 | `%LOCALAPPDATA%\Doubao\User Data` 或 `%APPDATA%\Doubao` | `~/Library/Application Support/Doubao` |
+
+**WorkBuddy** 会话以 `workbuddy.db` 为准。切换到自定义目录时，将 `TRELLIS_WORKBUDDY_HOME` 设为包含此文件的绝对目录。点「打开原会话」时，Trellis 会先核对本地索引，再请求客户端打开 `workbuddy://chat/<会话编号>`。此链接取决于客户端版本和注册情况。如果没有定位成功，可在 [WorkBuddy 全局搜索](https://www.workbuddy.cn/docs/workbuddy/Task-Management)中查找原标题。
+
+**豆包工作** 覆盖[官方介绍的两种桌面入口](https://www.bytedance.com/newsroom/introducing-doubao-work?locale=zh)。按[火山引擎目录说明](https://docs.volcengine.com/docs/agent-toolkit/force-skill-installation-guide?lang=zh)，独立端从配置目录下的 `.doubaowork/agent_mode/workspace/.sessions` 读取。在豆包内使用工作模式时，对应目录是 `.doubao/agent_mode/workspace/.sessions`。支持默认配置、`Profile 2` 等编号配置和数字目录。多个本地配置可能同时出现在工作台。要限定到某个配置，请将 `TRELLIS_DOUBAO_HOME` 设为该配置中 `workspace` 或 `.sessions` 的绝对路径。相同会话编号取最近更新的一份。
+
+豆包工作只读取本地工作记录。普通聊天、仅在云端或飞书中的记录不在读取范围内。点击原会话会尝试打开来源客户端，请切换到创建任务的账号，用界面提供的原标题查找。交接时使用文本工单。Trellis 不会把工单自动发给客户端。
+
+自定义目录通过启动 Trellis 的进程环境传入。设置后请从托盘或程序坞完全退出并重新启动。指定无效目录后不会回退到其他账号。若旧上报使用 `workbuddy` 或 `doubao`，请先更换上报标识和文件名，避免与内置来源冲突。
 
 ## 连接 MCP
 
@@ -30,6 +48,7 @@ MyAgents、DSH、Codex、Claude Code、Gemini CLI 和 OpenCode 已有内置适�
 | [Claude Code](https://code.claude.com/docs/en/mcp) | 在用户级 `~/.claude.json` 的 `mcpServers` 下合并 `trellis`，使用 HTTP 传输。在 Claude Code 里用 `/mcp` 检查。 |
 | [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/) | 合并到 `~/.gemini/settings.json` 的 `mcpServers`。使用 `httpUrl` 连接本机服务。 |
 | [OpenCode](https://opencode.ai/docs/mcp-servers/) | 合并到 `~/.config/opencode/opencode.json` 的 `mcp`，保留 `type` 为 `remote` 和专用请求头。 |
+| [WorkBuddy](https://open.workbuddy.cn/docs/connector) | 在客户端的连接器管理中添加自定义 MCP，合并 `mcpServers.trellis`，保留 `streamableHttp`、本机地址和请求头。仅在可连接本机 Hub 的任务中启用。 |
 
 客户端版本不同，入口可能变化。生成的片段可能含完整的 `Authorization` 请求头。**不要把配置片段、令牌或截图贴到 Issue、公开仓库或聊天里。** 本机 Hub 的管理接口面向同一台受信任电脑上的程序，请勿将其转发到公网或局域网。
 

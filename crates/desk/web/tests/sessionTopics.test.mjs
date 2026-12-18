@@ -141,6 +141,46 @@ test('assistant finds current, original and earlier subjects with the original s
   }
 })
 
+test('WorkBuddy and Doubao keep separate tasks, search results and handoffs for shared IDs', () => {
+  const data = fixture()
+  data.hub.agents = [{ id: 'workbuddy', name: 'WorkBuddy' }]
+  data.feeds = [{ id: 'doubao', name: '豆包工作' }]
+  data.sessions = data.sessions.map((s, i) => ({ ...s, agent: i ? 'doubao' : 'workbuddy' }))
+  data.extracted = [
+    { ...first, agent: 'workbuddy' },
+    { ...first, agent: 'doubao', title: '撰写市场分析' },
+    { ...next, agent: 'doubao', title: '复核财务报表' },
+  ]
+  data.feed_docs.push({
+    source_id: 'doubao',
+    title: '格式',
+    content: '按季度汇总',
+    captured_at: updated_at,
+  })
+  const d = index(data)
+  const [wb, db] = d.sessions
+  assert.equal(itemTitle(wb), first.title)
+  assert.equal(itemTitle(db), '复核财务报表')
+  assert.equal(originalTitle(db), title)
+  assert.equal(d.sessionTasks(wb).length, 1)
+  const [current, earlier] = d.sessionTasks(db)
+  for (const query of ['豆包', 'Doubao']) {
+    assert.deepEqual(
+      d.sessions.filter((s) => d.sessionMatch(s, query)),
+      [db],
+    )
+    assert.equal(d.taskMatch(current, query), true)
+    assert.equal(d.docMatch(d.docs[0], query), true)
+  }
+  assert.equal(d.inAgent(current, 'workbuddy'), false)
+  assert.equal(d.inAgent(current, 'doubao'), true)
+  const packet = prepareHandoff(d, { type: 'handoff', id: earlier.id })
+  assert.equal(packet.agent, '豆包工作')
+  assert.equal(packet.title, '撰写市场分析')
+  assert.equal(packet.shared, true)
+  assert.equal(packet.sessionTitle, '')
+})
+
 test('feeds without turn order need distinct timestamps to select a new subject', () => {
   const data = fixture()
   data.extracted = data.extracted.map((x) => ({ ...x, topic_order: 0 }))

@@ -457,12 +457,14 @@ export function index(data: Data) {
       s.workspace,
       s.detail,
       s.id,
+      s.agent,
       agentName(s.agent),
       ...sessionTasks(s).map((t) => t.title),
       ...sessionJobs(s).map((j) => j.name),
     )
-  const taskMatch = (t: Task, q: string) =>
-    matches(
+  const taskMatch = (t: Task, q: string) => {
+    const agent = taskAgent(t)
+    return matches(
       q,
       t.title,
       t.summary,
@@ -470,12 +472,14 @@ export function index(data: Data) {
       t.id,
       t.blocked_reason,
       t.found?.source,
-      agentName(taskAgent(t)),
+      agent,
+      agentName(agent),
       projectName(t.project_id),
       ...t.labels,
     )
+  }
   const docMatch = (d: Doc, q: string) =>
-    matches(q, d.title, d.rel_path, d.workspace, d.content, agentName(d.source_id))
+    matches(q, d.title, d.rel_path, d.workspace, d.content, d.source_id, agentName(d.source_id))
   const alerts: Alert[] = []
   for (const j of jobs) {
     if ((j.status === 'blocked' || j.last?.ok === false) && !jobSeen(j)) {

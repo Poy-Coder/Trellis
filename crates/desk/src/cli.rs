@@ -1,4 +1,4 @@
-//! Local CLI integrations. Cache only the bounded display data, never raw transcripts.
+//! Read-only client integrations. Cache only bounded display data, never raw transcripts.
 use crate::{myagents::regular_path, Extracted, Session};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
@@ -11,10 +11,12 @@ use std::{
 };
 
 type Reader = fn() -> anyhow::Result<(Vec<Session>, Vec<Extracted>)>;
-pub const CLIENTS: [(&str, &str, Reader); 3] = [
+pub const CLIENTS: [(&str, &str, Reader); 5] = [
     ("claude-code", "Claude Code", crate::claude::scan),
     ("gemini-cli", "Gemini CLI", crate::gemini::scan),
     ("opencode", "OpenCode", crate::opencode::scan),
+    ("workbuddy", "WorkBuddy", crate::workbuddy::scan),
+    ("doubao", "豆包工作", crate::doubao::scan),
 ];
 
 pub fn is_native(id: &str) -> bool {
@@ -65,6 +67,8 @@ impl Cache {
                 .join("opencode");
             result.docs = memory(&claude, &gemini, &opencode);
         }
+        result.docs.extend(crate::workbuddy::memory());
+        result.docs.extend(crate::doubao::memory());
         self.0 = Some((Instant::now(), result.clone()));
         result
     }
@@ -146,7 +150,7 @@ fn memory(claude: &Path, gemini: &Path, opencode: &Path) -> Vec<Value> {
     docs
 }
 
-fn read_doc(agent: &str, path: &Path, layer: &str) -> Option<Value> {
+pub(crate) fn read_doc(agent: &str, path: &Path, layer: &str) -> Option<Value> {
     const MAX: u64 = 64 * 1024;
     if !regular_path(path, false) {
         return None;
@@ -196,6 +200,37 @@ fn read_doc(agent: &str, path: &Path, layer: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Optional on-device diagnostic. Never print titles, paths, account IDs,
+    /// message text or memory contents, even if a source is unreadable.
+    #[test]
+    #[ignore = "explicit opt-in to scan the current user's local work clients"]
+    fn local_office_counts() {
+        for (id, _, scan) in CLIENTS {
+            if !matches!(id, "workbuddy" | "doubao") {
+                continue;
+            }
+            let start = Instant::now();
+            let (sessions, tasks) = scan().expect("work client scan failed");
+            let memory = if id == "workbuddy" {
+                crate::workbuddy::memory()
+            } else {
+                crate::doubao::memory()
+            };
+            let elapsed = start.elapsed();
+            let files: usize = sessions.iter().take(12).map(|s| {
+                if id == "workbuddy" {
+                    crate::workbuddy::artifacts(&s.id).len()
+                } else {
+                    crate::doubao::artifacts(&s.id).len()
+                }
+            }).sum();
+            assert!(tasks.iter().all(|t| t.agent == id && sessions.iter().any(|s| s.id == t.session)));
+            println!("{id}: {} sessions, {} requests, {} list items, {} memories, {} recent file references, scan {:?}",
+                sessions.len(), tasks.iter().filter(|t| t.topic_order > 0).count(),
+                tasks.iter().filter(|t| !t.status.is_empty()).count(), memory.len(), files, elapsed);
+        }
+    }
+
     #[test]
     fn memory_is_limited_to_known_roots_and_plain_markdown() {
         let tmp = env::temp_dir().join(uuid::Uuid::new_v4().to_string());

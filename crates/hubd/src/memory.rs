@@ -163,7 +163,7 @@ pub fn import_pack_file(conn: &mut Connection, path: &Path) -> Result<ImportSumm
 }
 
 pub(crate) fn refresh_counts(conn: &Connection) -> Result<()> {
-    for source_id in ["myagents", "dsh", "codex", "assistant", "claude-code", "gemini-cli", "opencode"] {
+    for source_id in ["myagents", "dsh", "codex", "assistant", "claude-code", "gemini-cli", "opencode", "workbuddy"] {
         let count = latest_count(conn, source_id)?;
         conn.execute(
             "UPDATE memory_sources SET snapshot_count = ?1 WHERE id = ?2",
@@ -178,7 +178,7 @@ pub(crate) fn refresh_counts(conn: &Connection) -> Result<()> {
 /// that arrive through MCP rather than from memory files on disk.
 pub fn ingest_inbox_memory(conn: &Connection, item: &InboxItem) -> Result<bool> {
     let (source_id, agent_name) = match item.agent_id.as_str() {
-        "myagents" | "dsh" | "codex" | "claude-code" | "gemini-cli" | "opencode" => {
+        "myagents" | "dsh" | "codex" | "claude-code" | "gemini-cli" | "opencode" | "workbuddy" => {
             let name: Option<String> = conn
                 .query_row(
                     "SELECT name FROM agents WHERE id = ?1",
@@ -284,7 +284,7 @@ pub fn ensure_sources(conn: &Connection) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO memory_sources (id, name, kind, workspace, accent, snapshot_count, note, ord)
          SELECT id, name, 'MCP 提交', 'Hub 收件箱', accent, 0, '采纳后保存记忆快照', ord + 1
-         FROM agents WHERE id IN ('claude-code','gemini-cli','opencode')",
+         FROM agents WHERE id IN ('claude-code','gemini-cli','opencode','workbuddy')",
         [],
     )?;
     Ok(())

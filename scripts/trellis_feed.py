@@ -12,6 +12,7 @@ LIMIT = 8 * 1024 * 1024
 STATES = ("active", "waiting", "done", "failed", "idle", "unknown")
 TASK_STATES = ("todo", "doing", "review", "done")
 RESERVED = {"codex", "myagents", "dsh", "claude-code", "gemini-cli", "opencode",
+            "workbuddy", "doubao",
             "all", "local", "__proto__", "constructor"}
 
 

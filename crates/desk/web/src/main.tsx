@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   LayoutDashboard,
@@ -42,6 +42,7 @@ const nav = {
   memory: BookOpen,
   artifacts: Files,
 }
+const navPages = Object.keys(nav) as Array<keyof typeof nav>
 const views = {
   upkeep: UpkeepPage,
   artifacts: Artifacts,
@@ -221,9 +222,12 @@ function App() {
             <strong>Trellis</strong>
             {h.server.demo && <small>演示</small>}
           </button>
-          <div className="navScroll">
+          <div
+            className="navScroll"
+            style={{ '--nav-rows': navPages.length + agents.length } as CSSProperties}
+          >
             <nav>
-              {(Object.keys(nav) as Array<keyof typeof nav>).map((k) => {
+              {navPages.map((k) => {
                 const Icon = nav[k]
                 return (
                   <button

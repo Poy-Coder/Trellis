@@ -93,7 +93,7 @@ fn scan_home(home: &Path) -> Result<(Vec<Session>, Vec<Extracted>)> {
             continue;
         };
         seen.insert(id);
-        let mut list = read_tasks(&tasks, &session.id, &mut budget);
+        let mut list = read_tasks(&tasks, &session.id, &mut budget, AGENT, "Claude Code 任务");
         // The task file is authoritative, but its mtime is not a topic switch.
         requests.retain(|r| {
             if let Some(t) = list.iter_mut().find(|t| t.title == r.title) {
@@ -112,7 +112,7 @@ fn scan_home(home: &Path) -> Result<(Vec<Session>, Vec<Extracted>)> {
 
 // Preserve the opening title and recent turns. Discard both partial records
 // around a gap and do not attempt to follow parent UUIDs across that gap.
-fn sample(path: &Path, limit: usize) -> std::io::Result<(Vec<u8>, Option<usize>)> {
+pub(crate) fn sample(path: &Path, limit: usize) -> std::io::Result<(Vec<u8>, Option<usize>)> {
     let mut file = fs::File::open(path)?;
     let size = file.metadata()?.len();
     let mut data = vec![];
@@ -369,7 +369,13 @@ fn parse(
 
 // The on-disk schema is best effort. Never guess a shared team task-list ID
 // or use tool prompts as proof that a TaskCreate/TaskUpdate succeeded.
-fn read_tasks(root: &Path, id: &str, budget: &mut usize) -> Vec<Extracted> {
+pub(crate) fn read_tasks(
+    root: &Path,
+    id: &str,
+    budget: &mut usize,
+    agent: &str,
+    source: &str,
+) -> Vec<Extracted> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Item {
@@ -432,13 +438,13 @@ fn read_tasks(root: &Path, id: &str, budget: &mut usize) -> Vec<Extracted> {
             item.id,
             (
                 Extracted {
-                    agent: AGENT.into(),
+                    agent: agent.into(),
                     session: id.into(),
                     key: format!("task-{key}"),
                     title,
                     status: status.into(),
                     blocked: false,
-                    source: "Claude Code 任务".into(),
+                    source: source.into(),
                     updated_at: stamp(at.into()),
                     topic_order: 0,
                 },

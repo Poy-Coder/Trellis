@@ -12,7 +12,7 @@ Trellis 的[项目许可证](LICENSE)适用于本项目的原创部分。第三�
 
 ## 客户端标识
 
-[内置客户端图标](crates/desk/agents/)只用于标识对应的接入来源。MyAgents、DeepSeek Harness 和 OpenAI Codex 使用各自桌面程序随附的应用图标。其余图标分别取自 [Claude 官网](https://claude.com/icon.png)、[Gemini CLI 品牌资源](https://geminicli.com/brand-kit/) 与 [OpenCode 品牌资源](https://opencode.ai/brand)。标识及商标归各自权利人所有，使用这些标识不代表官方背书。工作台运行时只从本机加载图标。
+[内置客户端图标](crates/desk/agents/)只用于标识对应的接入来源。MyAgents、DeepSeek Harness、OpenAI Codex、WorkBuddy 和豆包使用各自桌面程序随附的应用图标。豆包图标标识两个桌面入口的本地工作记录。其余图标分别取自 [Claude 官网](https://claude.com/icon.png)、[Gemini CLI 品牌资源](https://geminicli.com/brand-kit/) 与 [OpenCode 品牌资源](https://opencode.ai/brand)。标识及商标归各自权利人所有，使用这些标识不代表官方背书。工作台运行时只从本机加载图标。
 
 ## 生成发布清单
 

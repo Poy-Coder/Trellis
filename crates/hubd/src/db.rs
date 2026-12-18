@@ -312,6 +312,30 @@ fn ensure_agents(conn: &Connection) -> Result<()> {
             transport: "HTTP MCP",
             ord: 5,
         },
+        AgentSeed {
+            id: "workbuddy",
+            name: "WorkBuddy",
+            kind: "workbuddy",
+            tagline: "腾讯 WorkBuddy",
+            description: "跟进本机工作会话、任务清单、产物和记忆。",
+            accent: "#129B82",
+            capabilities: &["工作会话", "任务清单", "产物", "记忆", "MCP 工具"],
+            model_hint: "WorkBuddy",
+            transport: "HTTP MCP",
+            ord: 6,
+        },
+        AgentSeed {
+            id: "doubao",
+            name: "豆包工作",
+            kind: "doubao",
+            tagline: "豆包工作",
+            description: "只读查看本机工作任务、交付文件和任务记忆。",
+            accent: "#3377DB",
+            capabilities: &["工作会话", "任务清单", "产物", "任务记忆"],
+            model_hint: "豆包工作",
+            transport: "本机只读",
+            ord: 7,
+        },
     ];
     for seed in &seeds {
         insert_agent_if_missing(conn, seed)?;
@@ -688,7 +712,7 @@ impl Store {
             .query_row(
                 "SELECT id, name, kind, tagline, description, accent, status, last_seen,
                         capabilities_json, model_hint, transport
-                 FROM agents WHERE token = ?1",
+                 FROM agents WHERE token = ?1 AND kind != 'doubao'",
                 params![token],
                 map_agent,
             )
@@ -780,9 +804,13 @@ impl Store {
                     "启用后，新会话可以发现 Trellis 工具。保留客户端的审批设置，先用 get_context 核对连接。".into(),
                 ],
             ),
-            "claude-code" | "gemini-cli" | "opencode" => {
+            "claude-code" | "gemini-cli" | "opencode" | "workbuddy" => {
                 let headers = serde_json::json!({"Authorization":format!("Bearer {token}")});
                 let (config, hint) = match kind.as_str() {
+                    "workbuddy" => (
+                        serde_json::json!({"mcpServers":{"trellis":{"type":"streamableHttp","url":endpoint,"headers":headers}}}),
+                        "在 WorkBuddy 的连接器管理中添加自定义 MCP，保留其他连接器，仅合并 trellis 条目。请使用能连接本机 Hub 的本地任务。",
+                    ),
                     "claude-code" => (
                         serde_json::json!({"mcpServers":{"trellis":{"type":"http","url":endpoint,"headers":headers}}}),
                         "合并到用户级 ~/.claude.json 的 mcpServers。进入 Claude Code 后用 /mcp 核对连接。",
@@ -2655,11 +2683,17 @@ mod tests {
         drop(db);
         let db = Store::open(&dir.join("hub.db"), false).unwrap();
         assert!(db.agent_setup("codex", endpoint).unwrap().snippet == existing);
-        for id in ["claude-code", "gemini-cli", "opencode"] {
+        assert!(db.agent_setup("doubao", endpoint).is_err());
+        let local: String = db.lock().query_row("SELECT token FROM agents WHERE id='doubao'", [], |r| r.get(0)).unwrap();
+        assert!(db.authenticate(&local).is_err());
+        for id in ["claude-code", "gemini-cli", "opencode", "workbuddy"] {
             let setup = db.agent_setup(id, endpoint).unwrap();
             let cfg: Value = serde_json::from_str(&setup.snippet).unwrap();
             let key = if id == "opencode" { "mcp" } else { "mcpServers" };
             let item = &cfg[key]["trellis"];
+            if id == "workbuddy" {
+                assert_eq!(item["type"], "streamableHttp");
+            }
             let url = if id == "gemini-cli" { "httpUrl" } else { "url" };
             assert_eq!(item[url], endpoint);
             let token = item["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap();

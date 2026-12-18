@@ -26,6 +26,8 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 
 ## 下载与试用
 
+WorkBuddy 和豆包工作接入已包含在 0.9.0 源码中。下载 0.8.0 的用户请留意版本差异。
+
 在 [Releases](https://github.com/Poy-Coder/Trellis/releases/latest) 选择与你电脑匹配的压缩包。发行页附有 `SHA256SUMS.txt`。
 
 | 电脑 | 压缩包 |
@@ -81,12 +83,14 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 | Claude Code | 项目会话、同会话任务、项目记忆和全局指令 | 复制 `claude --resume` 命令 |
 | Gemini CLI | 本地项目聊天、待办清单和全局指令 | 复制 `gemini --resume` 命令 |
 | OpenCode | 本地 SQLite 会话、待办和全局指令 | 复制 `opencode -s` 命令 |
+| WorkBuddy | 本地会话、任务清单、记忆和产物索引 | 请求 WorkBuddy 打开对应会话 |
+| 豆包工作 | 独立客户端及豆包内工作模式的本地任务、记忆和交付文件 | 唤起对应客户端并提供原始搜索词 |
 | 其他客户端 | 接入助手映射本地文件，或使用 [JSON 上报](docs/SESSION_FEED.md) | 按来源提供的标识手动定位 |
 | 支持 MCP 的 Agent | [连接本机 Hub](docs/INTEGRATION.md)，主动上报进度和提交记忆建议 | 取决于执行客户端 |
 
-六个内置来源均支持本地只读识别和离线图标。在「接入设置 → 接入说明」查看默认路径和可选 MCP 配置。命令行客户端请在原项目目录运行恢复命令。
+八个内置来源均支持本地只读识别和离线图标。在「接入设置 → 接入说明」查看默认路径和可选 MCP 配置。命令行客户端请在原项目目录运行恢复命令。[WorkBuddy 和豆包工作接入说明](docs/INTEGRATION.md#workbuddy-和豆包工作)列出两种系统的目录、手动指定位置的方法和云端限制。
 
-macOS 上，Codex 可请求打开原会话，MyAgents 和 DSH 会尝试唤起客户端，随后可复制搜索词手动定位。
+macOS 上，Codex 和 WorkBuddy 可请求打开原会话，MyAgents、DSH 和豆包工作会尝试唤起客户端，随后可复制搜索词手动定位。
 
 自动识别有读取范围限制。没有本地副本的对话、长会话中未被抽取的片段和含糊指令可能遗漏。原会话定位受客户端版本和系统设置影响。长期维护汇总本机记录，不会连接服务器执行巡检。
 

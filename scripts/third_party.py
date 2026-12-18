@@ -246,7 +246,7 @@ def main():
         "SQLite is listed under libsqlite3-sys. Lucide includes Feather notices.\n\n"
         "Client icons identify the corresponding integrations. Names and marks belong "
         "to their respective owners. No endorsement is implied.\n"
-        "MyAgents, DeepSeek Harness and OpenAI Codex: desktop application icons.\n"
+        "MyAgents, DeepSeek Harness, OpenAI Codex, WorkBuddy and Doubao: desktop application icons.\n"
         "Claude: https://claude.com/icon.png\n"
         "Gemini CLI: https://geminicli.com/brand-kit/\n"
         "OpenCode: https://opencode.ai/brand"

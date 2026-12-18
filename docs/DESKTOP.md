@@ -209,11 +209,13 @@
 
 ## 新客户端的接入和会话恢复
 
-打开「接入设置」查看六个内置来源。每行的「接入说明」列出默认位置和可选的 [MCP 接入](INTEGRATION.md)。看到「暂无记录」时，先核对当前系统用户、客户端历史记录开关和数据目录。没有活动记录的客户端仍可在侧栏选择。
+打开「接入设置」查看八个内置来源。每行的「接入说明」列出默认位置和可选的 [MCP 接入](INTEGRATION.md)。看到「暂无记录」时，先核对当前系统用户、客户端历史记录开关和数据目录。没有活动记录的客户端仍可在侧栏选择。
 
-![接入设置中的六个客户端与本地来源状态，使用模拟记录](screenshots/desk-clients.png)
+![接入设置中的八个客户端与本地来源状态，使用模拟记录](screenshots/desk-clients.png)
 
 在原项目目录打开终端，粘贴会话详情中「打开原会话」提供的命令即可恢复。[Claude Code](https://code.claude.com/docs/en/cli-reference) 使用 `claude --resume <UUID>`，[Gemini CLI](https://geminicli.com/docs/cli/session-management/) 使用 `gemini --resume <UUID>`，[OpenCode](https://opencode.ai/docs/cli/) 使用 `opencode -s <会话编号>`。Trellis 只显示可复制的命令，不会运行终端、切换项目或代发消息。
+
+WorkBuddy 和豆包工作均支持在同一会话中跟进多个请求。工作台读取这两个来源的本机记忆文件，筛选后显示在「记忆库」。生成工单时可预览近期对话摘录。多任务会话默认不附带摘录。详见[跨平台位置与原会话定位](INTEGRATION.md#workbuddy-和豆包工作)。
 
 ## 自动读取范围与限制
 
@@ -225,6 +227,8 @@
 | Claude Code | 项目会话、用户请求、执行信号与同编号任务 | 默认读取 `~/.claude/projects/<项目>/<UUID>.jsonl` 和 `tasks/<UUID>/<数字>.json`。支持 `CLAUDE_CONFIG_DIR`。最近 128 个会话中，前 8 个各最多 4 MiB，其余各 256 KiB。任务文件合计最多 4 MiB。 |
 | Gemini CLI | 本地聊天、多轮请求和成功记录的待办 | 读取 `~/.gemini/tmp/<项目>/chats/session-*.json[l]`，支持 `GEMINI_CLI_HOME`。最近 128 个文件合计最多 64 MiB，单个最多 16 MiB，长 JSONL 取首尾片段。 |
 | OpenCode | 未归档的主会话、用户请求与待办 | 只读访问 `~/.local/share/opencode/opencode.db`，支持 `XDG_DATA_HOME` 和 `OPENCODE_DB`。兼容两代会话表，最多列出 200 个主会话并为最近 50 个识别任务。 |
+| WorkBuddy | 会话、清单状态、用户请求、记忆与产物 | 从 `~/.workbuddy/workbuddy.db` 读取最近的会话，最多 256 条。跳过已删除和已归档记录。读取 `tasks` 中对应清单和最近 128 个会话的 `projects` 日志片段，以及 `MEMORY.md`、`memory/*_memory.md` 和 `artifact-index` 的本地文件引用。 |
+| 豆包工作 | 工作需求、已确认的任务变化、交付文件和会话记忆 | 从本机工作目录选取最近 128 条记录。读取 `board.md`、主执行者的 `assignment.md` 和 `trajectory.jsonl`、`memory/MEMORY.md`。执行记录每轮扫描最多读取 64 MiB。缺少任务更新回执时，不根据工具调用猜测任务已完成。 |
 | 自定义只读映射 | 接入助手确认的会话、任务或记忆集合 | 只读取已保存的文件和集合。映射的标题最多 150 字，摘要最多 240 字，记忆正文最多 3,000 字。原始字段还可能在解析时截短。 |
 | 外部上报 | [脚本或 JSON](SESSION_FEED.md) 上报的会话、任务、阻塞标记和记忆 | 最多 64 个 JSON 文件，每个上限 8 MiB。同一会话可上报多个任务。文件保留最新状态，不自动认领中枢任务。 |
 

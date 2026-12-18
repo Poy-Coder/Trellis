@@ -4,6 +4,7 @@ mod claude;
 mod cli;
 mod codex;
 mod discovery;
+mod doubao;
 mod dsh;
 mod extract;
 pub use extract::{request_title, Extracted};
@@ -17,6 +18,7 @@ mod myagents;
 mod navigate;
 mod opencode;
 mod sources;
+mod workbuddy;
 #[cfg(any(windows, target_os = "macos"))]
 mod window;
 
@@ -164,7 +166,7 @@ impl App {
             // Setup includes the per-client MCP credential. Only a deliberate
             // copy action in the native UI may request it, never a state poll.
             "agent-setup" if !self.demo && !self.preview && matches!(id,
-                "claude-code" | "gemini-cli" | "opencode" | "codex" | "dsh" | "myagents") =>
+                "claude-code" | "gemini-cli" | "opencode" | "codex" | "dsh" | "myagents" | "workbuddy") =>
                 self.hub_request(&format!("agents/{id}/setup"), None),
             "pin" | "seen" | "link" | "unlink" | "note" | "remove-note" => {
                 local::update(&self.local.lock().unwrap(), op, &p)
@@ -254,6 +256,8 @@ async fn page(State(app): State<Arc<App>>, uri: axum::http::Uri, h: HeaderMap) -
         "agents/claude-code.png"=>("image/png",include_bytes!("../agents/claude-code.png")),
         "agents/gemini-cli.svg"=>("image/svg+xml",include_bytes!("../agents/gemini-cli.svg")),
         "agents/opencode.svg"=>("image/svg+xml",include_bytes!("../agents/opencode.svg")),
+        "agents/workbuddy.png"=>("image/png",include_bytes!("../agents/workbuddy.png")),
+        "agents/doubao.png"=>("image/png",include_bytes!("../agents/doubao.png")),
         other if other==app.key || (app.preview && other.is_empty())=>{
             return ([
                 (header::CONTENT_TYPE,"text/html; charset=utf-8"),

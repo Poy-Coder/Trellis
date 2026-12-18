@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Handoff } from './handoff'
-import { clients, resumeCommand } from './clients'
+import { clients, manualLookup, resumeCommand } from './clients'
 import { Discover } from './discover'
 import { PausePanel, FollowTools } from './resume'
 import { UpkeepDetail, UpkeepAction } from './upkeep'
@@ -230,7 +230,7 @@ function Locate({ p }: { p: Panel }) {
     if (!attempts.has(p)) {
       const manual = h.server.demo
         ? '演示模式不会打开本机客户端。'
-        : !['myagents', 'dsh', 'codex'].includes(p.agent)
+        : !clients.get(p.agent)?.locate
           ? '来源未提供桌面跳转，可复制会话 ID 在原客户端查找。'
           : ''
       attempts.set(
@@ -253,6 +253,7 @@ function Locate({ p }: { p: Panel }) {
     }
   }, [p, ready, h.server.demo])
   if (!s) return <Missing />
+  const lookup = manualLookup(s, result)
   const command = !h.server.demo && resumeCommand(s)
   if (command)
     return (
@@ -287,24 +288,10 @@ function Locate({ p }: { p: Panel }) {
       </div>
       <h3>{originalTitle(s)}</h3>
       <p aria-live="polite">{result?.message || '正在请求客户端打开会话…'}</p>
-      {result && result.mode !== 'invoked' && (
+      {lookup && (
         <div className="group">
-          <p>
-            {s.agent === 'myagents'
-              ? '在 MyAgents 的历史搜索中按标题查找，并核对工作区。'
-              : s.agent === 'dsh'
-                ? result.parent
-                  ? '在会话搜索中查找所属主会话 ID。'
-                  : '在会话搜索中查找会话 ID。'
-                : s.agent === 'codex'
-                  ? '也可以在 Codex 搜索会话标题。'
-                  : '会话 ID'}
-          </p>
-          <Code
-            text={
-              result.term || (['myagents', 'codex'].includes(s.agent) ? originalTitle(s) : s.id)
-            }
-          />
+          <p>{lookup.hint}</p>
+          <Code text={lookup.term} />
           {s.workspace && <p className="pathHint">{s.workspace}</p>}
         </div>
       )}
@@ -1293,11 +1280,12 @@ function InboxDetail({ p }: { p: Panel }) {
 }
 function Connect({ initial }: { initial?: string }) {
   const { h, data, toast, open } = useDesk()
-  const [id, setId] = useState(initial || 'claude-code')
+  const [id, setId] = useState(initial && clients.has(initial) ? initial : 'claude-code')
   const [copying, setCopying] = useState(false)
   const client = clients.get(id)!
-  const hasSetup = !h.server.demo && h.agents.some((a) => a.id === id)
+  const hasSetup = !!client.setup && !h.server.demo && h.agents.some((a) => a.id === id)
   const copySetup = async () => {
+    if (!hasSetup || copying) return
     setCopying(true)
     try {
       const cfg = await request<{ snippet: string }>('agent-setup', { id })
@@ -1328,23 +1316,32 @@ function Connect({ initial }: { initial?: string }) {
         <strong>本地自动识别</strong>
         <p>{client.summary}。在客户端开始会话后，回到 Trellis 点同步即可。无需配置模型或 MCP。</p>
         <code>{client.location}</code>
+        {client.alternateLocation && <code>{client.alternateLocation}</code>}
+        {client.scanHint && <p>{client.scanHint}</p>}
+        {client.locate?.guide && <p>{client.locate.guide}</p>}
         {client.resume && <p>在会话详情点「打开原会话」，可复制对应的终端恢复命令。</p>}
-        <strong>接入 MCP · 可选</strong>
-        <p>如需 Agent 主动上报进度或提交记忆，可单独启用 MCP。{client.setup}</p>
-        {hasSetup ? (
+        {client.setup ? (
           <>
-            <p>配置包含该 Agent 的本机访问令牌。只合并 Trellis 条目，请勿上传或粘贴到聊天。</p>
-            <button className="btn" disabled={copying} onClick={copySetup}>
-              <Copy size={15} />
-              复制私密 MCP 配置
-            </button>
+            <strong>接入 MCP · 可选</strong>
+            <p>如需 Agent 主动上报进度或提交记忆，可单独启用 MCP。{client.setup}</p>
+            {hasSetup ? (
+              <>
+                <p>配置包含该 Agent 的本机访问令牌。只合并 Trellis 条目，请勿上传或粘贴到聊天。</p>
+                <button className="btn" disabled={copying} onClick={copySetup}>
+                  <Copy size={15} />
+                  复制私密 MCP 配置
+                </button>
+              </>
+            ) : (
+              <p>
+                {h.server.demo
+                  ? '演示模式不读取真实配置。'
+                  : '重启新版 Hub 后可复制此客户端的专用配置。'}
+              </p>
+            )}
           </>
         ) : (
-          <p>
-            {h.server.demo
-              ? '演示模式不读取真实配置。'
-              : '重启新版 Hub 后可复制此客户端的专用配置。'}
-          </p>
+          <p>当前提供本地只读接入。需要交接时，可在任务中生成通用文本工单。</p>
         )}
       </div>
       <h2>接入其他 Agent</h2>

@@ -1,5 +1,5 @@
 import { mac } from './platform'
-import { clients } from './clients'
+import { clients, supportsMcp } from './clients'
 import { useState } from 'react'
 import { UpkeepAction, UpkeepOverview } from './upkeep'
 import {
@@ -767,7 +767,7 @@ export function Settings() {
             <Clipboard size={16} />
           </button>
         </div>
-        {h.agents.map((a) => (
+        {h.agents.filter((a) => supportsMcp(a.id)).map((a) => (
           <div className="line" key={a.id}>
             <span>{a.name}</span>
             <span>最近 MCP 连接　{time(a.last_seen)}</span>

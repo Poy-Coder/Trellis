@@ -58,6 +58,14 @@ fn regular(path: &Path, directory: bool) -> Result<bool> {
 }
 
 fn read_at(path: &Path) -> Result<Work> {
+    match open_local(path)? {
+        Some(db) => read(&db),
+        None => Ok(Work::default()),
+    }
+}
+
+/// Read an existing local SQLite snapshot without creating files in the client.
+pub(crate) fn open_local(path: &Path) -> Result<Option<Connection>> {
     ensure!(
         path.is_absolute() && !path.components().any(|p| p == Component::ParentDir),
         "无效路径"
@@ -75,11 +83,11 @@ fn read_at(path: &Path) -> Result<Work> {
         .filter(|p| p.is_absolute())
     {
         if !regular(parent, true)? {
-            return Ok(Work::default());
+            return Ok(None);
         }
     }
     if !regular(path, false)? {
-        return Ok(Work::default());
+        return Ok(None);
     }
     let sidecar = |suffix: &str| {
         let mut name = path.as_os_str().to_owned();
@@ -110,7 +118,7 @@ fn read_at(path: &Path) -> Result<Work> {
     db.execute_batch(
         "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; BEGIN;",
     )?;
-    read(&db)
+    Ok(Some(db))
 }
 
 fn stamp(ms: i64) -> Option<String> {
