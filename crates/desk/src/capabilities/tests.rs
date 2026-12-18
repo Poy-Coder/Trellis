@@ -5,8 +5,13 @@ struct TestHome(PathBuf);
 impl TestHome {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("trellis-capabilities-{}", Uuid::new_v4()));
-        fs::create_dir_all(&root).unwrap();
-        Self(root)
+        fs::create_dir(&root).unwrap();
+        // macOS can return a temp path under the /var -> /private/var
+        // system alias. Resolve only the test root we just created. Real
+        // sources and every child are still subject to the no-links check.
+        let home = Self(root.canonicalize().unwrap());
+        assert!(directory(&home.0));
+        home
     }
     fn save(&self, name: &str, body: &str) {
         let path = self.0.join(name);
@@ -27,6 +32,27 @@ impl Drop for TestHome {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn inventory_and_usage_reject_linked_sources_within_a_real_test_root() {
+    let home = TestHome::new();
+    home.save("real/skills/demo/SKILL.md", "---\nname: demo\n---\n");
+    home.save(
+        "real/capability-events/codex.json",
+        r#"{"agent":"codex","events":[]}"#,
+    );
+    let alias = home.0.join("alias");
+    std::os::unix::fs::symlink(home.0.join("real"), &alias).unwrap();
+    let mut profile = home.profile("codex");
+    profile.home = home.0.join("real");
+    assert!(inventory::collect(&profile, &Source::default(), true).is_ok());
+    assert!(usage::report(&profile.home, &profile, &Source::default()).is_ok());
+    profile.home = alias;
+    assert!(inventory::collect(&profile, &Source::default(), true).is_err());
+    assert!(usage::report(&profile.home, &profile, &Source::default()).is_err());
+}
+
 #[test]
 fn inventory_separates_installed_cached_and_disabled() {
     let home = TestHome::new();
