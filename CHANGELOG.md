@@ -1,5 +1,11 @@
 # 更新记录
 
+## [0.12.1](https://github.com/Poy-Coder/Trellis/releases/tag/v0.12.1) · 2026-12-19
+
+- Windows 新增安装与升级程序，支持识别旧版 ZIP，保留任务、设置和快捷方式。
+- 升级前备份数据库，文件占用或更新中断时支持恢复。
+- 支持从 v0.6.0 至 v0.12.0 的官方便携包升级，自动清理已核实的过时组件，保留自定义文件。
+
 ## [0.12.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.12.0) · 2026-12-18
 
 - 新增「技能与插件」，统一查看 Codex、MyAgents、WorkBuddy 和 Claude Code 的技能、插件、MCP、指令与 Hooks。支持按用途查找、项目保留、任务推荐和会话上下文对比。

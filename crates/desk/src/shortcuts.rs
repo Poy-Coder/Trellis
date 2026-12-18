@@ -18,6 +18,7 @@ use windows::{
             CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STGM_READ,
         },
+        System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ},
         UI::Shell::{
             FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath, ShellLink,
             KF_FLAG_DEFAULT,
@@ -129,9 +130,43 @@ fn dismiss(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Setup already offered both shortcut choices, including declining both.
+// Only suppress the prompt for its exact destination, never other ZIP copies.
+fn setup_location() -> Option<PathBuf> {
+    let mut buf = [0u16; 512];
+    let mut len = (buf.len() * 2) as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\PoyCoder\\Trellis"),
+            w!("InstallDir"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+        .ok()
+        .ok()?;
+    }
+    Some(buffer_path(&buf))
+}
+
+fn setup_offered(exe: &Path, directory: Option<&Path>) -> bool {
+    directory.is_some_and(|dir| {
+        dir.is_absolute()
+            && dir
+                .join("Trellis.exe")
+                .as_os_str()
+                .eq_ignore_ascii_case(exe.as_os_str())
+    })
+}
+
 pub fn state(conn: &Connection) -> Result<Value> {
     let (recording, previous) = diagnostics::status();
-    Ok(json!({"offer":offer(conn)?, "recording":recording, "previous":previous}))
+    let show = offer(conn)?
+        && !std::env::current_exe()
+            .is_ok_and(|exe| setup_offered(&exe, setup_location().as_deref()));
+    Ok(json!({"offer":show, "recording":recording, "previous":previous}))
 }
 
 pub fn command(app: &App, op: &str, params: &Value) -> Result<Value> {
@@ -182,6 +217,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("Trellis 快捷方式 {}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir)?;
         let exe = dir.join("Trellis.exe");
+        assert!(setup_offered(&exe, Some(&dir)));
+        assert!(!setup_offered(&exe, None));
+        assert!(!setup_offered(&exe, Some(&dir.join("other"))));
         fs::write(&exe, b"test")?;
         let path = dir.join("Trellis.lnk");
         fs::write(&path, b"existing user file")?;

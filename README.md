@@ -28,30 +28,33 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 
 ## 下载与试用
 
-[Trellis v0.12.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.12.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择压缩包，下载后可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/SHA256SUMS.txt) 核对文件。
+[Trellis v0.12.1](https://github.com/Poy-Coder/Trellis/releases/tag/v0.12.1) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/SHA256SUMS.txt) 核对文件。
 
-| 电脑 | 压缩包 |
+| 电脑 | 下载文件 |
 | --- | --- |
-| Windows x64 | [Trellis-v0.12.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/Trellis-v0.12.0-windows-x64.zip) |
-| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.12.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/Trellis-v0.12.0-macos-arm64.zip) |
-| Intel Mac，macOS 14 或更新 | [Trellis-v0.12.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/Trellis-v0.12.0-macos-x86_64.zip) |
+| Windows x64 安装与升级，推荐 | [Trellis-v0.12.1-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/Trellis-v0.12.1-windows-x64-setup.exe) |
+| Windows x64 便携版 | [Trellis-v0.12.1-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/Trellis-v0.12.1-windows-x64.zip) |
+| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.12.1-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/Trellis-v0.12.1-macos-arm64.zip) |
+| Intel Mac，macOS 14 或更新 | [Trellis-v0.12.1-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/Trellis-v0.12.1-macos-x86_64.zip) |
 
-升级前请退出工作台和对应的 Hub，备份 `data/`，再成套替换程序。从 0.9.0 之前的版本升级时，若旧的 JSON 上报使用 `workbuddy` 或 `doubao`，请按[接入说明](docs/INTEGRATION.md#workbuddy-和豆包工作)更换来源标识和文件名。
+**Windows 升级不用先删旧版。** 下载区有 `-setup.exe` 时，双击它，核对旧版所在文件夹，保存工作后点「升级并打开」。以前用 ZIP 解压的版本也可以原地升级。没有自动找到时，点「选择文件夹」，选择原来的 `Trellis.exe` 所在目录。原来的任务、设置和快捷方式会保留。[了解备份与恢复](docs/DESKTOP.md#安装与升级)
+
+v0.12.0 及更早版本的 Windows 下载只提供 ZIP。手动升级请退出工作台并停止对应的 Hub，备份 `data/`，把新版程序和 DLL 一起解压覆盖到原目录，保留原来的 `data/`。从 0.9.0 之前的版本升级时，若旧的 JSON 上报使用 `workbuddy` 或 `doubao`，请按[接入说明](docs/INTEGRATION.md#workbuddy-和豆包工作)更换来源标识和文件名。
 
 ### macOS
 
-解压后把 `Trellis.app` 拖到「应用程序」。Mac 包使用本地签名，未经过 Apple 开发者签名和公证。打开前请核对来源与校验值，遇到安全提示时参阅 [Apple 的说明](https://support.apple.com/zh-cn/102445)，也可以[从源码构建](docs/BUILD.md)。
+解压后把 `Trellis.app` 拖到「应用程序」。升级时先退出工作台并停止对应的 Hub，拖入新版后选择「替换」。Mac 包使用本地签名，未经过 Apple 开发者签名和公证。打开前请核对来源与校验值，遇到安全提示时参阅 [Apple 的说明](https://support.apple.com/zh-cn/102445)，也可以[从源码构建](docs/BUILD.md)。
 
 首次试用可在终端运行 `open -a Trellis --args --demo`。关闭窗口后工作台留在后台，点程序坞图标可唤回。按 `⌘Q` 退出工作台，再正常打开进入正式模式。数据保存在 `~/Library/Application Support/Trellis/data/`，密钥保存在钥匙串。
 
 ### Windows
 
-1. 下载上表中的 Windows x64 压缩包，完整解压到当前用户可写的目录。需要 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。请保留压缩包中同目录的程序和 DLL。Windows 程序未签名。
-2. 在解压目录打开 PowerShell，运行 `.\Trellis.exe --demo`。演示库和正式库分开，演示模式跳过真实客户端扫描。
+1. 使用安装包时，如想先看演示，请取消勾选「完成后打开工作台」。使用 ZIP 时请完整解压到个人可写目录，保留同目录的程序和 DLL。Windows 版未签名，需要 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
+2. 在安装目录打开 PowerShell，运行 `.\Trellis.exe --demo`。演示库和正式库分开，演示模式跳过真实客户端扫描。
 3. 进入「任务看板」，打开一条任务，再点「生成交接工单」。先查看精简版，按需补充下一步、记忆和产物路径。
 4. 想接入自己的工作时，从系统托盘右键选择「退出 Trellis」，然后双击 `Trellis.exe`。直接关闭窗口会保留后台工作台。
 
-正式模式首次进入工作总览时，可以选择添加桌面或开始菜单快捷方式。稍后也能在「接入设置」中创建，或[查看本机运行记录](docs/DESKTOP.md#排查意外退出)。
+安装时可以选择添加桌面或开始菜单快捷方式。使用便携包时，可在首次进入正式工作总览时选择。稍后也能在「接入设置」中创建，或[查看本机运行记录](docs/DESKTOP.md#排查意外退出)。
 
 > **首次正式启动前请注意**　工作台会读取支持的本机会话索引和部分消息，Hub 会在 `data/` 中保存采集到的记忆原文。请在可信的个人电脑上使用，避免把该目录放在共享盘或提交到 Git。详见[数据与隐私](SECURITY.md)。
 

@@ -175,14 +175,29 @@ async fn run() -> Result<()> {
     println!("  only listening on loopback 127.0.0.1\n");
 
     diagnostics::event("listening");
-    let server = axum::serve(listener, app).with_graceful_shutdown(async {
+    let ctrl_c = async {
         if tokio::signal::ctrl_c().await.is_err() {
             // Failed registration is not a shutdown request (e.g. no console).
             diagnostics::event("shutdown_signal_unavailable");
             return std::future::pending::<()>().await;
         }
         diagnostics::event("shutdown_requested");
-    });
+    };
+    #[cfg(windows)]
+    let shutdown = async move {
+        let upgrade = diagnostics::UpgradeExit::listen();
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = async {
+                while !upgrade.requested() {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            } => diagnostics::event("upgrade_exit_requested"),
+        }
+    };
+    #[cfg(not(windows))]
+    let shutdown = ctrl_c;
+    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown);
     let mut pulse = tokio::time::interval(std::time::Duration::from_secs(15));
     pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let serving = std::future::IntoFuture::into_future(server);

@@ -38,6 +38,8 @@ struct Shell {
     #[cfg(windows)]
     tray: Option<Tray>,
     #[cfg(windows)]
+    upgrade: diagnostics::UpgradeExit,
+    #[cfg(windows)]
     recovered_at: Option<Instant>,
     failure: Option<anyhow::Error>,
     view: Option<wry::WebView>,
@@ -306,6 +308,12 @@ impl ApplicationHandler<Action> for Shell {
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        #[cfg(windows)]
+        if self.upgrade.requested() {
+            diagnostics::event("upgrade_exit_requested");
+            events.exit();
+            return;
+        }
         diagnostics::heartbeat();
         if self.window.is_some() && self.instance.restore_requested() {
             self.show();
@@ -348,6 +356,8 @@ pub fn open(url: String, demo: bool, instance: Instance) -> Result<()> {
     let mut shell = Shell {
         #[cfg(windows)]
         tray: None,
+        #[cfg(windows)]
+        upgrade: diagnostics::UpgradeExit::listen(),
         #[cfg(windows)]
         recovered_at: None,
         failure: None,

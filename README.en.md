@@ -10,15 +10,18 @@ Trellis is a local-first desktop app for Windows and macOS for tracking work acr
 
 ## Download and try the demo
 
-[Trellis v0.12.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.12.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/SHA256SUMS.txt).
+[Trellis v0.12.1](https://github.com/Poy-Coder/Trellis/releases/tag/v0.12.1) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/SHA256SUMS.txt).
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 | [Trellis-v0.12.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/Trellis-v0.12.0-windows-x64.zip) |
-| Apple Silicon, macOS 14 or later | [Trellis-v0.12.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/Trellis-v0.12.0-macos-arm64.zip) |
-| Intel, macOS 14 or later | [Trellis-v0.12.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/Trellis-v0.12.0-macos-x86_64.zip) |
+| Windows x64 installer, recommended | [Trellis-v0.12.1-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/Trellis-v0.12.1-windows-x64-setup.exe) |
+| Windows x64 portable | [Trellis-v0.12.1-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/Trellis-v0.12.1-windows-x64.zip) |
+| Apple Silicon, macOS 14 or later | [Trellis-v0.12.1-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/Trellis-v0.12.1-macos-arm64.zip) |
+| Intel, macOS 14 or later | [Trellis-v0.12.1-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.1/Trellis-v0.12.1-macos-x86_64.zip) |
 
-Before upgrading, quit Trellis and its Hub, back up `data/` and replace the application files together. If upgrading from before 0.9.0, rename any custom JSON feeds using `workbuddy` or `doubao`, including both the source ID and the file name. See the [integration guide](docs/INTEGRATION.md#workbuddy-和豆包工作).
+**Windows upgrades keep your current folder.** When the download list includes a file ending in `-setup.exe`, run it and confirm the folder that contains your existing `Trellis.exe`. This also works with an extracted ZIP. If the installer can't find it, click “选择文件夹” to locate it. Save your work and choose “升级并打开” to upgrade and reopen Trellis. Your data and existing shortcuts stay in place.
+
+Windows releases through v0.12.0 shipped as ZIPs only. For manual upgrades, quit Trellis and its Hub, back up `data/`, then replace the application files together in the original folder. Keep `data/` there. If upgrading from before 0.9.0, rename any custom JSON feeds using `workbuddy` or `doubao`, including both the source ID and the file name. See the [integration guide](docs/INTEGRATION.md#workbuddy-和豆包工作).
 
 **macOS 14 or later** — Choose the `macos-arm64` archive for Apple Silicon or `macos-x86_64` for Intel. Verify the checksum in the release and drag `Trellis.app` to Applications. The bundles are ad-hoc signed and have no Apple notarization. See [Apple’s guide](https://support.apple.com/102445) or build from source.
 
@@ -26,7 +29,7 @@ Run `open -a Trellis --args --demo` to try it. Closing the window keeps the app 
 
 **Windows x64**
 
-1. Extract the Windows x64 ZIP into a writable, private directory. Keep the executables and DLL together. You need the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+1. To try the demo first, uncheck “完成后打开工作台” in the installer. If using a ZIP, extract it into a writable, private directory. Keep the executables and DLL together. Windows builds are unsigned and require the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 2. Open PowerShell there and run `.\Trellis.exe --demo`. Demo mode skips scanning your real clients.
 3. Exit Trellis from the system tray before switching modes. Closing the window keeps the app running. Double-click `Trellis.exe` for normal use.
 

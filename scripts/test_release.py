@@ -49,6 +49,25 @@ class ReleasePlanTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.prepare(self.checkout, self.old, v, ["说明"])
 
+    def test_upgrade_recommended_once_across_releases(self):
+        for old, new in ((self.old, self.new), (self.new, "99.0.1")):
+            changes = release.prepare(self.checkout, old, new, ["安装包"])
+            for name, data in changes.items():
+                (self.checkout / name).write_bytes(data)
+            for text in (changes["README.md"].decode(), changes["README.en.md"].decode(),
+                         release.notes(new, changes["CHANGELOG.md"].decode())):
+                first, second = release.github.filenames(new)[:2]
+                self.assertEqual(text.count(f"/download/v{new}/{second}"), 1)
+                self.assertLess(text.index(second), text.index(first))
+
+    def test_setup_source_files_included_with_release(self):
+        sources = {"scripts/windows/setup/Window.cs", "scripts/windows/setup/app.manifest"}
+        with patch.object(release, "paths", return_value=sources):
+            self.assertEqual(release.new_sources(), sources)
+        with patch.object(release, "paths", return_value=sources | {"scripts/windows/setup/extra.txt"}):
+            with self.assertRaises(ValueError):
+                release.new_sources()
+
     def test_private_files_are_rejected(self):
         for name in ("data/history-review.json", "crates/.env", "scripts/demo.db", "docs/old.zip"):
             with self.assertRaises(ValueError):

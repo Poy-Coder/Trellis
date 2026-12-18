@@ -3,6 +3,10 @@
 //! payloads, command lines, URLs, data paths or anything read from a client.
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+mod upgrade;
+#[cfg(windows)]
+pub use upgrade::UpgradeExit;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},

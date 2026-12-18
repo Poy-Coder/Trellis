@@ -1,4 +1,4 @@
-"""Verify the three Trellis distributions without extracting or executing them."""
+"""Verify the Trellis archives and Windows installer without executing downloads."""
 
 import hashlib
 import io
@@ -135,13 +135,44 @@ def verify_archive(path: Path, version: str, platform: str, *, bin_dir: Path | N
     return hashlib.sha256(raw).hexdigest()
 
 
+def has_setup(version: str) -> bool:
+    # Published portable-only releases must remain verifiable.
+    return tuple(map(int, version.split("-")[0].split("."))) > (0, 12, 0)
+
+
+def setup_name(version: str) -> str:
+    return f"Trellis-v{version}-windows-x64-setup.exe"
+
+
+def verify_setup(path: Path, archive: Path, version: str) -> str:
+    """Inspect the PE without executing it. Its resource must be the verified ZIP."""
+    if path.is_symlink() or not path.is_file() or path.name != setup_name(version):
+        raise ValueError("Missing or unexpected installer")
+    if path.stat().st_size > 270 * 1024 * 1024 or archive.is_symlink() or not archive.is_file():
+        raise ValueError("Invalid Windows installer or source archive")
+    raw, payload = path.read_bytes(), archive.read_bytes()
+    windows.validate_binary("TrellisSetup.exe", raw)
+    if (archive.name != f"Trellis-v{version}-windows-x64.zip" or not payload.startswith(b"PK\x03\x04")
+            or raw.count(struct.pack("<I", len(payload)) + payload) != 1
+            or b"Trellis.Windows.zip" not in raw or hashlib.sha256(payload).hexdigest().encode("utf-16le") not in raw):
+        raise ValueError("The installer does not contain the exact Windows ZIP and hash")
+    lower = raw.lower()
+    if PRIVATE.search(raw) or any(p in lower for p in _local_paths()):
+        raise ValueError("Potential private data in Windows installer")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def write_checksums(folder: Path, version: str, *, bin_dir: Path | None = None) -> Path:
-    """Verify all three packages before replacing the release's checksum list."""
+    """Verify every package before replacing the release's checksum list."""
     lines = []
     for platform in PLATFORMS:
         path = folder / f"Trellis-v{version}-{platform}.zip"
         digest = verify_archive(path, version, platform, bin_dir=bin_dir)
         lines.append(f"{digest}  {path.name}\n")
+        if platform == "windows-x64" and has_setup(version):
+            installer = folder / setup_name(version)
+            digest = verify_setup(installer, path, version)
+            lines.append(f"{digest}  {installer.name}\n")
     dest = folder / "SHA256SUMS.txt"
     windows.write_asset(dest, "".join(lines).encode("ascii"))
     return dest

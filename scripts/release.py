@@ -13,11 +13,11 @@ from zipfile import BadZipFile
 if __package__:
     from . import release_github as github
     from .package_windows import desktop_version, write_asset
-    from .release_verify import PRIVATE, verify_archive, write_checksums
+    from .release_verify import PRIVATE, has_setup, setup_name, verify_archive, verify_setup, write_checksums
 else:
     import release_github as github
     from package_windows import desktop_version, write_asset
-    from release_verify import PRIVATE, verify_archive, write_checksums
+    from release_verify import PRIVATE, has_setup, setup_name, verify_archive, verify_setup, write_checksums
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "target/releases"
@@ -55,10 +55,17 @@ def prepare(root, old, version, messages):
         end = text.index("\n\n", text.index("\n\n", start) + 2)
         block = text[start:end].replace(f"v{old}", f"v{version}")
         headline = (f"[Trellis v{version}]({github.URL}/releases/tag/v{version}) " +
-                    ("的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择压缩包，下载后可用 "
+                    ("的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 "
                      if name == "README.md" else
                      "· [What's new](CHANGELOG.md). Verify your download against "))
         block = headline + block[block.index("[SHA256SUMS.txt]"):]
+        if has_setup(version) and setup_name(version) not in block:
+            recommended, portable = (("安装与升级，推荐", "便携版") if name == "README.md"
+                                     else ("installer, recommended", "portable"))
+            setup = setup_name(version)
+            link = f"[{setup}]({github.URL}/releases/download/v{version}/{setup})"
+            block = block.replace("| Windows x64 |", f"| Windows x64 {recommended} | {link} |\n"
+                                                  f"| Windows x64 {portable} |", 1)
         for filename in github.filenames(version):
             check(f"/download/v{version}/{filename}" in block, f"{name} 缺少 {filename} 下载链接")
         texts[name] = text[:start] + block + text[end:]
@@ -78,9 +85,15 @@ def notes(version, history):
     changes = section.split("\n", 1)[1].strip()
     base = github.URL
     files = github.filenames(version)
+    titles = ["Windows x64 便携版", "macOS 14+ · Apple 芯片", "macOS 14+ · Intel", "SHA256SUMS.txt"]
+    windows = "完整解压后运行 `Trellis.exe`。升级前请先退出工作台及对应的 Hub，备份 `data/` 后替换程序文件。"
+    if has_setup(version):
+        titles.insert(0, "Windows x64 安装与升级（推荐）")
+        files[0], files[1] = files[1], files[0]
+        windows = ("双击 `-setup.exe` 结尾的安装包。已有旧版（含 ZIP 版）请选原来的 `Trellis.exe` 所在目录，"
+                   "保存工作后点击「升级并打开」。安装器会备份数据库，保留数据和快捷方式，无需先删除旧版。")
     links = "\n".join(f"- [{title}]({base}/releases/download/v{version}/{name})"
-                      for title, name in zip(("Windows x64", "macOS 14+ · Apple 芯片",
-                                              "macOS 14+ · Intel", "SHA256SUMS.txt"), files, strict=True))
+                      for title, name in zip(titles, files, strict=True))
     return f"""## 本次更新
 
 {changes}
@@ -91,9 +104,9 @@ def notes(version, history):
 
 ## 安装与升级
 
-- Windows 需安装 WebView2 Runtime。完整解压后运行 `Trellis.exe`。程序未签名。
-- Mac 请将 `Trellis.app` 拖入「应用程序」。应用使用本地签名，未经过 Apple 公证。
-- 升级前请退出工作台和对应的 Hub，备份 `data/` 后成套替换程序。请勿分享个人数据或访问令牌。
+- Windows 需安装 WebView2 Runtime，程序未签名。{windows}
+- Mac 请将 `Trellis.app` 拖入「应用程序」。升级时先退出工作台和对应的 Hub，再选择「替换」。应用使用本地签名，未经过 Apple 公证。
+- 请勿分享个人数据或访问令牌。
 
 [使用手册]({base}/blob/v{version}/docs/DESKTOP.md) · [更新记录]({base}/blob/v{version}/CHANGELOG.md) · [数据与隐私]({base}/blob/v{version}/SECURITY.md)
 """
@@ -112,7 +125,8 @@ def new_sources():
     # Pick up new code alongside tracked edits. Data, screenshots, notes and
     # other resources require an explicit git add, even in interactive mode.
     sources = {p for p in unknown if re.fullmatch(
-        r"crates/[^/]+/(?:web/)?(?:src|tests)/.+\.(?:rs|ts|tsx|css|js|mjs)|scripts/[\w.-]+\.(?:py|sh|ps1)",
+        r"crates/[^/]+/(?:web/)?(?:src|tests)/.+\.(?:rs|ts|tsx|css|js|mjs)|scripts/[\w.-]+\.(?:py|sh|ps1)"
+        r"|scripts/windows/setup/[\w.-]+\.(?:cs|manifest)",
         p)}
     pending = {p for p in unknown - sources if p.startswith(("crates/", "scripts/", "docs/", ".github/"))}
     check(not pending, "有未纳入版本管理的项目文件，请 git add 要发布的资源或移走无关文件。\n"
@@ -191,9 +205,14 @@ def build_windows(version, folder):
     env.setdefault("npm_config_prefer_offline", "true")
     binaries = folder / "bin"
     archive = folder / github.filenames(version)[0]
+    setup = folder / setup_name(version)
+    packages = [archive, setup] if has_setup(version) else [archive]
     marker = folder / "windows.ok"
-    if marker.exists() and archive.exists() and marker.read_text() == github.sha(archive.read_bytes()):
+    if (marker.exists() and all(p.is_file() for p in packages) and
+            marker.read_text().splitlines() == [github.sha(p.read_bytes()) for p in packages]):
         verify_archive(archive, version, "windows-x64", bin_dir=binaries)
+        if has_setup(version):
+            verify_setup(setup, archive, version)
         print("复用该提交已测试的 Windows 构建")
         return
     run(exe, "-NoProfile", "-File", "scripts/build-desk.ps1", "-RebuildWeb",
@@ -207,8 +226,12 @@ def build_windows(version, folder):
                   "focus", "projects", "capabilities", "windows"):
         run(*python, f"scripts/smoke_{suite}.py", "--bin-dir", str(binaries))
     run(*python, "scripts/package_windows.py", "--bin-dir", str(binaries), "--output-dir", str(folder))
-    digest = verify_archive(archive, version, "windows-x64", bin_dir=binaries)
-    write_asset(marker, digest.encode("ascii"))
+    digests = [verify_archive(archive, version, "windows-x64", bin_dir=binaries)]
+    if has_setup(version):
+        run(*python, "scripts/package_setup.py", "--archive", str(archive), "--output-dir", str(folder))
+        run(*python, "scripts/smoke_setup.py", "--folder", str(folder), "--hub", str(binaries / "hubd.exe"))
+        digests.append(verify_setup(setup, archive, version))
+    write_asset(marker, "\n".join(digests).encode("ascii"))
 
 
 def preflight(version):
@@ -269,6 +292,8 @@ def deliver(version, edits, changed, previous, before, *, candidate=False):
     check(not inspect_changes() and git("rev-parse", "HEAD") == commit, "构建期间代码有变动，已停止推送")
     if candidate:
         print(f"本地候选包已通过测试  {folder / github.filenames(version)[0]}")
+        if has_setup(version):
+            print(f"Windows 安装与升级  {folder / setup_name(version)}")
         print(f"尚未推送。确认后可用 python -X utf8 scripts/release.py {version} --publish 发布同一提交。")
         return
     push_main(commit)

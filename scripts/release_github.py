@@ -9,10 +9,10 @@ from zipfile import ZipFile
 
 if __package__:
     from .package_windows import write_asset
-    from .release_verify import PLATFORMS, verify_archive
+    from .release_verify import PLATFORMS, has_setup, setup_name, verify_archive, verify_setup
 else:
     from package_windows import write_asset
-    from release_verify import PLATFORMS, verify_archive
+    from release_verify import PLATFORMS, has_setup, setup_name, verify_archive, verify_setup
 
 REPO = "Poy-Coder/Trellis"
 URL = f"https://github.com/{REPO}"
@@ -24,7 +24,10 @@ def sha(data):
 
 
 def filenames(version):
-    return [f"Trellis-v{version}-{p}.zip" for p in PLATFORMS] + [SUMS]
+    names = [f"Trellis-v{version}-{p}.zip" for p in PLATFORMS]
+    if has_setup(version):
+        names.insert(1, setup_name(version))
+    return names + [SUMS]
 
 
 def check(condition, message):
@@ -133,6 +136,9 @@ def verify_public(version, folder, *, commit=None, latest=False):
         write_asset(folder / name, raw)
         if name == SUMS:
             check(raw.decode("ascii").splitlines() == expected, "发布校验清单与下载包不一致")
+        elif name == setup_name(version):
+            digest = verify_setup(folder / name, folder / filenames(version)[0], version)
+            expected.append(f"{digest}  {name}")
         else:
             platform = name.removeprefix(f"Trellis-{tag}-").removesuffix(".zip")
             digest = verify_archive(folder / name, version, platform)

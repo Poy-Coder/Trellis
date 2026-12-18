@@ -2,7 +2,7 @@ Trellis @VERSION@  ·  Windows x64
 
 首次启动
 
-将整个压缩包解压到个人可写目录，保留所有文件。双击 Trellis.exe 打开工作台，hubd.exe 会在后台启动。
+使用安装包时，按提示选择安装位置。使用 ZIP 时，完整解压到个人可写目录。双击 Trellis.exe 打开工作台，hubd.exe 会在后台启动。
 程序使用 Microsoft Edge WebView2 Runtime 显示界面。若缺少该组件，请从微软官网下载并安装运行时，再启动 Trellis。
 https://developer.microsoft.com/microsoft-edge/webview2/
 
@@ -15,7 +15,9 @@ Windows 版 Trellis 尚未签名。请从项目发布页下载，并核对 SHA25
 在「接入设置 → 接入说明」查看各来源的默认位置。在「管理助手 → 模型配置」添加或切换自己的模型。
 正式模式会读取支持的本机记录并保存部分记忆。请勿分享 data 文件夹或含访问令牌的 MCP 配置。
 关闭窗口会收起到系统托盘。从托盘退出后，hubd.exe 仍可接收本机 MCP 上报。
-升级前请退出工作台和对应的 Hub，备份 data 文件夹，再成套替换程序文件。
+升级不用先删除旧版。运行新版 -setup.exe 安装包，选择原 Trellis.exe 所在文件夹，保存工作后点「升级并打开」。
+安装器会关闭该目录的工作台和 Hub，备份数据库，保留 data 文件夹和快捷方式。遇到旧版进程时，请确认已保存工作再继续。
+使用 ZIP 手动升级时，先退出工作台和对应的 Hub，备份整个 data 文件夹，再覆盖原目录中的程序和 DLL。
 从 0.9.0 之前的版本升级时，如果旧 JSON 上报使用 workbuddy 或 doubao，请先更换来源标识和文件名。
 
 项目主页  https://github.com/Poy-Coder/Trellis

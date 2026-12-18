@@ -69,9 +69,39 @@ class ReleaseVerifyTests(unittest.TestCase):
         for prefix in (b"", b"key=", b'{"key":"', b"Bearer "):
             self.assertIsNotNone(verify.PRIVATE.search(prefix + b"sk-" + suffix))
 
+    def test_setup_must_match_the_exact_portable_archive_and_digest(self):
+        payload = b"PK\x03\x04windows-fixture"
+        archive = self.folder / f"Trellis-v{self.version}-windows-x64.zip"
+        archive.write_bytes(payload)
+        setup = self.folder / verify.setup_name(self.version)
+        resource = struct.pack("<I", len(payload)) + payload
+        digest = hashlib.sha256(payload).hexdigest().encode("utf-16le")
+        head = b"Trellis.Windows.zip"
+        check = lambda: verify.verify_setup(setup, archive, self.version)
+        with self.assertRaises(ValueError):
+            check()
+        with patch.object(verify.windows, "validate_binary"):
+            for bad in (head + resource, head + digest, head + digest + resource * 2,
+                        head + digest + resource[:-1] + b"z", head + digest + payload):
+                setup.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    check()
+            setup.write_bytes(head + digest + resource)
+            self.assertEqual(check(), hashlib.sha256(setup.read_bytes()).hexdigest())
+
+    def test_previous_releases_are_verifiable_without_installer(self):
+        with patch.object(verify, "verify_archive", return_value="a"):
+            dest = verify.write_checksums(self.folder, "0.12.0")
+        self.assertEqual(len(dest.read_text().splitlines()), 3)
+        self.assertNotIn(".exe", dest.read_text())
+
     def test_last_failure_preserves_previous_checksums(self):
         dest = self.folder / "SHA256SUMS.txt"
         dest.write_bytes(b"previous")
+        with patch.object(verify, "verify_archive", return_value="a"), self.assertRaises(ValueError):
+            verify.write_checksums(self.folder, self.version)
+        self.assertEqual(dest.read_bytes(), b"previous")
+        self.enterContext(patch.object(verify, "verify_setup", return_value="d"))
         with patch.object(verify, "verify_archive", side_effect=["a", "b", ValueError()]):
             with self.assertRaises(ValueError):
                 verify.write_checksums(self.folder, self.version)
@@ -80,6 +110,7 @@ class ReleaseVerifyTests(unittest.TestCase):
             self.assertEqual(verify.write_checksums(self.folder, self.version), dest)
         self.assertEqual(dest.read_bytes(), (
             b"a  Trellis-v1.2.3-windows-x64.zip\n"
+            b"d  Trellis-v1.2.3-windows-x64-setup.exe\n"
             b"b  Trellis-v1.2.3-macos-arm64.zip\n"
             b"c  Trellis-v1.2.3-macos-x86_64.zip\n"
         ))

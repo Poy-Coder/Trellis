@@ -30,9 +30,31 @@ class ReleaseGitHubTests(unittest.TestCase):
         self.enterContext(patch.object(gh.time, "sleep"))
         self.enterContext(patch.object(gh, "print", create=True))
 
-    def release(self, *, draft=True, count=4):
+    def release(self, *, draft=True, count=None):
         return {"v" + self.version: dict(draft=draft, prerelease=False, body="Release notes\r\n",
                                         target_commitish=self.commit, assets=self.assets[:count])}
+
+    def test_verify_public_checks_setup_against_downloaded_zip(self):
+        tag = "v" + self.version
+        names = gh.filenames(self.version)
+        self.assertEqual(len(names), 5)
+        self.assertEqual(names[1], gh.setup_name(self.version))
+        self.assertEqual(len(gh.filenames("0.12.0")), 4)
+        data = {name: name.encode("ascii") for name in names[:-1]}
+        data[gh.SUMS] = "".join(f"{gh.sha(buf)}  {name}\n" for name, buf in data.items()).encode()
+        for asset in self.assets:
+            raw = data[asset["name"]]
+            asset.update(size=len(raw), digest="sha256:" + gh.sha(raw),
+                         browser_download_url=f"{gh.URL}/releases/download/{tag}/{asset['name']}")
+        self.api.side_effect = [dict(self.release(draft=False)[tag], tag_name=tag,
+                                     html_url=f"{gh.URL}/releases/tag/{tag}"), {"sha": self.commit}]
+        self.request.side_effect = list(data.values())
+        target = self.folder / "downloaded"
+        with patch.object(gh, "verify_setup", return_value=gh.sha(data[names[1]])) as setup, \
+                patch.object(gh, "verify_archive", side_effect=lambda p, *args: gh.sha(p.read_bytes())) as archive:
+            gh.verify_public(self.version, target, commit=self.commit)
+        setup.assert_called_once_with(target / names[1], target / names[0], self.version)
+        self.assertEqual(archive.call_count, 3)
 
     def test_disconnected_writes_resume_from_remote_state(self):
         # Each response is lost after the server has processed all or part of the request.

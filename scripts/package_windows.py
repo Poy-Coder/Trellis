@@ -54,7 +54,7 @@ def load_binary(path):
 
 
 def validate_binary(name: str, data: bytes) -> None:
-    if name not in SUBSYSTEMS:
+    if name not in SUBSYSTEMS and name != "TrellisSetup.exe":
         raise ValueError(f"Unknown Windows executable: {name}")
     offset = int.from_bytes(data[60:64], "little")
     if (not data.startswith(b"MZ") or offset < 64 or offset + 94 > len(data)
@@ -62,7 +62,7 @@ def validate_binary(name: str, data: bytes) -> None:
         raise ValueError(f"Expected an x64 PE file: {name}")
     flags, magic = struct.unpack_from("<HH", data, offset + 22)
     subsystem, = struct.unpack_from("<H", data, offset + 24 + 68)
-    expected = SUBSYSTEMS[name]
+    expected = 2 if name == "TrellisSetup.exe" else SUBSYSTEMS[name]
     if (magic != 0x20B or not flags & 2 or bool(flags & 0x2000) != (expected is None)
             or (expected is not None and subsystem != expected)):
         raise ValueError(f"Wrong executable type: {name}")

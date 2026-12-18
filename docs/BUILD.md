@@ -116,7 +116,20 @@ Windows 构建将 `crates/desk/icon.png` 编入桌面程序的九档图标资源
 
 如需核对本机安装的工作客户端，可显式执行 `cargo test --locked -p trellis local_office_counts -- --ignored --nocapture`。这项诊断只读访问当前用户的本机工作记录，打印会话、请求、清单、记忆、近期文件引用的数量和扫描耗时。默认测试不会执行。WorkBuddy 的 MCP 流程可在隔离演示库用 `python scripts/smoke_mcp.py --bin-dir Trellis --agent workbuddy` 验证。
 
-## 从 Windows 一次发布三个版本
+## 生成 Windows 安装包与便携包
+
+安装程序使用 Windows 自带的 .NET Framework x64 编译器 `%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`，用户无需安装开发工具。正式构建请使用下方的发布脚本，它会把本机项目和用户路径从构建产物中移除。需要单独打包验证时，可在已经产出发布级二进制文件后运行以下命令。
+
+```powershell
+python -X utf8 scripts/package_windows.py --bin-dir target/windows/bin --output-dir target/windows
+$version = python -X utf8 -c "from scripts.package_windows import desktop_version; print(desktop_version())"
+python -X utf8 scripts/package_setup.py --archive "target/windows/Trellis-v$version-windows-x64.zip"
+python -X utf8 scripts/smoke_setup.py --folder target/windows --hub target/windows/bin/hubd.exe
+```
+
+安装器嵌入同版 ZIP 和摘要，启动时检查资源，`--verify` 只校验并退出。测试在临时目录中准备数据和快捷方式，模拟旧版、占用、取消、意外中断、恢复、重复安装和多实例。需要测试真实旧版时，给 `smoke_setup.py` 追加 `--previous` 和已核对来源及摘要的旧版 Windows ZIP 路径。测试会校验旧包结构，再运行其中的演示 Hub。请勿使用不受信任的包。
+
+## 从 Windows 发布桌面版
 
 维护者在本机 `main` 分支双击仓库根目录的 [release.cmd](../release.cmd)，输入新版本号和更新说明。核对待推送的提交、文件和发行说明后输入 `Y`。窗口需要保持打开，直到出现「公开下载验证通过」。其他输入将取消发布。
 
@@ -133,7 +146,8 @@ python -X utf8 scripts/release.py 0.11.0 -m "优化看板筛选" --publish
 
 1. 脚本会提交已跟踪的改动、暂存区的新增文件、`crates/*` 下源码及测试目录里的新代码和 `scripts/` 下的新脚本。新资源和文档请先单独 `git add`。请在确认时检查是否混入无关改动。未提交的个人配置、数据库和本地安装目录应留在忽略列表里。
 2. 脚本更新桌面端和前端版本、锁文件、中英文下载链接和更新记录并创建本地提交。它会重新安装前端依赖、编译 Windows 程序、运行单元测试和十二组隔离测试。输出位于 `target/releases/`，不会替换正在使用的程序。
-3. 本地验证通过后，脚本直接推送到 `main`，等待同一提交的 Apple 芯片和 Intel 构建。三个压缩包全部通过检查后才会生成 `SHA256SUMS.txt`，上传四个附件，核对草稿，发布为最新正式版，再从公开链接下载校验。
+3. Windows 安装版还会单独执行安装与升级测试。脚本核对安装包中嵌入的 ZIP 是否与便携包逐字节一致，两份文件的摘要都会写入本地构建记录。
+4. 本地验证通过后，脚本直接推送到 `main`，等待同一提交的 Apple 芯片和 Intel 构建。安装程序和三个压缩包全部通过检查后才会生成 `SHA256SUMS.txt`，上传五个附件，核对草稿，发布为最新正式版，再从公开链接下载校验。v0.12.0 及以前的版本仍按四个附件核对。
 
 **中断后继续**　若已创建本地发行提交，双击时填相同版本号，或用 `python -X utf8 scripts/release.py 0.11.0 --publish` 重跑。对应提交已测试的 Windows 包可以复用。脚本会核对已有草稿，只补缺失的附件。遇到文件摘要不同、远端分支改变或测试失败时会停止，不会强制推送或覆盖附件。Mac 测试失败可按输出的 Actions 链接查看原因，临时故障可在 GitHub 重跑相应任务。
 
