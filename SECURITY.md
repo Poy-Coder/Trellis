@@ -20,6 +20,6 @@ Trellis 面向单用户、受信任的 Windows 或 macOS 电脑。Mac 版仅做�
 
 ## 负责任地报告问题
 
-普通问题请通过 [GitHub Issues](https://github.com/Poy-Coder/Trellis/issues) 提交脱敏的复现步骤。涉及隐私或安全的问题请优先使用仓库的私密安全报告入口（如已启用）。如果没有该入口，请先通过[维护者主页](https://github.com/Poy-Coder)询问私下联系方式，避免公开敏感细节。
+普通问题请通过 [GitHub Issues](https://github.com/Poy-Coder/Trellis/issues) 提交脱敏的复现步骤。涉及隐私或安全的问题请优先使用仓库的私密安全报告入口（如已启用）。也可以[给作者发邮件](mailto:912523538@qq.com)，简要说明受影响的版本和现象，避免公开敏感细节。
 
 请使用虚构的示例文件。不要附上真实数据库、原始会话、客户端配置、访问令牌、个人文件路径或未脱敏日志。

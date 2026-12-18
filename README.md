@@ -102,11 +102,17 @@ macOS 上，Codex 和 WorkBuddy 可请求打开原会话，MyAgents、DSH 和豆
 
 自动识别有读取范围限制。没有本地副本的对话、长会话中未被抽取的片段和含糊指令可能遗漏。原会话定位受客户端版本和系统设置影响。长期维护汇总本机记录，不会连接服务器执行巡检。
 
+## 联系作者
+
+欢迎分享你使用 Trellis 的场景。合作交流或不方便公开的反馈，可以直接写信给我 [912523538@qq.com](mailto:912523538@qq.com)。
+
+使用问题和功能建议请提交到 [GitHub Issues](https://github.com/Poy-Coder/Trellis/issues)，方便大家跟进处理进度。涉及隐私或安全时，请先阅读[反馈说明](SECURITY.md#负责任地报告问题)。
+
 ## 面向开发者
 
 桌面端采用 Rust、winit、WebView2 或 WKWebView、React 和 TypeScript。`hubd` 提供本机 HTTP 与 MCP 服务，使用 SQLite 保存数据。在「管理助手 → 模型配置」添加和切换模型。首次授权后，问题和所选范围的工具查询结果会自动发送给该服务。在「接入设置 → 接入说明」复制对应客户端的 MCP 配置。
 
 - [构建与测试](docs/BUILD.md) · [接入指南](docs/INTEGRATION.md) · [上报字段](docs/SESSION_FEED.md)
-- [贡献指南](CONTRIBUTING.md) · [问题反馈](https://github.com/Poy-Coder/Trellis/issues) · [发布记录](CHANGELOG.md)
+- [贡献指南](CONTRIBUTING.md) · [发布记录](CHANGELOG.md)
 
 Trellis 按 [MIT 协议](LICENSE)开源。[第三方依赖](THIRD_PARTY_NOTICES.md)沿用各自许可证。Trellis 是独立项目，与所列客户端的开发方没有隶属关系。

@@ -45,6 +45,12 @@ On first launch in normal mode, you can add a desktop or Start menu shortcut. Se
 - Read local records from MyAgents, DeepSeek Harness, Codex, Claude Code, Gemini CLI, OpenCode, WorkBuddy and Doubao Work. Built-in icons work offline. For the three CLI adapters, copy the session resume command and run it from the original project directory.
 - Open WorkBuddy session links, configure optional MCP reporting or follow local tasks from Doubao Work and Doubao desktop. For custom data folders, set `TRELLIS_WORKBUDDY_HOME` to the directory containing `workbuddy.db` or `TRELLIS_DOUBAO_HOME` to the work mode's `workspace` or `.sessions` directory. Restart Trellis after changing these. Ordinary Doubao chats, cloud-only sessions and Feishu data are outside this reader's scope.
 
+## Contact the author
+
+I'd love to hear how you use Trellis. For collaboration or private feedback, email me at [912523538@qq.com](mailto:912523538@qq.com).
+
+Please post questions, bug reports and feature requests on [GitHub Issues](https://github.com/Poy-Coder/Trellis/issues) so others can follow along. For privacy or security concerns, see the [reporting guidelines](SECURITY.md#负责任地报告问题).
+
 ## Build
 
 On macOS, install Xcode Command Line Tools, stable Rust, Python 3.11+ and Node.js 24, then run `bash scripts/build-macos.sh --test`. The native archive is written to `target/macos/`.
