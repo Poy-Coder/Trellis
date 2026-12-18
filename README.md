@@ -104,7 +104,10 @@ macOS 上，Codex 和 WorkBuddy 可请求打开原会话，MyAgents、DSH 和豆
 
 ## 联系作者
 
-欢迎分享你使用 Trellis 的场景。合作交流或不方便公开的反馈，可以直接写信给我 [912523538@qq.com](mailto:912523538@qq.com)。
+欢迎分享你使用 Trellis 的场景。合作交流或不方便公开的反馈，可以通过以下方式联系我。
+
+- **邮箱**　[912523538@qq.com](mailto:912523538@qq.com)
+- **微信**　`PrimeY111`。添加微信时请备注来源，例如「GitHub · Trellis」。
 
 使用问题和功能建议请提交到 [GitHub Issues](https://github.com/Poy-Coder/Trellis/issues)，方便大家跟进处理进度。涉及隐私或安全时，请先阅读[反馈说明](SECURITY.md#负责任地报告问题)。
 

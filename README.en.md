@@ -47,7 +47,10 @@ On first launch in normal mode, you can add a desktop or Start menu shortcut. Se
 
 ## Contact the author
 
-I'd love to hear how you use Trellis. For collaboration or private feedback, email me at [912523538@qq.com](mailto:912523538@qq.com).
+I'd love to hear how you use Trellis. For collaboration or private feedback, you can reach me by email or WeChat.
+
+- **Email**  [912523538@qq.com](mailto:912523538@qq.com)
+- **WeChat**  `PrimeY111`. When adding me, please mention where you found me, for example “Trellis on GitHub”.
 
 Please post questions, bug reports and feature requests on [GitHub Issues](https://github.com/Poy-Coder/Trellis/issues) so others can follow along. For privacy or security concerns, see the [reporting guidelines](SECURITY.md#负责任地报告问题).
 
