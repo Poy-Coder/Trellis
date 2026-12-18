@@ -32,7 +32,7 @@ MAC_FILES = {
 # The Windows TLS library also contains a diagnostic mentioning PEM delimiters.
 # A real PEM header has a line break before the encoded key.
 PRIVATE = re.compile(
-    rb"gh[pousr]_[a-zA-Z0-9_]{30,}|github_pat_[a-zA-Z0-9_]{35,}|sk-[a-zA-Z0-9_-]{32,}"
+    rb"gh[pousr]_[a-zA-Z0-9_]{30,}|github_pat_[a-zA-Z0-9_]{35,}|(?<![a-zA-Z0-9_])sk-[a-zA-Z0-9_-]{32,}"
     rb"|-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----\s"
 )
 

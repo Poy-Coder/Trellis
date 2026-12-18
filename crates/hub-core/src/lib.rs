@@ -288,6 +288,9 @@ pub struct MemorySource {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MemoryDoc {
     pub id: String,
+    /// Derived from accepted inbox records, never written into a source snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_ids: Vec<String>,
     pub source_id: String,
     pub workspace: String,
     pub rel_path: String,

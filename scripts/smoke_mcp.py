@@ -146,10 +146,12 @@ def exercise(base: str, agent: str) -> int:
     assert progress and progress["task"]["progress"] >= 37, progress
     print("report_progress ->", progress["task"]["status"], progress["task"]["progress"])
 
+    other = next((t for t in context["active_tasks"] if t["id"] != task["id"]), task)
     memory = call(
         "submit_memory",
         {
             "title": "smoke test memory",
+            "related_task_ids": [task["id"], other["id"], task["id"], "no-such-task"],
             "summary": "任务和记忆都应该属于 Hub，而不是某个 Agent 会话。",
             "evidence": ["scripts/smoke_mcp.py"],
             "confidence": 0.9,
@@ -178,6 +180,10 @@ def exercise(base: str, agent: str) -> int:
 
     packet = call("get_resume_packet", {"task_id": task["id"]})
     assert packet and packet["ok"] and packet["task"]["id"] == task["id"], packet
+    assert memory["inbox_item"]["id"] in [m["id"] for m in packet["pending_inbox_for_task"]]
+    pending = call("get_resume_packet", {"task_id": other["id"], "compact": True})
+    assert "smoke test memory" in [m["title"] for m in pending["pending_inbox_for_task"]]
+    assert "smoke test memory" not in [m["title"] for m in pending["accepted_memories"]]
     print("get_resume_packet ->", packet["task"]["id"], "inbox_for_task:", len(packet["pending_inbox_for_task"]))
 
     released = call("release_task", {"task_id": task["id"]})
@@ -212,6 +218,20 @@ def exercise(base: str, agent: str) -> int:
         None,
     )
     assert accepted_doc and accepted_doc["source_id"] == agent, accepted_doc
+    assert accepted_doc["task_ids"] == list(dict.fromkeys([task["id"], other["id"]]))
+    for ref in [task, other]:
+        brief = call("get_resume_packet", {"task_id": ref["id"], "compact": True})
+        assert "recent_updates" not in brief and brief["compact"] is True
+        assert accepted_doc["id"] in [m["doc_id"] for m in brief["accepted_memories"]]
+        assert "smoke test memory" not in [m["title"] for m in brief["pending_inbox_for_task"]]
+        hits = call("memory_search", {"task_id": ref["id"], "query": "smoke test memory"})
+        assert accepted_doc["id"] in [m["doc_id"] for m in hits["results"]]
+    packet = call("get_resume_packet", {"task_id": task["id"]})
+    brief = call("get_resume_packet", {"task_id": task["id"], "compact": True})
+    sizes = [len(json.dumps(p, ensure_ascii=False, separators=(",", ":")).encode()) for p in (packet, brief)]
+    assert sizes[0] > sizes[1], sizes
+    print("get_resume_packet bytes (full / compact):", *sizes)
+    assert call("memory_search", {"task_id": "no-such-task", "query": ""})["returned"] == 0
     assert accepted_doc["immutable"] is True and "任务和记忆都应该属于 Hub" in accepted_doc["content"]
     print("accept memory -> vault snapshot", accepted_doc["snapshot_label"], "source", accepted_doc["source_id"])
 

@@ -104,9 +104,11 @@ python -X utf8 scripts/smoke_clients.py --bin-dir Trellis
 python -X utf8 scripts/smoke_office.py --bin-dir Trellis
 python -X utf8 scripts/smoke_upkeep.py --bin-dir Trellis
 python -X utf8 scripts/smoke_manager.py --bin-dir Trellis
+python -X utf8 scripts/smoke_focus.py --bin-dir Trellis
+python -X utf8 scripts/smoke_projects.py --bin-dir Trellis
 ```
 
-界面测试覆盖任务、会话、交接、日常办公、长期维护和管理助手。在真实桌面上仍需单独检查系统托盘、单实例唤回、资源管理器定位和第三方 Agent 跳转。
+界面测试覆盖任务、会话、交接、日常办公、长期维护、管理助手、专注切换和提醒。运行 `python -X utf8 scripts/preview_focus.py --bin-dir Trellis` 可在浏览器中[试用专注工作流](FOCUS.md)，按回车清理临时演示目录。在真实桌面上仍需单独检查系统托盘、单实例唤回、资源管理器定位和第三方 Agent 跳转。
 
 如需核对本机安装的工作客户端，可显式执行 `cargo test --locked -p trellis local_office_counts -- --ignored --nocapture`。这项诊断只读访问当前用户的本机工作记录，打印会话、请求、清单、记忆、近期文件引用的数量和扫描耗时。默认测试不会执行。WorkBuddy 的 MCP 流程可在隔离演示库用 `python scripts/smoke_mcp.py --bin-dir Trellis --agent workbuddy` 验证。
 
@@ -124,7 +126,7 @@ python -X utf8 scripts/release.py 0.11.0 -m "优化看板筛选" --publish
 首次使用需要上文的 Windows 构建工具、Python 3.12、Playwright、Edge、Git、curl 和已登录 GitHub 的 `gh`。本机需有向 `Poy-Coder/Trellis` 的 `main` 推送代码、读取 Actions 构建和发布 Releases 的权限。脚本使用 Git 和 GitHub CLI 已有的登录配置。
 
 1. 脚本会提交已跟踪的改动、暂存区的新增文件、`crates/*` 下源码及测试目录里的新代码和 `scripts/` 下的新脚本。新资源和文档请先单独 `git add`。请在确认时检查是否混入无关改动。未提交的个人配置、数据库和本地安装目录应留在忽略列表里。
-2. 脚本更新桌面端和前端版本、锁文件、中英文下载链接和更新记录并创建本地提交。它会重新安装前端依赖、编译 Windows 程序、运行单元测试和八组演示库测试。输出位于 `target/releases/`，不会替换正在使用的程序。
+2. 脚本更新桌面端和前端版本、锁文件、中英文下载链接和更新记录并创建本地提交。它会重新安装前端依赖、编译 Windows 程序、运行单元测试和十组演示库测试。输出位于 `target/releases/`，不会替换正在使用的程序。
 3. 本地验证通过后，脚本直接推送到 `main`，等待同一提交的 Apple 芯片和 Intel 构建。三个压缩包全部通过检查后才会生成 `SHA256SUMS.txt`，上传四个附件，核对草稿，发布为最新正式版，再从公开链接下载校验。
 
 **中断后继续**　若已创建本地发行提交，双击时填相同版本号，或用 `python -X utf8 scripts/release.py 0.11.0 --publish` 重跑。对应提交已测试的 Windows 包可以复用。脚本会核对已有草稿，只补缺失的附件。遇到文件摘要不同、远端分支改变或测试失败时会停止，不会强制推送或覆盖附件。Mac 测试失败可按输出的 Actions 链接查看原因，临时故障可在 GitHub 重跑相应任务。

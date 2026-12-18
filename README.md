@@ -22,17 +22,19 @@
 
 Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处理」就能查看需要你介入的事项，再从任务回到对应会话、记忆或文件。日常整理可以离线使用，无需先配置模型。
 
+[项目跟进](docs/FOCUS.md#项目跟进)把不同会话中的任务、决定和未落实的约定放在一起，需要确认、复查或核对交付时会提醒你。切换工作前可以记下决定，回来后打开「接续简报」查看变化和下一步。
+
 ![Trellis 工作总览，使用演示数据](docs/screenshots/desk-overview.png)
 
 ## 下载与试用
 
-[Trellis v0.10.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.10.0) 支持拖动卡片改状态，自动复盘任务进度，并为长期维护项目关联新会话和产物。请按系统和处理器选择压缩包，下载后可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/SHA256SUMS.txt) 核对文件。
+[Trellis v0.11.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.11.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择压缩包，下载后可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/SHA256SUMS.txt) 核对文件。
 
 | 电脑 | 压缩包 |
 | --- | --- |
-| Windows x64 | [Trellis-v0.10.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/Trellis-v0.10.0-windows-x64.zip) |
-| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.10.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/Trellis-v0.10.0-macos-arm64.zip) |
-| Intel Mac，macOS 14 或更新 | [Trellis-v0.10.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/Trellis-v0.10.0-macos-x86_64.zip) |
+| Windows x64 | [Trellis-v0.11.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/Trellis-v0.11.0-windows-x64.zip) |
+| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.11.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/Trellis-v0.11.0-macos-arm64.zip) |
+| Intel Mac，macOS 14 或更新 | [Trellis-v0.11.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/Trellis-v0.11.0-macos-x86_64.zip) |
 
 升级前请退出工作台和对应的 Hub，备份 `data/`，再成套替换程序。从 0.9.0 之前的版本升级时，若旧的 JSON 上报使用 `workbuddy` 或 `doubao`，请按[接入说明](docs/INTEGRATION.md#workbuddy-和豆包工作)更换来源标识和文件名。
 
@@ -56,6 +58,7 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 | 你想知道 | 去哪里看 |
 | --- | --- |
 | 上次写到哪了？ | 在「继续工作」查看暂存备注、下次继续日期和产物。到期后「待处理」会提醒你。 |
+| 不同会话里还有什么没做？ | 打开「项目跟进」，或问管理助手“哪些约定还没落实”。在接续简报里记下决定和下一步，后续可回到原文核对。 |
 | 哪些旧任务还要继续？ | 「继续工作 → 自动接续」汇总会话和项目记忆里明确的下一步。工作台会[定期复盘](docs/DESKTOP.md#自动复盘)，有明确完成依据时自动更新本地进度，保留手动标记。 |
 | 怎样快速改状态？ | 在「任务看板」把卡片拖到目标列或顶部状态区，也可以点状态标签选择。按 `Esc` 取消拖动。自动识别的任务可在手动标记后 8 秒内点「撤销」。 |
 | 同一会话里交代的三件事都做完了吗？ | 「任务看板」分开显示会话任务、中枢任务、客户端计划和待确认请求。完成一轮对话不会自动判定所有工作完成。 |

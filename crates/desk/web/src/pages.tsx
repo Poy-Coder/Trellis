@@ -1,4 +1,5 @@
 import { mac } from './platform'
+import { NextUp, Returns, SignalRow } from './focus'
 import { clients, supportsMcp } from './clients'
 import { useState } from 'react'
 import { UpkeepAction, UpkeepOverview } from './upkeep'
@@ -137,22 +138,11 @@ function AgentCard({ a, days }: { a: Agent; days: number }) {
 }
 
 export function Overview() {
-  const { agents, alerts, recent, sessions, pinned, go, docs, data, sessionTasks } = useDesk()
-  const activeAgents = agents.filter((a) =>
-    !clients.has(a.id) || a.last_seen || sessions.some((s) => s.agent === a.id) ||
-    docs.some((d) => d.source_id === a.id) || recent.some((t) => t.driver_agent === a.id) ||
-    data.jobs.some((job) => job.agent === a.id) || data.errors.some((e) => e.id === a.id)
-  )
-  const [tab, setTab] = useState('all'),
-    [days, setDays] = useState(7)
-  const items = sessions.filter(
-    (s) =>
-      tab === 'all' ||
-      (tab === 'star' ? pinned(s) : tab === 'links' ? sessionTasks(s).length > 0 : s.state === tab),
-  )
-  const watching = recent
-    .filter((t) => t.status !== 'done' && t.status !== 'unsure')
-    .sort((a, b) => Number(b.status === 'doing') - Number(a.status === 'doing'))
+  const { plan, go, data } = useDesk()
+  const [days, setDays] = useState(7)
+  const [expanded, setExpanded] = useState(0)
+  const focusing = plan.current?.timer.at
+  const quiet = focusing && expanded !== focusing
   return (
     <>
       <Title
@@ -166,14 +156,21 @@ export function Overview() {
           </>
         }
       >
-        <label className="trendFilter">
-          会话更新趋势
-          <select aria-label="趋势范围" value={days} onChange={(e) => setDays(+e.target.value)}>
-            <option value="7">近 7 天</option>
-            <option value="14">近 14 天</option>
-            <option value="30">近 30 天</option>
-          </select>
-        </label>
+        {focusing && (
+          <button className="textBtn" onClick={() => setExpanded(quiet ? focusing : 0)}>
+            {quiet ? '展开全部动态' : '收起其他动态'}
+          </button>
+        )}
+        {!quiet && (
+          <label className="trendFilter">
+            会话更新趋势
+            <select aria-label="趋势范围" value={days} onChange={(e) => setDays(+e.target.value)}>
+              <option value="7">近 7 天</option>
+              <option value="14">近 14 天</option>
+              <option value="30">近 30 天</option>
+            </select>
+          </label>
+        )}
       </Title>
       {data.errors.length > 0 && (
         <button className="warning" onClick={() => go('settings')}>
@@ -182,6 +179,31 @@ export function Overview() {
           <ChevronRight size={15} />
         </button>
       )}
+      <NextUp />
+      {quiet ? <Returns query="" /> : <OverviewDetails days={days} />}
+    </>
+  )
+}
+
+function OverviewDetails({ days }: { days: number }) {
+  const { agents, plan, recent, sessions, pinned, go, docs, data, sessionTasks } = useDesk()
+  const [tab, setTab] = useState('all')
+  const alerts = plan.waiting.map((g) => g.primary)
+  const activeAgents = agents.filter((a) =>
+    !clients.has(a.id) || a.last_seen || sessions.some((s) => s.agent === a.id) ||
+    docs.some((d) => d.source_id === a.id) || recent.some((t) => t.driver_agent === a.id) ||
+    data.jobs.some((job) => job.agent === a.id) || data.errors.some((e) => e.id === a.id)
+  )
+  const items = sessions.filter(
+    (s) =>
+      tab === 'all' ||
+      (tab === 'star' ? pinned(s) : tab === 'links' ? sessionTasks(s).length > 0 : s.state === tab),
+  )
+  const watching = recent
+    .filter((t) => t.status !== 'done' && t.status !== 'unsure')
+    .sort((a, b) => Number(b.status === 'doing') - Number(a.status === 'doing'))
+  return (
+    <>
       <div className="agentGrid">
         {(activeAgents.length ? activeAgents : agents).map((a) => (
           <AgentCard key={a.id} a={a} days={days} />
@@ -310,14 +332,12 @@ export function AllSessions() {
   )
 }
 export function Attention() {
-  const { scope, alerts } = useDesk()
+  const { scope, plan } = useDesk()
   const [tab, setTab] = useState('all')
-  const items = alerts.filter(
-    (a) =>
-      (!scope || a.agent === scope) &&
-      (tab === 'all' ||
-        a.panel.type === tab ||
-        (tab === 'task' && ['job', 'pause'].includes(a.panel.type))),
+  const deferred = plan.later.filter((g) => !scope || g.primary.agent === scope)
+  const items = tab === 'later' ? deferred : plan.waiting.filter(
+    (g) => (!scope || g.primary.agent === scope) && (tab === 'all' || g.alerts.some(a =>
+      a.panel.type === tab || (tab === 'task' && ['job','pause'].includes(a.panel.type)))),
   )
   return (
     <>
@@ -335,16 +355,18 @@ export function Attention() {
               session: '会话',
               upkeep: '维护复核',
               inbox: 'Agent 建议',
+              ...(deferred.length || tab === 'later' ? { later: '稍后 ' + deferred.length } : {}),
             }}
           />
           <small>{items.length} 项</small>
         </div>
-        {items.map((a) => (
-          <AlertRow key={a.key} a={a} />
+        {items.map((g) => (
+          <SignalRow key={g.id} group={g} tab={tab} />
         ))}
         {!items.length && (
-          <Empty success title="当前没有待处理事项">
-            新问题、失败的执行、阻塞和需要验收的任务会自动汇总。
+          <Empty success title={tab === 'later' ? '没有推迟的提醒' : '当前没有待处理事项'}>
+            {tab === 'later' ? '到时间或问题发生变化时，提醒会自动恢复。' :
+                deferred.length ? '有 ' + deferred.length + ' 项已推迟，可在「稍后」恢复。' : '新问题、失败的执行、阻塞和需要验收的任务会自动汇总。'}
           </Empty>
         )}
       </section>

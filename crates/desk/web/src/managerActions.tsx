@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { ArrowRight, Check, SlidersHorizontal } from 'lucide-react'
 import { type Desk, type Task, prio, tasks, lanes, useDesk } from './store'
 import type { Brief, Source } from './brief'
-import { type ToolCall, type ToolName, runTool } from './managerTools'
+import { type ToolCall, type ToolName, runTool, taskOutline, projectOutline } from './managerTools'
 
 export const toolNames: Record<ToolName, string> = {
   list_tasks: '查询任务',
@@ -16,7 +16,7 @@ export const toolNames: Record<ToolName, string> = {
 const fields = { status: '状态', priority: '优先级', labels: '分类标签' }
 type Field = keyof typeof fields
 export type Proposal = { task: Task; field: Field; value: string }
-export type Result = Brief & { name: ToolName; proposal?: Proposal }
+export type Result = Brief & { name: ToolName; proposal?: Proposal; outline?: string }
 const literal = (s: string) => s.match(/[“「"《]([^”」"》]+)[”」"》]/)?.[1]
 function option(s: string, choices: Record<string, string>) {
   return Object.keys(choices).find((k) => k === s || choices[k] === s)
@@ -38,7 +38,8 @@ function propose(d: Desk, scope: string, call: ToolCall): Result {
   if (!query || !Object.hasOwn(fields, String(args.field)) || typeof args.value !== 'string')
     throw Error('请写明任务标题、变更字段和新值。')
   const field = args.field as Field
-  const value = field === 'labels' ? args.value : option(args.value, field === 'status' ? tasks : prio)
+  const value =
+    field === 'labels' ? args.value : option(args.value, field === 'status' ? tasks : prio)
   if (value === undefined) throw Error('未识别该状态或优先级。')
   // Only resolve within the selected agent. Never use a model-supplied task id.
   const report = runTool(d, scope, { name: 'list_tasks', args: { query, agent: args.agent } })
@@ -71,10 +72,15 @@ function propose(d: Desk, scope: string, call: ToolCall): Result {
   return { name, proposal: { task: t, field, value }, summary: note, items: [], context: note }
 }
 
-export function execute(d: Desk, scope: string, call: ToolCall): Result {
+export function execute(
+  d: Desk,
+  scope: string,
+  call: ToolCall,
+  reference?: Source['panel'],
+): Result {
   try {
     if (call.name === 'propose_task_change') return propose(d, scope, call)
-    return { ...runTool(d, scope, call), name: call.name }
+    return { ...runTool(d, scope, call, reference), name: call.name }
   } catch (e) {
     const msg = '工具未完成。' + (e as Error).message
     return { summary: msg, context: msg, items: [], name: call.name }
@@ -93,7 +99,11 @@ export function localQuestion(d: Desk, scope: string, question: string, last?: P
   const agent = d.agents.find((a) =>
     [a.id, a.name].some((n) => n.length > 1 && intent.toLowerCase().includes(n.toLowerCase())),
   )
-  const period = /今天|今日|日报/.test(intent) ? 'today' : /本周|这周|周报/.test(intent) ? 'week' : 'all'
+  const period = /今天|今日|日报/.test(intent)
+    ? 'today'
+    : /本周|这周|周报/.test(intent)
+      ? 'week'
+      : 'all'
   const keyword = quoted || selected?.title
   const tool = (name: ToolName, args: Record<string, unknown> = {}) =>
     execute(d, scope, { name, args: { agent: agent?.id, period, ...args } })
@@ -138,6 +148,102 @@ export function localQuestion(d: Desk, scope: string, question: string, last?: P
     const note = '可输入「把“任务标题”优先级改为高」，或在任务引用旁点「整理」。'
     return { name: 'propose_task_change', items: [], summary: note, context: note }
   }
+  if (/怎么回|如何回|拟回复|起草回复|帮我回|回什么/.test(intent)) {
+    const sessions = tool('list_sessions', { status: 'waiting', period: 'all', query: quoted })
+    const rows = sessions.items.filter((r) => {
+      const issue = d.plan.waiting.find(
+        (g) => g.primary.panel.agent === r.agent && g.primary.panel.sid === r.panel.sid,
+      )
+      if (!issue) return false
+      if (!selected) return true
+      return selected.panel.type === 'task'
+        ? selected.panel.id === issue.task?.id
+        : selected.panel.type === 'session' &&
+            r.panel.sid === selected.panel.sid &&
+            r.agent === selected.panel.agent
+    })
+    const summary = rows.length
+      ? '点「拟回复」核对已有决定，编辑后可复制到原会话。'
+      : '当前范围找不到对应的待回复问题。'
+    return { name: 'list_sessions', items: rows, context: summary, summary }
+  }
+  const project = [...d.projects.threads.values()]
+    .filter(
+      (t) =>
+        !t.solo &&
+        (t.tasks.some((v) => !scope || d.taskAgent(v) === scope) ||
+          t.sessions.some((s) => !scope || s.agent === scope)) &&
+        q.toLowerCase().includes(t.name.toLowerCase()),
+    )
+    .sort((a, b) => b.name.length - a.name.length)[0]
+  const tracking =
+    /需要我(?:来)?(?:介入|确认|拍板|决定|验收|处理)|等我(?:确认|拍板|验收)|要我介入|哪些变化要看/.test(
+      intent,
+    )
+      ? 'intervene'
+      : /约定|承诺|没落实|未落实|还没做|之前定了|说好|在盯|盯着|跟进哪些/.test(intent) &&
+          !/记忆|如何回|为什么|之前的决定/.test(intent)
+        ? 'promises'
+        : /项目.*(?:跟进|进度|进展|概况|情况|会话|串|做到哪)|跨会话|不同会话|按项目|同一(?:个)?项目/.test(
+              intent,
+            ) ||
+            (project && !selected && /进度|进展|做到哪|会话|继续做什么/.test(intent))
+          ? 'projects'
+          : ''
+  if (tracking) {
+    const query = keyword || project?.name
+    const result = tool('analyze_progress', { focus: tracking, query, period })
+    if (result.items.length && tracking !== 'intervene' && period === 'all')
+      result.outline = projectOutline(d, scope, agent?.id, query)
+    return result
+  }
+  if (/并行|同时(做|启动|进行|推进)|分头|并发|分开做/.test(intent))
+    return tool('analyze_progress', { focus: 'parallel', query: quoted, period: 'all' })
+  if (
+    /等谁|在等什么|需要等|还要等|等别人|等对方|哪些依赖|哪些前置|卡在哪|卡在什么|还缺什么|受制于/.test(
+      intent,
+    )
+  )
+    return tool('analyze_progress', { focus: 'waiting', query: quoted, period: 'all' })
+  const next =
+    /先做|先看|先处理|该做什么|做哪[个项]|优先处理|排个序|安排一下|从哪开始|下一件|接下来做|接着做什么|工作顺序/.test(
+      intent,
+    )
+  const resume =
+    /做到哪|到哪一步|上次.*(进度|进展|记录|专注|停在|到哪)|接着做|接着干|下一步|怎么继续|如何继续|怎么接|恢复上下文|接续简报|接续一下|之前的决定|为什么.*(排|先)|有(什么|哪些)变化/.test(
+      intent,
+    )
+  if (next && !selected && !/为什么/.test(intent)) {
+    return tool('analyze_progress', { focus: 'next', query: quoted, period: 'all' })
+  }
+  if (resume) {
+    const named = d.recent
+      .filter(
+        (t) =>
+          (!scope || d.taskAgent(t) === scope) && t.title.length > 1 && intent.includes(t.title),
+      )
+      .sort((a, b) => b.title.length - a.title.length)[0]
+    const term =
+      quoted ||
+      named?.title ||
+      intent
+        .replace(agent?.name || '', '')
+        .replace(agent?.id || '', '')
+        .replace(
+          /第([一二三四五六七八九十]|\d+)(?:个|项|条|份)|为什么.*$|帮我|请问|我想知道|告诉我|有(什么|哪些)变化|上次|最近|刚才|之前的决定|接续一下|做到哪[里儿]?|到哪一步|停在哪[里儿]?|到哪[里儿]?|怎么继续|如何继续|怎么接|接着做|接着干|下一步|该怎么做|做什么|是什么|恢复上下文|接续简报|进度|进展|记录|专注|任务|这[项个]|它|[的了啊呢吗我，。！？?\s]/g,
+          '',
+        )
+        .trim()
+    const ref =
+      selected ||
+      (!term && /它|这[项个]|刚才|为什么|^下一步/.test(intent) ? prior?.items[0] : undefined)
+    return execute(
+      d,
+      scope,
+      { name: 'analyze_progress', args: { focus: 'resume', agent: agent?.id, query: term } },
+      ref?.panel,
+    )
+  }
   if (/定位|跳转|回到|打开|哪个会话|原会话/.test(q)) {
     if (selected?.session) {
       const msg = '点击右侧箭头，前往这条记录的原会话。'
@@ -169,7 +275,8 @@ export function localQuestion(d: Desk, scope: string, question: string, last?: P
         )
     return tool('search_memory', { query: key, period: quoted ? 'all' : period })
   }
-  if (/周期|定时|客户端任务/.test(intent)) return tool('list_tasks', { kind: 'plans', query: keyword })
+  if (/周期|定时|客户端任务/.test(intent))
+    return tool('list_tasks', { kind: 'plans', query: keyword })
   if (/待确认|候选/.test(q)) return tool('list_tasks', { status: 'unsure', query: keyword })
   if (/暂存|已暂停|接着做|接续/.test(intent))
     return tool('list_tasks', { status: 'paused', query: keyword })
@@ -200,6 +307,17 @@ export function localQuestion(d: Desk, scope: string, question: string, last?: P
             : /做完|完成/.test(q)
               ? 'done'
               : ''
+  if (
+    !status &&
+    !keyword &&
+    period === 'all' &&
+    /任务/.test(intent) &&
+    /提取|导出|任务清单|(?:所有|全部|每个|各个|全量).{0,20}任务/i.test(intent)
+  ) {
+    const result = tool('list_tasks', { status: 'all' })
+    if (result.items.length) result.outline = taskOutline(d, scope, agent?.id)
+    return result
+  }
   if (status || /列出任务|查看任务|查找任务|查询任务/.test(q))
     return tool('list_tasks', { status: status || 'all', query: keyword })
   if (/执行任务|帮我(发送|完成|取消|删除|分派|关闭|创建)|认领任务/.test(intent)) {
@@ -207,7 +325,10 @@ export function localQuestion(d: Desk, scope: string, question: string, last?: P
     return { name: 'list_tasks', items: [], summary: msg, context: msg }
   }
   if (/失败|逾期|等我|回复|风险/.test(intent))
-    return tool('analyze_progress', { focus: 'attention', query: intent.match(/失败|逾期|回复/)?.[0] })
+    return tool('analyze_progress', {
+      focus: 'attention',
+      query: intent.match(/失败|逾期|回复/)?.[0],
+    })
   if (/进度|概况|概览|汇总|盘点|总结|情况/.test(intent) && !keyword) return tool('analyze_progress')
   const search =
     keyword ||

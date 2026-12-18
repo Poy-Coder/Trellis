@@ -18,6 +18,7 @@ mod myagents;
 #[cfg(any(windows, target_os = "macos"))]
 mod navigate;
 mod opencode;
+mod projects;
 mod review;
 mod sources;
 mod workbuddy;
@@ -113,6 +114,7 @@ impl App {
         for item in hub["memory_docs"].as_array().into_iter().flatten() {
             std::hash::Hash::hash(&item["id"].as_str(), &mut hash);
             std::hash::Hash::hash(&item["sha256"].as_str(), &mut hash);
+            std::hash::Hash::hash(&item["task_ids"].to_string(), &mut hash);
         }
         let rev = std::hash::Hasher::finish(&hash).to_string();
         if p["rev"] == rev {
@@ -152,6 +154,8 @@ impl App {
         match op {
             "artifacts" | "artifact-reveal" => self.artifacts(op, &p),
             "pause" => local::pause(&self.local.lock().unwrap(), &p),
+            "attention" => local::attention(&mut self.local.lock().unwrap(), &p),
+            "project-sync" => projects::update(&mut self.local.lock().unwrap(), &p),
             "upkeep" => local::upkeep(&self.local.lock().unwrap(), &p),
             "source-search" | "source-inspect" | "source-preview" | "source-save"
             | "source-remove" => self.discovery(op, &p),

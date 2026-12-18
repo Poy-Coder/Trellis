@@ -1,0 +1,406 @@
+.focusBar,
+.focusBar button,
+.nextUp,
+.nextLine,
+.nextTag,
+.nextAgent,
+.nextActions,
+.laterSelect,
+.signalRow,
+.signalLinks,
+.signalLinks span,
+.returnList,
+.returnList > span,
+.returnItem,
+.returnItem button,
+.checkSection strong,
+.checkpointButtons,
+.priorTask {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.focusBar {
+  color: #126b59;
+  background: #e6f6f0;
+  padding: 6px 10px;
+  font-size: 13px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+.focusBar button:hover {
+  color: #102f26;
+}
+.nextUp {
+  padding: 20px 24px;
+  margin-bottom: 20px;
+  gap: 20px;
+  border: 1px solid #dcd9f8;
+  background: linear-gradient(107deg, #f5f4ff 0%, #fff 63%);
+  position: relative;
+  overflow-wrap: anywhere;
+}
+.nextBody,
+.signalBody {
+  min-width: 0;
+  flex: 1;
+}
+.nextTag {
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.nextLine {
+  color: #667089;
+  font-size: 13px;
+  gap: 12px;
+}
+.nextAgent {
+  max-width: 34%;
+}
+.nextTitle {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.45;
+  margin: 6px 0 4px;
+  color: #202944;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.nextTitle:hover {
+  color: var(--primary);
+}
+.nextText {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: #536078;
+  line-height: 1.65;
+}
+.nextActions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px 15px;
+  max-width: 42%;
+  flex-shrink: 0;
+}
+.nextActions .textBtn,
+.nextActions .btn {
+  white-space: nowrap;
+}
+.nextActions .textBtn {
+  font-size: 13px;
+}
+.nextUp.isFocused {
+  background: linear-gradient(112deg, #edf9f5, #fff);
+  border-color: #c1e5d9;
+}
+.isFocused .nextTag {
+  color: #137462;
+}
+.nextClue {
+  margin-top: 9px;
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  max-width: 100%;
+  color: #6054b1;
+  font-size: 13px;
+}
+.nextClue span:first-of-type {
+  flex-shrink: 0;
+}
+.nextClue .ellipsis {
+  color: #565e72;
+}
+.nextClue:hover .ellipsis {
+  color: var(--primary);
+}
+.nextUp.isFocused {
+  flex-wrap: wrap;
+}
+.focusWork {
+  flex-basis: 100%;
+  border-top: 1px solid #d7e7e1;
+  padding-top: 16px;
+  font-size: 13px;
+  color: #526457;
+}
+.focusWork .checkpointButtons {
+  margin: 8px 0 0;
+}
+.signalRow .alertRow {
+  padding-block: 14px;
+}
+.signalRow .signalLinks {
+  margin-top: -7px;
+  margin-bottom: 12px;
+}
+.clearNext {
+  font-size: 13px;
+  gap: 15px;
+  color: #606c86;
+}
+.clearNext strong {
+  display: block;
+  color: var(--text);
+  font-size: 16px;
+  margin-bottom: 4px;
+}
+.clearNext > svg {
+  color: var(--primary);
+}
+.laterSelect {
+  position: relative;
+  font-size: 13px;
+  color: #5b657a;
+  width: 85px;
+  flex-shrink: 0;
+}
+.laterSelect > svg {
+  position: absolute;
+  left: 8px;
+  pointer-events: none;
+}
+.laterSelect select {
+  width: 100%;
+  padding: 6px 16px 6px 29px;
+  background-position: right 7px center;
+  cursor: pointer;
+}
+.signalRow {
+  padding-right: 20px;
+  gap: 12px;
+}
+.signalRow + .signalRow {
+  border-top: 1px solid var(--line);
+}
+.signalLinks {
+  margin: -10px 0 15px 75px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #667089;
+}
+.signalLinks button {
+  color: var(--accent);
+  background: #f4f3ff;
+  border-radius: 6px;
+  padding: 4px 9px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.signalLinks button:hover {
+  background: #eae8ff;
+}
+.signalLinks span {
+  margin-right: 8px;
+}
+.returnList {
+  margin: 0 0 18px;
+  color: #636d85;
+  font-size: 13px;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.returnItem {
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid var(--border);
+  padding: 5px 10px;
+  color: #4c536e;
+}
+.returnItem button:hover,
+.priorTask:hover {
+  color: var(--primary);
+}
+.returnItem .ellipsis {
+  max-width: 165px;
+}
+.returnItem small {
+  color: #16715f;
+}
+.checkpointBody {
+  overflow-wrap: anywhere;
+}
+.stepCard {
+  border-radius: 12px;
+  padding: 16px 18px;
+  background: #f3f2ff;
+  color: #323650;
+  margin-bottom: 18px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+}
+.stepCard strong {
+  font-size: 13px;
+  color: var(--accent);
+  display: block;
+  margin-bottom: 4px;
+}
+.stepCard .textBtn {
+  margin-top: 6px;
+  display: flex;
+}
+.checkFacts > div {
+  display: grid;
+  grid-template-columns: 66px minmax(0, 1fr);
+  gap: 10px;
+  margin-bottom: 10px;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.checkFacts > div > span,
+.checkSection small,
+.focusOptions small {
+  color: #65718b;
+}
+.checkpointButtons {
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 18px 0;
+}
+.checkpointButtons .btn {
+  font-size: 13px;
+  padding: 0 10px;
+}
+.checkSection {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: 10px;
+  margin: 20px 0;
+  padding: 20px 0;
+  border-block: 1px solid var(--border);
+}
+.checkMemory {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  gap: 5px;
+  padding: 12px 14px;
+  background: #f7f8fb;
+  border-radius: 10px;
+  line-height: 1.6;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.checkMemory:hover {
+  background: var(--tint);
+}
+.checkMemory strong {
+  justify-content: space-between;
+}
+.checkMemory span {
+  color: #535c74;
+}
+.focusOptions .checkpointButtons {
+  margin-bottom: 8px;
+}
+.priorTask {
+  font-size: 13px;
+  color: #5b647a;
+  margin-top: 20px;
+  max-width: 100%;
+}
+.priorTask span:first-of-type {
+  white-space: nowrap;
+}
+.welcome .nextUp {
+  width: min(100%, 650px);
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 18px 20px;
+  align-items: flex-start;
+}
+.welcome .nextBody {
+  flex-basis: 100%;
+}
+.welcome .nextActions {
+  justify-content: flex-start;
+  max-width: 100%;
+}
+.localCaption {
+  color: #697189;
+  font-size: 12px;
+  align-self: center;
+  margin-left: auto;
+}
+@media (max-width: 1220px) {
+  .nextUp:not(.clearNext) {
+    flex-wrap: wrap;
+    gap: 14px;
+  }
+  .nextBody {
+    flex-basis: 100%;
+  }
+  .nextActions {
+    max-width: 100%;
+    justify-content: flex-start;
+  }
+  .bar:has(.focusBar) .sync span {
+    display: none;
+  }
+}
+@media (max-width: 1000px) {
+  .bar:has(.focusBar) .searchBox {
+    width: auto;
+    flex: 1;
+    min-width: 36px;
+  }
+  .bar:has(.focusBar) .searchBox span,
+  .bar:has(.focusBar) kbd {
+    display: none;
+  }
+  .signalRow {
+    gap: 0;
+    padding-right: 12px;
+  }
+  .nextUp {
+    padding: 16px 18px;
+  }
+}
+@media (max-height: 800px) {
+  .welcome .nextUp {
+    margin-bottom: 12px;
+    gap: 10px;
+    padding: 13px 16px;
+  }
+  .welcome .quick {
+    padding-block: 10px;
+  }
+  .welcome .quickGrid {
+    gap: 9px;
+  }
+  .welcome {
+    padding-block: 4px 12px;
+  }
+}
+.taskOutline {
+  margin-top: 12px;
+  padding: 12px 16px;
+  background: var(--bg);
+  border-radius: 10px;
+}
+.taskOutline summary {
+  cursor: pointer;
+  font-weight: 550;
+}
+.taskOutline button {
+  margin-top: 10px;
+}
+.taskOutline pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 340px;
+  overflow: auto;
+  font: inherit;
+  line-height: 1.7;
+}

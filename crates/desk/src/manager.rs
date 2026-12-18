@@ -63,8 +63,8 @@ fn tools() -> Value {
     );
     define(
         "analyze_progress",
-        "分析整体进度、待关注事项、停滞天数或重复任务",
-        json!({"focus":choices(&["all","attention","stale","duplicates"]),"days":{"type":"integer","minimum":1,"maximum":365}}),
+        "优先级建议用 focus=next。跨会话项目进展用 projects，未落实约定用 promises，需要本人介入的变化用 intervene。并行候选用 parallel，等待对象或前置任务用 waiting。恢复上下文用 resume，query 填任务标题，省略则查询最近专注。区分待确认、已采纳记忆与当前状态。也能看总览、待处理、停滞和重复任务。",
+        json!({"focus":choices(&["all","attention","stale","duplicates","next","resume","parallel","waiting","projects","promises","intervene"]),"days":{"type":"integer","minimum":1,"maximum":365}}),
         &[],
     );
     define(
@@ -380,6 +380,15 @@ mod tests {
         assert!(parse_calls(&call("list_tasks", r#"{"write":true}"#)).is_err());
         assert!(parse_calls(&call("propose_task_change", r#"{"query":" "}"#)).is_err());
         assert!(parse_calls(&call("list_tasks", r#"{"status":"doing"}"#)).is_ok());
+        assert!(parse_calls(&call("analyze_progress", r#"{"focus":"next"}"#)).is_ok());
+        assert!(parse_calls(&call("analyze_progress", r#"{"focus":"parallel"}"#)).is_ok());
+        assert!(parse_calls(&call("analyze_progress", r#"{"focus":"waiting"}"#)).is_ok());
+        assert!(parse_calls(&call(
+            "analyze_progress",
+            r#"{"focus":"resume","query":"月报"}"#
+        ))
+        .is_ok());
+        assert!(parse_calls(&call("analyze_progress", r#"{"focus":"start"}"#)).is_err());
     }
     #[test]
     fn only_transient_user_history_no_system_injection() {

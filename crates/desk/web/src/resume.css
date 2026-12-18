@@ -12,6 +12,28 @@
   margin-bottom: 18px;
   justify-content: space-between;
 }
+.olderToggle {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 13px;
+  color: var(--muted);
+  margin: 0 0 14px;
+}
+.olderToggle span:first-child {
+  color: #5145cc;
+  font-weight: 550;
+}
+.olderToggle:hover span:first-child {
+  text-decoration: underline;
+}
+.waitInput {
+  display: inline-block;
+  margin-top: 9px;
+  font-size: 12px;
+  color: #8a551d;
+}
 .reviewHint {
   color: #546078;
   font-size: 13px;

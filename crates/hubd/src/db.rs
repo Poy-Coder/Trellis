@@ -582,7 +582,7 @@ impl Store {
         // The vault keeps every snapshot immutably. The UI and memory tools
         // work with the newest snapshot for each source/workspace/path.
         let mut seen_latest = HashSet::new();
-        let memory_docs = all_memory_docs
+        let mut memory_docs: Vec<_> = all_memory_docs
             .into_iter()
             .filter(|doc| {
                 seen_latest.insert((
@@ -592,6 +592,33 @@ impl Store {
                 ))
             })
             .collect();
+        // Join only confirmed inbox snapshots. Matching a title or a bare file
+        // name would attach unrelated decisions to the next agent's packet.
+        let live: HashSet<_> = tasks.iter().map(|t| t.id.as_str()).collect();
+        let mut accepted = conn.prepare(
+            "SELECT id, agent_id, task_id, detail FROM inbox WHERE kind='memory' AND status='accepted'",
+        )?;
+        let mut records = accepted.query([])?;
+        let mut by_path = std::collections::HashMap::new();
+        while let Some(row) = records.next()? {
+            let id: String = row.get(0)?;
+            let owner: String = row.get(1)?;
+            let detail: Option<String> = row.get(3)?;
+            let mut links = memory_tasks(row.get(2)?, detail.as_deref());
+            links.retain(|id| live.contains(id.as_str()));
+            if !links.is_empty() {
+                by_path.insert(format!("hub-inbox/{id}.md"), (owner, links));
+            }
+        }
+        for doc in &mut memory_docs {
+            if doc.workspace == "Hub 收件箱" {
+                if let Some((owner, links)) = by_path.get(&doc.rel_path) {
+                    if owner == &doc.source_id {
+                        doc.task_ids.clone_from(links);
+                    }
+                }
+            }
+        }
         let profile = conn
             .query_row(
                 "SELECT id, version, summary, sections_json, generated_at, model, source_count,
@@ -2082,15 +2109,15 @@ impl Store {
         } else {
             collect_strings(args.get("source_refs"))
         };
-        let related = args
-            .get("related_task_ids")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| arg_str(args, "task_id"));
+        let mut related = task_links(args);
+        let primary = if related.is_empty() {
+            arg_str(args, "task_id")
+        } else {
+            Some(related.remove(0))
+        };
         let detail = serde_json::json!({
             "agent": agent.name,
+            "additional_task_ids": related,
             "session_ref": arg_str(args, "session_ref"),
             "decisions": args.get("decisions").cloned().unwrap_or(Value::Null),
             "open_questions": args.get("open_questions").cloned().unwrap_or(Value::Null),
@@ -2112,7 +2139,7 @@ impl Store {
                 summary,
                 detail: Some(detail.to_string()),
                 evidence,
-                task_id: related,
+                task_id: primary,
                 status: InboxStatus::Pending,
                 created_at: now,
                 confidence,
@@ -2223,6 +2250,37 @@ fn append_event(
         params![now_iso(), actor, kind, subject, detail],
     )?;
     Ok(())
+}
+
+fn task_links(args: &Value) -> Vec<String> {
+    let mut links = Vec::new();
+    if let Some(ids) = args["related_task_ids"].as_array() {
+        for id in ids.iter().filter_map(Value::as_str).map(str::trim) {
+            if !id.is_empty() && id.len() <= 256 && !links.iter().any(|v| v == id) {
+                links.push(id.to_owned());
+                if links.len() == 32 {
+                    break;
+                }
+            }
+        }
+    }
+    links
+}
+
+pub(crate) fn memory_tasks(primary: Option<String>, detail: Option<&str>) -> Vec<String> {
+    let mut ids: Vec<_> = primary.into_iter().collect();
+    if let Some(value) = detail.and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+        if let Some(extra) = value["additional_task_ids"].as_array() {
+            ids.extend(
+                extra
+                    .iter()
+                    .take(31)
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+    }
+    ids
 }
 
 fn conn_insert_inbox(conn: &Connection, item: &InboxItem) -> Result<()> {
@@ -2486,6 +2544,7 @@ fn map_memory_doc(row: &Row<'_>) -> rusqlite::Result<MemoryDoc> {
     let tags_json: String = row.get(15)?;
     Ok(MemoryDoc {
         id: row.get(0)?,
+        task_ids: vec![],
         source_id: row.get(1)?,
         workspace: row.get(2)?,
         rel_path: row.get(3)?,
@@ -2591,6 +2650,54 @@ mod tests {
     }
 
     #[test]
+    fn accepted_memory_follows_the_original_task_even_for_legacy_details() {
+        let db = Store::open(Path::new(":memory:"), true).unwrap();
+        let mut agent = test_agent();
+        agent.id = "codex".into();
+        let new_task = || {
+            db.create_task(&CreateTaskRequest {
+                title: "同名的两份草稿".into(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let task = new_task();
+        let other = new_task();
+        let memory = db
+            .submit_memory(
+                &agent,
+                &json!({
+                    "summary":"按自然月归档",
+                    "related_task_ids":[task.id]
+                }),
+            )
+            .unwrap();
+        db.lock()
+            .execute(
+                "UPDATE inbox SET detail='旧版记录' WHERE id=?1",
+                [&memory.id],
+            )
+            .unwrap();
+        let find = || {
+            db.get_state(&test_server())
+                .unwrap()
+                .memory_docs
+                .into_iter()
+                .find(|m| m.rel_path == format!("hub-inbox/{}.md", memory.id))
+        };
+        assert!(find().is_none());
+        db.resolve_inbox(&memory.id, true, None).unwrap();
+        let doc = find().unwrap();
+        assert_eq!(doc.task_ids, vec![task.id.clone()]);
+        assert!(!doc.task_ids.contains(&other.id));
+        db.delete_task(&task.id).unwrap();
+        let unlinked = find().unwrap();
+        assert!(unlinked.task_ids.is_empty());
+        assert_eq!(doc.content, unlinked.content);
+        assert_eq!(doc.sha256, unlinked.sha256);
+    }
+
+    #[test]
     fn manager_change_preserves_claim_block_and_dependencies() {
         let db = Store::open(Path::new(":memory:"), true).unwrap();
         let new_task = |title: &str| {
@@ -2679,29 +2786,55 @@ mod tests {
         let endpoint = "http://127.0.0.1:9412/mcp";
         let existing = db.agent_setup("codex", endpoint).unwrap().snippet;
         // Simulate a Hub last opened before the three CLI readers shipped.
-        db.lock().execute_batch("DELETE FROM agents WHERE ord >= 3; DELETE FROM memory_sources WHERE ord >= 4;").unwrap();
+        db.lock()
+            .execute_batch(
+                "DELETE FROM agents WHERE ord >= 3; DELETE FROM memory_sources WHERE ord >= 4;",
+            )
+            .unwrap();
         drop(db);
         let db = Store::open(&dir.join("hub.db"), false).unwrap();
         assert!(db.agent_setup("codex", endpoint).unwrap().snippet == existing);
         assert!(db.agent_setup("doubao", endpoint).is_err());
-        let local: String = db.lock().query_row("SELECT token FROM agents WHERE id='doubao'", [], |r| r.get(0)).unwrap();
+        let local: String = db
+            .lock()
+            .query_row("SELECT token FROM agents WHERE id='doubao'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert!(db.authenticate(&local).is_err());
         for id in ["claude-code", "gemini-cli", "opencode", "workbuddy"] {
             let setup = db.agent_setup(id, endpoint).unwrap();
             let cfg: Value = serde_json::from_str(&setup.snippet).unwrap();
-            let key = if id == "opencode" { "mcp" } else { "mcpServers" };
+            let key = if id == "opencode" {
+                "mcp"
+            } else {
+                "mcpServers"
+            };
             let item = &cfg[key]["trellis"];
             if id == "workbuddy" {
                 assert_eq!(item["type"], "streamableHttp");
             }
             let url = if id == "gemini-cli" { "httpUrl" } else { "url" };
             assert_eq!(item[url], endpoint);
-            let token = item["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap();
+            let token = item["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("Bearer ")
+                .unwrap();
             let agent = db.authenticate(token).unwrap();
             assert_eq!(agent.id, id);
-            let memory = db.submit_memory(&agent, &json!({"summary": "每周复核进度"})).unwrap();
+            let memory = db
+                .submit_memory(&agent, &json!({"summary": "每周复核进度"}))
+                .unwrap();
             db.resolve_inbox(&memory.id, true, None).unwrap();
-            let count: i64 = db.lock().query_row("SELECT snapshot_count FROM memory_sources WHERE id=?1", [id], |r| r.get(0)).unwrap();
+            let count: i64 = db
+                .lock()
+                .query_row(
+                    "SELECT snapshot_count FROM memory_sources WHERE id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
             assert_eq!(count, 1);
         }
         cleanup(db, dir);

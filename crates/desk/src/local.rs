@@ -20,6 +20,11 @@ fn init(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS model_consent(profile TEXT PRIMARY KEY, identity TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS mapped_sources(id TEXT PRIMARY KEY, config TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS pauses(id TEXT PRIMARY KEY, record TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS reminders(
+            id TEXT PRIMARY KEY, signature TEXT NOT NULL, until_ms INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS focus_history(
+            id TEXT PRIMARY KEY, started_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL,
+            signature TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS upkeep(id TEXT PRIMARY KEY, record TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS task_meta(id TEXT PRIMARY KEY, priority TEXT NOT NULL, labels TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS marks(
@@ -33,7 +38,7 @@ fn init(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS note_tasks(
             note TEXT PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE, task TEXT NOT NULL);",
     )?;
-    Ok(())
+    crate::projects::init(c)
 }
 
 pub fn read(c: &Connection) -> Result<Value> {
@@ -91,9 +96,105 @@ pub fn read(c: &Connection) -> Result<Value> {
         .query_map([], |r| r.get::<_, String>(0))?
         .map(|record| Ok(serde_json::from_str::<Value>(&record?)?))
         .collect::<Result<Vec<_>>>()?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let reminders = read_timing(c, false, now)?;
+    let focus = read_timing(c, true, now)?;
     Ok(
-        json!({"marks":marks,"links":links,"notes":notes,"flags":flags,"meta":meta,"pauses":pauses,"upkeep":upkeep}),
+        json!({"marks":marks,"links":links,"notes":notes,"flags":flags,"meta":meta,
+        "pauses":pauses,"upkeep":upkeep,"reminders":reminders,"focus":focus,
+        "tracking":crate::projects::read(c)?}),
     )
+}
+
+// Keep only local identifiers, opaque change fingerprints and timer boundaries.
+// A stopped focus session remains a return point, never a timer waiting to restart.
+fn read_timing(c: &Connection, focus: bool, now: i64) -> Result<Vec<Value>> {
+    let mut stmt = c.prepare(if focus {
+        "SELECT id,signature,until_ms,started_ms FROM focus_history
+         ORDER BY started_ms DESC, rowid DESC LIMIT 5"
+    } else {
+        "SELECT id,signature,until_ms,0 FROM reminders WHERE until_ms > ?1 ORDER BY until_ms"
+    })?;
+    let mut rows = if focus {
+        stmt.query([])?
+    } else {
+        stmt.query([now])?
+    };
+    let mut result = vec![];
+    while let Some(row) = rows.next()? {
+        result.push(
+            json!({"id":row.get::<_,String>(0)?, "signature":row.get::<_,String>(1)?,
+            "until":row.get::<_,i64>(2)?, "at":row.get::<_,i64>(3)?}),
+        );
+    }
+    Ok(result)
+}
+
+pub fn attention(c: &mut Connection, p: &Value) -> Result<Value> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let id = p["id"].as_str().unwrap_or_default();
+    let signature = p["signature"].as_str().unwrap_or_default();
+    ensure!(
+        !id.trim().is_empty() && id.len() <= 4096 && !id.contains('\0'),
+        "无效的记录编号"
+    );
+    ensure!(
+        signature.len() <= 5 * 22
+            && (signature.split('/').count() == 1
+                || (signature.split('/').count() == 5
+                    && matches!(p["action"].as_str(), Some("start" | "stop" | "forget"))))
+            && signature.split('/').all(|part| part
+                .strip_prefix("hint:")
+                .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))),
+        "缺少变化标记"
+    );
+    let tx = c.transaction()?;
+    tx.execute("DELETE FROM reminders WHERE until_ms <= ?1", [now])?;
+    match p["action"].as_str() {
+        Some("later") => {
+            let until = p["until"].as_i64().context("请选择提醒时间")?;
+            ensure!(
+                (now + 1..=now + 36 * 3_600_000).contains(&until),
+                "请选择未来 36 小时内的时间"
+            );
+            tx.execute("INSERT INTO reminders VALUES(?1,?2,?3)
+                ON CONFLICT(id) DO UPDATE SET signature=excluded.signature, until_ms=excluded.until_ms",
+                params![id, signature, until])?;
+        }
+        Some("restore") => {
+            let changed = tx.execute(
+                "DELETE FROM reminders WHERE id=?1 AND signature=?2 AND until_ms=?3",
+                params![id, signature, p["until"].as_i64()],
+            )?;
+            ensure!(changed == 1, "提醒已更新，请刷新");
+        }
+        Some("start") => {
+            let minutes = p["minutes"].as_i64().unwrap_or_default();
+            ensure!(matches!(minutes, 25 | 50), "请选择 25 或 50 分钟");
+            tx.execute("UPDATE focus_history SET until_ms=0 WHERE until_ms>0", [])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO focus_history VALUES(?1,?2,?3,?4)",
+                params![id, now, now + minutes * 60_000, signature],
+            )?;
+            tx.execute(
+                "DELETE FROM focus_history WHERE id NOT IN
+                (SELECT id FROM focus_history ORDER BY started_ms DESC, rowid DESC LIMIT 5)",
+                [],
+            )?;
+        }
+        Some(action @ ("stop" | "forget")) => {
+            let sql = if action == "stop" {
+                "UPDATE focus_history SET until_ms=0 WHERE id=?1 AND signature=?2 AND started_ms=?3"
+            } else {
+                "DELETE FROM focus_history WHERE id=?1 AND signature=?2 AND started_ms=?3"
+            };
+            let changed = tx.execute(sql, params![id, signature, p["at"].as_i64()])?;
+            ensure!(changed == 1, "专注记录已更新，请刷新");
+        }
+        _ => anyhow::bail!("无法识别的提醒操作"),
+    }
+    tx.commit()?;
+    Ok(json!({"ok":true, "reminders":read_timing(c,false,now)?, "focus":read_timing(c,true,now)?}))
 }
 
 // Only these fields come from the form. References are opaque local links,
@@ -542,6 +643,54 @@ pub fn update(c: &Connection, op: &str, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timers_only_keep_fingerprints_and_stop_stale_clicks() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        init(&c)?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut p = json!({"action":"later","id":"a","signature":"hint:0123456789abcdef",
+            "until":now + 60_000,"note":"Do not store this text"});
+        let result = attention(&mut c, &p)?;
+        assert!(!result.to_string().contains("Do not store"));
+        assert_eq!(result["reminders"][0]["until"], now + 60_000);
+        for invalid in [now, now - 1, now + 40 * 3_600_000] {
+            p["until"] = json!(invalid);
+            assert!(attention(&mut c, &p).is_err());
+        }
+        p["action"] = json!("restore");
+        assert!(attention(&mut c, &p).is_err());
+        assert_eq!(read(&c)?["reminders"], result["reminders"]);
+        p["until"] = json!(now + 60_000);
+        assert_eq!(attention(&mut c, &p)?["reminders"], json!([]));
+        p["action"] = json!("start");
+        p["minutes"] = json!(25);
+        for n in 1..=7 {
+            p["id"] = json!(format!("task-{n}"));
+            attention(&mut c, &p)?;
+        }
+        let rows = read(&c)?["focus"].clone();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0]["id"], "task-7");
+        assert_eq!(
+            rows[0]["until"].as_i64().unwrap() - rows[0]["at"].as_i64().unwrap(),
+            1_500_000
+        );
+        assert!(rows[1..].iter().all(|r| r["until"] == 0));
+        p["minutes"] = json!(24);
+        assert!(attention(&mut c, &p).is_err());
+        p["action"] = json!("stop");
+        assert!(attention(&mut c, &p).is_err());
+        p["at"] = rows[0]["at"].clone();
+        assert_eq!(attention(&mut c, &p)?["focus"][0]["until"], 0);
+        p["action"] = json!("forget");
+        assert_eq!(attention(&mut c, &p)?["focus"][0]["id"], "task-6");
+        assert!(attention(&mut c, &p).is_err());
+        p["action"] = json!("unknown");
+        assert!(attention(&mut c, &p).is_err());
+        Ok(())
+    }
 
     #[test]
     fn undo_only_reverts_the_latest_classification() -> Result<()> {

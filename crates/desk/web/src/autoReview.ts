@@ -120,6 +120,24 @@ function match(t: Task, e: Observation) {
   return 0
 }
 
+// Rank all candidates first so a duplicate title remains ambiguous. Only a
+// direct source or an explicit project and stage may change the derived lane.
+// A matching title from another session can instead go to human review.
+function authoritative(t: Task, e: Observation) {
+  if (e.agent && t.driver_agent===e.agent) {
+    if (e.session && e.session===t.session_ref) return true
+    const source=t.continuation?.memory || t.continuation?.review
+    if (e.path && source?.path===e.path && source.workspace===e.workspace) return true
+  }
+  if (!t.continuation?.review && !t.continuation?.memory) return false
+  const [label,...rest]=t.title.split(' · ')
+  const project=compact(label)
+  const step=normalize(rest.join(' '))
+  const line=normalize(e.text)
+  return project.length>=3 && step.length>=3 && line.includes(step) &&
+    (line.includes(project) || compact(e.context||'')===project)
+}
+
 // Promote only explicit new hand-offs, including daily journals missed by
 // the static topic reader. A later receipt reuses the original identity.
 export function newActions(data: Data, docs: Doc[], hints: Continuation[], known: Task[]) {
@@ -259,6 +277,7 @@ export function reconcile(data: Data, found: Task[]) {
     }
     if (matches.length !== 1) continue
     const t = matches[0]
+    if (!authoritative(t,e)) continue
     const prev = changes.get(t)
     if (!prev || time >= evidenceTime(prev)) changes.set(t, e)
   }

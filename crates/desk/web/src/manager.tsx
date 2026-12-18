@@ -17,6 +17,7 @@ import Markdown from 'react-markdown'
 import gfm from 'remark-gfm'
 import { useDesk, request, copy, age } from './store'
 import { Title, Logo } from './common'
+import { NextUp } from './focus'
 import { type Source } from './brief'
 import { assess, kinds, upkeepRefs } from './upkeepModel'
 import { type ToolCall } from './managerTools'
@@ -43,7 +44,18 @@ type Message = {
   results: Result[]
 }
 type Turn = { reply: string } | { ticket: string; calls: ToolCall[] }
-const examples = ['今日日报', '本周周报', '哪些任务重复了？', '3 天没更新的任务', '长期维护有哪些？']
+const examples = [
+  '哪些约定还没落实？',
+  '哪些变化需要我介入？',
+  '各项目进展如何？',
+  '上次做到哪了？',
+  '提取所有任务',
+  '今日日报',
+  '本周周报',
+  '哪些能并行？',
+  '3 天没更新的任务',
+  '长期维护有哪些？',
+]
 const shortcuts = [
   { icon: Inbox, label: '先看什么', q: '哪些事项需要我优先处理？', key: 'attention' },
   { icon: ListChecks, label: '盘点进度', q: '汇总各 Agent 的任务进度', key: 'tasks' },
@@ -51,9 +63,15 @@ const shortcuts = [
   { icon: NotebookText, label: '回顾记忆', q: '最近有哪些记忆？', key: 'memory' },
 ]
 function Evidence({ row, i }: { row: Source; i: number }) {
-  const { agentName, open, recent } = useDesk()
+  const { agentName, open, recent, plan } = useDesk()
   const [edit, setEdit] = useState<Proposal>()
   const task = row.panel.type === 'task' ? recent.find((t) => t.id === row.panel.id) : undefined
+  const waiting = task
+    ? plan.byTask.get(task.id)
+    : row.panel.type === 'session' &&
+      plan.waiting.find(
+        (g) => g.primary.panel.agent === row.panel.agent && g.primary.panel.sid === row.panel.sid,
+      )
   return (
     <div className="evidenceGroup">
       <div className="evidence">
@@ -69,6 +87,22 @@ function Evidence({ row, i }: { row: Source; i: number }) {
           </div>
           <ChevronRight size={15} />
         </button>
+        {waiting && !waiting.later && waiting.primary.kind === '待回复' && (
+          <button
+            className="textBtn adjust"
+            onClick={() => open({ ...waiting.primary.panel, type: 'reply' })}
+          >
+            拟回复
+          </button>
+        )}
+        {task && (
+          <button
+            className="textBtn adjust"
+            onClick={() => open({ type: 'checkpoint', id: task.id })}
+          >
+            简报
+          </button>
+        )}
         {(task || row.panel.type === 'job') && (
           <button
             className="textBtn adjust"
@@ -146,9 +180,27 @@ function Reply({ entry: m }: { entry: Message }) {
         ) : (
           <div className="localReply">{m.reply}</div>
         )}
+        {!m.identity &&
+          m.results.map(
+            (r, i) =>
+              r.outline && (
+                <details className="taskOutline" key={i}>
+                  <summary>查看完整清单 · 按{r.name==='analyze_progress'?'项目':' Agent '}分组</summary>
+                  <button className="textBtn" onClick={() => copy(r.outline!, toast)}>
+                    <ClipboardCopy size={14} />
+                    复制完整清单
+                  </button>
+                  <pre>{r.outline}</pre>
+                </details>
+              ),
+          )}
         {m.results.map((r, i) =>
           r.proposal && !dismissed.includes(i) ? (
-            <ChangeCard key={i} plan={r.proposal} onDismiss={() => setDismissed((v) => [...v, i])} />
+            <ChangeCard
+              key={i}
+              plan={r.proposal}
+              onDismiss={() => setDismissed((v) => [...v, i])}
+            />
           ) : null,
         )}
         {!!m.items.length && (
@@ -171,8 +223,11 @@ export function Manager() {
   const d = useDesk()
   const active = d.page === 'assistant'
   const [log, setLog] = useState<Message[]>([])
-  const [q, setQ] = useState(''),
-    [scope, setScope] = useState('')
+  const [scope, setScope] = useState('')
+  const [drafts, setDrafts] = useState(() => new Map<string, string>())
+  const q = drafts.get(scope) || ''
+  const setQ = (value: string) => setDrafts((old) => new Map(old).set(scope, value))
+  const visibleLog = log.filter((m) => m.scope === scope)
   const [include, setInclude] = useState(false)
   const [waiting, setWaiting] = useState('')
   const run = useRef(0)
@@ -191,9 +246,9 @@ export function Manager() {
     if (!active || !area.current) return
     const node = area.current
     const last = node.querySelector<HTMLElement>('.exchange:last-child')
-    node.scrollTop = last ? last.offsetTop - 8 : node.scrollHeight
+    node.scrollTop = last ? last.offsetTop - 8 : 0
     if (!blocked) input.current?.focus()
-  }, [log, active, waiting])
+  }, [log, active, waiting, scope])
   const history = info
     ? log
         .filter((m) => m.identity === info.identity && m.scope === scope)
@@ -273,7 +328,9 @@ export function Manager() {
       if (/模型设置已变更|确认启用此模型|完善服务地址/.test(message)) models.deactivate()
       publish(
         question,
-        results.length ? results : [localQuestion(live.current, scope, question, log.at(-1))],
+        results.length
+          ? results
+          : [localQuestion(live.current, scope, question, visibleLog.at(-1))],
         undefined,
         '模型请求未完成，以下是本机结果。' + message,
       )
@@ -356,11 +413,11 @@ export function Manager() {
       return
     }
     if (info) void submit(v, info)
-    else publish(v, [localQuestion(d, scope, v, log.at(-1))])
+    else publish(v, [localQuestion(d, scope, v, visibleLog.at(-1))])
   }
   const match = (id?: string) => !scope || id === scope
   const totals = [
-    d.alerts.filter((a) => match(a.agent)).length,
+    d.plan.waiting.filter((g) => match(g.primary.agent)).length,
     d.recent.filter((t) => t.status !== 'unsure' && match(d.taskAgent(t))).length,
     d.recent.filter((t) => t.status === 'unsure' && match(d.taskAgent(t))).length,
     d.docs.filter((m) => match(m.source_id)).length,
@@ -381,7 +438,7 @@ export function Manager() {
               onClick={() => {
                 setInclude(false)
                 setLog([])
-                setQ('')
+                setDrafts(new Map())
               }}
             >
               <RotateCcw size={16} />
@@ -403,13 +460,9 @@ export function Manager() {
         </div>
       </Title>
       <div className="managerStream" ref={area}>
-        {log.length === 0 && !waiting && (
+        {active && visibleLog.length === 0 && !waiting && (
           <div className="welcome">
-            <span className="managerMark">
-              <Sparkles size={29} />
-            </span>
-            <h2>想先了解哪部分工作？</h2>
-            <p>查进度、找记忆、定位文章和报表。整理任务时先给你看变更，确认后才保存。</p>
+            <NextUp scope={scope} assistant />
             <div className="quickGrid">
               {shortcuts.map(({ icon: Icon, label, q, key }, i) => (
                 <button
@@ -424,7 +477,8 @@ export function Manager() {
                   <div className="grow">
                     <strong>{label}</strong>
                     <div className="sub">
-                      {totals[i]} {['条待处理提醒', '项已识别任务', '条请求待确认', '条可查记忆'][i]}
+                      {totals[i]}{' '}
+                      {['条待处理提醒', '项已识别任务', '条请求待确认', '条可查记忆'][i]}
                     </div>
                   </div>
                   <ArrowUpRight size={16} />
@@ -440,7 +494,7 @@ export function Manager() {
             </div>
           </div>
         )}
-        {log.map((m) => (
+        {visibleLog.map((m) => (
           <Reply entry={m} key={m.id} />
         ))}
         {waiting && (
@@ -463,7 +517,7 @@ export function Manager() {
         )}
       </div>
       <div className="managerFoot">
-        {log.length > 0 && (
+        {visibleLog.length > 0 && (
           <div className="quickLinks">
             {shortcuts.map((v) => (
               <button disabled={blocked} key={v.key} onClick={() => ask(v.q)}>
@@ -487,7 +541,7 @@ export function Manager() {
                 ask(q)
               }
             }}
-            placeholder={info ? '向管理助手提问…' : '问问进度，或输入「把“任务标题”优先级改为高」…'}
+            placeholder={info ? '向管理助手提问…' : '试试「现在先做什么」或「上次做到哪了」…'}
           />
           <div className="line">
             {models.selector}

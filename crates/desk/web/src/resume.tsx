@@ -12,6 +12,7 @@ import {
 import { useDesk, type Task, type Panel, age, time, lanes, matches, sessionPanel } from './store'
 import { AgentSelect, Title, Logo, Tabs, Empty, Filter } from './common'
 import { TaskStatus } from './taskStatus'
+import { Returns } from './focus'
 import './resume.css'
 
 function dateAfter(days: number) {
@@ -40,6 +41,9 @@ export function FollowTools({ t }: { t: Task }) {
     (origin.length === 1 ? origin[0] : undefined)
   return (
     <>
+      <button className="btn" onClick={() => open({ type: 'checkpoint', id: t.id })}>
+        接续简报
+      </button>
       {(t.status !== 'done' || t.pause) && (
         <button className="btn" onClick={() => open({ type: 'pause', id: t.id })}>
           <BookMarked size={15} />
@@ -188,6 +192,7 @@ function Entry({ t }: { t: Task }) {
         </div>
         <TaskStatus t={t} />
       </div>
+      {d.plan.awaiting.has(t.id) && <small className="waitInput">下一步需等待反馈</small>}
       <button
         className="resumeTitle"
         onClick={() => d.open({ type: t.missing ? 'pause' : 'task', id: t.id })}
@@ -216,6 +221,11 @@ function Entry({ t }: { t: Task }) {
         </div>
       )}
       <div className="resumeOps">
+        {!t.missing && (
+          <button className="textBtn" onClick={() => d.open({ type: 'checkpoint', id: t.id })}>
+            接续简报
+          </button>
+        )}
         {(t.status !== 'done' || pause) && (
           <button className="textBtn" onClick={() => d.open({ type: 'pause', id: t.id })}>
             <Pause size={13} />
@@ -266,7 +276,8 @@ function Entries({ items }: { items: Task[] }) {
 export function Resume() {
   const d = useDesk()
   const [tab, setTab] = useState('all'),
-    [q, setQ] = useState('')
+    [q, setQ] = useState(''),
+    [showOlder, setShowOlder] = useState(false)
   const filter = (t: Task) =>
     d.inAgent(t, d.scope) && (d.taskMatch(t, q) || matches(q, t.pause?.note))
   const saved = d.paused.filter(filter)
@@ -291,8 +302,11 @@ export function Resume() {
     stale,
     inferred,
   }
-  const list = primary[tab] || []
-  const showPending = (tab === 'all' || tab === 'pending') && pending.length > 0
+  const older = tab === 'all' && !q.trim() ? open.filter((t) => d.plan.older.has(t.id)) : []
+  const visible = (t: Task) => !older.length || showOlder || !d.plan.older.has(t.id)
+  const list = (primary[tab] || []).filter(visible)
+  const requests = pending.filter(visible)
+  const showPending = (tab === 'all' || tab === 'pending') && requests.length > 0
   return (
     <>
       <Title
@@ -321,6 +335,19 @@ export function Resume() {
         />
         <Filter q={q} set={setQ} placeholder="搜索标题或接续备注" />
       </div>
+      {tab === 'all' && <Returns query={q} />}
+      {older.length > 0 && (
+        <button
+          className="olderToggle"
+          aria-expanded={showOlder}
+          onClick={() => setShowOlder((v) => !v)}
+        >
+          <span>
+            {showOlder ? '收起' : '展开'} {older.length} 条较早记录
+          </span>
+          <span>超过 30 天未更新 · 搜索仍包含全部记录</span>
+        </button>
+      )}
       {list.length > 0 && <Entries items={list} />}
       {tab === 'review' && activity && (
         <p className="reviewHint" role="status">
@@ -371,14 +398,14 @@ export function Resume() {
         <section className="resumePending" aria-labelledby="resumePendingTitle">
           <div className="resumePendingHead">
             <h2 id="resumePendingTitle">
-              待确认 <small>{pending.length}</small>
+              待确认 <small>{requests.length}</small>
             </h2>
             <span>选择状态即可归类，误识别的事项可在状态菜单中隐藏。</span>
           </div>
-          <Entries items={pending} />
+          <Entries items={requests} />
         </section>
       )}
-      {!list.length && !showPending && !showReview && (
+      {!list.length && !showPending && !showReview && !older.length && (
         <section className="box">
           <Empty title="这里暂时没有匹配的事项">
             从任务详情暂存进度，或先查看待确认的会话请求。

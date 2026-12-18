@@ -4,17 +4,19 @@
 
 Trellis is a local-first desktop app for Windows and macOS for tracking work across AI agents. Find a half-written article, pick up a monthly report, track a server maintenance plan, or hand off a task without pasting an entire chat. The user interface is currently in Simplified Chinese.
 
+[Project tracking](docs/FOCUS.md) groups work across sessions, tracks open commitments and flags new questions, review dates and possible deliveries for you to check. Start a focus timer, record a decision or pick up where you left off with a brief summary of what changed.
+
 ![Trellis dashboard with sample data](docs/screenshots/desk-overview.png)
 
 ## Download and try the demo
 
-[Trellis v0.10.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.10.0) adds drag-and-drop task updates, automatic progress reviews and links between ongoing projects and new work. Verify the download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/SHA256SUMS.txt).
+[Trellis v0.11.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.11.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/SHA256SUMS.txt).
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 | [Trellis-v0.10.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/Trellis-v0.10.0-windows-x64.zip) |
-| Apple Silicon, macOS 14 or later | [Trellis-v0.10.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/Trellis-v0.10.0-macos-arm64.zip) |
-| Intel, macOS 14 or later | [Trellis-v0.10.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.10.0/Trellis-v0.10.0-macos-x86_64.zip) |
+| Windows x64 | [Trellis-v0.11.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/Trellis-v0.11.0-windows-x64.zip) |
+| Apple Silicon, macOS 14 or later | [Trellis-v0.11.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/Trellis-v0.11.0-macos-arm64.zip) |
+| Intel, macOS 14 or later | [Trellis-v0.11.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/Trellis-v0.11.0-macos-x86_64.zip) |
 
 Before upgrading, quit Trellis and its Hub, back up `data/` and replace the application files together. If upgrading from before 0.9.0, rename any custom JSON feeds using `workbuddy` or `doubao`, including both the source ID and the file name. See the [integration guide](docs/INTEGRATION.md#workbuddy-和豆包工作).
 

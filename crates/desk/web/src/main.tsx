@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import { createRoot } from 'react-dom/client'
 import {
   LayoutDashboard,
+  GitBranch,
   Files,
   BookMarked,
   Wrench,
@@ -39,12 +40,18 @@ import { Artifacts } from './artifacts'
 import { Resume } from './resume'
 import { UpkeepPage } from './upkeep'
 import { modifier } from './platform'
+import { notifications } from './attention'
+import type { Tracking } from './projectModel'
+import { FocusBar } from './focus'
+import { ProjectsPage } from './projects'
 import './style.css'
+import './focus.css'
 
 const nav = {
   overview: LayoutDashboard,
   assistant: Sparkles,
   resume: BookMarked,
+  projects: GitBranch,
   upkeep: Wrench,
   attention: Inbox,
   sessions: MessagesSquare,
@@ -54,6 +61,7 @@ const nav = {
 }
 const navPages = Object.keys(nav) as Array<keyof typeof nav>
 const views = {
+  projects: ProjectsPage,
   upkeep: UpkeepPage,
   artifacts: Artifacts,
   resume: Resume,
@@ -84,6 +92,9 @@ function App() {
   const notice = useRef(0)
   const lastPoll = useRef(0)
   const polling = useRef(false)
+  const scanning = useRef(false)
+  const retiring = useRef(false)
+  const [scanFailure, setScanFailure] = useState('')
   const toast = useCallback((text: string, undo?: MarkChange) => {
     window.clearTimeout(notice.current)
     setMsg({ text, undo })
@@ -97,6 +108,8 @@ function App() {
     try {
       const d = await request<Data>('state', { rev: current.current?.rev, rescan })
       if (n !== round.current) return
+      const latest = current.current?.local.tracking
+      if (latest && latest.revision > (d.local.tracking?.revision ?? -1)) d.local.tracking = latest
       d.hub.memory_docs ??= current.current?.hub.memory_docs || []
       current.current = d
       setData(d)
@@ -131,13 +144,22 @@ function App() {
     try {
       const r = await request(op, p)
       if (op === 'classify') showMark(p as MarkChange)
-      else await sync()
+      else if (op === 'project-sync') {
+        applyTracking(r as Tracking)
+      } else if (op === 'attention' && current.current) {
+        // Timer actions don't require another scan of every client's files.
+        const { reminders, focus } = r as Pick<Data['local'], 'reminders' | 'focus'>
+        const d = current.current
+        current.current = { ...d, local: { ...d.local, reminders, focus } }
+        setData(current.current)
+        if (polling.current) void sync()
+      } else await sync()
       toast(String(r.message || msg || '已保存'), undo)
       after?.()
       return true
     } catch (e) {
       toast((e as Error).message)
-      if (op === 'classify') void sync()
+      if (op === 'classify' || op === 'project-sync') void sync()
       return false
     } finally {
       setBusy(false)
@@ -214,19 +236,82 @@ function App() {
     document.addEventListener('keydown', key)
     return () => document.removeEventListener('keydown', key)
   }, [busy, panel, msg])
-  const model = useMemo(() => (data ? index(data) : null), [data])
+  const [clockTick, setClockTick] = useState(0)
+  const model = useMemo(() => (data ? index(data) : null), [data, clockTick])
+  function applyTracking(tracking: Tracking) {
+    const d = current.current
+    if (!d || tracking.revision <= (d.local.tracking?.revision ?? -1)) return
+    current.current = { ...d, local: { ...d.local, tracking } }
+    setData(current.current)
+    setScanFailure('')
+  }
+  useEffect(() => {
+    const update = model?.projects.scan
+    if (model && !update) setScanFailure('')
+    if (!update || busy || scanning.current || !model?.data.local.tracking) return
+    scanning.current = true
+    void request<Tracking>('project-sync', update)
+      .then(applyTracking)
+      .catch(() => setScanFailure('项目跟进暂未同步，下次刷新会重试'))
+      .finally(() => {
+        scanning.current = false
+      })
+  }, [model, busy])
+  useEffect(() => {
+    if (!model?.plan.retired.length || retiring.current || busy) return
+    // Retire only the exact timers whose source changed. The database checks
+    // the original signature and timestamp before touching any newer entry.
+    // A later sync retries if the desktop service is temporarily unavailable.
+    retiring.current = true
+    const timingUnchanged = (d?: Data) =>
+      d?.local.reminders === model.data.local.reminders && d?.local.focus === model.data.local.focus
+    void (async () => {
+      let latest: Pick<Data['local'], 'reminders' | 'focus'> | undefined
+      for (const entry of model.plan.retired) {
+        if (!timingUnchanged(current.current)) return
+        latest = await request('attention', entry)
+      }
+      const d = current.current
+      if (!latest || !d || !timingUnchanged(d)) return
+      const { reminders, focus } = latest
+      current.current = { ...d, local: { ...d.local, reminders, focus } }
+      setData(current.current)
+    })()
+      .catch(() => {})
+      .finally(() => {
+        retiring.current = false
+      })
+  }, [model, busy])
+  useEffect(() => {
+    if (!model) return
+    // Keep a local deadline even when a long scan or an offline Hub prevents
+    // the next polling cycle from returning a fresh snapshot.
+    const tomorrow = new Date()
+    tomorrow.setHours(24, 0, 0, 0)
+    const next = Math.min(
+      +tomorrow,
+      model.plan.current?.timer.until ?? Infinity,
+      model.plan.later[0]?.later?.until ?? Infinity,
+    )
+    const timer = window.setTimeout(
+      () => setClockTick((t) => t + 1),
+      Math.max(1, next - Date.now() + 1),
+    )
+    return () => window.clearTimeout(timer)
+  }, [model])
   const previousAlerts = useRef<Set<string>>(undefined)
   useEffect(() => {
     if (!model) return
     const title = model.h.server.demo ? '演示工作台' : 'Agent 工作台'
-    const pending = model.alerts.map((a) => a.key + '@' + a.date)
-    document.title = 'Trellis · ' + (pending.length ? pending.length + ' 项待处理 · ' : '') + title
-    const last = previousAlerts.current
-    if (last && pending.some((a) => !last.has(a)) && !document.hasFocus()) {
+    const count = model.plan.waiting.length
+    const label = model.plan.current ? '专注中 · ' : count ? count + ' 项待处理 · ' : ''
+    document.title = 'Trellis · ' + label + title
+    const { notify, baseline } = notifications(previousAlerts.current, model.plan)
+    if (notify && !document.hasFocus()) {
       const native = window as Window & { ipc?: { postMessage: (value: string) => void } }
       native.ipc?.postMessage('attention')
     }
-    previousAlerts.current = new Set(pending)
+    previousAlerts.current = baseline
   }, [model])
   if (!model)
     return (
@@ -245,7 +330,7 @@ function App() {
         )}
       </div>
     )
-  const { h, sessions, agents, alerts } = model
+  const { h, sessions, agents, plan } = model
   const PageView = page === 'assistant' ? null : views[page]
   return (
     <Context.Provider
@@ -262,7 +347,7 @@ function App() {
         save,
         sync,
         synced,
-        failure,
+        failure: failure || scanFailure,
         toast,
         artifactFilter,
       }}
@@ -290,8 +375,8 @@ function App() {
                   >
                     <Icon size={18} />
                     <span>{pages[k]}</span>
-                    {k === 'attention' && alerts.length > 0 && (
-                      <small className="badge">{alerts.length}</small>
+                    {k === 'attention' && !plan.current && plan.waiting.length > 0 && (
+                      <small className="badge">{plan.waiting.length}</small>
                     )}
                   </button>
                 )
@@ -353,6 +438,7 @@ function App() {
               <kbd>{modifier} K</kbd>
             </button>
             <div className="spacer" />
+            <FocusBar />
             <button
               className="sync"
               onClick={() => refresh(true)}
@@ -373,6 +459,12 @@ function App() {
           </header>
           <div className="scroll" ref={area}>
             <main className={page === 'assistant' ? 'manageMode' : ''}>
+              {scanFailure && !failure && (
+                <button className="warning" onClick={sync}>
+                  <TriangleAlert size={16} />
+                  {scanFailure}
+                </button>
+              )}
               {failure && (
                 <button className="warning" onClick={sync}>
                   <TriangleAlert size={16} />

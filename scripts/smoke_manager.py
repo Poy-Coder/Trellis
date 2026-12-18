@@ -323,11 +323,22 @@ def exercise(page, stub, url):
     assert stub.calls[8]["model"] == NEW_MODEL
     assert [m["role"] for m in stub.calls[8]["messages"]] == ["system", "user"]
 
+    manager.get_by_label("助手范围").select_option("checker")
+    stub.replies.extend([tool("analyze_progress", focus="next"),
+                         tool("analyze_progress", focus="resume", query=REVIEW),
+                         dict(role="assistant", content="已核对简报。")])
+    question("我现在先做什么？")
+    expect(replies.last).to_contain_text("已核对简报")
+    check(12)
+    for call in stub.calls[10:12]:
+        assert REVIEW in call["messages"][-1]["content"]
+        assert all(v not in str(call) for v in (OUTSIDE, PRIVATE, "session-test", "task-1"))
+
     # Out-of-band configuration changes must not silently reroute questions.
     stub.config["base_url"] += "/changed"
     question("重新查询待验收事项")
     expect(manager).to_contain_text("当前模型设置已变更")
-    check(9)
+    check(12)
 
 
 def main():

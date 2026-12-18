@@ -1,4 +1,7 @@
 import type { Brief, Source } from './brief'
+import { choices, describe, instruction } from './attention'
+import { checkpoint, internal, sensitive, progressEvidence } from './recall'
+import { memoryRef } from './upkeepModel'
 import {
   type Alert,
   type Desk,
@@ -71,7 +74,7 @@ function formatter(d: Desk) {
   const clip = (s: string, size: number) =>
     s.length > size ? s.slice(0, size - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : s
   function clean(raw: string, size = 180, term = '') {
-    if (!raw || ids.has(raw)) return ''
+    if (!raw || ids.has(raw) || sensitive.test(raw) || internal.test(raw.trim())) return ''
     const value = single(
       raw
         .replace(/auto:\[[^\r\n]*?\]/gi, '〔标识〕')
@@ -90,9 +93,69 @@ function formatter(d: Desk) {
   return { clean, clip }
 }
 
+// Only available to the local "all tasks" command. The model's tool has no
+// flag to opt into this list and receives the usual bounded excerpts.
+export function taskOutline(d: Desk, scope: string, requested = '') {
+  const agent = owner(d, scope, requested)
+  const { clean } = formatter(d)
+  const groups = new Map<string, string[]>()
+  for (const t of d.recent) {
+    const id = d.taskAgent(t)
+    if (agent && id !== agent) continue
+    const key = t.status === 'unsure' ? '待确认请求' : clean(d.agentName(id), 48) || '未分配'
+    const lines = groups.get(key) || []
+    const status = [t.pause && '暂存', t.blocked && '阻塞', lanes[t.status]].filter(Boolean)
+    const name = clean(t.title, 160) || '标题已隐藏，请在看板核对'
+    const prefix = t.status === 'unsure' ? clean(d.agentName(id), 48) : status.join(' · ')
+    lines.push('  - ' + prefix + '　' + name)
+    groups.set(key, lines)
+  }
+  return [...groups]
+    .sort(([a], [b]) => Number(a === '待确认请求') - Number(b === '待确认请求'))
+    .map(([title, lines]) => title + '（' + lines.length + '）\n' + lines.join('\n'))
+    .join('\n\n')
+}
+
+// Expand only in a local answer. The model still receives at most twelve
+// short references, never this complete list or the saved project rules.
+export function projectOutline(d: Desk, scope: string, requested = '', query = '') {
+  const agent = owner(d, scope, requested)
+  const { clean } = formatter(d)
+  const byProject = new Map<string, { title: string; lines: string[] }>()
+  for (const w of d.projects.items) {
+    if (
+      !w.active ||
+      (agent && (d.taskAgent(w.task) !== agent || (w.note && w.note.source_id !== agent)))
+    )
+      continue
+    if (!matches(query, w.action, w.task.title, w.project.solo ? '' : w.project.name)) continue
+    const key = w.project.solo ? '' : w.project.id
+    const group = byProject.get(key) || {
+      title: key ? clean(w.project.name, 80) || '本地项目' : '单独跟进',
+      lines: [],
+    }
+    const state = agent && w.evidence && d.taskAgent(w.evidence) !== agent ? '待落实' : w.status
+    group.lines.push(
+      '  - ' +
+        [
+          state,
+          clean(d.agentName(d.taskAgent(w.task)), 40),
+          clean(w.action, 200) || '打开原任务核对',
+          w.rule.due && '复查 ' + w.rule.due,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+    )
+    byProject.set(key, group)
+  }
+  return [...byProject.values()]
+    .map((g) => g.title + '（' + g.lines.length + '）\n' + g.lines.join('\n'))
+    .join('\n\n')
+}
+
 /** Pure queries on one Desk snapshot. Navigation and mutations require a
  * separate user action and are never invoked by the query itself. */
-export function runTool(d: Desk, scope: string, call: ToolCall): Brief {
+export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Panel): Brief {
   if (call.name === 'propose_task_change') throw Error('任务调整需要单独确认。')
   const { name, args } = call
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw Error('查询参数无效。')
@@ -135,7 +198,9 @@ export function runTool(d: Desk, scope: string, call: ToolCall): Brief {
     return clean(
       [
         priority,
-        t.pause ? '已暂存 ' + (t.pause.resume || '日期待定') + ' ' + t.pause.note : '',
+        t.pause && within(t.pause.agent)
+          ? '已暂存 ' + (t.pause.resume || '日期待定') + ' ' + t.pause.note
+          : '',
         labels.length ? '标签 ' + labels.join('、') : '',
         t.blocked_reason,
         t.next_action,
@@ -164,13 +229,19 @@ export function runTool(d: Desk, scope: string, call: ToolCall): Brief {
     label: '会话 · ' + stateNames[s.state],
     detail: clean(s.detail),
   })
+  // The materialized Hub document includes a structured envelope after
+  // the approved summary. Keep that metadata out of tool matches and text.
+  const memoryText = (m: Doc) =>
+    m.workspace === 'Hub 收件箱' || m.task_ids?.length
+      ? (m.excerpt ?? m.content.split(/\n\s*(?:\{|---)/, 1)[0])
+      : m.content
   const memorySource = (m: Doc): Source => ({
-    panel: { type: 'memory', id: m.id },
+    panel: { type: 'memory', id: m.id, ref: memoryRef(m) },
     agent: m.source_id,
     at: m.captured_at,
     title: clean(m.title, 96) || '记忆',
     label: '记忆',
-    detail: name === 'search_memory' ? clean(m.content, 180, query) : '',
+    detail: name === 'search_memory' ? clean(memoryText(m), 180, query) : '',
   })
   const alertSource = (a: Alert): Source => {
     const task = a.panel.type === 'task' && d.recent.find((t) => t.id === a.panel.id)
@@ -258,7 +329,8 @@ export function runTool(d: Desk, scope: string, call: ToolCall): Brief {
   }
   const memories = () =>
     d.docs.filter(
-      (m) => within(m.source_id) && inRange(m.captured_at) && matches(query, m.title, m.content),
+      (m) =>
+        within(m.source_id) && inRange(m.captured_at) && matches(query, m.title, memoryText(m)),
     )
   if (name === 'search_memory') {
     const rows = memories()
@@ -336,8 +408,298 @@ export function runTool(d: Desk, scope: string, call: ToolCall): Brief {
   if (name !== 'analyze_progress' && name !== 'build_report') throw Error('未识别的查询工具。')
   const focus =
     name === 'analyze_progress'
-      ? option(args.focus, ['all', 'attention', 'stale', 'duplicates'])
+      ? option(args.focus, [
+          'all',
+          'attention',
+          'stale',
+          'duplicates',
+          'next',
+          'resume',
+          'parallel',
+          'waiting',
+          'projects',
+          'promises',
+          'intervene',
+        ])
       : 'all'
+  if (focus === 'projects' || focus === 'promises' || focus === 'intervene') {
+    // Rebuild the visible slice before counting projects or choosing evidence.
+    // Neither a secondary link nor an inferred sibling grants read access.
+    const visible = d.projects.items.filter(
+      (w) =>
+        w.active &&
+        within(d.taskAgent(w.task)) &&
+        (!w.note || within(w.note.source_id)) &&
+        inRange(
+          w.changed ? new Date(w.changed).toISOString() : w.note?.captured_at || w.task.updated_at,
+        ) &&
+        matches(query, w.task.title, w.action, w.project.solo ? '' : w.project.name),
+    )
+    if (focus === 'intervene') {
+      const signals = d.plan.waiting.filter(
+        (g) =>
+          g.primary.rank !== 4 &&
+          within(g.primary.agent) &&
+          inRange(g.primary.date) &&
+          matches(query, g.primary.what, g.primary.why, d.projects.bySignal.get(g.id)?.name),
+      )
+      const rows = signals.filter(
+        (g) =>
+          !agent ||
+          !g.primary.followUp ||
+          visible.some(
+            (w) => w.id === g.primary.followUp && (!w.evidence || within(d.taskAgent(w.evidence))),
+          ),
+      )
+      return result(
+        rows.length ? '目前有 ' + rows.length + ' 项需要你处理。' : '当前没有需要你介入的变化。',
+        rows.length,
+        rows.slice(0, limit).map((g) => alertSource(g.primary)),
+      )
+    }
+    if (focus === 'projects' && query && !visible.length) {
+      const past = [...d.projects.threads.values()]
+        .filter((p) => !p.solo && matches(query, p.name))
+        .flatMap((p) => {
+          const t = p.tasks.find(
+            (t) => within(d.taskAgent(t)) && inRange(t.updated_at) && t.status === 'done',
+          )
+          return t ? [{ ...taskSource(t), label: clean(p.name, 64) + ' · 最近完成' }] : []
+        })
+      if (past.length)
+        return result(
+          '未发现正在跟进的事项。以下为最近的完成记录。',
+          past.length,
+          past.slice(0, limit),
+        )
+      const conversations = [...d.projects.threads.values()]
+        .filter((p) => !p.solo && matches(query, p.name))
+        .flatMap((p) => p.sessions.filter((s) => within(s.agent) && inRange(s.updated_at)))
+      if (conversations.length)
+        return result(
+          '未发现正在跟进的事项。请核对项目会话。',
+          conversations.length,
+          conversations.slice(0, limit).map(sessionSource),
+        )
+    }
+    const distinct = new Set(visible.filter((w) => !w.project.solo).map((w) => w.project.id))
+    const alone = visible.filter((w) => w.project.solo).length
+    const seen = new Set<string>()
+    const rows = visible.filter((w) => {
+      if (focus !== 'projects' || w.project.solo) return true
+      if (seen.has(w.project.id)) return false
+      seen.add(w.project.id)
+      return true
+    })
+    const summary = visible.length
+      ? '正在跟进 ' +
+        visible.length +
+        ' 项未落实事项，涉及 ' +
+        distinct.size +
+        ' 个项目' +
+        (alone ? '，另有 ' + alone + ' 项单独跟进' : '') +
+        '。' +
+        (focus === 'projects' ? '按项目展示最新进展和下一步。' : '')
+      : '当前范围内没有匹配的未落实事项。'
+    return result(
+      summary,
+      rows.length,
+      rows.slice(0, limit).map((w) => {
+        const entry = taskSource(w.task)
+        const finished = w.project.tasks.find(
+          (t) => t.status === 'done' && within(d.taskAgent(t)) && t.id !== w.task.id,
+        )
+        const links = w.project.sessions.filter((s) => within(s.agent)).length
+        const siblings = visible.filter((v) => v.project === w.project)
+        const status = w.evidence && !within(d.taskAgent(w.evidence)) ? '待落实' : w.status
+        return {
+          ...entry,
+          title:
+            clean(focus === 'projects' && !w.project.solo ? w.project.name : w.task.title, 96) ||
+            '查看原任务',
+          label: clean(
+            focus === 'projects'
+              ? links + ' 个会话 · ' + siblings.length + ' 项跟进'
+              : [w.project.solo ? '' : w.project.name, status].filter(Boolean).join(' · '),
+            72,
+          ),
+          detail: [
+            clean(w.action, 116),
+            w.rule.due && '复查 ' + w.rule.due,
+            focus === 'projects' && finished && clean('已完成 ' + finished.title, 64),
+          ]
+            .filter(Boolean)
+            .join(' · '),
+          at: w.note?.captured_at || w.task.updated_at,
+        }
+      }),
+    )
+  }
+  if (focus === 'parallel') {
+    const eligible = new Set(tasks)
+    const used = new Set<string>()
+    // One suggestion per explicit owner. Don't assume spare capacity if the
+    // owner already has a live session or is the current focus.
+    for (const s of d.sessions) if (s.state === 'active') used.add(s.agent)
+    const focused = d.plan.current?.task
+    const busy = focused && d.taskAgent(focused)
+    if (busy) used.add(busy)
+    const picks = d.plan.ready.filter((t) => {
+      const id = t.driver_agent
+      if (!eligible.has(t) || !id || used.has(id)) return false
+      used.add(id)
+      return true
+    })
+    const items = picks.slice(0, Math.min(3, limit)).map((t) => ({
+      ...taskSource(t),
+      detail: clean(instruction(d.plan, t, agent), 132) || '先核对任务详情',
+    }))
+    return result(
+      (picks.length > 1
+        ? '可考虑分给不同 Agent 并行推进，共 ' + picks.length + ' 项候选。'
+        : picks.length
+          ? '只找到 1 项候选，暂时凑不出两项独立工作。'
+          : '没有找到适合并行推进的候选。') +
+        '已排除有未完成前置任务或 Agent 正忙的工作。请再核对是否会改动同一文件，尚未派发。',
+      picks.length,
+      items,
+    )
+  }
+  if (focus === 'waiting') {
+    const rows = tasks.filter(
+      (t) =>
+        open(t) &&
+        !t.pause &&
+        (t.waiting_on || t.blocked || d.plan.pending.has(t.id) || d.plan.awaiting.has(t.id)),
+    )
+    return result(
+      rows.length
+        ? rows.length + ' 项任务有未完成的前置任务、等待对象或阻塞记录。'
+        : '没有找到明确的等待或阻塞记录。',
+      rows.length,
+      rows.slice(0, limit).map((t) => {
+        const detail = [
+          d.plan.pending.has(t.id) && instruction(d.plan, t, agent),
+          t.waiting_on && '等待 ' + t.waiting_on,
+          d.plan.awaiting.has(t.id) && '下一步注明 · ' + t.next_action,
+          t.blocked_reason,
+        ]
+          .filter(Boolean)
+          .join(' · ')
+        return { ...taskSource(t), detail: clean(detail) || '需要进一步核对受阻原因' }
+      }),
+    )
+  }
+  if (focus === 'next') {
+    const list = choices(d.plan, d.taskAgent, agent).filter(
+      ({ signal, task }) =>
+        (signal &&
+          inRange(signal.primary.date) &&
+          matches(query, signal.primary.what, signal.primary.why, signal.primary.kind)) ||
+        (task && inRange(task.updated_at) && matches(query, task.title, task.next_action)),
+    )
+    if (!list.length) return result('暂无明确需要你介入的事项或可直接推进的任务。', 0, [])
+    const items = list.slice(0, Math.min(limit, 3)).map((choice) => {
+      const { reason, step } = describe(d.plan, choice, agent)
+      const src = choice.task ? taskSource(choice.task) : alertSource(choice.signal!.primary)
+      return { ...src, label: clean(reason, 52), detail: clean(step, 124) || '请核对原始记录' }
+    })
+    const first = items[0]
+    const lead = list[0].focus ? '继续专注' : '建议先看'
+    return result(
+      lead + '「' + first.title + '」 · ' + first.label + '。\n' + first.detail,
+      list.length,
+      items,
+    )
+  }
+  if (focus === 'resume') {
+    // A follow-up can only resolve a pointer selected by the local UI. Do not
+    // accept an opaque id from model arguments, or guess among similar titles.
+    const eligible = d.recent.filter((t) => within(d.taskAgent(t)) && inRange(t.updated_at))
+    const byTitle = eligible.filter((t) => matches(query, t.title))
+    const exact = byTitle.filter((t) => t.title.trim().toLowerCase() === query.toLowerCase())
+    const last = d.plan.history.find((r) => r.task && eligible.includes(r.task))?.task
+    if (!reference && !query && !last) {
+      const recent: Source[] = []
+      for (const t of eligible) {
+        if (!open(t) || d.plan.older.has(t.id) || d.plan.byTask.get(t.id)?.later) continue
+        const note = t.pause && within(t.pause.agent) ? clean(t.pause.note) : ''
+        const detail = note || clean(progressEvidence(d, t, agent), 144)
+        if (!detail || detail === t.title) continue
+        const item = taskSource(t)
+        const label = note
+          ? '暂存备注'
+          : t.continuation?.review && !t.proof && !t.receipt
+            ? '历史复盘'
+            : '进度记录'
+        recent.push({ ...item, detail, label })
+        if (recent.length === Math.min(3, limit)) break
+      }
+      if (recent.length)
+        return result(
+          '当前范围没有专注记录。最近有进展依据的工作中，最新一项是「' +
+            recent[0].title +
+            '」。\n' +
+            recent[0].label +
+            '　' +
+            recent[0].detail +
+            '\n可按下方编号追问，例如「第一项怎么继续」。',
+          recent.length,
+          recent,
+        )
+    }
+    const rows = reference
+      ? eligible.filter(
+          (t) => ['task', 'checkpoint'].includes(reference.type) && t.id === reference.id,
+        )
+      : query
+        ? exact.length
+          ? exact
+          : byTitle
+        : last
+          ? [last]
+          : []
+    if (!rows.length)
+      return result(
+        reference || query
+          ? '找不到对应的任务，请核对标题和范围。'
+          : '当前范围没有专注记录。请指定任务标题，或问「现在先做什么」。',
+        0,
+        [],
+      )
+    if (rows.length !== 1)
+      return result(
+        '有多项匹配，请核对来源后问「第几项做到哪了」。',
+        rows.length,
+        rows.slice(0, limit).map(taskSource),
+      )
+    const t = rows[0]
+    const { s, last: evidence, shared, memory, point } = checkpoint(d, t, agent)
+    const primary = taskSource(t)
+    const step = clean(instruction(d.plan, t, agent), 160) || '请核对原始记录'
+    const changes = point?.changed ? '自上次专注以来，' + point.changes.join('、') + '有变化。' : ''
+    const choice = choices(d.plan, d.taskAgent, agent).find((c) => c.task === t)
+    const why = choice && describe(d.plan, choice, agent).reason
+    const detail = clean(evidence, 132)
+    const items = [{ ...primary, detail: step }]
+    for (const m of memory) {
+      if (items.length >= limit || !inRange(m.doc.captured_at)) continue
+      const snippet = clean(m.snippet, 116)
+      if (snippet) items.push({ ...memorySource(m.doc), label: m.reason, detail: snippet })
+    }
+    if (s && items.length < limit && !shared && inRange(s.updated_at)) items.push(sessionSource(s))
+    const summary = [
+      '「' + primary.title + '」 · ' + primary.label + '。' + changes,
+      why && why !== primary.label && '排序依据　' + clean(why, 90),
+      detail && detail !== step && '最近记录　' + detail,
+      (t.status === 'done' ? '当前状态　' : '建议下一步　') + step,
+      shared && '原会话有多个任务，已略去会话摘录。',
+      !detail && !memory.length && '没有找到可核实的历史摘录。',
+    ]
+      .filter(Boolean)
+      .join('\n')
+    return result(summary, items.length, items)
+  }
   const days = number(args.days, 365, 3)
   const stale = tasks.filter((t) => open(t) && +now - Date.parse(t.updated_at) >= days * day)
   if (focus === 'stale') {
@@ -378,9 +740,12 @@ export function runTool(d: Desk, scope: string, call: ToolCall): Brief {
       }),
     )
   }
-  const alerts = d.alerts.filter(
-    (a) => within(a.agent) && inRange(a.date) && matches(query, a.what, a.why, a.kind),
-  )
+  const alerts = d.plan.waiting.flatMap((group) => {
+    const match = group.alerts.find(
+      (a) => within(a.agent) && inRange(a.date) && matches(query, a.what, a.why, a.kind),
+    )
+    return match ? [match] : []
+  })
   if (focus === 'attention') {
     const kinds = [...new Set(alerts.map((a) => a.kind))]
     const details = kinds.map(

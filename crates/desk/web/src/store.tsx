@@ -1,4 +1,6 @@
 import { createContext, useContext } from 'react'
+import { buildPlan, type Timer } from './attention'
+import { buildProjects, projectSignals, type Tracking } from './projectModel'
 import { newActions, reconcile, type Activity, type Observation } from './autoReview'
 import { type Upkeep, type UpkeepRef, collectUpkeep, reviewDue, localDay, stable } from './upkeepModel'
 import { memoryWork, reviewedWork, sessionWork, type Continuation, type ReviewItem } from './continuation'
@@ -57,6 +59,8 @@ export type Extracted = {
 }
 export type Doc = {
   task?: string
+  task_ids?: string[]
+  excerpt?: string
   id: string
   source_id: string
   title: string
@@ -136,6 +140,9 @@ export type Data = {
     task_dependencies: { task_id: string; depends_on_task_id: string }[]
   }
   local: {
+    tracking?: Tracking
+    reminders?: Timer[]
+    focus?: Timer[]
     upkeep?: Upkeep[]
     pauses?: Record<string, PauseRecord>
     flags: Record<string, string>
@@ -171,10 +178,15 @@ export type ArtifactFilter = {
   source?: string
 }
 export type Panel = {
+  decision?: boolean
   confirmStatus?: string
   ref?: UpkeepRef
   task?: string
   type:
+    | 'track'
+    | 'thread'
+    | 'checkpoint'
+    | 'reply'
     | 'session'
     | 'job'
     | 'task'
@@ -219,6 +231,7 @@ export const inboxNames: Record<string, string> = {
   progress: '进度反馈',
 }
 export type Page =
+  | 'projects'
   | 'upkeep'
   | 'overview'
   | 'sessions'
@@ -230,6 +243,7 @@ export type Page =
   | 'artifacts'
   | 'resume'
 export const pages: Record<Page, string> = {
+  projects: '项目跟进',
   upkeep: '长期维护',
   artifacts: '产物与清理',
   resume: '继续工作',
@@ -302,6 +316,8 @@ export const order = (a: string, b: string) => Date.parse(b) - Date.parse(a)
 export const originalTitle = (s: Session) => s.title.trim() || s.id
 export const itemTitle = (s: Session) => s.topic || originalTitle(s)
 export type Alert = {
+  followUp?: string
+  reasonKey?: string
   key: string
   kind: string
   what: string
@@ -611,14 +627,14 @@ export function index(data: Data) {
   for (const j of jobs) {
     if ((j.status === 'blocked' || j.last?.ok === false) && !jobSeen(j)) {
       alerts.push({
-        key: 'j' + j.id,
+        key: 'j' + JSON.stringify([j.agent, j.id]),
         kind: jobStatus(j),
         rank: 0,
         what: j.name,
         why: jobMode(j) + ' · ' + (j.last?.at ? '最近执行 ' + time(j.last.at) : '尚无执行记录'),
         agent: j.agent,
         date: j.updated_at,
-        panel: { type: 'job', id: j.id },
+        panel: { type: 'job', id: j.id, agent: j.agent },
       })
     }
   }
@@ -628,7 +644,7 @@ export function index(data: Data) {
       t.due &&
       /^\d{4}-\d\d-\d\d$/.test(t.due) &&
       +new Date(t.due + 'T23:59:59') < Date.now()
-    if (t.blocked || t.status === 'review' || overdue) {
+    if (t.status !== 'done' && (t.blocked || t.status === 'review' || overdue)) {
       alerts.push({
         key: 't' + t.id,
         kind: t.blocked ? '已阻塞' : t.status === 'review' ? '待验收' : '已逾期',
@@ -706,8 +722,12 @@ export function index(data: Data) {
         panel: { type: 'upkeep', id: u.id },
       })
   }
-  alerts.sort((a, b) => a.rank - b.rank || order(a.date, b.date))
+  const inputs = { data, recent, upkeep, sessions, taskAgent, taskSessions, sessionTasks }
+  const projects = buildProjects(inputs, alerts)
+  const plan = buildPlan({ ...inputs, alerts })
   return {
+    projects: { ...projects, ...projectSignals(projects, plan.waiting) },
+    plan,
     upkeep,
     data,
     found,
@@ -721,7 +741,7 @@ export function index(data: Data) {
     docs,
     recent,
     paused,
-    alerts,
+    alerts: plan.waiting.flatMap((group) => group.alerts),
     markOf,
     pinned,
     seen,
@@ -777,7 +797,9 @@ export async function copy(text: string, toast: (s: string) => void) {
   try {
     await navigator.clipboard.writeText(text)
     toast('已复制到剪贴板')
+    return true
   } catch {
     toast('复制失败，请选中文字手动复制')
+    return false
   }
 }

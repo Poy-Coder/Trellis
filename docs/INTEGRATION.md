@@ -59,6 +59,16 @@ MyAgents、DSH、Codex、Claude Code、Gemini CLI、OpenCode、WorkBuddy 和豆�
 3. 交还任务可用 `release_task`。报告 `done` 后进入待验收，最终完成由用户确认。
 4. 新工作用 `propose_task` 提议。长期决定可通过 `submit_memory` 提交，等待核对。查询已有记录使用 `memory_search` 和 `memory_read`。
 
+## 按任务取回上下文
+
+使用 Trellis 0.11.0 配套的 Hub 时，可以按以下顺序读取。旧版 Hub 可能不认识新增参数。
+
+1. 调用 `get_resume_packet` 并传入 `{"task_id":"t-xxx","compact":true}`。精简包保留最新状态、下一步、未完成依赖总数和前五项、最近六条事件中至多两条进度摘要。另列最多三条已采纳记忆和三条待确认建议的标题。建议不能当作已确认决定。
+2. 需要更多细节时，省略 `compact` 取完整交接包。也可以用 `memory_search` 查询 `{"query":"","task_id":"t-xxx"}`，再按 `doc_id` 调用 `memory_read`。任务筛选只返回明确关联该中枢任务的已采纳记录。
+3. 用 `submit_memory` 提交决定时，填写 `related_task_ids`，最多 32 个中枢任务编号。人工采纳后，相关任务才会查到这条记忆。旧版本仅保留的首个任务编号仍然有效，未保存的历史关联无法推断补全。
+
+工作台本机的暂存、专注记录和手写笔记由桌面端单独保存。其他 Agent 不能通过上述 Hub 接口直接读取这些本机数据。
+
 ## 排查连接
 
 - 无法连接时，先确认 Hub 和客户端使用相同的模式及端口。可在本机执行 `Invoke-RestMethod http://127.0.0.1:17873/api/health` 查看正式服务是否就绪。使用自定义端口时同步调整地址。

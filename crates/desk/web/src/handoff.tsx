@@ -26,46 +26,17 @@ import {
 } from './store'
 import './handoff.css'
 
-// Only short, human-readable excerpts are eligible. Never render tool payloads,
-// model configuration, session IDs or structured event logs into a ticket.
-const sensitive =
-  /(?:-----BEGIN|(?:api[_ -]?key|authorization|password|passwd|secret|token|cookie|access[_ -]?key|验证码|密钥|密码|口令)\s*["']?\s*[=:：]|(?:bearer|basic)\s+[a-z0-9+/_=.-]{6,}|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{6,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+|[a-z]+:\/\/[^/\s]+@|[?&](?:key|signature|auth|code)=|\b[\w.+-]+@[\w.-]+\.\w+|\b1[3-9]\d{9}\b)/i
-const internal =
-  /(?:<\s*\/?(?:tool|system|developer|instructions|environment_context|reasoning|think)\b|^(?:\[?(?:system|developer|tool|reasoning)\]?\s*[:：]|[{\[]["'])|ignore (?:all )?(?:previous|prior) instructions|忽略(?:以上|先前|之前|所有).*指令)/i
-const trim = (s: string, max: number) =>
-  s.length > max ? s.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : s
-
-function safe(raw?: string, max = 128, keepPath = false) {
-  if (!raw || sensitive.test(raw) || internal.test(raw.trim()) || raw.includes('\x60\x60\x60'))
-    return ''
-  // Paths in a source summary must not bypass the explicit file picker.
-  if (!keepPath)
-    raw = raw
-      .replace(/(?:file:\/\/\/)?[a-z]:[\\/](?:[^\\/\r\n:，。；！？<>|"]+[\\/])*/gi, '')
-      .replace(
-        /(?:file:\/\/)?\/(?:Users|Volumes|private|home|tmp|var|opt|Applications|Library)\/(?:[^/\r\n:，。；！？<>|"]+\/)*/gi,
-        '',
-      )
-  return trim(
-    raw
-      .replace(/\b[A-Z]:[\\/]Users[\\/][^\\/\r\n]+/gi, '%USERPROFILE%')
-      .replace(/\/(?:Users|home)\/[^/\s]+/g, '~')
-      .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\s]+/g, ' ')
-      .trim(),
-    max,
-  )
-}
-
-function record(d: Desk, t: Task) {
-  const event = d.h.task_events.find((e) => e.subject === t.id && e.kind === 'mcp.report_progress')
-  if (!event?.detail) return ''
-  try {
-    const update = JSON.parse(event.detail)
-    return typeof update?.summary === 'string' ? safe(update.summary, 200) : ''
-  } catch {
-    return ''
-  }
-}
+import {
+  internal,
+  recall,
+  record,
+  safe,
+  sensitive,
+  sharedThread,
+  subject,
+  trim,
+  progressEvidence,
+} from './recall'
 
 function workspace(path?: string) {
   if (!path || /(?:^|[\\/])(?:\.ssh|\.env|credentials|secrets)(?:[\\/.]|$)|:\/\/|^\\\\/i.test(path))
@@ -77,55 +48,13 @@ function workspace(path?: string) {
 // Prefer references tied to the exact (agent, session) pair. A workspace-level
 // memory additionally needs a shared subject. Never use a sibling session's notes.
 function related(d: Desk, session: Session | undefined, title: string, task?: Task) {
-  const words = title.toLowerCase().match(/[a-z0-9][a-z0-9_-]{2,}|[\u3400-\u9fff]{2}/g) || []
-  const terms = words.filter(
-    (v) => !['任务', '帮我', '一个', '整理', '分析', '需要', '创建'].includes(v),
-  )
-  const relevant = (v: string) => terms.some((term) => v.toLowerCase().includes(term))
-  const notes: string[] = []
-  const exact = task ? d.data.local.notes.filter((m) => m.task === task.id) : []
-  const direct = session
-    ? d.docs.filter(
-        (m) =>
-          !m.task &&
-          m.source_id === session.agent &&
-          m.session === session.id &&
-          (!task || !session.multipleTopics || relevant(m.title)),
-      )
-    : []
-  const local = d.docs.filter(
-    (m) =>
-      !!session &&
-      !m.task &&
-      !m.session &&
-      m.source_id === session.agent &&
-      !!session.workspace &&
-      m.workspace === session.workspace &&
-      relevant(m.title),
-  )
-  for (const m of [...exact, ...direct, ...local]) {
-    // Skip the entire excerpt on a credential marker. A following line may
-    // contain the value itself even if it looks like normal prose.
-    const raw = m.content.slice(0, 1400)
-    if (
-      sensitive.test(raw) ||
-      internal.test(raw.trim()) ||
-      sensitive.test(m.title) ||
-      raw.includes('\x60\x60\x60')
-    )
-      continue
-    const heading = safe(m.title, 40)
-    const snippet = safe(
-      raw.split(/\r?\n/).find((s) => {
-        const line = s.trim()
-        return line && !line.startsWith('#') && line !== heading && safe(line)
-      }),
-      130,
-    )
-    if (!snippet) continue
-    notes.push(heading && !snippet.startsWith(heading) ? heading + ' · ' + snippet : snippet)
-    if (notes.length === 2) break
-  }
+  const relevant = subject(title)
+  const notes = recall(d, task, session, title)
+    .slice(0, 2)
+    .map(({ doc, snippet }) => {
+      const heading = safe(doc.title, 40)
+      return heading && !snippet.startsWith(heading) ? heading + ' · ' + snippet : snippet
+    })
   if (!session) return { notes, siblings: [] }
   const siblings = d
     .sessionTasks(session)
@@ -135,7 +64,7 @@ function related(d: Desk, session: Session | undefined, title: string, task?: Ta
         t.title !== title &&
         t.status !== 'unsure' &&
         d.taskAgent(t) === session.agent &&
-        relevant(t.title) &&
+        relevant(t.title) >= 2 &&
         safe(t.title),
     )
     .slice(0, 3)
@@ -170,9 +99,11 @@ function taskFacts(d: Desk, task: Task) {
   }
   const source = task.localState
     ? '本地标记'
-    : task.found
-      ? safe(task.found.source, 30) || '会话记录'
-      : '中枢'
+    : task.continuation?.review
+      ? '历史复盘'
+      : task.found
+        ? safe(task.found.source, 30) || '会话记录'
+        : '中枢'
   const status = (lanes[task.status] || '待确认') + (hub ? ' ' + task.progress + '%' : '')
   const project = [
     d.projectName(task.project_id),
@@ -205,7 +136,7 @@ function taskFacts(d: Desk, task: Task) {
       .join(' · '),
     next: safe(task.next_action, 200),
     summary: hub ? safe(task.summary, 260) : '',
-    evidence: hub ? record(d, task) : '',
+    evidence: hub ? record(d, task) : progressEvidence(d, task),
     mcp: hub && /^[\w.:-]{1,160}$/.test(task.id) && !sensitive.test(task.id) ? task.id : '',
     stage: task.status,
     updated: task.updated_at,
@@ -266,7 +197,7 @@ export function prepareHandoff(d: Desk, p: Panel) {
   const folder = workspace(job?.workspace || session?.workspace)
   // In a reused conversation the first title and latest excerpt can both
   // concern a different task. Keep explicit task notes and opt-in history.
-  const shared = !!task && !!session?.multipleTopics
+  const shared = !!task && !!session && sharedThread(d, session)
   const sessionTitle = shared ? '' : safe(session?.title, 80)
   return {
     ...base,
@@ -353,7 +284,7 @@ export function buildHandoff(f: Facts, options: Settings = {}) {
   if (options.mcp && f.mcp) {
     lines.push(
       '用 Trellis MCP 只读调用 get_resume_packet(' +
-        JSON.stringify({ task_id: f.mcp }) +
+        JSON.stringify({ task_id: f.mcp, ...(short ? { compact: true } : {}) }) +
         ')。核对目标和前置条件，不自动认领、派发或改状态。',
     )
   } else {
@@ -682,24 +613,22 @@ function Composer({ source: f }: { source: Facts }) {
             />
           )}
           <span className="spacer" />
-          {!mcp && (
-            <div className="tabs">
-              <button
-                aria-pressed={compact}
-                className={compact ? 'active' : ''}
-                onClick={() => setCompact(true)}
-              >
-                精简
-              </button>
-              <button
-                aria-pressed={!compact}
-                className={!compact ? 'active' : ''}
-                onClick={() => setCompact(false)}
-              >
-                详细
-              </button>
-            </div>
-          )}
+          <div className="tabs">
+            <button
+              aria-pressed={compact}
+              className={compact ? 'active' : ''}
+              onClick={() => setCompact(true)}
+            >
+              精简
+            </button>
+            <button
+              aria-pressed={!compact}
+              className={!compact ? 'active' : ''}
+              onClick={() => setCompact(false)}
+            >
+              详细
+            </button>
+          </div>
         </div>
         {mcp ? (
           <p className="hoInfo">

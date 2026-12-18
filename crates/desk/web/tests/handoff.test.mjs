@@ -67,7 +67,10 @@ function fixture(pause) {
         { id: 't-pre', title: '取得票据', status: 'todo', updated_at },
         { id: 't-done', title: '确定统计口径', status: 'done', updated_at },
       ],
-      task_dependencies: ['t-pre', 't-done'].map((id) => ({ task_id: 't-main', depends_on_task_id: id })),
+      task_dependencies: ['t-pre', 't-done'].map((id) => ({
+        task_id: 't-main',
+        depends_on_task_id: id,
+      })),
       task_events: [
         {
           subject: 't-main',
@@ -114,7 +117,12 @@ function fixture(pause) {
   }
   const model = index(data)
   const make = (id, agent) => prepareHandoff(model, { type: 'handoff', id, agent })
-  return { main: make('t-main'), job: make('t-main', 'writer'), auto: make(model.found[0].id), make }
+  return {
+    main: make('t-main'),
+    job: make('t-main', 'writer'),
+    auto: make(model.found[0].id),
+    make,
+  }
 }
 
 test('plain text includes direct dependencies, scoped references and current task evidence', () => {
@@ -169,7 +177,12 @@ test('output paths are scoped, verified, deduplicated, safe and opt-in', () => {
       file('D:\\wrong-session.xlsx', { ...session, session: 'other' }),
       file('D:\\wrong-agent.xlsx', { ...session, agent: 'guest' }),
       file('D:\\周期报表.xlsx', session),
-      file('D:\\自动识别.docx', { ...source, task: auto.taskId, agent: 'guest', session: 'same-id' }),
+      file('D:\\自动识别.docx', {
+        ...source,
+        task: auto.taskId,
+        agent: 'guest',
+        session: 'same-id',
+      }),
     ],
   }
   const outputs = handoffOutputs(main, snapshot)
@@ -195,7 +208,11 @@ test('output paths are scoped, verified, deduplicated, safe and opt-in', () => {
 test('MCP is available for Hub tasks only and never invokes a mutation', () => {
   const { main, job, auto } = fixture()
   const mcp = buildHandoff(main, { mcp: true, target: '新助手', extra: '补交附表' }).text
-  assert.match(mcp, /get_resume_packet\(\{"task_id":"t-main"\}\)/)
+  assert.match(mcp, /get_resume_packet\(\{"task_id":"t-main","compact":true\}\)/)
+  assert.match(
+    buildHandoff(main, { mcp: true, compact: false }).text,
+    /get_resume_packet\(\{"task_id":"t-main"\}\)/,
+  )
   assert.match(mcp, /新助手/)
   assert.match(mcp, /补交附表/)
   assert.doesNotMatch(mcp, /claim_task|report_progress|按自然年汇总/)

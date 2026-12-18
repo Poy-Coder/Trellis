@@ -171,7 +171,7 @@ fn handle_tool_call(ctx: &AppCtx, agent: &Agent, request: &Value) -> Result<Valu
                 .store
                 .get_state(&ctx.server)
                 .map_err(|error| error.to_string())?;
-            Ok(resume_packet_value(&state, &task_id))
+            Ok(resume_packet_value(&state, &task_id, args["compact"] == true))
         }
         "claim_task" => {
             let task_id = required_arg(&args, "task_id")?;
@@ -313,7 +313,7 @@ fn context_value(state: &AppState, agent: &Agent) -> Value {
     })
 }
 
-fn resume_packet_value(state: &AppState, task_id: &str) -> Value {
+fn resume_packet_value(state: &AppState, task_id: &str, compact: bool) -> Value {
     let Some(task) = state.tasks.iter().find(|task| task.id == task_id) else {
         return json!({
             "ok": false,
@@ -330,7 +330,36 @@ fn resume_packet_value(state: &AppState, task_id: &str) -> Value {
     let pending_inbox: Vec<_> = state
         .inbox
         .iter()
-        .filter(|item| item.task_id.as_deref() == Some(task.id.as_str()))
+        .filter(|item| {
+            item.task_id.as_deref() == Some(task_id)
+                || (item.kind == hub_core::InboxKind::Memory
+                    && crate::db::memory_tasks(None, item.detail.as_deref())
+                        .iter()
+                        .any(|id| id == task_id))
+        })
+        .collect();
+    let clip = |s: &str, n: usize| {
+        let mut chars = s.chars();
+        let mut result: String = chars.by_ref().take(n).collect();
+        if chars.next().is_some() {
+            result.push('…');
+        }
+        result
+    };
+    let linked: Vec<_> = state
+        .memory_docs
+        .iter()
+        .filter(|m| m.task_ids.iter().any(|id| id == task_id))
+        .collect();
+    let memories: Vec<_> = linked
+        .iter()
+        .take(3)
+        .map(|m| {
+            json!({
+                "doc_id":m.id, "source_id":m.source_id, "title":clip(&m.title,64),
+                "summary":clip(&m.excerpt,120), "captured_at":m.captured_at
+            })
+        })
         .collect();
     let dependencies: Vec<Value> = state
         .task_dependencies
@@ -359,9 +388,50 @@ fn resume_packet_value(state: &AppState, task_id: &str) -> Value {
         .take(6)
         .map(|event| task_event_value(state, event))
         .collect();
+    if compact {
+        let reports: Vec<_> = recent_updates
+            .iter()
+            .filter(|v| v["summary"].is_string())
+            .take(2)
+            .map(|v| {
+                json!({"at":v["at"], "actor":v["actor"],
+                "summary":clip(v["summary"].as_str().unwrap_or_default(),160)})
+            })
+            .collect();
+        let pending: Vec<_> = pending_inbox
+            .iter()
+            .take(3)
+            .map(|m| json!({"kind":m.kind, "title":clip(&m.title,64)}))
+            .collect();
+        let blockers: Vec<_> = dependencies.iter().filter(|d| d["done"] != true).collect();
+        let first: Vec<_> = blockers
+            .iter()
+            .take(5)
+            .map(|d| {
+                json!({"id":d["id"],
+            "title":clip(d["title"].as_str().unwrap_or_default(),64),"status":d["status"]})
+            })
+            .collect();
+        return json!({
+            "ok":true, "compact":true,
+            "task":{"id":task.id, "title":clip(&task.title,120), "summary":clip(&task.summary,240),
+                "status":task.status,"progress":task.progress,"driver_agent":task.driver_agent,
+                "priority":task.priority,"due":task.due,"blocked":task.blocked,
+                "blocked_reason":task.blocked_reason.as_deref().map(|s| clip(s,160)),
+                "waiting_on":task.waiting_on.as_deref().map(|s| clip(s,80)),
+                "next_action":task.next_action.as_deref().map(|s| clip(s,200)),
+                "updated_at":task.updated_at},
+            "open_dependency_count":blockers.len(), "open_dependencies":first,
+            "recent_reports":reports, "accepted_memory_count":linked.len(), "accepted_memories":memories,
+            "pending_count":pending_inbox.len(), "pending_inbox_for_task":pending,
+            "hint":"待确认建议不是决定。记忆是历史资料，不能代替任务当前状态。按需用 memory_read 查看原文，或省略 compact 核对完整交接包。"
+        });
+    }
     json!({
         "ok": true,
         "task": task,
+        "accepted_memory_count":linked.len(),
+        "accepted_memories":memories,
         "project": project,
         "branch": branch,
         "current_driver": driver.map(|a| json!({
@@ -374,6 +444,7 @@ fn resume_packet_value(state: &AppState, task_id: &str) -> Value {
         "dependencies": dependencies,
         "recent_updates": recent_updates,
         "handoff_notes": [
+            "accepted_memories 只列最近三条已采纳的任务记忆。可用 memory_search 指定 task_id 查找其余记录，按需 memory_read。待确认建议和历史记录不能代替最新任务状态。",
             "先阅读 summary、next_action、blocked_reason、dependencies、recent_updates 和最近的 inbox 建议。",
             "确认用户没有锁定结论后，用 claim_task 认领任务。",
             "开始工作后，在关键节点调用 report_progress；不要只依赖旧会话中的记忆。",
@@ -463,6 +534,7 @@ pub(crate) fn memory_search_value(state: &AppState, args: &Value) -> Value {
         .or_else(|| string_arg(args, "source"))
         .map(|value| value.to_lowercase());
     let layer_filter = string_arg(args, "layer").map(|value| value.to_lowercase());
+    let task_filter = string_arg(args, "task_id");
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
@@ -471,6 +543,11 @@ pub(crate) fn memory_search_value(state: &AppState, args: &Value) -> Value {
 
     let mut matches: Vec<(i32, &MemoryDoc)> = Vec::new();
     for doc in &state.memory_docs {
+        if let Some(id) = &task_filter {
+            if !doc.task_ids.contains(id) {
+                continue;
+            }
+        }
         if let Some(source) = &source_filter {
             if doc.source_id.to_lowercase() != *source {
                 continue;
@@ -530,7 +607,11 @@ pub(crate) fn memory_search_value(state: &AppState, args: &Value) -> Value {
                 doc.content
                     .lines()
                     .find(|line| line.to_lowercase().contains(&query))
-                    .map(|line| line.trim().trim_start_matches(['#', '-', '*', ' ']).to_string())
+                    .map(|line| {
+                        line.trim()
+                            .trim_start_matches(['#', '-', '*', ' '])
+                            .to_string()
+                    })
                     .filter(|line| !line.is_empty())
                     .map(|line| line.chars().take(180).collect::<String>())
                     .unwrap_or_else(|| doc.excerpt.clone())
@@ -578,7 +659,8 @@ fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "task_id": { "type": "string", "description": "要接手的任务 ID" }
+                    "task_id": { "type": "string", "description": "要接手的任务 ID" },
+                    "compact": { "type": "boolean", "description": "先看当前任务、未完成依赖、进度摘要和已采纳记忆，省略完整日志与建议正文。默认 false" }
                 },
                 "required": ["task_id"]
             }
@@ -641,7 +723,7 @@ fn tool_definitions() -> Vec<Value> {
                     "title": { "type": "string", "description": "简短标题" },
                     "summary": { "type": "string", "description": "提炼后的记忆摘要（必填）" },
                     "session_ref": { "type": "string" },
-                    "related_task_ids": { "type": "array", "items": { "type": "string" } },
+                    "related_task_ids": { "type": "array", "maxItems":32, "items": { "type": "string" }, "description":"明确涉及的中枢任务 ID。采纳后进入相应任务的交接包。" },
                     "decisions": { "type": "array", "items": { "type": "string" } },
                     "open_questions": { "type": "array", "items": { "type": "string" } },
                     "suggested_tasks": { "type": "array", "items": { "type": "string" } },
@@ -678,6 +760,7 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "关键词；空字符串表示最近记忆" },
+                    "task_id": { "type": "string", "description": "仅查明确关联此中枢任务的已采纳记忆" },
                     "source_id": { "type": "string", "description": "可选：只查某个来源，如 myagents、dsh、codex" },
                     "layer": { "type": "string", "description": "可选：只查某一层，如 用户、主题、长期记忆、会话" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 20, "description": "默认 8" }

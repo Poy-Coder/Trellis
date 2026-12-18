@@ -63,6 +63,12 @@ class ReleaseVerifyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify._windows_file("START-HERE.txt", b"Trellis 1.2.30", self.version, None)
 
+    def test_long_task_link_is_not_an_api_key(self):
+        suffix = b"sample-" * 6
+        self.assertIsNone(verify.PRIVATE.search(b"https://example.org/task-" + suffix))
+        for prefix in (b"", b"key=", b'{"key":"', b"Bearer "):
+            self.assertIsNotNone(verify.PRIVATE.search(prefix + b"sk-" + suffix))
+
     def test_last_failure_preserves_previous_checksums(self):
         dest = self.folder / "SHA256SUMS.txt"
         dest.write_bytes(b"previous")

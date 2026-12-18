@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Handoff } from './handoff'
+import { Checkpoint } from './focus'
+import { ReplyDraft } from './reply'
 import { clients, manualLookup, resumeCommand } from './clients'
 import { Discover } from './discover'
 import { PausePanel, FollowTools } from './resume'
+import { TaskProject, SessionProjects, ThreadView, TrackEditor } from './projects'
 import { clearsHubState } from './taskStatus'
 import { UpkeepDetail, UpkeepAction } from './upkeep'
 import { UpkeepEditor } from './upkeepEditor'
@@ -60,6 +63,10 @@ import {
 import { Logo, DocRow, TaskRow, Progress, Empty, Filter, Section, State } from './common'
 
 const headings = {
+  thread: '项目脉络',
+  track: '跟进设置',
+  checkpoint: '接续简报',
+  reply: '拟回复',
   upkeep: '维护详情',
   upkeepEdit: '维护设置',
   handoff: '交接工单',
@@ -81,9 +88,11 @@ const headings = {
 }
 export function PanelView({ p, canBack }: { p: Panel; canBack: boolean }) {
   const { close, back, busy } = useDesk()
-  const drawer = ['session', 'task', 'memory', 'inbox', 'job', 'upkeep'].includes(p.type)
+  const drawer = ['session', 'task', 'memory', 'inbox', 'job', 'upkeep', 'checkpoint', 'thread'].includes(p.type)
   const ref = useRef<HTMLDivElement>(null)
   const form = [
+    'track',
+    'reply',
     'new',
     'edit',
     'project',
@@ -126,7 +135,7 @@ export function PanelView({ p, canBack }: { p: Panel; canBack: boolean }) {
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={headings[p.type]}
+        aria-label={p.type === 'note' && p.decision ? '记下决定' : headings[p.type]}
         className={'sheet ' + p.type}
         ref={ref}
         tabIndex={-1}
@@ -140,7 +149,7 @@ export function PanelView({ p, canBack }: { p: Panel; canBack: boolean }) {
             )}
             <h2>
               {p.type === 'note' && p.task
-                ? '记下产物'
+                ? p.decision ? '记下决定' : '记下产物'
                 : p.type === 'note' && p.id
                   ? '编辑记忆'
                   : headings[p.type]}
@@ -152,7 +161,11 @@ export function PanelView({ p, canBack }: { p: Panel; canBack: boolean }) {
           </header>
         )}
         <div className="sheetBody">
-          {p.type === 'upkeepEdit' ? (
+          {p.type === 'thread' ? (
+            <ThreadView id={p.id!} />
+          ) : p.type === 'track' ? (
+            <TrackEditor p={p} />
+          ) : p.type === 'upkeepEdit' ? (
             <UpkeepEditor p={p} />
           ) : p.type === 'upkeep' ? (
             <UpkeepDetail p={p} />
@@ -170,6 +183,10 @@ export function PanelView({ p, canBack }: { p: Panel; canBack: boolean }) {
             <SessionDetail p={p} />
           ) : p.type === 'task' ? (
             <TaskDetail p={p} />
+          ) : p.type === 'checkpoint' ? (
+            <Checkpoint id={p.id!} />
+          ) : p.type === 'reply' ? (
+            <ReplyDraft p={p} />
           ) : p.type === 'memory' ? (
             <Memory p={p} />
           ) : p.type === 'note' ? (
@@ -423,6 +440,7 @@ function SessionDetail({ p }: { p: Panel }) {
         </button>
       </div>
       <h3>{itemTitle(s)}</h3>
+      <SessionProjects session={s} />
       <div className="statusActions">
         <UpkeepAction link={{ kind: 'session', id: s.id, agent: s.agent }} />
         <OpenSession s={s} />
@@ -595,6 +613,7 @@ function RecognizedDetail({ t }: { t: Task }) {
         {t.localState && <small>本地标记</small>}
       </div>
       <h3>{t.title}</h3>
+      <TaskProject task={t} />
       <div className="group">
         <Section title="标记进度">
           {t.localState && (
@@ -740,6 +759,7 @@ function TaskDetail({ p }: { p: Panel }) {
         </button>
       </div>
       <h3>{t.title}</h3>
+      <TaskProject task={t} />
       <div className="statusActions">
         {Object.entries(tasks)
           .filter(([k]) => k !== t.status)
@@ -1060,10 +1080,14 @@ function Note({ p }: { p: Panel }) {
     <form
       onSubmit={(e) => {
         e.preventDefault()
+        const form = new FormData(e.currentTarget)
+        const step = String(form.get('promise') || '').trim()
+        if (step) form.set('content',String(form.get('content')).trimEnd() + '\n\n下一步：' + step)
+        form.delete('promise')
         save(
           'note',
           {
-            ...Object.fromEntries(new FormData(e.currentTarget)),
+            ...Object.fromEntries(form),
             id: d?.id,
             agent: id,
             session: sid,
@@ -1097,26 +1121,32 @@ function Note({ p }: { p: Panel }) {
           autoFocus={!p.task}
           name="title"
           maxLength={160}
-          defaultValue={d?.title || (task ? ('产物 · ' + task.title).slice(0, 160) : '')}
+          defaultValue={d?.title || (task ? ((p.decision ? '决定 · ' : '产物 · ') + task.title).slice(0, 160) : '')}
           placeholder="例如，周报中的数据口径"
         />
       </label>
       <label>
-        {p.task ? '文件路径与说明' : '内容'}
+        {p.decision ? '决定和依据' : p.task ? '文件路径与说明' : '内容'}
         <textarea
           required
           autoFocus={!!p.task}
           rows={8}
           name="content"
-          maxLength={50000}
+          maxLength={p.decision ? 49700 : 50000}
           defaultValue={d?.content}
           placeholder={
-            p.task
+            p.task && !p.decision
               ? '粘贴本机文件完整路径，每行一条。可以另起一行注明版本或用途。'
               : '写下可以复用的决定、偏好或上下文'
           }
         />
       </label>
+      {p.task && p.decision && (
+        <label>
+          下一步（可选，自动加入项目跟进）
+          <input name="promise" minLength={3} maxLength={240} placeholder="例如，核对报价后提交最终清单" />
+        </label>
+      )}
       <p>仅保存在 Trellis 本机记忆库，不写回 Agent 文件。</p>
       <Actions>
         <button className="btn primary" disabled={busy}>
@@ -1127,7 +1157,7 @@ function Note({ p }: { p: Panel }) {
   )
 }
 function Memory({ p }: { p: Panel }) {
-  const { docs, agentName, sessions, toast, save, open, busy, back } = useDesk()
+  const { docs, recent, agentName, sessions, toast, save, open, busy, back } = useDesk()
   const [history, setHistory] = useState<Doc[]>([]),
     [v, setV] = useState(0),
     [del, setDel] = useState(false)
@@ -1230,6 +1260,11 @@ function Memory({ p }: { p: Panel }) {
         </select>
       )}
       {s && <SessionJump s={s} />}
+      {recent.filter(t=>cur.task===t.id || cur.task_ids?.includes(t.id)).map(t=>
+        <button key={t.id} className="textBtn" onClick={()=>open({type:'checkpoint',id:t.id})}>
+          相关任务 · {t.title}<ArrowRight size={14}/>
+        </button>
+      )}
       <div className="bodyText prose">
         <Markdown
           remarkPlugins={[gfm]}
@@ -1245,10 +1280,29 @@ function Memory({ p }: { p: Panel }) {
     </>
   )
 }
+function memorySuggestion(detail?: string) {
+  if (!detail) return
+  try {
+    const info = JSON.parse(detail)
+    if (!info || typeof info.agent !== 'string' || !('decisions' in info)) return
+    const list = (values: unknown) => Array.isArray(values) ?
+      values.filter((v): v is string=>typeof v==='string') : []
+    return {
+      ids: list(info.additional_task_ids),
+      lines: [
+        ...list(info.decisions).map(v=>'决定 · '+v),
+        ...list(info.open_questions).map(v=>'待确认 · '+v),
+        ...list(info.suggested_tasks).map(v=>'建议 · '+v),
+      ]
+    }
+  } catch { return }
+}
 function InboxDetail({ p }: { p: Panel }) {
   const { h, agentName, busy, save, back, open } = useDesk()
   const m = h.inbox.find((m) => m.id === p.id)
   if (!m) return <Missing />
+  const suggestion = m.kind==='memory' ? memorySuggestion(m.detail) : undefined
+  const related = new Set([m.task_id, ...(suggestion?.ids||[])])
   return (
     <>
       <div className="line">
@@ -1257,14 +1311,15 @@ function InboxDetail({ p }: { p: Panel }) {
       </div>
       <h3>{m.title}</h3>
       <p>{m.summary}</p>
-      {m.detail && <div className="bodyText">{m.detail}</div>}
+      {suggestion ? suggestion.lines.map((line,i)=><p key={i}>{line}</p>) :
+        m.detail && <div className="bodyText">{m.detail}</div>}
       {m.evidence.length > 0 && <p>依据 · {m.evidence.join('、')}</p>}
-      {m.task_id && (
-        <button className="textBtn" onClick={() => open({ type: 'task', id: m.task_id! })}>
-          查看相关任务
+      {h.tasks.filter(t=>related.has(t.id)).map(t=>(
+        <button key={t.id} className="textBtn" onClick={() => open({ type: 'task', id: t.id })}>
+          查看相关任务 · {t.title}
           <ArrowRight size={14} />
         </button>
-      )}
+      ))}
       <footer>
         {[false, true].map((accepted) => (
           <button

@@ -3143,6 +3143,7 @@ mod tests {
     fn sample_doc(id: &str, source_id: &str, title: &str, content: &str) -> MemoryDoc {
         MemoryDoc {
             id: id.into(),
+            task_ids: vec![],
             source_id: source_id.into(),
             workspace: source_id.into(),
             rel_path: format!("{id}.md"),
