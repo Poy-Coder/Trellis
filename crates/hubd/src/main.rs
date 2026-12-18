@@ -10,6 +10,7 @@ mod seed;
 
 use anyhow::{bail, Context, Result};
 use hub_core::ServerInfo;
+use trellis_diagnostics as diagnostics;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -100,7 +101,9 @@ fn parse_options() -> Result<Options> {
 
 #[tokio::main]
 async fn main() {
-    if let Err(error) = run().await {
+    let result = run().await;
+    diagnostics::finish(result.is_ok());
+    if let Err(error) = result {
         eprintln!("hubd: {error:#}");
         std::process::exit(1);
     }
@@ -116,14 +119,22 @@ async fn run() -> Result<()> {
     if options.manager_once {
         return manager_once(options, &db_file).await;
     }
+    if !options.demo {
+        diagnostics::start(&options.data_dir, "hub", options.port, env!("CARGO_PKG_VERSION"));
+        diagnostics::event("opening_store");
+    }
     let store = Arc::new(Store::open(&db_file, options.demo)?);
     if !options.demo {
+        diagnostics::event("memory_scan");
         match store.scan_memory() {
             Ok(summary) if summary.new_docs > 0 => {
                 println!("  memory   {}", summary.message);
             }
             Ok(_) => {}
-            Err(error) => eprintln!("memory scan skipped: {error}"),
+            Err(error) => {
+                diagnostics::event("memory_scan_skipped");
+                eprintln!("memory scan skipped: {error}");
+            }
         }
     }
     let endpoint = format!("http://127.0.0.1:{}/mcp", options.port);
@@ -139,6 +150,7 @@ async fn run() -> Result<()> {
         server: server.clone(),
     };
     let app = api::router(ctx);
+    diagnostics::event("binding_listener");
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", options.port))
         .await
         .with_context(|| {
@@ -162,12 +174,28 @@ async fn run() -> Result<()> {
     );
     println!("  only listening on loopback 127.0.0.1\n");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .context("hub server stopped unexpectedly")?;
+    diagnostics::event("listening");
+    let server = axum::serve(listener, app).with_graceful_shutdown(async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            // Failed registration is not a shutdown request (e.g. no console).
+            diagnostics::event("shutdown_signal_unavailable");
+            return std::future::pending::<()>().await;
+        }
+        diagnostics::event("shutdown_requested");
+    });
+    let mut pulse = tokio::time::interval(std::time::Duration::from_secs(15));
+    pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let serving = std::future::IntoFuture::into_future(server);
+    tokio::pin!(serving);
+    loop {
+        tokio::select! {
+            result = &mut serving => {
+                result.context("hub server stopped unexpectedly")?;
+                break;
+            }
+            _ = pulse.tick() => diagnostics::heartbeat(),
+        }
+    }
     Ok(())
 }
 

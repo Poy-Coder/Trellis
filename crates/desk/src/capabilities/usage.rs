@@ -1,0 +1,824 @@
+//! Structured client metadata and opt-in local reports. No matching against
+//! free-form chat, shell command lines, tool results or generated documents.
+use super::*;
+use chrono::{DateTime, SecondsFormat};
+use serde_json::value::RawValue;
+use std::{
+    collections::{HashMap, HashSet},
+    io::{Seek, SeekFrom},
+};
+
+#[derive(Clone, Default, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub(super) struct Event {
+    agent: String,
+    session: String,
+    at: String,
+    kind: String,
+    name: String,
+    action: String,
+    // ref_id is the inventory identity, not a client-controlled filesystem path.
+    ref_id: String,
+    id: String,
+    tool: String,
+    task: String,
+    version: String,
+    code: String,
+    chars: Option<u64>,
+    tokens: Option<u64>,
+    duration_ms: Option<u64>,
+    relevant: bool,
+    report: bool,
+}
+fn iso(v: &Value) -> Option<String> {
+    let dt = if let Some(ms) = v.as_i64() {
+        DateTime::from_timestamp_millis(ms)?
+    } else {
+        v.as_str()?.parse::<DateTime<Utc>>().ok()?
+    };
+    if dt > Utc::now() + chrono::Duration::minutes(10) || dt.timestamp() < 946684800 {
+        return None;
+    }
+    Some(dt.to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 160
+        && safe_text(s)
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
+}
+pub(super) fn report(base: &Path, p: &Profile, prev: &Source) -> Result<Source> {
+    let path = base
+        .join("capability-events")
+        .join(format!("{}.json", p.agent));
+    let Some(bytes) = optional(&path, 4 * 1024 * 1024)? else {
+        ensure!(!prev.cursors.contains_key("file"), "上报快照暂不可用");
+        return Ok(Source::default());
+    };
+    let tag = hash(&bytes);
+    if prev.cursors.get("file") == Some(&tag) {
+        return Ok(prev.clone());
+    }
+    let raw: Value =
+        serde_json::from_slice(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))?;
+    ensure!(raw["agent"] == p.agent, "来源标识不匹配");
+    let rows = raw["events"].as_array().context("缺少事件列表")?;
+    ensure!(rows.len() <= 8000, "事件过多");
+    let mut out = Source::default();
+    let mut seen = HashSet::new();
+    for v in rows {
+        let mut e: Event = serde_json::from_value(v.clone())?;
+        ensure!(
+            named(&e.name)
+                && valid_id(&e.session)
+                && valid_id(&e.id)
+                && matches!(
+                    e.kind.as_str(),
+                    "skill" | "mcp" | "plugin" | "rule" | "hook"
+                )
+                && matches!(
+                    e.action.as_str(),
+                    "visible"
+                        | "read"
+                        | "invoke"
+                        | "ok"
+                        | "fail"
+                        | "expired"
+                        | "incompatible"
+                        | "missing"
+                        | "available"
+                        | "connected"
+                        | "disconnected"
+                        | "updated"
+                )
+                && (e.ref_id.is_empty() || valid_id(&e.ref_id))
+                && (e.task.is_empty()
+                    || (e.task.len() <= 384
+                        && safe_text(&e.task)
+                        && !e.task.chars().any(char::is_control)))
+                && [&e.tool, &e.version]
+                    .into_iter()
+                    .all(|s| s.is_empty() || named(s))
+                && matches!(
+                    e.code.as_str(),
+                    "" | "network" | "permission" | "dependency" | "timeout" | "other"
+                )
+                && [e.chars, e.tokens, e.duration_ms]
+                    .into_iter()
+                    .flatten()
+                    .all(|x| x <= 1_000_000_000),
+            "事件格式无效"
+        );
+        if v["maintenance"] == true {
+            continue;
+        }
+        e.at = iso(&v["at"]).context("日期无效")?;
+        e.agent = p.agent.clone();
+        e.report = true;
+        e.id = hash(json!([e.agent, e.session, e.id]).to_string());
+        if seen.insert(e.id.clone()) {
+            out.events.push(e)
+        }
+    }
+    if raw["complete"] == true {
+        out.coverage = iso(&raw["since"]).context("缺少覆盖时间")?;
+        out.at = iso(&raw["through"]).context("缺少截止时间")?;
+        ensure!(out.at >= out.coverage, "覆盖范围无效");
+        out.cursors.insert("through".into(), out.at.clone());
+    }
+    out.sampled = out
+        .events
+        .iter()
+        .map(|e| &e.session)
+        .collect::<HashSet<_>>()
+        .len();
+    out.cursors.insert("file".into(), tag);
+    Ok(out)
+}
+
+struct Reader<'a> {
+    agent: &'a str,
+    id: &'a str,
+    calls: HashMap<String, Event>,
+    events: Vec<Event>,
+    times: HashMap<String, String>,
+}
+impl Reader<'_> {
+    fn event(&self, kind: &str, name: &str, action: &str, at: &str, id: &str) -> Event {
+        Event {
+            agent: self.agent.into(),
+            session: self.id.into(),
+            kind: kind.into(),
+            name: name.into(),
+            at: at.into(),
+            action: action.into(),
+            id: hash(json!([self.agent, self.id, id]).to_string()),
+            ..Default::default()
+        }
+    }
+    fn call(&mut self, name: &str, id: &str, at: &str, skill: &str) {
+        if id.is_empty() || id.len() > 240 || at.is_empty() {
+            return;
+        }
+        let mut e = if matches!(name, "Skill" | "skill" | "use_skill") && named(skill) {
+            self.event("skill", skill, "invoke", at, id)
+        } else if let Some((server, tool)) =
+            name.strip_prefix("mcp__").and_then(|n| n.split_once("__"))
+        {
+            if !named(server) || !named(tool) {
+                return;
+            }
+            let mut e = self.event("mcp", server, "invoke", at, id);
+            e.tool = tool.into();
+            e
+        } else {
+            return;
+        };
+        if let Some(old) = self.calls.get(id) {
+            e.action = old.action.clone()
+        }
+        self.calls.insert(id.into(), e);
+    }
+    fn finish(&mut self, id: &str, failed: Option<bool>) {
+        if let (Some(e), Some(error)) = (self.calls.get_mut(id), failed) {
+            e.action = if error { "fail" } else { "ok" }.into()
+        }
+    }
+    fn codex(&mut self, v: &Value) {
+        if !matches!(val(v, "type"), "response_item" | "event_msg")
+            || v["thread_id"].as_str().is_some_and(|s| s != self.id)
+        {
+            return;
+        }
+        let Some(at) = iso(&v["timestamp"]) else {
+            return;
+        };
+        let r = &v["payload"];
+        match val(r, "type") {
+            "function_call" => self.call(val(r, "name"), val(r, "call_id"), &at, ""),
+            "mcp_tool_call_begin" | "mcp_tool_call_end" => {
+                let id = val(r, "call_id");
+                let inv = &r["invocation"];
+                self.call(
+                    &format!("mcp__{}__{}", val(inv, "server"), val(inv, "tool")),
+                    id,
+                    &at,
+                    "",
+                );
+                if r["result"]["Err"].is_object() || r["result"]["Err"].is_string() {
+                    self.finish(id, Some(true))
+                } else if r["result"]["Ok"].is_object() {
+                    self.finish(id, Some(r["result"]["Ok"]["isError"] == true))
+                }
+            }
+            "message" if r["role"] == "developer" => {
+                for part in r["content"].as_array().into_iter().flatten() {
+                    let body = val(part, "text");
+                    let Some((_, tail)) = body.split_once("### Available skills") else {
+                        continue;
+                    };
+                    if !body.contains("<skills_instructions>") {
+                        continue;
+                    }
+                    for line in tail
+                        .split("</skills_instructions>")
+                        .next()
+                        .unwrap_or("")
+                        .lines()
+                        .take(512)
+                    {
+                        let Some(line) = line.strip_prefix("- ") else {
+                            continue;
+                        };
+                        let Some((name, meta)) = line.split_once(": ") else {
+                            continue;
+                        };
+                        if named(name) && meta.contains("(file: ") && meta.ends_with("/SKILL.md)") {
+                            let mut e = self.event(
+                                "skill",
+                                name,
+                                "visible",
+                                &at,
+                                &format!("visible:{line}"),
+                            );
+                            e.chars = Some(line.chars().count() as u64 + 2);
+                            self.events.push(e)
+                        }
+                    }
+                }
+            }
+            "skill_activated" | "skill_invoked" => {
+                let name = val(r, "name");
+                if named(name) {
+                    self.events.push(self.event(
+                        "skill",
+                        name,
+                        "invoke",
+                        &at,
+                        &format!("skill:{name}:{at}"),
+                    ))
+                }
+            }
+            _ => {}
+        }
+    }
+    fn claude(&mut self, v: &Value) {
+        if v["sessionId"] != self.id || v["isSidechain"] == true || v["isCompactSummary"] == true {
+            return;
+        }
+        let Some(at) = iso(&v["timestamp"]) else {
+            return;
+        };
+        for part in v["message"]["content"].as_array().into_iter().flatten() {
+            match (val(v, "type"), val(part, "type")) {
+                ("assistant", "tool_use") => self.call(
+                    val(part, "name"),
+                    val(part, "id"),
+                    &at,
+                    val(&part["input"], "skill"),
+                ),
+                ("user", "tool_result") => {
+                    self.finish(val(part, "tool_use_id"), part["is_error"].as_bool())
+                }
+                _ => {}
+            }
+        }
+    }
+    fn buddy(&mut self, v: &Value) {
+        if v["sessionId"] != self.id || v["status"] == "incomplete" {
+            return;
+        }
+        let Some(at) = iso(&v["timestamp"]) else {
+            return;
+        };
+        let call = v["callId"].as_str().unwrap_or_else(|| val(v, "id"));
+        match val(v, "type") {
+            "function_call" => {
+                let name = val(v, "name");
+                let skill = if matches!(name, "Skill" | "skill" | "use_skill") {
+                    skill_input(&v["arguments"])
+                } else {
+                    String::new()
+                };
+                self.call(name, call, &at, &skill);
+            }
+            "function_call_result" => self.finish(
+                call,
+                match val(v, "status") {
+                    "failed" | "error" => Some(true),
+                    "success" => Some(false),
+                    _ => v["isError"].as_bool(),
+                },
+            ),
+            _ => {}
+        }
+    }
+    fn myagents(&mut self, v: &Value) {
+        for op in v["batch"]["operations"].as_array().into_iter().flatten() {
+            if op["subagentToolId"].is_string() {
+                continue;
+            }
+            match val(op, "kind") {
+                "message-create" => {
+                    let m = &op["message"];
+                    if m["role"] == "assistant" {
+                        if let Some(at) = iso(&m["timestamp"]) {
+                            self.times.insert(val(m, "id").to_owned(), at);
+                        }
+                    }
+                }
+                "block-upsert" => {
+                    let b = &op["block"];
+                    let t = &b["tool"];
+                    let Some(at) = self.times.get(val(op, "messageId")).cloned() else {
+                        continue;
+                    };
+                    let name = val(t, "name");
+                    let key = val(b, "id");
+                    let skill = if matches!(name, "Skill" | "skill" | "use_skill") {
+                        skill_input(if t["input"].is_object() {
+                            &t["input"]
+                        } else {
+                            &t["inputJson"]
+                        })
+                    } else {
+                        String::new()
+                    };
+                    self.call(name, key, &at, &skill);
+                    self.finish(key, t["isError"].as_bool());
+                }
+                "blocks-remove" => {
+                    for id in op["blockIds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                    {
+                        self.calls.remove(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+fn skill_input(input: &Value) -> String {
+    if let Some(s) = input.as_str().filter(|s| s.len() <= 8192) {
+        if let Ok(v) = serde_json::from_str::<Value>(s) {
+            return val(&v, "skill").into();
+        }
+    }
+    val(input, "skill").into()
+}
+fn maintenance_message(agent: &str, v: &Value) -> bool {
+    let check = crate::extract::maintenance_order;
+    let content = |v: &Value| {
+        check(val(v, "content"))
+            || v["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|p| check(val(p, "text")))
+    };
+    match agent {
+        "codex" => {
+            let r = &v["payload"];
+            r["type"] == "user_message" && check(val(r, "message"))
+                || r["role"] == "user" && content(r)
+        }
+        "claude-code" => v["type"] == "user" && content(&v["message"]),
+        "workbuddy" => v["role"] == "user" && (content(v) || check(val(v, "text"))),
+        "myagents" => v["batch"]["operations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|op| {
+                let m = &op["message"];
+                m["role"] == "user" && (content(m) || check(val(m, "text")))
+            }),
+        _ => false,
+    }
+}
+fn parse(agent: &str, id: &str, bytes: &[u8]) -> Vec<Event> {
+    let mut r = Reader {
+        agent,
+        id,
+        calls: HashMap::new(),
+        times: HashMap::new(),
+        events: vec![],
+    };
+    for line in bytes
+        .split(|b| *b == b'\n')
+        .filter(|b| b.len() < 1024 * 1024)
+    {
+        // Quickly skip prose, reasoning and unrelated results. Parse only the
+        // few shapes above, never run or store a tool's arguments or output.
+        let Ok(raw) = std::str::from_utf8(line) else {
+            continue;
+        };
+        // Be conservative about a maintenance thread. Stop at the handoff,
+        // preserving any earlier observations in a reused client session.
+        if raw.contains("Trellis 工单 cap-")
+            && serde_json::from_str::<Value>(raw).is_ok_and(|v| maintenance_message(agent, &v))
+        {
+            break;
+        }
+        if ![
+            "mcp__",
+            "\"Skill\"",
+            "\"skill\"",
+            "\"use_skill\"",
+            "\"skill_invoked\"",
+            "\"skill_activated\"",
+            "\"tool_result\"",
+            "\"function_call_result\"",
+            "\"mcp_tool_call_",
+            "<skills_instructions>",
+            "\"message-create\"",
+            "\"blocks-remove\"",
+        ]
+        .iter()
+        .any(|s| raw.contains(s))
+        {
+            continue;
+        }
+        let Ok(row) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        match agent {
+            "codex" => r.codex(&row),
+            "claude-code" => r.claude(&row),
+            "myagents" => r.myagents(&row),
+            "workbuddy" => r.buddy(&row),
+            _ => {}
+        }
+    }
+    r.events.extend(r.calls.into_values());
+    let mut seen = HashSet::new();
+    r.events.retain(|v| seen.insert(v.id.clone()));
+    r.events
+        .sort_by(|a, b| b.at.cmp(&a.at).then(a.id.cmp(&b.id)));
+    r.events
+}
+
+const RECENT: usize = 96;
+const BACKFILL: usize = 24;
+const INDEX: usize = 512;
+
+// Always check the recent window. Each pass also checks a different group
+// of older indexed sessions, without opening hundreds of files at once.
+fn window<T>(
+    entries: impl Iterator<Item = (String, T)>,
+    offset: usize,
+    index: &mut HashSet<String>,
+) -> Vec<(String, T)> {
+    entries
+        .take(INDEX)
+        .enumerate()
+        .filter_map(|(i, (id, t))| {
+            index.insert(id.clone());
+            (i < RECENT || (RECENT + offset..RECENT + offset + BACKFILL).contains(&i))
+                .then_some((id, t))
+        })
+        .collect()
+}
+fn inputs(
+    p: &Profile,
+    offset: usize,
+    index: &mut HashSet<String>,
+) -> Result<Vec<(String, fs::File)>> {
+    let mut files = vec![];
+    let projects = p.home.join("projects");
+    match p.agent.as_str() {
+        "codex" => {
+            let root = p.home.join("sessions");
+            if directory(&root) {
+                if let Some(db) = crate::codex::database(&p.home, "state_")? {
+                    let entries = crate::codex::from_db(&db)?
+                        .into_iter()
+                        .filter(|(s, _)| !s.title.starts_with("子 Agent · ") && valid_id(&s.id))
+                        .map(|(s, path)| (s.id, path));
+                    for (id, path) in window(entries, offset, index) {
+                        if let Some(f) = crate::codex::open_rollout(&root, &path, &id) {
+                            files.push((id, f))
+                        }
+                    }
+                }
+            }
+        }
+        "myagents" => {
+            let root = p.home.join("sessions-v2");
+            if directory(&root) && regular_path(&p.home.join("sessions.json"), false) {
+                let index_json = crate::myagents::read_index(p.home.join("sessions.json"))?;
+                let mut rows = vec![];
+                for raw in serde_json::from_str::<Vec<&RawValue>>(&index_json)? {
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct Row {
+                        id: String,
+                        last_active_at: Option<String>,
+                        system_maintenance_kind: Option<String>,
+                    }
+                    if let Ok(row) = serde_json::from_str::<Row>(raw.get()) {
+                        if row.system_maintenance_kind.is_none() {
+                            rows.push((row.last_active_at.unwrap_or_default(), row.id))
+                        }
+                    }
+                }
+                rows.sort_unstable_by(|a, b| b.cmp(a));
+                for (id, _) in window(rows.into_iter().map(|(_, id)| (id, ())), offset, index) {
+                    if let Some(f) = crate::myagents::open_v2(&root, &id) {
+                        files.push((id, f))
+                    }
+                }
+            }
+        }
+        "workbuddy" if directory(&projects) => {
+            let list = crate::workbuddy::transcripts(&p.home);
+            for (id, _) in window(
+                crate::workbuddy::indexed(&p.home)?
+                    .into_iter()
+                    .map(|s| (s.id, ())),
+                offset,
+                index,
+            ) {
+                if let Some(f) = list.get(&id) {
+                    files.push((id, fs::File::open(f)?))
+                }
+            }
+        }
+        "claude-code" if directory(&projects) => {
+            let mut left = 8192;
+            let mut rows = vec![];
+            for sub in fs::read_dir(projects)?.take(1024) {
+                let dir = sub?.path();
+                if left == 0 {
+                    break;
+                }
+                if !regular_path(&dir, true) {
+                    continue;
+                }
+                for f in fs::read_dir(dir)?.take(left) {
+                    left -= 1;
+                    let path = f?.path();
+                    let Some(id) = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .and_then(|s| s.strip_suffix(".jsonl"))
+                    else {
+                        continue;
+                    };
+                    if id.len() == 36
+                        && uuid::Uuid::try_parse(id).is_ok()
+                        && regular_path(&path, false)
+                    {
+                        rows.push((path.metadata()?.modified()?, id.to_string(), path));
+                    }
+                }
+            }
+            rows.sort_unstable_by(|a, b| b.cmp(a));
+            for (id, path) in window(
+                rows.into_iter().map(|(_, id, path)| (id, path)),
+                offset,
+                index,
+            ) {
+                files.push((id, fs::File::open(path)?))
+            }
+        }
+        _ => {}
+    }
+    Ok(files)
+}
+
+// Keep observed use available after a busy client's recent-session window
+// rolls over. Do not retain stale visibility or resurrect records explicitly
+// removed from a small, fully re-read session.
+fn keep_history(out: &mut Source, prev: &Source, complete: &HashSet<String>) {
+    let cutoff =
+        (Utc::now() - chrono::Duration::days(365)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let mut ids = out
+        .events
+        .iter()
+        .map(|e| e.id.clone())
+        .collect::<HashSet<_>>();
+    for event in &prev.events {
+        if !complete.contains(&event.session)
+            && event.at >= cutoff
+            && (event.action != "visible" || out.cursors.contains_key(&event.session))
+            && ids.insert(event.id.clone())
+        {
+            out.events.push(event.clone())
+        }
+    }
+    out.events.sort_by(|a, b| {
+        (a.action == "visible")
+            .cmp(&(b.action == "visible"))
+            .then(b.at.cmp(&a.at))
+            .then(a.id.cmp(&b.id))
+    });
+    if out.events.len() > 4096 {
+        out.partial = true;
+        out.events.truncate(4096)
+    }
+}
+pub(super) fn native(p: &Profile, prev: &Source, force: bool) -> Result<Source> {
+    if !directory(&p.home) {
+        ensure!(prev.sampled == 0, "客户端目录暂不可读");
+        return Ok(Source::default());
+    }
+    let mut index = HashSet::new();
+    let files = inputs(p, prev.offset, &mut index)?;
+    ensure!(!files.is_empty() || prev.sampled == 0, "会话来源暂不可用");
+    let mut out = Source::default();
+    out.indexed = index.len();
+    if RECENT + prev.offset + BACKFILL < index.len() {
+        out.offset = prev.offset + BACKFILL
+    }
+    for (id, tag) in &prev.cursors {
+        if index.contains(id) {
+            out.cursors.insert(id.clone(), tag.clone());
+        }
+    }
+    let mut budget = 54 * 1024 * 1024u64;
+    let mut seen = HashSet::new();
+    let mut complete = HashSet::new();
+    out.partial = files.len() < index.len() || index.len() >= RECENT;
+    for (idx, (id, mut f)) in files.into_iter().enumerate() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let m = f.metadata()?;
+        let len = m.len();
+        let tag = format!("{}:{:?}", len, m.modified()?);
+        let limit = if idx < 8 { 1536 * 1024 } else { 384 * 1024 };
+        let keep = prev.cursors.get(&id) == Some(&tag) && !force;
+        let take = len.min(limit);
+        out.partial |= take < len;
+        if !keep && budget >= take {
+            budget -= take;
+            let mut bytes = Vec::new();
+            if len > limit {
+                let head = 96 * 1024;
+                (&mut f).take(head).read_to_end(&mut bytes)?;
+                bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+                let mut tail = Vec::new();
+                f.seek(SeekFrom::Start(len - (limit - head)))?;
+                f.take(limit - head).read_to_end(&mut tail)?;
+                if let Some(i) = tail.iter().position(|b| *b == b'\n') {
+                    bytes.extend_from_slice(&tail[i + 1..])
+                }
+            } else {
+                f.take(limit).read_to_end(&mut bytes)?;
+            }
+            let mut events = parse(&p.agent, &id, &bytes);
+            if events.len() > 192 {
+                out.partial = true;
+                events.sort_by_key(|e| e.action == "visible");
+                events.truncate(192)
+            } else if take == len {
+                complete.insert(id.clone());
+            }
+            out.events.extend(events);
+            out.cursors.insert(id, tag);
+        } else {
+            if !keep {
+                out.partial = true
+            }
+            if let Some(v) = prev.cursors.get(&id) {
+                out.cursors.insert(id.clone(), v.clone());
+                out.events
+                    .extend(prev.events.iter().filter(|e| e.session == id).cloned())
+            }
+        }
+    }
+    out.sampled = out.cursors.len();
+    keep_history(&mut out, prev, &complete);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn incremental_windows_cover_older_sessions_and_stay_bounded() {
+        let mut ids = HashSet::new();
+        let mut seen = HashSet::new();
+        for offset in (0..INDEX - RECENT).step_by(BACKFILL) {
+            let rows = window((0..1000).map(|i| (i.to_string(), i)), offset, &mut ids);
+            assert!(rows.len() <= RECENT + BACKFILL);
+            assert_eq!(rows[0].1, 0);
+            seen.extend(rows.into_iter().map(|(_, i)| i));
+        }
+        assert_eq!(ids.len(), INDEX);
+        assert_eq!(seen.len(), INDEX);
+    }
+    #[test]
+    fn retain_only_observed_calls_when_a_session_rolls_off() {
+        let e = Event {
+            action: "ok".into(),
+            at: now(),
+            session: "old".into(),
+            id: "call".into(),
+            ..Default::default()
+        };
+        let prev = Source {
+            events: vec![
+                e.clone(),
+                Event {
+                    action: "visible".into(),
+                    id: "line".into(),
+                    ..e.clone()
+                },
+                Event {
+                    at: "2001-01-01T00:00:00Z".into(),
+                    id: "past".into(),
+                    ..e.clone()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = Source::default();
+        keep_history(&mut out, &prev, &HashSet::new());
+        keep_history(&mut out, &prev, &HashSet::new());
+        assert_eq!(out.events.len(), 1);
+        assert_eq!(out.events[0].id, "call");
+        let mut reread = Source::default();
+        keep_history(&mut reread, &prev, &HashSet::from(["old".into()]));
+        assert!(reread.events.is_empty());
+    }
+    fn batch(rows: Vec<Value>) -> Vec<u8> {
+        rows.into_iter()
+            .map(|row| row.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes()
+    }
+    #[test]
+    fn delegated_maintenance_is_not_an_ordinary_task_or_business_invocation() {
+        let order = "Trellis 工单 cap-0123456789abcdef0123456789abcdef · codex。请清理归档资料。";
+        assert!(crate::extract::request_titles(order).is_empty());
+        let rows = batch(vec![
+            json!({"type":"event_msg","timestamp":now(),"payload":{"type":"user_message","message":order}}),
+            json!({"type":"response_item","timestamp":now(),"payload":{"type":"function_call","name":"mcp__docs__check","call_id":"t"}}),
+        ]);
+        assert!(parse("codex", "s", &rows).is_empty());
+    }
+    #[test]
+    fn typed_visibility_is_not_a_call_and_results_never_copy_tool_content() {
+        let at = now();
+        let skills="<skills_instructions>\n### Available skills\n- some-tool: (file: r0/demo/SKILL.md)\n</skills_instructions>";
+        let row = |role: &str| {
+            json!({"type":"response_item","timestamp":at,"payload":{
+            "type":"message","role":role,"content":[{"text":skills}]}})
+        };
+        assert!(parse("codex", "s", &batch(vec![row("user"), row("assistant")])).is_empty());
+        let start = json!({"type":"event_msg","timestamp":at,"payload":{"type":"mcp_tool_call_begin","call_id":"x",
+            "invocation":{"server":"files","tool":"list","arguments":"private-arg"}}});
+        let mut end = start.clone();
+        end["payload"]["type"] = json!("mcp_tool_call_end");
+        end["payload"]["result"] = json!({"Ok":{"isError":true,"content":"private-content"}});
+        let result = parse(
+            "codex",
+            "s",
+            &batch(vec![row("developer"), row("developer"), start, end]),
+        );
+        assert_eq!(result.len(), 2);
+        assert!(result
+            .iter()
+            .any(|e| e.action == "visible" && e.name == "some-tool" && e.chars.is_some()));
+        assert!(result
+            .iter()
+            .any(|e| e.action == "fail" && e.name == "files" && e.tool == "list"));
+        assert!(!serde_json::to_string(&result).unwrap().contains("private-"));
+    }
+    #[test]
+    fn client_shapes_match_call_id_and_session() {
+        let t = now();
+        let use_block = json!({"type":"assistant","sessionId":"s","timestamp":t,"message":{"content":[{
+            "type":"tool_use","name":"Skill","id":"a","input":{"skill":"outline","extra":"private"}}]}});
+        let finish = json!({"type":"user","sessionId":"s","timestamp":t,"message":{"content":[{
+            "type":"tool_result","tool_use_id":"a","is_error":false,"content":"private"}]}});
+        let claude = batch(vec![use_block, finish]);
+        assert!(parse("claude-code", "other", &claude).is_empty());
+        let buddy = batch(vec![
+            json!({"sessionId":"s","type":"function_call","callId":"1","timestamp":t,"name":"skill","arguments":"{\"skill\":\"outline\"}"}),
+            json!({"sessionId":"s","type":"function_call_result","callId":"1","timestamp":t,"status":"success","output":"private"}),
+        ]);
+        let blocks = batch(vec![json!({"batch":{"operations":[
+            {"kind":"message-create","message":{"id":"id","role":"assistant","timestamp":t}},
+            {"kind":"block-upsert","messageId":"id","block":{"id":"a","tool":{"name":"Skill","isError":false,"input":{"skill":"outline"}}}}
+        ]}})]);
+        for (agent, data) in [
+            ("claude-code", claude),
+            ("workbuddy", buddy),
+            ("myagents", blocks),
+        ] {
+            let events = parse(agent, "s", &data);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].name, "outline");
+            assert_eq!(events[0].action, "ok");
+            assert!(!serde_json::to_string(&events).unwrap().contains("private"))
+        }
+    }
+}

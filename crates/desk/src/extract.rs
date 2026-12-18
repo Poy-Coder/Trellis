@@ -57,11 +57,24 @@ pub(crate) fn safe_text(text: &str) -> bool {
     .any(|token| lower.contains(token))
 }
 
+// A maintenance request already has a dedicated, agent-scoped Hub order.
+// Splitting its instructions into ordinary tasks would duplicate the work.
+pub(crate) fn maintenance_order(text: &str) -> bool {
+    text.trim_start()
+        .strip_prefix("Trellis 工单 cap-")
+        .and_then(|s| s.split_once(" · "))
+        .is_some_and(|(id, _)| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 // These checks run before splitting a message so a second line of a pasted
 // credential, diagnostic or tool response cannot become its own candidate.
 pub(crate) fn ordinary_request(text: &str) -> bool {
     let t = text.trim();
-    if t.is_empty() || !safe_text(t) || t.starts_with(['<', '{', '[', '/', '#', '>']) {
+    if t.is_empty()
+        || maintenance_order(t)
+        || !safe_text(t)
+        || t.starts_with(['<', '{', '[', '/', '#', '>'])
+    {
         return false;
     }
     let lower = t.to_ascii_lowercase();

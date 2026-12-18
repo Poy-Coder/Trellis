@@ -56,9 +56,53 @@ fn workbuddy_url(id: &str) -> Result<String> {
     Ok(format!("workbuddy://chat/{id}"))
 }
 
+/// Only the fixed template returned for an existing maintenance ticket can
+/// reach this composer. Never accept a URL, a command, or a prompt from JS.
+fn draft_url(prompt: &str) -> Result<String> {
+    use std::fmt::Write;
+    let mut url = String::from("codex://threads/new?prompt=");
+    ensure!(
+        prompt.starts_with("Trellis 工单 cap-")
+            && prompt.len() <= 2048
+            && !prompt.chars().any(char::is_control),
+        "请手动复制工单"
+    );
+    for &byte in prompt.as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"._~-".contains(&byte) {
+            url.push(byte as char)
+        } else {
+            write!(&mut url, "%{byte:02X}")?
+        }
+    }
+    Ok(url)
+}
+
+pub(crate) fn open_order(agent: &str, prompt: &str) -> Result<&'static str> {
+    if agent == "codex" {
+        shell_open(&draft_url(prompt)?)?;
+        return Ok("draft");
+    }
+    #[cfg(windows)]
+    {
+        let app = match agent {
+            "workbuddy" => registered_app(w!("workbuddy\\shell\\open\\command"), "WorkBuddy.exe")?,
+            "myagents" => registered_app(w!("myagents\\shell\\open\\command"), "myagents.exe")?,
+            _ => return Ok("manual"),
+        };
+        std::process::Command::new(app).spawn()?;
+        Ok("activated")
+    }
+    #[cfg(target_os = "macos")]
+    Ok(match agent {
+        "workbuddy" => activate_mac("WorkBuddy"),
+        "myagents" => activate_mac("MyAgents"),
+        _ => "manual",
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn shell_open(url: &str) -> Result<()> {
-    // Only codex_url() can supply a URL. Never pass a prompt or a file path.
+    // Only codex_url() and the encoded maintenance draft can supply a URL.
     let status = std::process::Command::new("/usr/bin/open")
         .args(["-a", "Codex", url])
         .status()?;
@@ -627,6 +671,14 @@ pub fn jump(p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn order_draft_is_a_single_encoded_query_parameter() {
+        let url = draft_url("Trellis 工单 cap-000 · 字段 &path=C:/outside #?%").unwrap();
+        assert!(url.starts_with("codex://threads/new?prompt=Trellis%20"));
+        assert!(!url.contains('&') && !url.contains('#') && !url.contains("path="));
+        assert!(draft_url("arbitrary prompt").is_err());
+        assert!(draft_url("Trellis 工单 cap-000\nline").is_err());
+    }
     #[test]
     fn allow_only_thread_ids() {
         let id = "00000000-0000-4000-9000-000000000000";

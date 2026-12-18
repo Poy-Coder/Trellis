@@ -8,6 +8,9 @@ use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 
+#[path = "capability_orders.rs"]
+pub(crate) mod capability_orders;
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
@@ -377,6 +380,7 @@ impl Store {
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        capability_orders::init(&conn)?;
         ensure_agents(&conn)?;
         crate::memory::ensure_sources(&conn)?;
         if !demo {

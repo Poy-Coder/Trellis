@@ -1368,6 +1368,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "trellis-diagnostics",
  "ureq",
  "uuid",
 ]
@@ -3387,7 +3388,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trellis"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3400,12 +3401,25 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
+ "toml_edit",
+ "trellis-diagnostics",
  "ureq",
  "uuid",
+ "webview2-com",
  "windows",
  "winit",
  "wry",
+]
+
+[[package]]
+name = "trellis-diagnostics"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

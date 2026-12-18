@@ -26,7 +26,7 @@ mkdir -p "$bin" "$res"
 (cd crates/desk/web && npm ci --no-audit --no-fund && npm run build)
 if [[ "${1:-}" == --test ]]; then
   node --test "crates/desk/web/tests/*.test.mjs"
-  cargo test --locked --release -p trellis -p hubd -p hub-core
+  cargo test --locked --release -p trellis -p hubd -p hub-core -p trellis-diagnostics
 fi
 cargo build --locked --release -p trellis -p hubd
 install -m 755 target/release/trellis "$bin/Trellis"

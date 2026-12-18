@@ -218,7 +218,7 @@ pub(crate) fn rollout_tail(root: &Path, value: &str, id: &str, limit: u64) -> Op
     tail(&mut open_rollout(root, value, id)?, limit).ok()
 }
 
-fn open_rollout(root: &Path, value: &str, id: &str) -> Option<fs::File> {
+pub(crate) fn open_rollout(root: &Path, value: &str, id: &str) -> Option<fs::File> {
     // Only Codex's own sessions/YYYY/MM/DD/rollout-...-ID.jsonl files.
     // Reject foreign paths in the index before opening any file.
     let path = Path::new(value.strip_prefix(r"\\?\").unwrap_or(value));

@@ -10,13 +10,13 @@ Trellis is a local-first desktop app for Windows and macOS for tracking work acr
 
 ## Download and try the demo
 
-[Trellis v0.11.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.11.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/SHA256SUMS.txt).
+[Trellis v0.12.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.12.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/SHA256SUMS.txt).
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 | [Trellis-v0.11.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/Trellis-v0.11.0-windows-x64.zip) |
-| Apple Silicon, macOS 14 or later | [Trellis-v0.11.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/Trellis-v0.11.0-macos-arm64.zip) |
-| Intel, macOS 14 or later | [Trellis-v0.11.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/Trellis-v0.11.0-macos-x86_64.zip) |
+| Windows x64 | [Trellis-v0.12.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/Trellis-v0.12.0-windows-x64.zip) |
+| Apple Silicon, macOS 14 or later | [Trellis-v0.12.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/Trellis-v0.12.0-macos-arm64.zip) |
+| Intel, macOS 14 or later | [Trellis-v0.12.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/Trellis-v0.12.0-macos-x86_64.zip) |
 
 Before upgrading, quit Trellis and its Hub, back up `data/` and replace the application files together. If upgrading from before 0.9.0, rename any custom JSON feeds using `workbuddy` or `doubao`, including both the source ID and the file name. See the [integration guide](docs/INTEGRATION.md#workbuddy-和豆包工作).
 
@@ -30,6 +30,8 @@ Run `open -a Trellis --args --demo` to try it. Closing the window keeps the app 
 2. Open PowerShell there and run `.\Trellis.exe --demo`. Demo mode skips scanning your real clients.
 3. Exit Trellis from the system tray before switching modes. Closing the window keeps the app running. Double-click `Trellis.exe` for normal use.
 
+On first launch in normal mode, you can add a desktop or Start menu shortcut. Settings also lets you create shortcuts and open local diagnostic logs. After an interrupted run, the next launch records the last known time and process ID.
+
 **Privacy**　Normal mode reads supported local session indexes and selected conversation fragments. The Hub stores collected memory snapshots in `data/`. Keep this directory private. The local management API trusts other programs on your machine. Do not expose its ports. Local queries require no model. Use 管理助手 → 模型配置 to add or switch models. After one-time approval for a configuration, questions and scoped tool results are sent automatically to that model. Prior chat is opt-in. Task changes still require confirmation.
 
 ## What you can do
@@ -39,6 +41,7 @@ Run `open -a Trellis --args --demo` to try it. Closing the window keeps the app 
 - Pause work with a next step, a date and relevant files. Find outputs, logs and scripts referenced in local records.
 - Track ongoing projects, websites, servers and processes independently of individual tasks. Trellis links new sessions, tasks, notes and output files to the projects you follow.
 - Prepare an editable handoff for another agent or use an MCP resume packet on the same Hub.
+- Find skills and plugins by purpose, compare observed context across sessions and [delegate maintenance to the original agent](docs/AGENT_CAPABILITIES.md). Trellis tracks the request and its outcome without changing client settings.
 - Read local records from MyAgents, DeepSeek Harness, Codex, Claude Code, Gemini CLI, OpenCode, WorkBuddy and Doubao Work. Built-in icons work offline. For the three CLI adapters, copy the session resume command and run it from the original project directory.
 - Open WorkBuddy session links, configure optional MCP reporting or follow local tasks from Doubao Work and Doubao desktop. For custom data folders, set `TRELLIS_WORKBUDDY_HOME` to the directory containing `workbuddy.db` or `TRELLIS_DOUBAO_HOME` to the work mode's `workspace` or `.sessions` directory. Restart Trellis after changing these. Ordinary Doubao chats, cloud-only sessions and Feishu data are outside this reader's scope.
 

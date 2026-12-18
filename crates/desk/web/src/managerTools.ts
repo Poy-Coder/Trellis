@@ -439,6 +439,7 @@ export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Pane
       const signals = d.plan.waiting.filter(
         (g) =>
           g.primary.rank !== 4 &&
+          g.primary.panel.type !== 'capability' &&
           within(g.primary.agent) &&
           inRange(g.primary.date) &&
           matches(query, g.primary.what, g.primary.why, d.projects.bySignal.get(g.id)?.name),
@@ -594,6 +595,7 @@ export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Pane
     const list = choices(d.plan, d.taskAgent, agent).filter(
       ({ signal, task }) =>
         (signal &&
+          signal.primary.panel.type !== 'capability' &&
           inRange(signal.primary.date) &&
           matches(query, signal.primary.what, signal.primary.why, signal.primary.kind)) ||
         (task && inRange(task.updated_at) && matches(query, task.title, task.next_action)),
@@ -742,7 +744,7 @@ export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Pane
   }
   const alerts = d.plan.waiting.flatMap((group) => {
     const match = group.alerts.find(
-      (a) => within(a.agent) && inRange(a.date) && matches(query, a.what, a.why, a.kind),
+      (a) => a.panel.type !== 'capability' && within(a.agent) && inRange(a.date) && matches(query, a.what, a.why, a.kind),
     )
     return match ? [match] : []
   })

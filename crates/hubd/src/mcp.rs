@@ -146,7 +146,11 @@ fn tool_error(message: impl Into<String>) -> Value {
     })
 }
 
-fn handle_tool_call(ctx: &AppCtx, agent: &Agent, request: &Value) -> Result<Value, String> {
+pub(crate) fn handle_tool_call(
+    ctx: &AppCtx,
+    agent: &Agent,
+    request: &Value,
+) -> Result<Value, String> {
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
     let name = params
         .get("name")
@@ -157,13 +161,33 @@ fn handle_tool_call(ctx: &AppCtx, agent: &Agent, request: &Value) -> Result<Valu
         .cloned()
         .unwrap_or_else(|| json!({}));
 
+    if matches!(
+        name,
+        "get_resume_packet" | "claim_task" | "release_task" | "report_progress"
+    ) {
+        if let Some(id) = args["task_id"]
+            .as_str()
+            .filter(|id| id.starts_with("cap-") && id.len() == 36)
+        {
+            return ctx
+                .store
+                .agent_order(agent, name, id, &args)
+                .map_err(|error| error.to_string());
+        }
+    }
     match name {
         "get_context" => {
             let state = ctx
                 .store
                 .get_state(&ctx.server)
                 .map_err(|error| error.to_string())?;
-            Ok(context_value(&state, agent))
+            let mut context = context_value(&state, agent);
+            let orders = ctx.store.pending_orders(agent).map_err(|error|error.to_string())?;
+            if !orders.is_empty() {
+                context["capability_orders"] = json!(orders);
+                context["workflow"]["capability_orders"] = json!("仅在用户要处理技能或插件工单时，按 task_id 用 get_resume_packet 查看要求，claim_task 接手，report_progress 回报。不要在无关会话执行维护。");
+            }
+            Ok(context)
         }
         "get_resume_packet" => {
             let task_id = required_arg(&args, "task_id")?;

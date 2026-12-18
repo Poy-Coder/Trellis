@@ -23,6 +23,7 @@ import { checkpoint, questionClue, safe } from './recall'
 import { localDay, memoryRef } from './upkeepModel'
 
 import { Acknowledge, TaskProject } from './projects'
+import { TaskCapabilities } from './capabilities'
 
 const clock = (ms: number) =>
   new Date(ms).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
@@ -413,6 +414,7 @@ export function Checkpoint({ id }: { id: string }) {
       </div>
       <h3>{t.title}</h3>
       <TaskProject task={t} context />
+      <TaskCapabilities t={t} />
       <div className="stepCard">
         <strong>
           {t.pause

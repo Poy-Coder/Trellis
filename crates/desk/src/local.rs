@@ -16,6 +16,7 @@ fn init(c: &Connection) -> Result<()> {
     c.execute_batch(
         "
         PRAGMA foreign_keys = ON;
+        CREATE TABLE IF NOT EXISTS desktop_preferences(name TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS classification(id TEXT PRIMARY KEY, state TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS model_consent(profile TEXT PRIMARY KEY, identity TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS mapped_sources(id TEXT PRIMARY KEY, config TEXT NOT NULL);
@@ -38,7 +39,8 @@ fn init(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS note_tasks(
             note TEXT PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE, task TEXT NOT NULL);",
     )?;
-    crate::projects::init(c)
+    crate::projects::init(c)?;
+    crate::capabilities::init(c)
 }
 
 pub fn read(c: &Connection) -> Result<Value> {

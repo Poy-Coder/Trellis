@@ -37,6 +37,7 @@ pub fn router(ctx: AppCtx) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/state", get(get_state))
+        .route("/api/capability-orders", post(capability_order))
         .route("/api/tasks", post(create_task))
         .route("/api/tasks/{id}", post(update_task).delete(delete_task))
         .route("/api/branches", post(create_branch))
@@ -96,9 +97,39 @@ async fn health(State(ctx): State<AppCtx>) -> Json<Health> {
     })
 }
 
-async fn get_state(State(ctx): State<AppCtx>) -> ApiResult<AppState> {
+#[derive(Deserialize)]
+struct StateOptions {
+    #[serde(default)]
+    capability_orders: bool,
+}
+#[derive(serde::Serialize)]
+struct StateResponse {
+    #[serde(flatten)]
+    state: AppState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capability_orders: Option<Vec<crate::db::capability_orders::Order>>,
+}
+async fn get_state(
+    State(ctx): State<AppCtx>,
+    axum::extract::Query(options): axum::extract::Query<StateOptions>,
+) -> ApiResult<StateResponse> {
     let state = ctx.store.get_state(&ctx.server).map_err(api_error)?;
-    Ok(Json(state))
+    let capability_orders = options
+        .capability_orders
+        .then(|| ctx.store.desk_orders())
+        .transpose()
+        .map_err(api_error)?;
+    Ok(Json(StateResponse {
+        state,
+        capability_orders,
+    }))
+}
+
+async fn capability_order(
+    State(ctx): State<AppCtx>,
+    Json(request): Json<crate::db::capability_orders::Request>,
+) -> ApiResult<Value> {
+    ctx.store.desk_order(request).map(Json).map_err(api_error)
 }
 
 async fn create_task(

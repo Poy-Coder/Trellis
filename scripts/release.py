@@ -199,10 +199,12 @@ def build_windows(version, folder):
     run(exe, "-NoProfile", "-File", "scripts/build-desk.ps1", "-RebuildWeb",
         "-OutputDirectory", str(binaries), env=env)
     run("node", "--test", f"{WEB}/tests/*.test.mjs")
-    run("cargo", "test", "--locked", "--release", "-p", "trellis", "-p", "hubd", "-p", "hub-core", env=env)
+    run("cargo", "test", "--locked", "--release", "-p", "trellis", "-p", "hubd", "-p", "hub-core",
+        "-p", "trellis-diagnostics", env=env)
     python = (sys.executable, "-X", "utf8")
     run(*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py")
-    for suite in ("desk", "upkeep", "upgrade", "mcp", "clients", "codex", "office", "manager", "focus", "projects"):
+    for suite in ("desk", "upkeep", "upgrade", "mcp", "clients", "codex", "office", "manager",
+                  "focus", "projects", "capabilities", "windows"):
         run(*python, f"scripts/smoke_{suite}.py", "--bin-dir", str(binaries))
     run(*python, "scripts/package_windows.py", "--bin-dir", str(binaries), "--output-dir", str(folder))
     digest = verify_archive(archive, version, "windows-x64", bin_dir=binaries)
@@ -233,8 +235,11 @@ def preflight(version):
     return True
 
 
-def deliver(version, edits, changed, previous, before):
-    if not preflight(version):
+def deliver(version, edits, changed, previous, before, *, candidate=False):
+    if candidate:
+        check(sys.platform == "win32", "候选包需要 Windows x64 构建环境")
+        check(not git("tag", "--list", f"v{version}"), "同名标签已存在，请提高版本号")
+    elif not preflight(version):
         return
     check(git("rev-parse", "HEAD") == previous and inspect_changes() == changed
           and snapshot(before) == before,
@@ -262,6 +267,10 @@ def deliver(version, edits, changed, previous, before):
     write_asset(note_file, notes(version, (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")).encode())
     build_windows(version, folder)
     check(not inspect_changes() and git("rev-parse", "HEAD") == commit, "构建期间代码有变动，已停止推送")
+    if candidate:
+        print(f"本地候选包已通过测试  {folder / github.filenames(version)[0]}")
+        print(f"尚未推送。确认后可用 python -X utf8 scripts/release.py {version} --publish 发布同一提交。")
+        return
     push_main(commit)
     github.download_macos(commit, version, folder)
     write_checksums(folder, version, bin_dir=folder / "bin")
@@ -275,6 +284,7 @@ def main():
     parser.add_argument("version", nargs="?", help="例如 0.11.0 或 v0.11.0")
     parser.add_argument("-m", "--message", action="append", default=[], help="一条更新说明，可重复")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--candidate", action="store_true", help="在本地提交并测试 Windows 候选包，不推送或发布")
     mode.add_argument("--publish", action="store_true", help="提交并推送 main，测试后公开发布")
     mode.add_argument("--verify", action="store_true", help="只下载并核验现有版本")
     mode.add_argument("--interactive", action="store_true", help="交互式输入版本和说明")
@@ -317,10 +327,10 @@ def main():
     if args.interactive:
         if input("确认提交、推送并公开发布？输入 Y 继续 > ").strip().lower() != "y":
             return
-    elif not args.publish:
-        print("仅预览。追加 --publish 执行。")
+    elif not args.publish and not args.candidate:
+        print("仅预览。追加 --candidate 在本地提交并测试，或 --publish 直接执行完整发布。")
         return
-    deliver(version, edits, changed, head, before)
+    deliver(version, edits, changed, head, before, candidate=args.candidate)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import { scopedArtifacts, type Snapshot } from './artifacts'
 import { clients, supportsMcp } from './clients'
+import { kinds as capabilityKinds, modes, suggestions } from './capabilityModel'
 import {
   type Desk,
   type Job,
@@ -252,6 +253,7 @@ export function handoffOutputs(f: Facts, snapshot: Snapshot): Output[] {
 }
 
 type Settings = {
+  capability?: string
   mcp?: boolean
   compact?: boolean
   target?: string
@@ -361,6 +363,8 @@ export function buildHandoff(f: Facts, options: Settings = {}) {
       missing.push('验收要求')
     if (missing.length) add('待核实', missing.join('、'))
   }
+  const recommendation = safe(options.capability, 120)
+  if (recommendation) lines.push('可选能力　' + recommendation + '。先核对当前会话是否可用。')
   if (extra) lines.push('补充　' + extra)
   const included = new Set<string>()
   for (const file of options.outputs || []) {
@@ -379,7 +383,7 @@ export function Handoff({ p }: { p: Panel }) {
   const d = useDesk()
   // Keep the preview stable across background refreshes while a user is editing.
   const [source] = useState(() => prepareHandoff(d, p))
-  return source ? <Composer source={source} /> : <p>找不到这项任务，请刷新后再试。</p>
+  return source ? <Composer source={source} initial={p.capability} /> : <p>找不到这项任务，请刷新后再试。</p>
 }
 
 function OutputPicker({
@@ -486,9 +490,16 @@ function OutputPicker({
   )
 }
 
-function Composer({ source: f }: { source: Facts }) {
+function Composer({ source: f, initial }: { source: Facts; initial?: string }) {
   const d = useDesk()
-  const [target, setTarget] = useState('')
+  const [target, setTarget] = useState(initial ? d.capabilities.byId.get(initial)?.agent || '' : '')
+  const [chosen, setChosen] = useState(initial || '')
+  const task = f.taskId && d.recent.find(t => t.id === f.taskId)
+  const options = task && target && target !== ':custom' ? suggestions(d, task, target, true) : []
+  const selected = options.find(r => r.e.id === chosen)?.e
+  const capability = selected && safe(selected.name, 70)
+    ? [capabilityKinds[selected.kind], selected.name, selected.topics.slice(0,2).join('、'), modes[selected.mode]].filter(Boolean).join(' · ')
+    : ''
   const [custom, setCustom] = useState('')
   const [extra, setExtra] = useState('')
   const [mcp, setMcp] = useState(false)
@@ -527,6 +538,7 @@ function Composer({ source: f }: { source: Facts }) {
   const draft = useMemo(
     () =>
       buildHandoff(f, {
+        capability,
         target: to,
         mcp,
         compact,
@@ -537,7 +549,7 @@ function Composer({ source: f }: { source: Facts }) {
         messages: history ? fragments : undefined,
         outputs,
       }),
-    [f, to, mcp, compact, extra, memory, linked, path, history, fragments, outputs],
+    [f, to, mcp, compact, extra, memory, linked, path, history, fragments, outputs, capability],
   )
   const text = edited ?? draft.text
   const risky =
@@ -592,6 +604,7 @@ function Composer({ source: f }: { source: Facts }) {
             onChange={(e) => {
               const id = e.target.value
               setTarget(id)
+              setChosen('')
               if (!supportsMcp(id)) setMcp(false)
             }}
           >
@@ -645,6 +658,19 @@ function Composer({ source: f }: { source: Facts }) {
             {available && history && !fragments?.length && (
               <small>{fragments ? '无可用片段' : '读取本机摘要…'}</small>
             )}
+          </div>
+        )}
+        {task && target && d.capabilities.inventory.length > 0 && (
+          <div className="capFlex capOffer">
+            {options.length ? <>
+              <span>可选能力</span>
+              <select aria-label="工单附带能力" value={selected?.id || ''} onChange={ev=>setChosen(ev.target.value)}>
+                <option value="">不附带</option>
+                {options.map(({e})=><option key={e.id} value={e.id}>{e.name} · {modes[e.mode]}</option>)}
+              </select>
+              <small>仅附一行说明</small>
+            </> : <small>没有可核对的匹配项，接手方能力待确认。</small>}
+            {chosen && !capability && <span>原建议已失效，请重新核对工单。</span>}
           </div>
         )}
         <input

@@ -1,6 +1,7 @@
 #[cfg_attr(windows, path = "desktop_lifecycle.rs")]
 #[cfg_attr(target_os = "macos", path = "desktop_lifecycle_macos.rs")]
 mod lifecycle;
+use crate::diagnostics;
 use anyhow::Result;
 #[cfg(target_os = "macos")]
 pub use lifecycle::error;
@@ -11,6 +12,11 @@ pub use lifecycle::{claim, Instance};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
+};
+#[cfg(windows)]
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
 };
 #[cfg(target_os = "macos")]
 use winit::platform::macos::ActiveEventLoopExtMacOS;
@@ -31,6 +37,9 @@ struct Shell {
     // Drop the tray subclass and WebView before their native parent.
     #[cfg(windows)]
     tray: Option<Tray>,
+    #[cfg(windows)]
+    recovered_at: Option<Instant>,
+    failure: Option<anyhow::Error>,
     view: Option<wry::WebView>,
     window: Option<Arc<Window>>,
     instance: Instance,
@@ -74,8 +83,22 @@ impl Shell {
                 ));
             }
         }
+        self.view = Some(self.create_view(&win)?);
+        #[cfg(windows)]
+        {
+            self.tray = Tray::attach(&win, &self.proxy, self.demo);
+            if self.tray.is_none() {
+                diagnostics::event("tray_unavailable");
+            }
+        }
+        self.window = Some(win);
+        diagnostics::event("window_ready");
+        Ok(())
+    }
+
+    fn create_view(&self, win: &Arc<Window>) -> Result<wry::WebView> {
         let url = self.url.clone();
-        let title_window = Arc::downgrade(&win);
+        let title_window = Arc::downgrade(win);
         let signal = self.proxy.clone();
         let builder = WebViewBuilder::new();
         #[cfg(windows)]
@@ -83,37 +106,104 @@ impl Shell {
             "--disable-background-timer-throttling --disable-renderer-backgrounding \
              --disable-backgrounding-occluded-windows --disable-features=msWebOOUI,msPdfOOUI",
         );
-        self.view = Some(
-            builder
-                .with_url(&self.url)
-                .with_incognito(true)
-                .with_devtools(false)
-                .with_document_title_changed_handler(move |title| {
-                    if title.starts_with("Trellis ·") {
-                        if let Some(window) = title_window.upgrade() {
-                            window.set_title(&title);
-                        }
+        let view = builder
+            .with_url(&self.url)
+            .with_incognito(true)
+            .with_devtools(false)
+            .with_on_page_load_handler(|phase, _| {
+                if matches!(phase, wry::PageLoadEvent::Finished) {
+                    diagnostics::event("webview_loaded");
+                }
+            })
+            .with_document_title_changed_handler(move |title| {
+                if title.starts_with("Trellis ·") {
+                    if let Some(window) = title_window.upgrade() {
+                        window.set_title(&title);
                     }
-                })
-                .with_ipc_handler(move |request| {
-                    if request.body() == "attention" {
-                        let _ = signal.send_event(Action::Attention);
-                    }
-                })
-                .with_navigation_handler(move |target| target == url)
-                .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-                .build(win.as_ref())?,
-        );
+                }
+            })
+            .with_ipc_handler(move |request| {
+                if request.body() == "attention" {
+                    let _ = signal.send_event(Action::Attention);
+                }
+            })
+            .with_navigation_handler(move |target| target == url)
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .build(win.as_ref())?;
         #[cfg(windows)]
         {
-            self.tray = Tray::attach(&win, &self.proxy, self.demo);
+            use wry::WebViewExtWindows;
+            let proxy = self.proxy.clone();
+            let handler =
+                webview2_com::ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(-1);
+                    if let Some(args) = args {
+                        let _ = unsafe { args.ProcessFailedKind(&mut kind) };
+                    }
+                    // Never destroy the controller within its own COM callback.
+                    let _ = proxy.send_event(Action::WebViewFailed(kind.0));
+                    Ok(())
+                }));
+            let mut token = 0;
+            if unsafe { view.webview().add_ProcessFailed(&handler, &mut token) }.is_err() {
+                diagnostics::event("webview_monitor_unavailable");
+            }
         }
-        self.window = Some(win);
-        Ok(())
+        Ok(view)
+    }
+
+    #[cfg(windows)]
+    fn webview_failed(&mut self, kind: i32, events: &ActiveEventLoop) {
+        diagnostics::code("webview_process_failed", Some(kind));
+        let failure = COREWEBVIEW2_PROCESS_FAILED_KIND(kind);
+        if !matches!(
+            failure,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+        ) {
+            // WebView2 handles subframes, GPU and utility processes itself.
+            // An unresponsive renderer may recover with unsaved input intact.
+            return;
+        }
+        if self
+            .recovered_at
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(60))
+        {
+            diagnostics::event("webview_recovery_limit");
+            self.failure = Some(anyhow::anyhow!(
+                "WebView2 在一分钟内连续退出。请重新打开 Trellis，在接入设置中查看本机运行记录。"
+            ));
+            events.exit();
+            return;
+        }
+        self.recovered_at = Some(Instant::now());
+        if failure == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+            && self.view.as_ref().is_some_and(|v| v.reload().is_ok())
+        {
+            diagnostics::event("webview_reload_requested");
+            return;
+        }
+        self.view = None;
+        if let Some(win) = &self.window {
+            match self.create_view(win) {
+                Ok(view) => {
+                    self.view = Some(view);
+                    diagnostics::event("webview_recreated");
+                }
+                Err(e) => {
+                    diagnostics::event("webview_recovery_failed");
+                    self.failure = Some(e.context("WebView2 恢复失败，请重新打开 Trellis"));
+                    events.exit();
+                }
+            }
+        }
     }
 
     fn show(&mut self) {
         if let Some(win) = &self.window {
+            if self.hidden {
+                diagnostics::event("window_restored");
+            }
             self.hidden = false;
             #[cfg(target_os = "macos")]
             lifecycle::unhide();
@@ -131,7 +221,8 @@ impl ApplicationHandler<Action> for Shell {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.window.is_none() {
             if let Err(e) = self.create(events) {
-                error(&format!("{e:#}"));
+                diagnostics::event("window_start_failed");
+                self.failure = Some(e);
                 events.exit()
             }
         }
@@ -155,10 +246,12 @@ impl ApplicationHandler<Action> for Shell {
                 if tray.ensure_icon() {
                     win.set_visible(false);
                     self.hidden = true;
+                    diagnostics::event("hidden_to_tray");
                     tray.explain_once();
                     return;
                 }
             }
+            diagnostics::event("closed_without_tray");
             events.exit();
         }
     }
@@ -167,6 +260,8 @@ impl ApplicationHandler<Action> for Shell {
         #[cfg(target_os = "macos")]
         let _ = events;
         match event {
+            #[cfg(windows)]
+            Action::WebViewFailed(kind) => self.webview_failed(kind, events),
             #[cfg(windows)]
             Action::Show => self.show(),
             Action::Attention => {
@@ -203,11 +298,15 @@ impl ApplicationHandler<Action> for Shell {
                 }
             }
             #[cfg(windows)]
-            Action::Exit => events.exit(),
+            Action::Exit => {
+                diagnostics::event("tray_exit_requested");
+                events.exit();
+            }
         }
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        diagnostics::heartbeat();
         if self.window.is_some() && self.instance.restore_requested() {
             self.show();
         }
@@ -234,6 +333,7 @@ impl ApplicationHandler<Action> for Shell {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        diagnostics::event("event_loop_exiting");
         #[cfg(windows)]
         {
             self.tray = None;
@@ -248,6 +348,9 @@ pub fn open(url: String, demo: bool, instance: Instance) -> Result<()> {
     let mut shell = Shell {
         #[cfg(windows)]
         tray: None,
+        #[cfg(windows)]
+        recovered_at: None,
+        failure: None,
         view: None,
         window: None,
         instance,
@@ -258,7 +361,7 @@ pub fn open(url: String, demo: bool, instance: Instance) -> Result<()> {
         demo,
     };
     events.run_app(&mut shell)?;
-    Ok(())
+    shell.failure.map_or(Ok(()), Err)
 }
 
 #[cfg(windows)]

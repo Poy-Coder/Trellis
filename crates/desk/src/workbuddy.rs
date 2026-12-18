@@ -66,7 +66,7 @@ fn state(status: &str, updated: i64) -> (&'static str, &'static str) {
     }
 }
 
-fn indexed(root: &Path) -> Result<Vec<Session>> {
+pub(crate) fn indexed(root: &Path) -> Result<Vec<Session>> {
     let Some(db) = crate::opencode::open_local(&root.join("workbuddy.db"))? else {
         return Ok(vec![]);
     };
@@ -150,7 +150,7 @@ fn indexed(root: &Path) -> Result<Vec<Session>> {
 }
 
 // Discover only direct project transcripts. Never follow a cwd stored by the client.
-fn transcripts(root: &Path) -> HashMap<String, PathBuf> {
+pub(crate) fn transcripts(root: &Path) -> HashMap<String, PathBuf> {
     let mut files = HashMap::new();
     let projects = root.join("projects");
     if !directory(&projects) {

@@ -100,6 +100,13 @@ class ReleasePlanTests(unittest.TestCase):
         build.side_effect = None
         current = git("rev-parse", "HEAD")
         self.assertNotEqual(current, initial)
+        with patch.object(release.sys, "platform", "win32"), patch.object(release, "preflight") as preflight:
+            release.deliver(self.new, {}, set(), current, release.snapshot(release.FILES), candidate=True)
+            preflight.assert_not_called()
+        self.assertEqual(git("rev-parse", "origin/main"), initial)
+        self.assertEqual(build.call_args.args[1], release.OUT / f"v{self.new}" / current)
+        download.assert_not_called()
+        publish.assert_not_called()
         for _ in range(2):
             release.deliver(self.new, {}, set(), current, release.snapshot(release.FILES))
         self.assertEqual(git("rev-parse", "origin/main"), current)

@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod artifacts;
+mod capabilities;
 mod claude;
 mod cli;
 mod codex;
@@ -20,6 +21,8 @@ mod navigate;
 mod opencode;
 mod projects;
 mod review;
+#[cfg(windows)]
+mod shortcuts;
 mod sources;
 mod workbuddy;
 #[cfg(any(windows, target_os = "macos"))]
@@ -42,6 +45,7 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+use trellis_diagnostics as diagnostics;
 
 struct App {
     client: ureq::Agent,
@@ -55,6 +59,7 @@ struct App {
     key: String,
     preview: bool,
     review: Mutex<Value>,
+    capabilities: Mutex<()>,
 }
 
 impl App {
@@ -92,8 +97,13 @@ impl App {
     }
 
     fn state(&self, p: &Value) -> Result<Value> {
+        let route = if (!self.preview || self.demo) && p["capRev"] != "skip" {
+            "state?capability_orders=true"
+        } else {
+            "state"
+        };
         let mut hub = self
-            .hub_request("state", None)
+            .hub_request(route, None)
             .context("无法获取任务，请检查本地 Hub 服务")?;
         ensure!(
             hub["server"]["demo"] == self.demo,
@@ -130,6 +140,14 @@ impl App {
         out["hub"] = hub;
         out["rev"] = json!(rev);
         out["local"] = local::read(&self.local.lock().unwrap())?;
+        #[cfg(windows)]
+        if !self.demo && !self.preview {
+            out["windows"] = shortcuts::state(&self.local.lock().unwrap())?;
+        }
+        if !self.preview || self.demo {
+            out["capabilities"] =
+                capabilities::read(&self.local.lock().unwrap(), self.demo, &p["capRev"])?;
+        }
         if !self.demo {
             out["activity"] = self.review.lock().unwrap().clone();
             match history::load(&self.dir) {
@@ -152,6 +170,16 @@ impl App {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
         match op {
+            #[cfg(windows)]
+            "shortcut" | "open-diagnostics" => shortcuts::command(self, op, &p),
+            "capability-scan"
+            | "capability-rule"
+            | "capability-project"
+            | "capability-dispatch"
+            | "capability-resolve"
+            | "capability-open"
+            | "capability-copy"
+            | "capability-restore" => capabilities::command(self, op, &p),
             "artifacts" | "artifact-reveal" => self.artifacts(op, &p),
             "pause" => local::pause(&self.local.lock().unwrap(), &p),
             "attention" => local::attention(&mut self.local.lock().unwrap(), &p),
@@ -326,8 +354,10 @@ fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
         Ok(info["ok"] == true)
     };
     if check()? {
+        diagnostics::event("existing_hub");
         return Ok(());
     }
+    diagnostics::event("launching_hub");
     let exe = hub_executable()?;
     let mut cmd = std::process::Command::new(&exe);
     cmd.current_dir(root)
@@ -349,9 +379,21 @@ fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(150));
         if check()? {
+            if !app.demo && !app.preview {
+                diagnostics::event("hub_ready");
+                // Observe only the child we launched. Do not kill a shared Hub
+                // on tray exit or override an operator's intentional shutdown.
+                let _ = std::thread::Builder::new().name("hub-exit".into()).spawn(move || {
+                    match child.wait() {
+                        Ok(status) => diagnostics::code("hub_exited", status.code()),
+                        Err(_) => diagnostics::event("hub_wait_failed"),
+                    }
+                });
+            }
             return Ok(());
         }
-        if child.try_wait()?.is_some() {
+        if let Some(status) = child.try_wait()? {
+            diagnostics::code("hub_start_failed", status.code());
             break;
         }
     }
@@ -387,6 +429,10 @@ async fn run() -> Result<()> {
     } else {
         None
     };
+    if !demo && preview.is_none() && !review_once {
+        diagnostics::start(&dir, "desktop", port, env!("CARGO_PKG_VERSION"));
+        diagnostics::event("opening_workspace");
+    }
     fs::create_dir_all(dir.join(if demo { "demo-feeds" } else { "feeds" }))?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", preview.unwrap_or(0))).await?;
     let app = Arc::new(App {
@@ -407,7 +453,9 @@ async fn run() -> Result<()> {
         key: Uuid::new_v4().to_string(),
         preview: preview.is_some(),
         review: Mutex::new(Value::Null),
+        capabilities: Mutex::default(),
     });
+    diagnostics::event("connecting_hub");
     start_hub(&app, port, &root)?;
     if review_once {
         return review::tick(&app);
@@ -436,8 +484,11 @@ async fn run() -> Result<()> {
     #[cfg(any(windows, target_os = "macos"))]
     {
         tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
+            if axum::serve(listener, router).await.is_err() {
+                diagnostics::event("desktop_server_failed");
+            }
         });
+        diagnostics::event("opening_window");
         window::open(
             format!("http://{}/{}", app.host, app.key),
             demo,
@@ -450,7 +501,9 @@ async fn run() -> Result<()> {
 }
 
 fn main() {
-    if let Err(e) = run() {
+    let result = run();
+    diagnostics::finish(result.is_ok());
+    if let Err(e) = result {
         eprintln!("{e:#}");
         #[cfg(any(windows, target_os = "macos"))]
         if !std::env::args().any(|a| a == "--review-once") {

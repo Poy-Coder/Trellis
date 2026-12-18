@@ -21,6 +21,7 @@ import { NextUp } from './focus'
 import { type Source } from './brief'
 import { assess, kinds, upkeepRefs } from './upkeepModel'
 import { type ToolCall } from './managerTools'
+import { capabilityQuestion } from './capabilityModel'
 import {
   toolNames,
   execute,
@@ -55,6 +56,7 @@ const examples = [
   '哪些能并行？',
   '3 天没更新的任务',
   '长期维护有哪些？',
+  '哪些技能有同名版本？',
 ]
 const shortcuts = [
   { icon: Inbox, label: '先看什么', q: '哪些事项需要我优先处理？', key: 'attention' },
@@ -159,7 +161,7 @@ function Reply({ entry: m }: { entry: Message }) {
           <div className="toolTrail">
             {m.results.map((r, i) => (
               <span key={i}>
-                {toolNames[r.name]}
+                {r.items.some(i => i.panel.type === 'capability') ? '技能与插件' : toolNames[r.name]}
                 {r.items.length ? ' · ' + r.items.length : ''}
               </span>
             ))}
@@ -341,6 +343,11 @@ export function Manager() {
   function ask(raw: string) {
     if (blocked || !raw.trim()) return
     const v = raw.trim()
+    const local = capabilityQuestion(d, scope, v)
+    if (local) {
+      publish(v, [{ ...local, name:'list_tasks' }])
+      return
+    }
     if (
       /长期维护|在维护|负责维护|维护项|服务器.{0,8}(?:状态|复核|维护)|个人主页.{0,6}(?:维护|状态)|维护.{0,6}(?:项目|复核|什么|哪些)/.test(
         v,

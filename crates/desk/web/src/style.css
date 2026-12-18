@@ -365,7 +365,13 @@ nav button {
     gap: 1px;
   }
   .navScroll nav button {
-    height: clamp(28px, calc((100vh - 252px) / var(--nav-rows)), 38px);
+    height: clamp(27px, calc((100vh - 252px) / var(--nav-rows)), 38px);
+  }
+  .navScroll .sep {
+    margin-block: 9px 7px;
+  }
+  .sidebar .bottom button {
+    height: 36px;
   }
   .sidebar .bottom {
     padding-bottom: 6px;
@@ -2763,4 +2769,37 @@ main.manageMode {
   .manager .heading {
     margin-bottom: 4px;
   }
+}
+
+.winOptions {
+  margin-bottom: 18px;
+  padding: 0 20px;
+}
+.winOption,
+.winButtons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.winOption {
+  padding: 15px 0;
+}
+.winOption + .winOption {
+  border-top: 1px solid var(--line);
+}
+.winOption .grow {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.winOption p {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.winOption p.dangerText {
+  color: #b22d42;
+}
+.winButtons .textBtn {
+  padding: 8px 4px;
 }

@@ -9,6 +9,7 @@ name = "hubd"
 path = "src/main.rs"
 
 [dependencies]
+trellis-diagnostics = { path = "../diagnostics" }
 anyhow.workspace = true
 axum = "0.8"
 chrono.workspace = true

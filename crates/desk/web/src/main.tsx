@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import { createRoot } from 'react-dom/client'
 import {
   LayoutDashboard,
+  Blocks,
   GitBranch,
   Files,
   BookMarked,
@@ -44,6 +45,7 @@ import { notifications } from './attention'
 import type { Tracking } from './projectModel'
 import { FocusBar } from './focus'
 import { ProjectsPage } from './projects'
+import { CapabilitiesPage } from './capabilities'
 import './style.css'
 import './focus.css'
 
@@ -58,9 +60,11 @@ const nav = {
   tasks: SquareKanban,
   memory: BookOpen,
   artifacts: Files,
+  capabilities: Blocks,
 }
 const navPages = Object.keys(nav) as Array<keyof typeof nav>
 const views = {
+  capabilities: CapabilitiesPage,
   projects: ProjectsPage,
   upkeep: UpkeepPage,
   artifacts: Artifacts,
@@ -106,8 +110,9 @@ function App() {
     const n = ++round.current
     setLoading(true)
     try {
-      const d = await request<Data>('state', { rev: current.current?.rev, rescan })
+      const d = await request<Data>('state', { rev: current.current?.rev, rescan, capRev: current.current?.capabilities?.revision })
       if (n !== round.current) return
+      d.capabilities ??= current.current?.capabilities
       const latest = current.current?.local.tracking
       if (latest && latest.revision > (d.local.tracking?.revision ?? -1)) d.local.tracking = latest
       d.hub.memory_docs ??= current.current?.hub.memory_docs || []

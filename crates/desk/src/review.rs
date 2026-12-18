@@ -623,6 +623,9 @@ impl Checkpoint {
 }
 
 pub(crate) fn tick(app: &App) -> Result<()> {
+    // The two checkpoints are independent. A missing client or a malformed
+    // manifest must never prevent ordinary task reconciliation.
+    let _ = crate::capabilities::refresh(app, false);
     let mut cache = Checkpoint::load(&app.local.lock().unwrap())?;
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let today = Local::now().date_naive().to_string();
@@ -638,7 +641,7 @@ pub(crate) fn tick(app: &App) -> Result<()> {
     if sweep || roots_changed {
         app.hub_request("memory/scan", Some(&json!({})))?;
     }
-    let state = app.state(&json!({}))?;
+    let state = app.state(&json!({"capRev":"skip"}))?;
     let mut batch = cache.begin(now.clone(), sweep);
     batch.paths.extend(outputs);
     batch.state(&state);
@@ -725,6 +728,7 @@ pub(crate) fn start(app: &Arc<App>) {
         {
             let Some(app) = app.upgrade() else { break };
             if tick(&app).is_err() {
+                crate::diagnostics::event("review_failed");
                 let mut state = app.review.lock().unwrap();
                 if state.is_null() {
                     *state = json!({"events":[]});

@@ -1,5 +1,12 @@
 # 更新记录
 
+## [0.12.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.12.0) · 2026-12-18
+
+- 新增「技能与插件」，统一查看 Codex、MyAgents、WorkBuddy 和 Claude Code 的技能、插件、MCP、指令与 Hooks。支持按用途查找、项目保留、任务推荐和会话上下文对比。
+- 更新、清理和优化请求可以一键交给原 Agent，跟踪认领、回报、验收、撤回与恢复。Trellis 不直接修改客户端配置。
+- 为工作台和 Hub 增加分开的本机运行记录。非正常中断后，再次启动可查看上次进程号和最后记录时间。修正 Hub 退出信号监听出错时可能提前停止的问题，Windows 视图进程退出时尝试恢复。详见 [#2](https://github.com/Poy-Coder/Trellis/issues/2)。
+- Windows 便携版内嵌九档应用图标，首次进入工作总览和「接入设置」均可选择创建桌面或开始菜单快捷方式。
+
 ## [0.11.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.11.0) · 2026-12-18
 
 - 新增「项目跟进」，把不同会话中的任务、决定和未落实的约定放在一起。可以手动调整分组、设置复查日期，或核对其他会话中的交付记录。

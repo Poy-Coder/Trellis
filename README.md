@@ -28,13 +28,13 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 
 ## 下载与试用
 
-[Trellis v0.11.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.11.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择压缩包，下载后可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/SHA256SUMS.txt) 核对文件。
+[Trellis v0.12.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.12.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择压缩包，下载后可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/SHA256SUMS.txt) 核对文件。
 
 | 电脑 | 压缩包 |
 | --- | --- |
-| Windows x64 | [Trellis-v0.11.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/Trellis-v0.11.0-windows-x64.zip) |
-| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.11.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/Trellis-v0.11.0-macos-arm64.zip) |
-| Intel Mac，macOS 14 或更新 | [Trellis-v0.11.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.11.0/Trellis-v0.11.0-macos-x86_64.zip) |
+| Windows x64 | [Trellis-v0.12.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/Trellis-v0.12.0-windows-x64.zip) |
+| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.12.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/Trellis-v0.12.0-macos-arm64.zip) |
+| Intel Mac，macOS 14 或更新 | [Trellis-v0.12.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.12.0/Trellis-v0.12.0-macos-x86_64.zip) |
 
 升级前请退出工作台和对应的 Hub，备份 `data/`，再成套替换程序。从 0.9.0 之前的版本升级时，若旧的 JSON 上报使用 `workbuddy` 或 `doubao`，请按[接入说明](docs/INTEGRATION.md#workbuddy-和豆包工作)更换来源标识和文件名。
 
@@ -51,6 +51,8 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 3. 进入「任务看板」，打开一条任务，再点「生成交接工单」。先查看精简版，按需补充下一步、记忆和产物路径。
 4. 想接入自己的工作时，从系统托盘右键选择「退出 Trellis」，然后双击 `Trellis.exe`。直接关闭窗口会保留后台工作台。
 
+正式模式首次进入工作总览时，可以选择添加桌面或开始菜单快捷方式。稍后也能在「接入设置」中创建，或[查看本机运行记录](docs/DESKTOP.md#排查意外退出)。
+
 > **首次正式启动前请注意**　工作台会读取支持的本机会话索引和部分消息，Hub 会在 `data/` 中保存采集到的记忆原文。请在可信的个人电脑上使用，避免把该目录放在共享盘或提交到 Git。详见[数据与隐私](SECURITY.md)。
 
 ## 按工作场景使用
@@ -64,6 +66,7 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 | 同一会话里交代的三件事都做完了吗？ | 「任务看板」分开显示会话任务、中枢任务、客户端计划和待确认请求。完成一轮对话不会自动判定所有工作完成。 |
 | 哪些项目需要长期维护？ | 「长期维护」根据多次修复、迭代和发布记录推荐项目。纳入后自动关联新任务、会话、记忆和产物，单次交付完成后仍可持续跟进。 |
 | 交给另一位 Agent，需要复制整段聊天吗？ | 「交接工单」生成可编辑的精简文本。接入同一 Hub 的 Agent 还可用 MCP 短指令按需取回上下文。 |
+| 上次用过哪个技能？插件该不该更新？ | [技能与插件](docs/AGENT_CAPABILITIES.md)按用途找回能力、查看调用依据和上下文影响。点「派发」把更新、清理或优化交给原 Agent，再核对回报。 |
 | 文档、脚本和日志落在哪了？ | 「产物与清理」按记录中的路径找文件，核对来源、大小与清理建议。文件由你自行处理。 |
 | 哪些任务还在等我？ | 「管理助手」支持本机查询，结果可点回来源。任务变更需要确认，交接内容由你决定何时发给谁。 |
 

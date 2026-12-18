@@ -1,0 +1,513 @@
+.capPage,
+.capDetail,
+.capSettings,
+.capImpact {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.capPage .heading {
+  flex-wrap: wrap;
+  gap: 15px;
+}
+.capPage .tools,
+.capFlex,
+.capViews,
+.capItem,
+.capOwner,
+.capLink,
+.capNote {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.capViews,
+.capFlex,
+.capPage .tools {
+  flex-wrap: wrap;
+}
+.capViews {
+  justify-content: space-between;
+  margin: 0 0 18px;
+}
+.capCounts {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 13px;
+  margin-bottom: 16px;
+}
+.capCount.box {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 7px;
+  padding: 15px 19px;
+  color: #5d6981;
+  font-size: 13px;
+  box-shadow: none;
+}
+.capCount svg {
+  color: #7d849e;
+}
+.capCount.review svg {
+  color: #be772c;
+}
+.capCount.keep svg {
+  color: #17826e;
+}
+.capCount strong {
+  grid-column: 1/-1;
+  color: var(--text);
+  font-size: 24px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+}
+.capCount:hover,
+.capCount[aria-pressed='true'] {
+  border-color: #bcb5fc;
+}
+.capCount[aria-pressed='true'] {
+  color: var(--accent);
+  background: #f3f2ff;
+  box-shadow: inset 0 0 0 1px #c7c3fc;
+}
+.capCount[aria-pressed='true'] strong,
+.capCount[aria-pressed='true'] svg {
+  color: var(--accent);
+}
+.capList.box {
+  padding: 0;
+  overflow: hidden;
+}
+.capList .filters {
+  padding: 17px 20px;
+  margin: 0;
+  flex-wrap: wrap;
+}
+.capList .filter {
+  flex: 1 1 220px;
+  max-width: 430px;
+}
+.capRow {
+  width: 100%;
+  display: grid;
+  grid-template-columns:
+    minmax(140px, 2fr) minmax(100px, 1fr) minmax(78px, 0.7fr) minmax(82px, 0.8fr)
+    126px;
+  gap: 12px;
+  align-items: center;
+  border-top: 1px solid var(--line);
+  padding: 15px 20px;
+  font-size: 13px;
+}
+.capRow:not(.capHeader):hover,
+.capLink:hover {
+  background: var(--hover);
+}
+.capHeader {
+  font-size: 12px;
+  color: #707991;
+  background: #fafbfe;
+  padding-block: 10px;
+}
+.capIcon {
+  height: 36px;
+  width: 36px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  border-radius: 10px;
+  background: #efedff;
+  color: #6556dc;
+}
+.capIcon.plugin {
+  background: #e5f1ff;
+  color: #3273b6;
+}
+.capIcon.hook,
+.capIcon.rule {
+  background: #fff2df;
+  color: #a5671c;
+}
+.capIcon.mcp {
+  background: #e6f6ef;
+  color: #14836e;
+}
+.capItem strong {
+  font-size: 14px;
+}
+.capItem .ellipsis:not(strong),
+.capMeta {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  color: #68738a;
+  line-height: 1.6;
+}
+.capOwner small,
+.capUsage small {
+  display: block;
+  margin-top: 2px;
+}
+.capState {
+  display: inline-block;
+  width: fit-content;
+  color: #616c82;
+  font-size: 12px;
+  background: #f1f3f8;
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+.capState.review {
+  background: #fff1dc;
+  color: #965909;
+}
+.capState.keep {
+  color: #14775f;
+  background: #e1f7ee;
+}
+.capFoot,
+.capNote,
+.capSettings p,
+.capDetail p,
+.capImpact p {
+  color: #606d85;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.capFoot {
+  margin-top: 14px;
+}
+.capAlias {
+  border-top: 1px solid var(--line);
+  padding: 15px 22px 20px;
+  font-size: 13px;
+}
+.capAlias summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.capAlias .capFlex {
+  margin-top: 12px;
+}
+.capNote {
+  background: #f6f7fd;
+  padding: 11px 20px;
+}
+.capImpact .capNote {
+  padding: 0;
+  font-size: 12px;
+}
+.capNote svg {
+  color: var(--primary);
+}
+.capSettings,
+.capImpact {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+}
+.capSettings .box,
+.capImpact .box {
+  padding: 20px 23px;
+}
+.capSettings .section,
+.capImpact .section,
+.capBlock .section {
+  margin: 0 0 10px;
+  border: 0;
+  padding: 0;
+}
+.capSource {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.3fr auto;
+  gap: 12px;
+  align-items: center;
+  font-size: 13px;
+}
+.capSource,
+.capHistory,
+.capEvent {
+  padding: 13px 0;
+  border-bottom: 1px solid var(--line);
+}
+.capSource .capWarn {
+  grid-column: 1/-1;
+}
+.capSettings .capFlex,
+.capDetail .capFlex,
+.capEvent .capFlex,
+.capSuggestion .capFlex {
+  margin: 8px 0;
+}
+.capSource .capFlex {
+  margin: 0;
+}
+.capLink {
+  width: 100%;
+  padding: 10px 4px;
+  font-size: 13px;
+  line-height: 1.6;
+  border-bottom: 1px solid var(--line);
+  color: #414e64;
+  overflow-wrap: anywhere;
+}
+.capLink:hover {
+  color: var(--accent);
+}
+.capDetail .textBtn,
+.capSuggestion .textBtn,
+.capDetail small,
+.capOffer small,
+.capEvent small,
+.capSuggestion small,
+.capHistory small,
+.capSource small,
+.capProject button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.capDetail h3 {
+  margin-bottom: 7px;
+}
+.capDetail .capFlex .btn {
+  min-height: 32px;
+  padding-inline: 10px;
+}
+.capBlock {
+  border-top: 1px solid var(--border);
+  margin-top: 21px;
+  padding-top: 18px;
+}
+.capSuggestion,
+.capProject,
+.capWarn {
+  margin: 12px 0;
+  padding: 13px 15px;
+  border-radius: 10px;
+  background: #f5f4ff;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.capWarn,
+.capDetail .capWarn p {
+  background: #fff5e6;
+  color: #925816;
+}
+.capSuggestion {
+  padding: 7px 14px;
+  color: var(--accent);
+}
+.capSuggestion .capFlex,
+.capEvent .capFlex {
+  margin-block: 4px;
+}
+.capSuggestion .textBtn {
+  font-size: 13px;
+}
+.capProject {
+  background: #f5f7fb;
+}
+.capPage details,
+.capDetail details {
+  margin: 14px 0;
+}
+.capProject summary,
+.capPage summary,
+.capDetail summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--accent);
+}
+.capProject[open] summary,
+.capPage details[open] summary,
+.capDetail details[open] summary {
+  margin-bottom: 10px;
+}
+.capCompare {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(310px, 100%), 1fr));
+  gap: 15px;
+}
+.capMeasure {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 13px;
+}
+.capMeasure > strong {
+  font-size: 15px;
+}
+.capMeasure > div {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.capEvent {
+  font-size: 13px;
+}
+.capPage select,
+.capDetail select {
+  max-width: min(280px, 100%);
+}
+.capSettings input,
+.capDetail input {
+  min-width: min(170px, 100%);
+}
+.capOffer {
+  font-size: 13px;
+  margin: 4px 0 9px;
+}
+.capOffer select {
+  max-width: min(300px, 100%);
+}
+@media (max-width: 1100px) {
+  .capCounts {
+    gap: 8px;
+  }
+  .capCount.box {
+    padding: 12px 10px;
+  }
+  .capRow {
+    padding-inline: 15px;
+  }
+}
+@media (max-width: 940px) {
+  .capCounts {
+    grid-template-columns: repeat(auto-fit, minmax(116px, 1fr));
+  }
+  .capCount.box {
+    font-size: 12px;
+  }
+  .capHeader span:nth-child(3),
+  .capUsage {
+    display: none;
+  }
+  .capSource {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+@media (max-width: 730px) {
+  .capHeader {
+    display: none;
+  }
+  .capItem {
+    grid-column: 1/-1;
+  }
+  .capOwner small {
+    display: none;
+  }
+  .capPage .tabs {
+    flex-wrap: wrap;
+  }
+  .capViews {
+    align-items: flex-start;
+  }
+}
+
+.capBrowse {
+  display: contents;
+  text-align: left;
+}
+.capRow:has(.capBrowse:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}
+.capRow .capState {
+  overflow-wrap: anywhere;
+}
+.capDispatch {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  max-width: 100%;
+}
+.capDispatch select {
+  min-width: 78px;
+  max-width: 110px;
+  width: auto;
+}
+.capDispatch.smallDispatch {
+  gap: 0;
+  justify-self: end;
+  width: 126px;
+}
+.capDispatch.smallDispatch select {
+  flex: none;
+  border-radius: 7px 0 0 7px;
+  width: 64px;
+  min-width: 64px;
+  padding: 0 22px 0 10px;
+  background-position: right 6px center;
+  height: 31px;
+  font-size: 12px;
+}
+.capDispatch.smallDispatch .btn {
+  background: #f2f1ff;
+  border: 1px solid #dcd9ff;
+  border-radius: 0 7px 7px 0;
+  padding: 0 7px;
+  min-height: 31px;
+  height: 31px;
+  color: #5845c4;
+  gap: 4px;
+  font-size: 12px;
+  box-shadow: none;
+}
+.capDispatch.smallDispatch .btn:hover {
+  background: #e3e0ff;
+}
+.capDispatchBox {
+  background: #f6f7ff;
+  border: 1px solid #e5e5f9;
+  border-radius: 12px;
+  margin: 12px 0;
+  padding: 14px;
+}
+.capDispatchBox p {
+  margin: 8px 0 0;
+}
+.capTicket textarea {
+  width: 100%;
+  min-height: 145px;
+}
+.capTicket .capReply {
+  background: #f5f6fa;
+  border-radius: 8px;
+  padding: 10px 14px;
+  color: var(--text);
+}
+.capTicket .capFlex {
+  gap: 12px;
+}
+.capRow .capProgress {
+  font-size: 12px;
+  justify-self: center;
+}
+@media (max-width: 1100px) {
+  .capRow {
+    gap: 8px;
+    grid-template-columns:
+      minmax(115px, 2fr) minmax(95px, 1fr) minmax(74px, 0.7fr) minmax(74px, 0.8fr)
+      126px;
+  }
+}
+@media (max-width: 940px) {
+  .capRow {
+    grid-template-columns: minmax(110px, 2fr) minmax(94px, 1fr) minmax(75px, 1fr) 126px;
+  }
+}
+@media (max-width: 730px) {
+  .capRow {
+    grid-template-columns: minmax(100px, 1fr) minmax(68px, 1fr) 126px;
+  }
+  .capRow .capUsage {
+    display: none;
+  }
+  .capRow.capHeader {
+    display: none;
+  }
+  .capItem {
+    grid-column: 1/-1;
+  }
+}

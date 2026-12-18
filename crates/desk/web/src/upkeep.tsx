@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { upkeepArtifacts, type Snapshot } from './artifacts'
+import { ProjectCapabilities } from './capabilities'
 import {
   Archive,
   ArrowRight,
@@ -472,6 +473,7 @@ export function UpkeepDetail({ p }: { p: Panel }) {
       </div>
       <h3>{u.title}</h3>
       <p className="upFull">{u.note || '还没有维护备注'}</p>
+      {active && !suggested && u.kind==='project' && <ProjectCapabilities upkeep={u} />}
       <dl>
         <dt>负责人</dt>
         <dd>

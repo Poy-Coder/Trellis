@@ -1,4 +1,5 @@
 import { mac } from './platform'
+import { DesktopOptions } from './desktopOptions'
 import { NextUp, Returns, SignalRow } from './focus'
 import { clients, supportsMcp } from './clients'
 import { useState } from 'react'
@@ -172,6 +173,7 @@ export function Overview() {
           </label>
         )}
       </Title>
+      {!quiet && <DesktopOptions prompt />}
       {data.errors.length > 0 && (
         <button className="warning" onClick={() => go('settings')}>
           <TriangleAlert size={16} />
@@ -354,6 +356,7 @@ export function Attention() {
               task: '任务',
               session: '会话',
               upkeep: '维护复核',
+              ...(tab==='capability'||plan.waiting.some(g=>g.primary.panel.type==='capability')?{capability:'能力复核'}:{}),
               inbox: 'Agent 建议',
               ...(deferred.length || tab === 'later' ? { later: '稍后 ' + deferred.length } : {}),
             }}
@@ -729,6 +732,7 @@ export function Settings() {
           接入 Agent
         </button>
       </Title>
+      <DesktopOptions />
       <section className="box config">
         <Section title="本地来源" />
         {agents.map((a) => {

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Handoff } from './handoff'
+import { CapabilityDetail, TaskCapabilities } from './capabilities'
 import { Checkpoint } from './focus'
 import { ReplyDraft } from './reply'
 import { clients, manualLookup, resumeCommand } from './clients'
@@ -63,6 +64,7 @@ import {
 import { Logo, DocRow, TaskRow, Progress, Empty, Filter, Section, State } from './common'
 
 const headings = {
+  capability: '能力详情',
   thread: '项目脉络',
   track: '跟进设置',
   checkpoint: '接续简报',
@@ -88,7 +90,7 @@ const headings = {
 }
 export function PanelView({ p, canBack }: { p: Panel; canBack: boolean }) {
   const { close, back, busy } = useDesk()
-  const drawer = ['session', 'task', 'memory', 'inbox', 'job', 'upkeep', 'checkpoint', 'thread'].includes(p.type)
+  const drawer = ['session', 'task', 'memory', 'inbox', 'job', 'upkeep', 'checkpoint', 'thread', 'capability'].includes(p.type)
   const ref = useRef<HTMLDivElement>(null)
   const form = [
     'track',
@@ -161,7 +163,9 @@ export function PanelView({ p, canBack }: { p: Panel; canBack: boolean }) {
           </header>
         )}
         <div className="sheetBody">
-          {p.type === 'thread' ? (
+          {p.type === 'capability' ? (
+            <CapabilityDetail id={p.id!} task={p.task} />
+          ) : p.type === 'thread' ? (
             <ThreadView id={p.id!} />
           ) : p.type === 'track' ? (
             <TrackEditor p={p} />
@@ -614,6 +618,7 @@ function RecognizedDetail({ t }: { t: Task }) {
       </div>
       <h3>{t.title}</h3>
       <TaskProject task={t} />
+      <TaskCapabilities t={t} />
       <div className="group">
         <Section title="标记进度">
           {t.localState && (
@@ -760,6 +765,7 @@ function TaskDetail({ p }: { p: Panel }) {
       </div>
       <h3>{t.title}</h3>
       <TaskProject task={t} />
+      <TaskCapabilities t={t} />
       <div className="statusActions">
         {Object.entries(tasks)
           .filter(([k]) => k !== t.status)

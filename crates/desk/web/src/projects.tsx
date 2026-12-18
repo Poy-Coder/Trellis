@@ -27,6 +27,7 @@ import { customId, defaultRule, watchId, type Thread, type Rule } from './projec
 import type { FollowUp } from './projectModel'
 import { safe } from './recall'
 import './projects.css'
+import { ProjectCapabilities } from './capabilities'
 
 const view = (d: Desk, p: Thread) => d.open({ type: 'thread', id: p.id })
 const settings = (d: Desk, t: Task, w?: FollowUp) =>
@@ -379,6 +380,7 @@ export function ThreadView({ id }: { id: string }) {
         {[...p.bases].join(' · ')}
       </div>
       <p className="sub">原任务、会话和进度分别保留。可在跟进设置中手动调整关联。</p>
+      {!p.solo && <ProjectCapabilities id={id} />}
       {separate.map((g) => (
         <AlertRow key={g.id} a={g.primary} />
       ))}

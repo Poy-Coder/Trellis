@@ -22,7 +22,7 @@ use windows::{
                 RegisterWindowMessageW, SendMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
                 HMENU, ICON_SMALL, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, TPM_NONOTIFY,
                 TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_GETICON, WM_LBUTTONDBLCLK, WM_NCDESTROY,
-                WM_NULL, WM_RBUTTONUP,
+                WM_ENDSESSION, WM_NULL, WM_RBUTTONUP,
             },
         },
     },
@@ -93,6 +93,7 @@ const EXIT: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    WebViewFailed(i32),
     Show,
     Menu,
     Reinstall,
@@ -128,6 +129,9 @@ unsafe extern "system" fn callback(
     subclass_id: usize,
     taskbar: usize,
 ) -> LRESULT {
+    if msg == WM_ENDSESSION && w.0 != 0 {
+        crate::diagnostics::event("windows_session_ending");
+    }
     if let Some(action) = notification(msg, w.0, l.0 as u32, taskbar as u32) {
         let _ = SENDER.try_with(|cell| {
             if let Ok(proxy) = cell.try_borrow() {

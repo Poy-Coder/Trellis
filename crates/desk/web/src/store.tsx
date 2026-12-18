@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react'
+import { buildCapabilities, type Inventory, type Order } from './capabilityModel'
 import { buildPlan, type Timer } from './attention'
 import { buildProjects, projectSignals, type Tracking } from './projectModel'
 import { newActions, reconcile, type Activity, type Observation } from './autoReview'
@@ -110,6 +111,8 @@ export type Item = {
   evidence: string[]
 }
 export type Data = {
+  windows?: { offer: boolean; recording: boolean; previous?: { pid: number; utc: string } | null }
+  capabilities?: Inventory | null
   activity?: Activity | null
   review?: {
     as_of: string
@@ -129,6 +132,7 @@ export type Data = {
   directory: string
   errors: { id: string; error: string }[]
   hub: {
+    capability_orders?: Order[]
     server: { demo: boolean; endpoint: string }
     agents: Agent[]
     tasks: Task[]
@@ -178,11 +182,13 @@ export type ArtifactFilter = {
   source?: string
 }
 export type Panel = {
+  capability?: string
   decision?: boolean
   confirmStatus?: string
   ref?: UpkeepRef
   task?: string
   type:
+    | 'capability'
     | 'track'
     | 'thread'
     | 'checkpoint'
@@ -231,6 +237,7 @@ export const inboxNames: Record<string, string> = {
   progress: '进度反馈',
 }
 export type Page =
+  | 'capabilities'
   | 'projects'
   | 'upkeep'
   | 'overview'
@@ -243,6 +250,7 @@ export type Page =
   | 'artifacts'
   | 'resume'
 export const pages: Record<Page, string> = {
+  capabilities: '技能与插件',
   projects: '项目跟进',
   upkeep: '长期维护',
   artifacts: '产物与清理',
@@ -724,8 +732,10 @@ export function index(data: Data) {
   }
   const inputs = { data, recent, upkeep, sessions, taskAgent, taskSessions, sessionTasks }
   const projects = buildProjects(inputs, alerts)
+  const capabilities = buildCapabilities(inputs, projects, alerts)
   const plan = buildPlan({ ...inputs, alerts })
   return {
+    capabilities,
     projects: { ...projects, ...projectSignals(projects, plan.waiting) },
     plan,
     upkeep,

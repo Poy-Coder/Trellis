@@ -69,6 +69,15 @@ MyAgents、DSH、Codex、Claude Code、Gemini CLI、OpenCode、WorkBuddy 和豆�
 
 工作台本机的暂存、专注记录和手写笔记由桌面端单独保存。其他 Agent 不能通过上述 Hub 接口直接读取这些本机数据。
 
+## 接手技能与插件工单
+
+用户在「技能与插件」明确派发后，只有目标客户端的 MCP 身份能通过现有工具查看或处理这张工单。请使用对应客户端自己的接入配置。以下步骤只用于用户要求处理的维护工作。
+
+1. 用 `get_context` 查看 `capability_orders`。没有在办工单时省略此字段。它只展示本端最近的待接手、处理中和阻塞工单，最多 12 项。
+2. 用 `get_resume_packet` 传入对应的 `task_id`，核对 `task.instruction`、`mode`、`fingerprint` 及当前状态。只对待接手工单调用 `claim_task`。如果认领失败，先刷新状态，避免重复执行。
+3. 在原端核对安装范围、依赖和备份。需要额外授权时先暂停。用 `report_progress` 提交 `task_id`、`status` 和不超过 500 字的 `summary`，说明处理结果、验证方法和恢复办法。不要附加令牌、命令输出或日志。可用状态为 `doing`、`blocked`、`review` 和 `done`。后两者都只进入待验收。
+4. 无法继续时用 `release_task` 退回原端队列。维护工单不转派给其他 Agent。普通任务的交接和验收规则保持不变。
+
 ## 排查连接
 
 - 无法连接时，先确认 Hub 和客户端使用相同的模式及端口。可在本机执行 `Invoke-RestMethod http://127.0.0.1:17873/api/health` 查看正式服务是否就绪。使用自定义端口时同步调整地址。

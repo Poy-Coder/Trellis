@@ -58,10 +58,10 @@ def main() -> int:
         shutil.copyfile(args.bin_dir / "hubd.exe", folder / "hubd.exe")
         number = port()
         with service(folder, "hubd.exe", number, "--port", number) as base:
-            return exercise(base, args.agent)
+            return exercise(base, args.agent, maintenance=True)
 
 
-def exercise(base: str, agent: str) -> int:
+def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
     request = client(base)
     status, health = request("GET", "/api/health")
     if (status != 200 or health.get("name") != "Trellis Hub"
@@ -126,6 +126,31 @@ def exercise(base: str, agent: str) -> int:
     context = call("get_context")
     assert context and context["you"]["name"], context
     print("get_context ->", len(context["active_tasks"]), "active tasks for", context["you"]["name"])
+
+    if maintenance and agent in ("codex", "myagents", "workbuddy", "claude-code"):
+        target = dict(entry="demo-budget", agent=agent, kind="skill", name="季度报表",
+                      origin="skills/demo/SKILL.md", scope="", version="1", mode="enabled",
+                      fingerprint="a" * 64, action="optimize", protected=True, dependents=1)
+        status, created = request("POST", "/api/capability-orders", {"op":"create","target":target})
+        assert status == 200
+        order_id = created["order"]["id"]
+        assert order_id in created["prompt"]
+        pending = call("get_context")
+        assert pending["capability_orders"][0]["task_id"] == order_id
+        assert all(t["id"] != order_id for t in pending["active_tasks"])
+        assert call("get_resume_packet", {"task_id":order_id})["task"]["instruction"] == created["prompt"]
+        assert call("claim_task", {"task_id":order_id})["task"]["status"] == "doing"
+        report = call("report_progress", {"task_id":order_id,"status":"done",
+                                         "summary":"演示验证已完成，无实际改动"})
+        assert report["task"]["status"] == "review"
+        assert not call("get_context").get("capability_orders")
+        _, desk = request("GET", "/api/state?capability_orders=true")
+        review = desk["capability_orders"][0]
+        assert review["status"] == "review" and review["id"] == order_id
+        status, resolved = request("POST", "/api/capability-orders", {
+            "op":"resolve", "id":order_id, "revision":review["revision"], "decision":"accept"})
+        assert status == 200 and resolved["order"]["status"] == "done"
+        print("PASS dedicated maintenance delivery, claim, report, desktop review and acceptance")
 
     task = next((t for t in context["active_tasks"] if t["status"] == "todo"), None)
     assert task, "demo data has no todo task"
