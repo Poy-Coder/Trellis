@@ -89,7 +89,7 @@ namespace TrellisSetup {{
     }}
 }}""", encoding="utf-8")
         sources = [SOURCES / name for name in ("Payload.cs", "Location.cs", "Legacy.cs", "Transaction.cs",
-                                               "Integration.cs", "Window.cs")]
+                                               "UpgradeBackup.cs", "Integration.cs", "Window.cs")]
         args = ["/target:winexe", "/main:TrellisSetup.Program"]
         if tests:
             sources.append(SOURCES / "Tests.cs")

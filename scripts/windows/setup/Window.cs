@@ -198,7 +198,7 @@ namespace TrellisSetup
             else if (update)
             {
                 intro.Text = same ? "保留原数据，检查并修复程序文件" : "原地升级，保留数据和快捷方式";
-                detail.Text = "请先保存工作。安装器会关闭此目录的工作台和 Hub，备份数据库，再替换程序文件。";
+                detail.Text = "请先保存工作。安装器会关闭此目录的工作台和 Hub，备份数据库后再更新。成功后保留最近 3 份可验证的自动备份。";
             }
             else
             {

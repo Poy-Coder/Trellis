@@ -149,50 +149,6 @@ namespace TrellisSetup
             Cleanup(work);
         }
 
-        private static void Backup(string root)
-        {
-            string data = Path.Combine(root, "data");
-            Location.CheckEntry(data, true);
-            if (!Directory.Exists(data)) return;
-            string parent = Path.Combine(data, "backups");
-            Location.CheckEntry(parent, true);
-            string backup = Path.Combine(parent, "upgrade-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") +
-                "-" + Guid.NewGuid().ToString("N").Substring(0, 8));
-            // With the old instances stopped, hold every DB and its journal
-            // exclusively for the copy. SHM indexes are rebuilt by SQLite.
-            var files = new Dictionary<string, FileStream>();
-            try
-            {
-                var names = new[] { "desk.db", "trellis.db", "demo.db", "desk-demo.db" }
-                    .SelectMany(db => new[] { db, db + "-wal", db + "-journal" })
-                    .Concat(new[] { "history-review.json", "review-roots.json" });
-                foreach (var name in names)
-                {
-                    string file = Path.Combine(data, name);
-                    Location.CheckEntry(file, false);
-                    if (File.Exists(file))
-                        files.Add(name, new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None));
-                }
-                if (files.Count == 0) return;
-                Directory.CreateDirectory(backup);
-                foreach (var item in files)
-                {
-                    string dest = Path.Combine(backup, item.Key);
-                    using (var output = new FileStream(dest, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    {
-                        item.Value.CopyTo(output);
-                        output.Flush(true);
-                    }
-                    item.Value.Position = 0;
-                    Payload.Require(Payload.Hash(item.Value) == Payload.HashFile(dest), "备份校验失败，请检查磁盘空间。");
-                }
-            }
-            finally
-            {
-                foreach (var input in files.Values) input.Dispose();
-            }
-        }
-
         internal static bool Current(Payload payload, Location target)
         {
             return !target.Pending && target.Installed == payload.Version &&
@@ -253,6 +209,7 @@ namespace TrellisSetup
                 throw;
             }
 
+            UpgradeBackup backup = null;
             try
             {
                 if (target.Installed != null)
@@ -260,7 +217,7 @@ namespace TrellisSetup
                     progress("关闭所选目录的工作台和 Hub");
                     stop();
                     progress("备份原有数据库");
-                    Backup(root);
+                    backup = UpgradeBackup.Create(root);
                 }
                 progress("正在安装 Trellis " + Build.Version);
                 if (retired != null)
@@ -287,6 +244,7 @@ namespace TrellisSetup
                 throw;
             }
             Cleanup(work);
+            if (backup != null) backup.Commit();
         }
     }
 }

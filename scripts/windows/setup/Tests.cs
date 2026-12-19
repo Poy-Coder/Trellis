@@ -231,6 +231,81 @@ namespace TrellisSetup
             finally { StopTestHub(reopened); }
         }
 
+        private static void BackupRetention()
+        {
+            string path = Join("升级备份");
+            Install(path);
+            string data = Path.Combine(path, "data");
+            string parent = Path.Combine(data, "backups");
+            string db = Path.Combine(data, "desk.db");
+            string intro = Path.Combine(path, "START-HERE.txt");
+            string legacy = Path.Combine(parent, "upgrade-20200101-010101-1234abcd");
+            Directory.CreateDirectory(legacy);
+            File.WriteAllText(Path.Combine(legacy, "desk.db"), "manual");
+            File.WriteAllText(Path.Combine(data, "desk.db-wal"), "wal");
+            File.WriteAllText(Path.Combine(data, "review-roots.json"), "[]");
+
+            Func<string, string> upgrade = value => {
+                File.WriteAllText(intro, "Trellis 0.0.1  ·  Windows x64");
+                File.WriteAllText(db, value);
+                var before = Directory.GetDirectories(parent);
+                Install(path);
+                string folder = Directory.GetDirectories(parent).Except(before).Single();
+                Assert(File.ReadAllText(Path.Combine(folder, "desk.db")) == value &&
+                    File.ReadAllText(Path.Combine(folder, "desk.db-wal")) == "wal", "backup content");
+                return folder;
+            };
+            var first = upgrade("one");
+            var second = upgrade("two");
+            var third = upgrade("three");
+            Assert(Directory.GetDirectories(parent).Length == 4, "early pruning");
+            Install(path);
+            Assert(Directory.GetDirectories(parent).Length == 4, "no-op repair made another backup");
+
+            File.WriteAllText(intro, "Trellis 0.0.1  ·  Windows x64");
+            var prior = Directory.GetDirectories(parent);
+            Reject<IOException>(() => Transaction.Install(contents, new Location(path), () => { }, stage => {
+                if (stage == "核对已安装的版本") throw new IOException("failed after backup");
+            }));
+            string failed = Directory.GetDirectories(parent).Except(prior).Single();
+            Assert(prior.All(Directory.Exists), "failed upgrade pruned usable backups");
+            var fourth = upgrade("four");
+            Assert(!Directory.Exists(first) && Directory.Exists(second) && Directory.Exists(third) &&
+                Directory.Exists(fourth) && Directory.Exists(failed), "wrong retention after rollback");
+
+            File.WriteAllText(Path.Combine(second, "desk.db"), "edited");
+            File.WriteAllText(Path.Combine(third, "personal.txt"), "keep");
+            var renamed = Path.Combine(parent, "upgrade-20200101-000000-aaaaaaaa");
+            Directory.Move(fourth, renamed);
+            var fifth = upgrade("five");
+            var sixth = upgrade("six");
+            var seventh = upgrade("seven");
+            using (File.Open(Path.Combine(fifth, "review-roots.json"), FileMode.Open, FileAccess.Read, FileShare.None))
+                upgrade("eight");
+            Assert(File.ReadAllText(Path.Combine(fifth, "desk.db")) == "five", "partial cleanup of locked backup");
+            upgrade("nine");
+            Assert(!Directory.Exists(fifth) && !Directory.Exists(sixth) && Directory.Exists(seventh),
+                "expired backups not retried after unlock");
+            Directory.CreateDirectory(Path.Combine(seventh, "notes"));
+            var damaged = upgrade("ten");
+            File.WriteAllText(Path.Combine(damaged, "Trellis-backup-v1.txt"), "incomplete");
+            var incomplete = upgrade("eleven");
+            File.Delete(Path.Combine(incomplete, "desk.db-wal"));
+            upgrade("twelve");
+            upgrade("thirteen");
+            upgrade("fourteen");
+            Assert(File.Exists(Path.Combine(seventh, "desk.db")) &&
+                File.Exists(Path.Combine(damaged, "desk.db")) &&
+                File.Exists(Path.Combine(incomplete, "desk.db")), "partial or altered backup pruned");
+            Assert(File.ReadAllText(Path.Combine(second, "desk.db")) == "edited" &&
+                File.ReadAllText(Path.Combine(third, "personal.txt")) == "keep" &&
+                File.ReadAllText(Path.Combine(third, "desk.db")) == "three" &&
+                File.ReadAllText(Path.Combine(renamed, "desk.db")) == "four" &&
+                File.ReadAllText(Path.Combine(legacy, "desk.db")) == "manual" &&
+                Directory.Exists(failed), "unmanaged or modified backup touched");
+            Console.WriteLine("PASS last three verified backups, rollback, locked, modified, renamed and legacy folders");
+        }
+
         private static void Historical(string target)
         {
             var version = new Version(Path.GetFileName(target).Substring("portable-".Length));
@@ -271,6 +346,7 @@ namespace TrellisSetup
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                BackupRetention();
                 foreach (string path in Directory.GetDirectories(root, "portable-*")) Historical(path);
                 Screenshot("fresh", new List<Location>());
                 string other = Join("另一份 安装");
