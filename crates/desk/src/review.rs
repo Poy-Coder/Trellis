@@ -1,5 +1,6 @@
 //! Local incremental evidence. Never write to a client workspace, and never
 //! treat a turn ending or a file timestamp as a completion receipt.
+use crate::records::{field, rows};
 use crate::{artifacts, handoff, identity, App};
 use anyhow::{ensure, Result};
 use chrono::{DateTime, Local, Utc};
@@ -122,12 +123,6 @@ struct Cursor {
     partial: bool,
 }
 
-fn field<'a>(v: &'a Value, k: &str) -> &'a str {
-    v[k].as_str().unwrap_or_default()
-}
-fn rows(v: &Value) -> &[Value] {
-    v.as_array().map_or(&[], Vec::as_slice)
-}
 fn text(s: &str) -> Option<String> {
     let s = s.trim().trim_matches('*').trim();
     (s.chars().count() <= 160 && handoff::review_safe(s)).then(|| s.to_owned())
@@ -865,7 +860,7 @@ fn project_files(
     if !config.try_exists()? {
         return Ok(vec![]);
     }
-    let entries: Vec<Value> = serde_json::from_slice(&storage::read_limited(&config, 64 * 1024)?)?;
+    let entries: Vec<Value> = storage::read_json(&config, 64 * 1024)?;
     let roots = entries
         .into_iter()
         .take(32)
@@ -1187,7 +1182,7 @@ fn review(app: &App, requested: HashSet<String>) -> Result<()> {
             json!({"agent":agent,"context":context,"workspace":workspace,"path":name,"at":stamp}),
             || {
                 Some(Evidence::memory(
-                    &String::from_utf8(storage::read_limited(&path, 2 * 1024 * 1024).ok()?).ok()?,
+                    &storage::read_text(&path, 2 * 1024 * 1024).ok()?,
                 ))
             },
         );

@@ -522,8 +522,8 @@ fn exercise_workspace(app: &App, s: &Snapshot) -> Result<()> {
         screen.display(op, p, v);
     }
     screen.snapshot = Arc::new(Snapshot {
+        report: follow::analyze(&snapshot, 0),
         data: snapshot,
-        report: Report::default(),
     });
     let ctx = egui::Context::default();
     for i in 0..PAGES.len() {

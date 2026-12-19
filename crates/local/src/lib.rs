@@ -1,22 +1,14 @@
 //! Local policies shared by the desktop and Hub. Wire types stay in hub-core.
-pub mod bridge;
-pub mod documents;
-pub mod experience;
 pub mod association;
+pub mod bridge;
+pub mod client_paths;
+pub mod clients;
+pub mod documents;
+pub mod evidence;
+pub mod experience;
 pub mod model_endpoint;
 pub mod privacy;
 pub mod storage;
-
-/// A local handoff can target a read-only client. A Hub grant requires MCP.
-pub const MCP_CLIENTS: &[&str] = &[
-    "codex",
-    "myagents",
-    "claude-code",
-    "workbuddy",
-    "dsh",
-    "gemini-cli",
-    "opencode",
-];
 
 pub const ACTIVITY_WINDOW_MS: i64 = 15 * 60 * 1000;
 
@@ -26,19 +18,29 @@ pub fn recent_activity(now: i64, at: i64) -> bool {
 
 // Only the Hub generates these IDs. A matching ID is never authentication.
 pub fn custom_mcp(id: &str) -> bool {
-    id.strip_prefix("mcp-").is_some_and(|s| {
-        s.len() == 32
+    generated_id(id, "mcp-", 32)
+}
+
+pub fn reserved_source(id: &str) -> bool {
+    supports_handoff(id)
+        || generated_id(id, "mapped-", 16)
+        || matches!(id, "all" | "local" | "__proto__" | "constructor")
+}
+
+fn generated_id(id: &str, prefix: &str, digits: usize) -> bool {
+    id.strip_prefix(prefix).is_some_and(|s| {
+        s.len() == digits
             && s.bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
 
 pub fn supports_mcp(id: &str) -> bool {
-    MCP_CLIENTS.contains(&id) || custom_mcp(id)
+    clients::builtin(id).is_some_and(|c| c.mcp) || custom_mcp(id)
 }
 
 pub fn supports_handoff(id: &str) -> bool {
-    supports_mcp(id) || id == "doubao"
+    clients::builtin(id).is_some() || custom_mcp(id)
 }
 
 pub fn is_sha256(value: &str) -> bool {

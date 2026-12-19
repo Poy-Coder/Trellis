@@ -53,5 +53,5 @@ python scripts/trellis_feed.py --demo --agent writer --session s-2 --state activ
 - 直接写 JSON 时可以省略 `question_id`。工作台会参考问题说明、消息数和会话主题。明确的「等财务提供数据」会归到「待处理 → 等待反馈」，「请你确认是否附上原始数据」仍会提醒。涉及多人、任务归属不明或有其他异常时，独立阻塞仍需要查看。
 - 每次提供 `--agent`、`--session` 和 `--state`，新会话还需 `--title`。显示名 `--name` 默认采用来源 ID。状态可选 `active` 进行中、`waiting` 待确认、`failed` 失败、`done` 完成、`idle` 空闲或 `unknown` 未知。状态变化时会清空旧说明，可用 `--detail` 写入新说明。
 - 同一来源下每段会话使用独立且稳定的 ID。记忆的三个参数需一起提供，同一记忆 ID 会更新原记录，不能借此覆盖其他会话的记忆。文件保存最新状态，不保留版本，也不会自动修改 Hub 任务进度。
-- 来源 ID 限 1 至 48 个小写英文字母、数字、短横线或下划线。请避开内置来源 `codex`、`myagents`、`dsh`、`claude-code`、`gemini-cli`、`opencode`、`workbuddy`、`doubao`、系统保留名和 Windows 设备名。会话 ID 最长 1024 字节。桌面端最多扫描 64 个 JSON 文件，每个上限 8 MiB。
+- 来源 ID 限 1 至 48 个小写英文字母、数字、短横线或下划线。请避开内置来源 `codex`、`myagents`、`dsh`、`claude-code`、`gemini-cli`、`opencode`、`workbuddy`、`doubao`、系统保留名和 Windows 设备名。`mcp-` 后接 32 位小写十六进制数、`mapped-` 后接 16 位小写十六进制数，分别保留给已注册客户端和本地映射。会话 ID 最长 1024 字节。桌面端最多扫描 64 个 JSON 文件，每个上限 8 MiB。
 - 同一脚本的并发写入通过同名 `.lock` 文件互斥，更新采用临时文件原子替换。避免同时用其他程序直接改写。时间自动使用本机 UTC，格式为 RFC 3339。命令行和文件均可能保留明文，请勿传入密码、令牌或完整对话。

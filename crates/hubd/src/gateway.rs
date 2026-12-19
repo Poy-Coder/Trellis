@@ -14,7 +14,7 @@ pub struct Gate {
     pub host: String,
     pub key: BootKey,
 }
-fn header_once<'a>(h: &'a HeaderMap, key: &str) -> Option<&'a str> {
+pub(crate) fn header_once<'a>(h: &'a HeaderMap, key: &str) -> Option<&'a str> {
     let mut values = h.get_all(key).iter();
     let value = values.next()?.to_str().ok()?;
     values.next().is_none().then_some(value)
@@ -71,11 +71,8 @@ pub async fn guard(
                 );
             }
         }
-        "/mcp" => {
-            if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
-                return StatusCode::UNAUTHORIZED.into_response();
-            }
-        }
+        // The MCP endpoint verifies a single per-agent bearer credential.
+        crate::mcp::PATH | crate::mcp::PATH_SLASH => {}
         _ => {
             let signed = nonce
                 .zip(header_once(headers, bridge::AUTH))

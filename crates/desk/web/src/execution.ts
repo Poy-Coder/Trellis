@@ -1,3 +1,4 @@
+import { sourceKey, sessionKey } from './identity'
 import type { Task, Data } from './store'
 import type { Thread } from './projectLinks'
 import { pathKey, requestTime, sameDeliverable } from './evidence'
@@ -101,10 +102,9 @@ function applies(fact: Decision, t: Task) {
 export function projectConstraints(data: Data, projects: Iterable<Thread>) {
   const all = [...projects]
   const owners = new Map<string, Set<string>>()
-  const key = (agent: string, id: string) => JSON.stringify([agent, id])
   for (const p of all)
     for (const s of p.sessions) {
-      const id = key(s.agent, s.id)
+      const id = sessionKey(s)
       if (!owners.has(id)) owners.set(id, new Set())
       owners.get(id)!.add(p.id)
     }
@@ -119,7 +119,7 @@ export function projectConstraints(data: Data, projects: Iterable<Thread>) {
       Date.parse(e.at) > Date.parse(e.seen) + 60000
     )
       continue
-    const id = key(e.agent, e.session)
+    const id = sourceKey(e.agent, e.session)
     if (!bySession.has(id)) bySession.set(id, [])
     bySession
       .get(id)!
@@ -129,7 +129,7 @@ export function projectConstraints(data: Data, projects: Iterable<Thread>) {
   for (const p of all) {
     const facts: Decision[] = []
     for (const s of p.sessions) {
-      const id = key(s.agent, s.id)
+      const id = sessionKey(s)
       for (const fact of bySession.get(id) || []) {
         if (
           owners.get(id)?.size === 1 ||

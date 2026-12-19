@@ -57,7 +57,7 @@
 .resumeGrid {
   display: grid;
   gap: 15px;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
 }
 .resumeGrid + .resumePending {
   margin-top: 28px;
@@ -65,15 +65,7 @@
   padding-top: 21px;
 }
 .resumePendingHead {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 4px 14px;
   margin-bottom: 13px;
-}
-.resumePendingHead span {
-  color: #626d81;
-  font-size: 13px;
 }
 .mirrorLink {
   align-self: flex-start;
@@ -153,15 +145,30 @@
   margin-bottom: 12px;
   gap: 6px;
 }
+.resumeEntry .resumeBrief {
+  align-self: flex-start;
+  justify-content: flex-start;
+  max-width: 100%;
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.resumeBrief svg {
+  flex-shrink: 0;
+}
 .resumeOps {
   margin-top: auto;
-  justify-content: space-between;
+  gap: 4px;
   border-top: 1px solid var(--line);
-  padding-top: 12px;
+  padding-top: 8px;
 }
 .resumeOps .textBtn {
-  font-size: 12px;
-  gap: 4px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.resumeOps .ico {
+  width: 28px;
+  height: 28px;
 }
 .resumeDates {
   margin: 12px 0 16px;

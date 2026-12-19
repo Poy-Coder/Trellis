@@ -6,6 +6,8 @@ use std::sync::Arc;
 mod local;
 #[path = "preflight.rs"]
 pub(in crate::db) mod preflight;
+#[path = "recognition.rs"]
+mod recognition;
 #[path = "transfer.rs"]
 mod transfer;
 pub(super) use transfer::{hint, Transfer};
@@ -32,6 +34,7 @@ pub(in crate::db) fn init(c: &Connection) -> Result<()> {
         CREATE TRIGGER IF NOT EXISTS revoke_learner AFTER UPDATE OF token ON agents WHEN OLD.token IS NOT NEW.token
         BEGIN DELETE FROM learner_jobs WHERE task IN(SELECT id FROM tasks WHERE driver_agent=OLD.id); END;")?;
     transfer::init(c)?;
+    recognition::init(c)?;
     preflight::init(c)
 }
 fn binding(c: &Connection) -> Result<Option<(String, String)>> {
@@ -75,6 +78,9 @@ pub(super) fn configure(c: &Connection, p: &Value) -> Result<()> {
     )?;
     disable(c)?;
     c.execute("INSERT INTO learner_binding VALUES(1,?1,?2)", [id, rev])?;
+    if p["recognition"] == true {
+        c.execute("INSERT INTO recognition_opt(singleton) VALUES(1)", [])?;
+    }
     if p["transfer"] == true {
         c.execute("INSERT INTO learner_transfer_grant VALUES(1)", [])?;
         if p["preflight"] == true {
@@ -93,6 +99,9 @@ pub(super) fn status(c: &Connection) -> Result<Value> {
         };
         out = json!({"enabled":true,"profile":profile.ok(),"transfer":transfer::granted(c)?});
         out["preflight"] = json!(preflight::enabled_for(c)?);
+        out["paused"] = json!(out["profile"].is_null() || calls_paused(c)?);
+        out["recognition"] = json!(recognition::scope(c)?.is_some());
+        out["recognition_stats"] = recognition::stats(c)?;
         let mut q=c.prepare("SELECT state,count(*) FROM delivery_checks WHERE created>=unixepoch()-604800 GROUP BY state")?;
         let mut rows = q.query([])?;
         while let Some(row) = rows.next()? {
@@ -193,6 +202,58 @@ struct Job {
     input: Value,
     existing: Option<(String, u32)>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallFailure {
+    Unavailable,
+    Failed,
+}
+
+impl CallFailure {
+    fn from_request(error: anyhow::Error) -> Self {
+        match error.downcast_ref::<crate::model::HttpStatus>() {
+            Some(crate::model::HttpStatus(401 | 403)) => Self::Unavailable,
+            _ => Self::Failed,
+        }
+    }
+
+    fn report(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Unavailable => ("unavailable", "配置不可用，已暂停"),
+            Self::Failed => ("failed", "调用失败"),
+        }
+    }
+}
+
+enum Purpose {
+    Delivery,
+    Background,
+}
+
+fn calls_paused(c: &Connection) -> Result<bool> {
+    Ok(c.prepare(
+        "SELECT 1 FROM learner_jobs WHERE state='unavailable'
+         UNION ALL SELECT 1 FROM learner_suggestions WHERE state='unavailable'
+         UNION ALL SELECT 1 FROM delivery_checks WHERE state='unavailable'
+         UNION ALL SELECT 1 FROM recognition_cache WHERE state='unavailable' LIMIT 1",
+    )?
+    .exists([])?)
+}
+
+// Called in the same immediate transaction that reserves the job. Background
+// requests share the first half of the daily quota with delivery reviews.
+fn can_call(c: &Connection, purpose: Purpose) -> Result<bool> {
+    let limit = match purpose {
+        Purpose::Delivery => 12,
+        Purpose::Background => 6,
+    };
+    let used: i64 = c.query_row(
+        "SELECT COUNT(*) FROM learner_calls WHERE at>unixepoch()-86400",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(used < limit && !calls_paused(c)?)
+}
+
 fn next(c: &Connection) -> Result<Option<Job>> {
     let Some((id, revision)) = binding(c)? else {
         return Ok(None);
@@ -206,9 +267,7 @@ fn next(c: &Connection) -> Result<Option<Job>> {
         [now - 7 * 86400],
     )?;
     c.execute("DELETE FROM learner_calls WHERE at<=?1", [now - 86400])?;
-    if c.prepare("SELECT 1 FROM learner_jobs WHERE state='unavailable' UNION ALL SELECT 1 FROM learner_suggestions WHERE state='unavailable' UNION ALL SELECT 1 FROM delivery_checks WHERE state='unavailable'")?
-        .exists([])?
-    {
+    if !can_call(c, Purpose::Delivery)? {
         return Ok(None);
     }
     c.execute(
@@ -219,8 +278,8 @@ fn next(c: &Connection) -> Result<Option<Job>> {
         .query_row(
             "SELECT j.task,j.token,j.input FROM learner_jobs j JOIN tasks t ON j.task=t.id
         WHERE j.state='pending' AND t.status='done' AND t.driver_agent IS NOT NULL
-        AND (SELECT COUNT(*) FROM learner_calls WHERE at>?1)<12 ORDER BY j.created,j.rowid LIMIT 1",
-            [now - 86400],
+        ORDER BY j.created,j.rowid LIMIT 1",
+            [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
@@ -363,6 +422,17 @@ impl Store {
             profiles::learning_config(&self.lock(), id, revision)
         }
     }
+    fn learner_call<T>(
+        &self,
+        id: &str,
+        revision: &str,
+        invoke: impl FnOnce(&hub_core::ModelConfig) -> Result<T>,
+    ) -> std::result::Result<T, CallFailure> {
+        let cfg = self
+            .learner_config(id, revision)
+            .map_err(|_| CallFailure::Unavailable)?;
+        invoke(&cfg).map_err(CallFailure::from_request)
+    }
     fn learn_once(&self) -> Result<()> {
         if self.demo {
             return Ok(());
@@ -378,51 +448,39 @@ impl Store {
             let Some(j) = j else { return Ok(()) };
             j
         };
-        let cfg = self.learner_config(&j.id, &j.revision);
-        let unavailable = cfg.is_err();
-        let result = cfg.and_then(|cfg| {
+        let result = self.learner_call(&j.id, &j.revision, |cfg| {
             ensure!(
                 self.lock().prepare("SELECT 1 FROM learner_jobs JOIN learner_binding WHERE token=?1 AND state='running' AND profile=?2 AND revision=?3")?.exists(params![j.token,j.id,j.revision])?,
                 "授权已变更"
             );
-            infer(&cfg, &j.input)
+            infer(cfg, &j.input)
         });
         let mut g = self.lock();
         let mut tx = g.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let state = match result {
-            Err(e)
-                if unavailable
-                    || matches!(
-                        e.to_string().as_str(),
-                        "模型返回 HTTP 401" | "模型返回 HTTP 403"
-                    ) =>
-            {
-                "unavailable"
-            }
-            Err(_) => "failed",
+        let (state, label) = match result {
+            Err(failure) => failure.report(),
             Ok(d) => {
                 let sp = tx.savepoint()?;
-                match apply(&sp, &j, d) {
+                let state = match apply(&sp, &j, d) {
                     Ok(s) => {
                         sp.commit()?;
                         s
                     }
                     Err(_) => "rejected",
-                }
+                };
+                let label = match state {
+                    "trial" => "已提炼，待试用",
+                    "matched" => "核验到复用线索",
+                    "skipped" => "证据不足",
+                    _ => "结果未通过核对",
+                };
+                (state, label)
             }
         };
         tx.execute(
             "UPDATE learner_jobs SET state=?1 WHERE token=?2 AND state='running'",
             params![state, j.token],
         )?;
-        let label = match state {
-            "trial" => "已提炼，待试用",
-            "matched" => "核验到复用线索",
-            "skipped" => "证据不足",
-            "unavailable" => "配置不可用，已暂停",
-            "failed" => "调用失败",
-            _ => "结果未通过核对",
-        };
         discovery::log(
             &tx,
             "工作经验助手",
@@ -440,6 +498,44 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn model_authorization_is_typed_and_transient_errors_do_not_disable_it() {
+        for status in [401, 403, 408, 429, 500, 503] {
+            let e = anyhow::Error::new(crate::model::HttpStatus(status)).context("调用模型");
+            let failure = CallFailure::from_request(e);
+            assert_eq!(
+                failure == CallFailure::Unavailable,
+                matches!(status, 401 | 403)
+            );
+        }
+        let text = anyhow::anyhow!("模型返回 HTTP 401");
+        assert_eq!(CallFailure::from_request(text), CallFailure::Failed);
+    }
+
+    #[test]
+    fn all_callers_share_pause_and_reserve_half_the_quota_for_deliveries() -> Result<()> {
+        let db = Store::open(std::path::Path::new(":memory:"), false)?;
+        let c = db.lock();
+        c.execute("INSERT INTO learner_calls VALUES(unixepoch()-86400)", [])?;
+        for used in 0..=12 {
+            assert_eq!(can_call(&c, Purpose::Background)?, used < 6);
+            assert_eq!(can_call(&c, Purpose::Delivery)?, used < 12);
+            c.execute("INSERT INTO learner_calls VALUES(unixepoch())", [])?;
+        }
+        c.execute("DELETE FROM learner_calls", [])?;
+        c.execute("INSERT INTO learner_binding VALUES(1,'fixture','1')", [])?;
+        c.execute("INSERT INTO recognition_opt(singleton) VALUES(1)", [])?;
+        c.execute(
+            "INSERT INTO recognition_cache(hash,state) VALUES('test','unavailable')",
+            [],
+        )?;
+        assert!(!can_call(&c, Purpose::Background)?);
+        assert!(!can_call(&c, Purpose::Delivery)?);
+        disable(&c)?;
+        assert!(!calls_paused(&c)?);
+        Ok(())
+    }
+
     fn replay(sample: &Value) -> Result<()> {
         let db = Store::open(std::path::Path::new(":memory:"), false)?;
         let a = query_agents(&db.lock())?

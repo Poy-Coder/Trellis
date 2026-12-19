@@ -130,7 +130,8 @@ def exercise(page, screenshots):
 
     project.locator(".upTitle").click()
     expect(dialog).to_contain_text("自动关联")
-    task = dialog.locator(".upTask").filter(has_text="测试切换班次")
+    title = "测试切换班次"
+    task = dialog.locator(".upTask").filter(has_text=title)
     status = task.locator("select.taskStatusSelect")
     expect(status).to_have_value("todo")
     status.select_option("doing")
@@ -145,21 +146,28 @@ def exercise(page, screenshots):
     expect(page.get_by_title("排班验收.pdf", exact=True)).to_have_count(1)
     go("任务看板")
     page.locator(".taskViews").get_by_text("记忆任务").click()
-    expect(page.locator(".lane.todo .card").filter(has_text="测试切换班次")).to_have_count(1)
-    go("继续工作")
-    entry = page.locator(".resumeEntry").filter(has_text="测试切换班次")
+    expect(page.locator(".lane.todo .card").filter(has_text=title)).to_have_count(1)
+
+    # A memory task can be beyond the first page. Check the complete result
+    # before and after reload, not just absence among the first few cards.
+    def resume_task():
+        go("继续工作")
+        page.locator(".resumeFilter input").fill(title)
+
+    resume_task()
+    entry = page.locator(".resumeEntry").filter(has_text=title)
     expect(entry).to_have_count(1)
     entry.locator(".resumeTitle").click()
     expect(button(dialog, "查看来源记忆")).to_be_visible()
     close()
     button(entry, "找产物").click()
     expect(page.get_by_title("排班验收.pdf", exact=True)).to_have_count(1)
-    go("继续工作")
+    resume_task()
     entry.locator(".resumeTitle").click()
     click("已完成")
     expect(entry).to_have_count(0)
     page.reload()
-    go("继续工作")
+    resume_task()
     expect(entry).to_have_count(0)
     go("长期维护")
     print("PASS memory task, both artifact links and durable local completion")

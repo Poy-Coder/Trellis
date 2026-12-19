@@ -116,3 +116,31 @@ fn replay_native_clients() {
         items(&data["errors"]).len(),report.rounds.len(),report.rounds.iter().map(|r|r.requests.len()).sum::<usize>(),
         report.rounds.iter().filter(|r|r.verified()).count(),report.rounds.iter().filter(|r|!r.carried.is_empty()).count());
 }
+
+#[test]
+fn only_quiet_untracked_native_children_can_fold() {
+    let rows:Vec<_>=(0..8).map(|i|json!({"agent":"codex","id":i.to_string(),"child":i!=0,"state":if i==2 {"waiting"} else {"done"}})).collect();
+    let mut d = json!({"sessions":rows, "local":{
+        "marks":[{"agent":"codex","session":"3","pinned":true}],
+        "links":[{"agent":"codex","session":"4","task":"1"}]},
+        "hub":{"tasks":[{"driver_agent":"codex","session_ref":"5"}]},
+        "extracted":[{"agent":"codex","session":"6","status":"doing","desk_ref":"a","key":"k"},
+            {"agent":"codex","session":"7","status":"done","key":"m"}]
+    });
+    let key = crate::identity::auto_id(&d["extracted"][1]);
+    d["local"]["flags"][key] = json!("todo");
+    let r = analyze(&d, 0);
+    assert_eq!(r.sessions[0].index, 3);
+    assert_eq!(
+        r.sessions
+            .iter()
+            .filter(|r| r.background)
+            .map(|r| r.index)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert_eq!(
+        r.sessions.iter().find(|r| r.index == 6).unwrap().candidates,
+        [0]
+    );
+}

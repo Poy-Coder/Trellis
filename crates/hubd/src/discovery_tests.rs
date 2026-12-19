@@ -109,9 +109,7 @@ fn mcp_audits_calls_without_exposing_the_audit_to_clients() -> Result<()> {
     };
     let agents = query_agents(&ctx.store.lock())?;
     let a = agents.iter().find(|a| a.id == "codex").unwrap();
-    let call = |name: &str, args: Value| {
-        crate::mcp::handle_tool_call(&ctx, a, &json!({"params":{"name":name,"arguments":args}}))
-    };
+    let call = |name: &str, args: Value| crate::mcp::handle_tool_call(&ctx, a, name, &args);
     assert!(call("get_context", json!({})).is_ok());
     assert!(call("discovery", json!({"action":"audit"})).is_err());
     assert!(call("search_tasks", json!({"query":"token sensitive"})).is_err());

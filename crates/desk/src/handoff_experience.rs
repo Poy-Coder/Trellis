@@ -140,7 +140,7 @@ fn site_evidence(request: &str, reply: &str) -> Option<(String, String)> {
 
 fn from_record(data: &[u8], id: &str) -> Option<(String, String)> {
     let mut lines = data.split(|b| *b == b'\n').filter(|l| !l.is_empty());
-    let head: Value = serde_json::from_slice(lines.next()?).ok()?;
+    let head: Value = storage::decode_json(lines.next()?).ok()?;
     if head["sessionId"] != id || head["kind"] != "session-transcript" || head["version"] != 2 {
         return None;
     }
@@ -150,7 +150,7 @@ fn from_record(data: &[u8], id: &str) -> Option<(String, String)> {
     let mut replies = vec![];
     let mut revision = head["baseRevision"].as_i64()?;
     for line in lines {
-        let row: Value = serde_json::from_slice(line).ok()?;
+        let row: Value = storage::decode_json(line).ok()?;
         let batch = &row["batch"];
         if revision.checked_add(1)? != batch["fromRevision"].as_i64()? {
             return None;

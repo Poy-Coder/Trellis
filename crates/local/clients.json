@@ -1,0 +1,151 @@
+[
+  {
+    "id": "myagents",
+    "name": "MyAgents",
+    "tagline": "桌面 Agent 工作台",
+    "description": "多 Runtime 的本地工作台，负责记忆整理、日常协作与任务执行。",
+    "accent": "#E3A03C",
+    "capabilities": [
+      "工作区记忆",
+      "多 Runtime",
+      "MCP 工具",
+      "任务执行"
+    ],
+    "model_hint": "多模型 · Runtime 可切换",
+    "mcp": true,
+    "logo": "myagents.png",
+    "aliases": []
+  },
+  {
+    "id": "dsh",
+    "name": "DSH",
+    "tagline": "DeepSeek Harness",
+    "description": "长程任务的执行中枢，擅长通过 MCP 调用工具并保持工作连续性。",
+    "accent": "#5D7CDB",
+    "capabilities": [
+      "MCP 工具",
+      "长程执行",
+      "会话记忆",
+      "可编程"
+    ],
+    "model_hint": "DeepSeek Harness",
+    "mcp": true,
+    "logo": "dsh.png",
+    "aliases": [
+      "DeepSeek Harness"
+    ]
+  },
+  {
+    "id": "codex",
+    "name": "Codex",
+    "tagline": "OpenAI Codex",
+    "description": "编码执行与原生长期记忆，适合实现、验证与代码库内的连续工作。",
+    "accent": "#2F3E38",
+    "capabilities": [
+      "代码执行",
+      "原生记忆",
+      "MCP 工具",
+      "任务拆解"
+    ],
+    "model_hint": "OpenAI Codex",
+    "mcp": true,
+    "logo": "codex.png",
+    "aliases": [
+      "OpenAI Codex"
+    ]
+  },
+  {
+    "id": "claude-code",
+    "name": "Claude Code",
+    "tagline": "Anthropic Claude Code",
+    "description": "按项目跟进本地会话、任务清单与项目记忆。",
+    "accent": "#CE674B",
+    "capabilities": [
+      "会话记录",
+      "任务清单",
+      "项目记忆",
+      "MCP 工具"
+    ],
+    "model_hint": "Claude Code",
+    "mcp": true,
+    "logo": "claude-code.png",
+    "aliases": [
+      "Claude"
+    ]
+  },
+  {
+    "id": "gemini-cli",
+    "name": "Gemini CLI",
+    "tagline": "Google Gemini CLI",
+    "description": "查看各工作区的会话、用户请求与执行清单。",
+    "accent": "#4279E7",
+    "capabilities": [
+      "会话记录",
+      "任务清单",
+      "MCP 工具"
+    ],
+    "model_hint": "Gemini CLI",
+    "mcp": true,
+    "logo": "gemini-cli.svg",
+    "aliases": [
+      "Gemini"
+    ]
+  },
+  {
+    "id": "opencode",
+    "name": "OpenCode",
+    "tagline": "OpenCode",
+    "description": "从本地会话库跟进多模型任务和待办状态。",
+    "accent": "#4D5265",
+    "capabilities": [
+      "会话记录",
+      "任务清单",
+      "MCP 工具"
+    ],
+    "model_hint": "OpenCode",
+    "mcp": true,
+    "logo": "opencode.svg",
+    "aliases": []
+  },
+  {
+    "id": "workbuddy",
+    "name": "WorkBuddy",
+    "tagline": "腾讯 WorkBuddy",
+    "description": "跟进本机工作会话、任务清单、产物和记忆。",
+    "accent": "#129B82",
+    "capabilities": [
+      "工作会话",
+      "任务清单",
+      "产物",
+      "记忆",
+      "MCP 工具"
+    ],
+    "model_hint": "WorkBuddy",
+    "mcp": true,
+    "logo": "workbuddy.png",
+    "aliases": [
+      "腾讯 WorkBuddy",
+      "Tencent WorkBuddy"
+    ]
+  },
+  {
+    "id": "doubao",
+    "name": "豆包工作",
+    "tagline": "豆包工作",
+    "description": "只读查看本机工作任务、交付文件和任务记忆。",
+    "accent": "#3377DB",
+    "capabilities": [
+      "工作会话",
+      "任务清单",
+      "产物",
+      "任务记忆"
+    ],
+    "model_hint": "豆包工作",
+    "mcp": false,
+    "logo": "doubao.png",
+    "aliases": [
+      "豆包",
+      "Doubao Work"
+    ]
+  }
+]

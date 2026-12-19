@@ -7,6 +7,7 @@ Only the isolated demo database is used. A failed assertion is fatal.
 import argparse
 from contextlib import ExitStack, contextmanager
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -19,6 +20,21 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "Trellis"
 HOST = "127.0.0.1"
+
+
+def client_environment(home: Path, **overrides):
+    """Prevent an inherited client override from pointing a test at a real profile."""
+    env = {key: val for key, val in os.environ.items() if not key.startswith("TRELLIS_")}
+    env.update(
+        USERPROFILE=home, HOME=home, APPDATA=home / "roaming", LOCALAPPDATA=home / "local",
+        MYAGENTS_HOME=home / ".myagents", CODEX_HOME=home / ".codex",
+        TRELLIS_DSH_HOME=home / ".dsh", TRELLIS_WORKBUDDY_HOME=home / ".workbuddy",
+        CLAUDE_CONFIG_DIR=home / ".claude", GEMINI_CLI_HOME=home,
+        XDG_DATA_HOME=home / ".local/share", XDG_CONFIG_HOME=home / ".config",
+        OPENCODE_DB="opencode.db",
+    )
+    env.update(overrides)
+    return {key: str(value) for key, value in env.items()}
 
 
 def port():
@@ -98,6 +114,20 @@ def exercise(page, folder, screenshots=False):
 
     expect(page.locator(".brand")).to_contain_text("演示")
     expect(page.locator(".agentCard")).to_have_count(3)
+    # The highlighted signal must drop out of the rail and return when
+    # cycling. Keep the full inbox count in the navigation.
+    next_up = page.locator("main > .nextUp")
+    primary = next_up.locator(".nextTitle").inner_text()
+    other = page.locator(".rail .attention .alertRow")
+    expect(other.filter(has_text=primary)).to_have_count(0)
+    next_up.get_by_text("换一项", exact=True).click()
+    second = next_up.locator(".nextTitle").inner_text()
+    assert second != primary
+    expect(other.filter(has_text=second)).to_have_count(0)
+    expect(other.filter(has_text=primary)).to_have_count(1)
+    page.reload()
+    expect(next_up.locator(".nextTitle")).to_have_text(primary)
+    print("PASS one current suggestion and distinct remaining attention items")
     if screenshots:
         def capture(name):
             page.screenshot(path=ROOT / "docs/screenshots" / ("desk-"+name+".png"), animations="disabled")
@@ -633,6 +663,63 @@ def exercise(page, folder, screenshots=False):
     expect(row(".lane.review .card.fromSession", second)).to_be_visible()
     assert (folder / "demo-feeds" / "checker.json").read_bytes() == original
     print("PASS Hub, MCP and extracted handoff drafts, memory scope, safe edits and simulated copy")
+
+    # Counts and matching include off-screen records. Expanding one lane
+    # must not also expand adjacent lanes or alter source records.
+    bulk = folder / "demo-feeds" / "paged.json"
+    title = "分批核对交付记录"
+    payload = {
+        "name": "批次测试",
+        "sessions": [dict(id="page", title=title, state="done", updated_at="2026-04-11T05:00:00Z")],
+        "tasks": [
+            dict(key=f"item-{i}", session="page", title=f"{title}第{i:02}份",
+                 status="todo" if i < 20 else "done")
+            for i in range(40)
+        ],
+    }
+    bulk.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8-sig")
+    with page.expect_response("**/desk/state") as scanned:
+        page.locator(".sync").click()
+    response = scanned.value
+    current = response.json()
+    assert current["sections"] and current["sessions"] and current["extracted"]
+    go("任务看板")
+    query = page.get_by_placeholder("搜索任务", exact=True)
+    query.fill(title)
+    todo, done = page.locator(".lane.todo"), page.locator(".lane.done")
+    for lane in (todo, done):
+        expect(lane.locator(".laneTitle small")).to_have_text("20")
+        expect(lane.locator(".card")).to_have_count(6)
+    todo.locator(".more").click()
+    expect(todo.locator(".card")).to_have_count(18)
+    expect(done.locator(".card")).to_have_count(6)
+    todo.locator(".more").click()
+    expect(todo.locator(".card")).to_have_count(20)
+    expect(todo.locator(".more")).to_have_count(0)
+    hidden = next(t["title"] for t in payload["tasks"][20:]
+                  if t["title"] not in done.inner_text())
+    query.fill(hidden)
+    expect(done.locator(".card")).to_have_count(1)
+    expect(done.locator(".card")).to_contain_text(hidden)
+    print("PASS independent board lanes, accurate counts and full-list search")
+
+    # Only the requesting view may reuse its own unchanged sections.
+    headers = {k:v for k,v in response.request.headers.items()
+               if k in ("x-trellis", "content-type", "origin")}
+    revisions = {"rev":current["rev"], "sections":current["sections"]}
+    def delta():
+        result = page.request.post(response.url, headers=headers, data=revisions)
+        assert result.ok
+        return result.json()
+    cached = delta()
+    assert "extracted" not in cached and "feed_docs" not in cached
+    assert cached["hub"]["memory_docs"] is None and "local" in cached
+    payload["tasks"].clear()
+    bulk.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    updated = delta()
+    assert "extracted" in updated and "feed_docs" not in updated
+    assert all(t["agent"] != "paged" for t in updated["extracted"])
+    print("PASS incremental state, full manual rescan and source removals")
 
 
 def main():

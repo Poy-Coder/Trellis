@@ -1,4 +1,23 @@
-.projectSummary,
+.relationHints {
+  padding: 12px 18px;
+  margin-bottom: 14px;
+  overflow-wrap: anywhere;
+}
+.relationHints summary {
+  cursor: pointer;
+  color: #215e54;
+  font-weight: 600;
+}
+.relationHints > div {
+  margin-top: 12px;
+  border-top: 1px solid #d8eae5;
+  padding-top: 12px;
+}
+.relationHints p {
+  margin: 6px 0;
+  color: #526873;
+  line-height: 1.6;
+}
 .projectHead,
 .projectTools,
 .historyRow,
@@ -9,26 +28,12 @@
   align-items: center;
   min-width: 0;
 }
-.projectSummary {
-  padding: 17px 21px;
-  background: linear-gradient(110deg, #edf7f4, #fff 75%);
-  border-color: #d8eae5;
-  gap: 14px;
-  margin-bottom: 18px;
-  color: #215e54;
-}
-.projectSummary p,
-.projectFoot {
-  margin-top: 4px;
-  font-size: 13px;
-  color: #526873;
-}
-.projectSummary svg,
 .projectHead svg,
 .projectAside svg {
   flex-shrink: 0;
 }
 .projectFilters {
+  padding-inline: 0;
   justify-content: space-between;
   flex-wrap: wrap;
   margin-bottom: 16px;
@@ -100,9 +105,6 @@
 .projectBrief.prior > span {
   background: #e9f7f2;
   color: #216452;
-}
-.projectFoot {
-  margin: 18px 0 10px;
 }
 .projectTools {
   flex-wrap: wrap;
@@ -335,10 +337,4 @@
   padding: 14px 18px;
   border-radius: 12px;
   margin-bottom: 15px;
-}
-.resumeBrief {
-  max-width: 100%;
-  margin: 0;
-  overflow-wrap: anywhere;
-  font-size: 12px;
 }

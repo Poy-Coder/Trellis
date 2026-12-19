@@ -1,17 +1,14 @@
 //! OpenCode v1 and v2 store different session projections in opencode.db.
 //! Read fixed fields locally without starting the service or invoking its CLI.
+use crate::source_db::{millis, stamp, Columns};
 use crate::{
     extract::{ordinary_request, request_titles},
     Extracted, Session,
 };
-use anyhow::{ensure, Context, Result};
-use chrono::{DateTime, SecondsFormat, Utc};
+use anyhow::Result;
+use chrono::Utc;
 use rusqlite::{params, Connection};
-use std::{
-    collections::HashSet,
-    env,
-    path::{Path, PathBuf},
-};
+use std::{env, path::Path};
 
 type Work = (Vec<Session>, Vec<Extracted>);
 
@@ -22,12 +19,8 @@ pub fn scan() -> Result<Work> {
     if filename == ":memory:" {
         return Ok(Work::default());
     }
-    let base = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| env::home_dir().map(|p| p.join(".local/share")))
-        .context("找不到 OpenCode 数据目录")?;
-    read_at(&base.join("opencode").join(filename)).map_err(|_| {
+    let base = trellis_local::client_paths::opencode_data()?;
+    read_at(&base.join(filename)).map_err(|_| {
         anyhow::anyhow!("无法只读打开 OpenCode 会话库，请检查路径、访问权限或数据库版本")
     })
 }
@@ -39,10 +32,6 @@ fn read_at(path: &Path) -> Result<Work> {
         Some(db) => read(&db),
         None => Ok(Work::default()),
     }
-}
-
-fn stamp(ms: i64) -> Option<String> {
-    Some(DateTime::from_timestamp_millis(ms)?.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
 fn execution(busy: Option<i64>, idle: Option<i64>, outcome: &str) -> (&'static str, &'static str) {
@@ -61,23 +50,62 @@ fn execution(busy: Option<i64>, idle: Option<i64>, outcome: &str) -> (&'static s
 }
 
 fn read(db: &Connection) -> Result<Work> {
-    let tables = db.prepare("SELECT name FROM pragma_table_list WHERE schema='main' AND type='table'
-        AND name IN ('session_v2','session_message','session_part','session','message','part','todo')")?
-        .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
     // A migrated database can retain stale v1 rows, including since-deleted sessions.
-    let v2 = tables.contains("session_v2");
-    let table = if v2 { "session_v2" } else { "session" };
-    ensure!(tables.contains(table), "未识别的会话库");
-    let fields = db
-        .prepare("SELECT name FROM pragma_table_info(?1)")?
-        .query_map([table], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
-    let optional = |name: &'static str| if fields.contains(name) { name } else { "NULL" };
-    let sql = format!("SELECT id, substr(title,1,256), substr(directory,1,1024), time_updated,
-        {}, {}, {}, CASE WHEN json_valid({3}) THEN json_extract({3},'$.messageID') END
-        FROM {table} WHERE parent_id IS NULL AND time_archived IS NULL AND length(id) BETWEEN 5 AND 128
-        ORDER BY time_updated DESC, id LIMIT 200", optional("time_busy"), optional("time_idle"),
-        optional("idle_outcome"), optional("revert"));
+    let mut fields = Columns::read(db, "session_v2")?;
+    let v2 = !fields.is_empty();
+    let table = if v2 {
+        "session_v2"
+    } else {
+        fields = Columns::read(db, "session")?;
+        "session"
+    };
+    fields.require(&["id", "time_updated", "parent_id", "time_archived"])?;
+    let visible = fields.visible();
+    let updated = millis("time_updated");
+    let busy = millis(fields.optional("time_busy"));
+    let idle = millis(fields.optional("time_idle"));
+    let title = fields.optional("title");
+    let directory = fields.optional("directory");
+    let outcome = fields.optional("idle_outcome");
+    let revert = fields.optional("revert");
+    // A damaged revert boundary must not expose rewound turns. Keep the
+    // session itself visible, but omit its messages and mutable todo list.
+    let sql = format!(
+        "SELECT id, substr({title},1,256), substr({directory},1,1024),
+        {updated} AS modified_ms, {busy}, {idle}, {outcome},
+        CASE WHEN {revert} IS NULL THEN NULL WHEN json_valid({revert}) THEN
+             coalesce(json_extract({revert},'$.messageID'),json_extract({revert},'$.messageId'),'')
+             ELSE '' END
+        FROM {table} WHERE {visible} AND parent_id IS NULL AND length(id) BETWEEN 5 AND 128
+        ORDER BY modified_ms DESC, id LIMIT 200"
+    );
+    let supports = |table, names: &[&str]| -> Result<bool> {
+        Ok(Columns::read(db, table)?.contains_all(names))
+    };
+    let modern = v2
+        && supports(
+            "session_message",
+            &["id", "session_id", "type", "seq", "time_created", "data"],
+        )?;
+    let separate = modern
+        && supports(
+            "session_part",
+            &["message_id", "session_id", "type", "ordinal", "data"],
+        )?;
+    let legacy = !v2
+        && supports("message", &["id", "session_id", "time_created", "data"])?
+        && supports("part", &["id", "session_id", "message_id", "data"])?;
+    let todos = !v2
+        && supports(
+            "todo",
+            &[
+                "session_id",
+                "content",
+                "status",
+                "time_updated",
+                "position",
+            ],
+        )?;
     let mut q = db.prepare(&sql)?;
     let mut list = q.query([])?;
     let (mut sessions, mut tasks) = Work::default();
@@ -125,24 +153,35 @@ fn read(db: &Connection) -> Result<Work> {
             hints: Default::default(),
         };
         if sessions.len() < 50 {
-            let revert = row.get::<_, Option<String>>(7)?;
+            let revert = row
+                .get::<_, Option<String>>(7)
+                .unwrap_or_else(|_| Some(String::new()));
+            if revert
+                .as_deref()
+                .is_some_and(|id| id.trim().is_empty() || id.len() > 256)
+            {
+                sessions.push(s);
+                continue;
+            }
             let mut task_list = Tasks {
                 session: &s,
                 rows: Vec::new(),
             };
-            if v2 && tables.contains("session_message") {
-                task_list.modern(db, revert.as_deref(), tables.contains("session_part"))?;
+            if modern {
+                task_list.modern(db, revert.as_deref(), separate)?;
             } else if !v2 {
-                if tables.contains("message") && tables.contains("part") {
+                if legacy {
                     task_list.legacy(db, revert.as_deref())?;
                 }
                 // v1's mutable todo table has no link to the message that wrote it.
-                if tables.contains("todo") && revert.is_none() {
+                if todos && revert.is_none() {
                     let mut todos = db.prepare_cached("SELECT content,status,time_updated FROM todo
                         WHERE session_id=?1 AND length(content) BETWEEN 1 AND 512 ORDER BY position LIMIT 64")?;
                     let mut entries = todos.query([&s.id])?;
                     while let Some(t) = entries.next()? {
-                        task_list.todo(t.get(0)?, t.get(1)?, t.get(2)?);
+                        if let (Ok(text), Ok(status), Ok(at)) = (t.get(0), t.get(1), t.get(2)) {
+                            task_list.todo(text, status, at);
+                        }
                     }
                 }
             }
@@ -200,11 +239,8 @@ impl Tasks<'_> {
     }
 
     fn todo(&mut self, text: String, status: String, at: i64) {
-        let status = match status.as_str() {
-            "pending" => "todo",
-            "in_progress" => "doing",
-            "completed" => "done",
-            _ => return,
+        let Some(status) = crate::extract::checklist_status(&status) else {
+            return;
         };
         if text.chars().count() <= 512 && ordinary_request(&text) {
             self.add(text.trim().chars().take(120).collect(), status, at, 0);
@@ -235,12 +271,14 @@ impl Tasks<'_> {
         let mut created = 0;
         let mut order = 65;
         while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
+            let (Ok(id), Ok(at)) = (row.get::<_, String>(0), row.get::<_, i64>(1)) else {
+                continue;
+            };
             if current != id {
                 self.request(&input, created, order);
                 order -= 1;
                 current = id;
-                created = row.get(1)?;
+                created = at;
                 input.clear();
             }
             if input.len() <= 4096 {
@@ -269,8 +307,10 @@ impl Tasks<'_> {
         )?;
         let mut rows = q.query(params![self.session.id, end])?;
         while let Some(row) = rows.next()? {
-            if let Ok(text) = row.get::<_, String>(1) {
-                self.request(&text, row.get(0)?, row.get::<_, i64>(2)?.max(0) as u64 + 1);
+            if let (Ok(text), Ok(at), Ok(seq)) =
+                (row.get::<_, String>(1), row.get(0), row.get::<_, i64>(2))
+            {
+                self.request(&text, at, seq.max(0) as u64 + 1);
             }
         }
         // Mirror OpenCode's TUI: only the last completed todowrite before
@@ -298,7 +338,7 @@ impl Tasks<'_> {
         let mut q = db.prepare_cached(&sql)?;
         let mut rows = q.query(params![self.session.id, end])?;
         if let Some(row) = rows.next()? {
-            let at = row.get(0)?;
+            let Ok(at) = row.get(0) else { return Ok(()) };
             if let Some(items) = row
                 .get::<_, String>(1)
                 .ok()
@@ -372,6 +412,49 @@ mod tests {
     "#;
 
     #[test]
+    fn older_index_retains_valid_sessions_and_ignores_broken_optional_tables() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE session(id, time_updated, parent_id, time_archived);
+            CREATE TABLE part(id); CREATE TABLE message(id); CREATE TABLE todo(id);
+            INSERT INTO session VALUES ('ses_old', 1700000000000, NULL, NULL),
+              ('ses_new','1700000120',NULL,NULL), ('ses_bad','now',NULL,NULL),
+              ('ses_private',1700000999000, NULL, 1), ('ses_child',1700000999000,'ses_new',NULL);",
+        )
+        .unwrap();
+        let (sessions, tasks) = read(&db).unwrap();
+        assert_eq!(
+            sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["ses_new", "ses_old"]
+        );
+        assert!(tasks.is_empty());
+        assert_eq!(sessions[0].updated_at, "2023-11-14T22:15:20.000Z");
+        db.execute_batch("CREATE TABLE session_v2(id);").unwrap();
+        assert!(read(&db).is_err(), "never fall back to superseded sessions");
+    }
+
+    #[test]
+    fn bad_rows_are_local_and_rewinds_never_promote_hidden_messages() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(V1).unwrap();
+        db.execute_batch("INSERT INTO todo VALUES ('ses_1','异常条目',NULL,9,900);
+            INSERT INTO message VALUES ('m5','ses_1',NULL,'{\"role\":\"user\"}');
+            INSERT INTO part VALUES ('p11','ses_1','m5','{\"type\":\"text\",\"text\":\"无效日期\"}');").unwrap();
+        assert_eq!(read(&db).unwrap().1.len(), 2);
+        db.execute_batch(V2).unwrap();
+        db.execute("UPDATE session_v2 SET revert=?1", [r#"{"messageId":"m8"}"#])
+            .unwrap();
+        assert_eq!(read(&db).unwrap().1.len(), 2);
+        for val in ["{", "{}", r#"{"messageID":123}"#] {
+            db.execute("UPDATE session_v2 SET revert=?1", [val])
+                .unwrap();
+            let (sessions, tasks) = read(&db).unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert!(tasks.is_empty());
+        }
+    }
+
+    #[test]
     fn v1_user_text_and_todos_keep_separate_progress() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(V1).unwrap();
@@ -420,7 +503,8 @@ mod tests {
         #[cfg(not(windows))]
         let base = base.canonicalize().unwrap();
         let path = base.join(format!("opencode-#%-{}.db", uuid::Uuid::new_v4()));
-        let sidecar = |suffix: &str| PathBuf::from(format!("{}{suffix}", path.display()));
+        let sidecar =
+            |suffix: &str| std::path::PathBuf::from(format!("{}{suffix}", path.display()));
         assert!(read_at(&path).unwrap().0.is_empty());
         assert!(!path.exists());
         {

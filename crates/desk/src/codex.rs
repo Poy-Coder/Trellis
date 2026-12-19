@@ -1,14 +1,14 @@
 //! Codex owns the index. Never create or migrate it, and never copy conversations.
-use crate::Session;
-use anyhow::{Context, Result};
+use crate::{source_db::Columns, Session};
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
-    env, fs,
+    fs,
     io::{Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 const LIMIT: usize = 300;
@@ -17,21 +17,14 @@ const EVENT_BYTES: u64 = 64 * 1024;
 
 #[path = "codex_tasks.rs"]
 mod extract;
-pub(crate) use extract::{tasks, WorkSignals};
+pub(crate) use extract::{recognition_turns, tasks, WorkSignals};
 
-pub(crate) fn codex_home() -> Result<PathBuf> {
-    env::var_os("CODEX_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os("USERPROFILE")
-                .or_else(|| env::var_os("HOME"))
-                .map(|p| PathBuf::from(p).join(".codex"))
-        })
-        .context("缺少 Codex 主目录")
-}
+pub(crate) use trellis_local::client_paths::codex as codex_home;
 
 pub(crate) fn database(home: &Path, prefix: &str) -> Result<Option<Connection>> {
+    if !trellis_local::storage::directory(home)? {
+        return Ok(None);
+    }
     let db = fs::read_dir(home)
         .context("找不到 Codex 本地目录")?
         .flatten()
@@ -60,6 +53,11 @@ pub fn scan() -> Result<Vec<Session>> {
     // authoritative SQLite result, even if the active list is empty.
     let Some(conn) = database(&home, "state_")? else {
         let path = home.join("session_index.jsonl");
+        if !trellis_local::storage::directory(&home)?
+            || !trellis_local::storage::regular(&path, false)?
+        {
+            return Ok(Vec::new());
+        }
         return crate::file_cache::read(&path, "codex-index", (), || {
             let mut index = trellis_local::storage::open_regular(&path).ok()?;
             Some(from_index(&tail(&mut index, 1024 * 1024).ok()?))
@@ -81,6 +79,7 @@ pub fn scan() -> Result<Vec<Session>> {
                         &session.title,
                         &session.workspace,
                         &session.updated_at,
+                        session.hints.child,
                         EVENT_BYTES,
                     );
                     if let Some(current) = crate::file_cache::timed(
@@ -114,48 +113,56 @@ pub(crate) fn from_db(conn: &Connection) -> Result<Vec<(Session, String)>> {
 
 // Review rotates over the local, non-archived index without expanding the
 // live session list or bulk-loading transcripts.
+fn thread_columns(conn: &Connection) -> Result<Columns> {
+    let fields = Columns::read(conn, "threads")?;
+    fields.require(&["id"])?;
+    ensure!(
+        fields.has("archived") || fields.has("archived_at"),
+        "缺少 Codex 归档标记"
+    );
+    Ok(fields)
+}
+
+// The unqualified Codex fields are seconds, including on legacy indexes.
+// Prefer millisecond timestamps when present, keeping second-based fallback.
+fn thread_stamp(fields: &Columns, ms: &'static str, seconds: &'static str) -> String {
+    use crate::source_db::{timestamp, Unit};
+    let a = timestamp(fields.optional(ms), Unit::Millis);
+    let b = timestamp(fields.optional(seconds), Unit::Seconds);
+    format!("COALESCE({a}, {b})")
+}
+
 pub(crate) fn indexed_sessions(conn: &Connection, limit: i64) -> Result<Vec<(Session, String)>> {
-    let mut cols = conn.prepare("SELECT name FROM pragma_table_info('threads')")?;
-    let cols: Vec<String> = cols
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let has = |col: &str| cols.iter().any(|s| s == col);
-    // Some versions use the entire initial prompt as the legacy title.
-    // Prefer a named thread and avoid returning long or multi-line prompts.
-    let name = if has("name") { "name" } else { "NULL" };
-    let nick = if has("agent_nickname") {
-        "agent_nickname"
-    } else {
-        "NULL"
-    };
-    let stamp = if has("updated_at_ms") {
-        "COALESCE(updated_at_ms, CASE WHEN typeof(updated_at) = 'integer' THEN updated_at * 1000 END)"
-    } else {
-        "CASE WHEN typeof(updated_at) = 'integer' THEN updated_at * 1000 END"
-    };
-    let rollout = if has("rollout_path") {
-        "rollout_path"
-    } else {
-        "''"
-    };
-    // A named child can have no nickname. Exclude internal reviews from
-    // request inference even when their generated names sound like tasks.
-    let origin = if has("thread_source") {
-        "thread_source"
-    } else {
-        "NULL"
-    };
-    let source = if has("source") { "source" } else { "NULL" };
+    let fields = thread_columns(conn)?;
+    ensure!(
+        fields.has("updated_at_ms") || fields.has("updated_at"),
+        "缺少 Codex 更新时间"
+    );
+    let stamp = thread_stamp(&fields, "updated_at_ms", "updated_at");
+    let visible = fields.visible();
+    let name = fields.optional("name");
+    let title = fields.optional("title");
+    let cwd = fields.optional("cwd");
+    let rollout = fields.optional("rollout_path");
+    let nick = fields.optional("agent_nickname");
+    let origin = fields.optional("thread_source");
+    let source = fields.optional("source");
+    // A generated name isn't proof of either a user request or a child.
+    let child = format!(
+        r#"COALESCE({origin} IN ('subagent','guardian_review')
+           OR {source} IN ('subagent','guardian_review','"subagent"','"guardian_review"')
+           OR CASE WHEN json_valid({source}) THEN
+              json_type({source},'$.subagent') IN ('text','object') END
+           OR NULLIF({nick}, '') IS NOT NULL,0)"#
+    );
     let mut query = conn.prepare(&format!(
-        "SELECT id, CASE WHEN {origin} IN ('subagent','guardian_review')
-                OR {source} LIKE '{{\"subagent\":%' OR NULLIF({nick}, '') IS NOT NULL
+        "SELECT id, CASE WHEN {child}
                 THEN '子 Agent · ' || COALESCE(NULLIF(substr({nick}, 1, 60), ''),
                     NULLIF(substr({name}, 1, 80), ''), substr(id, -6))
                 ELSE COALESCE(NULLIF(substr({name}, 1, 120), ''),
-                CASE WHEN length(title) <= 80 AND instr(title, char(10)) = 0 THEN title END, '') END,
-                cwd, {stamp}, {rollout}, COALESCE({origin} IN ('subagent','guardian_review')
-                OR {source} LIKE '{{\"subagent\":%' OR NULLIF({nick}, '') IS NOT NULL,0) FROM threads
-         WHERE archived = 0 ORDER BY updated_at DESC, id LIMIT ?1"
+                CASE WHEN length({title}) <= 80 AND instr({title}, char(10)) = 0 THEN {title} END, '') END,
+                {cwd}, {stamp} AS modified_ms, {rollout}, {child} FROM threads
+         WHERE {visible} AND length(id)>0 ORDER BY modified_ms DESC, id LIMIT ?1"
     ))?;
     let mut rows = query.query([limit])?;
     let mut sessions = Vec::new();
@@ -207,11 +214,12 @@ fn from_index(bytes: &[u8]) -> Vec<Session> {
     struct Name {
         id: String,
         thread_name: String,
+        #[serde(deserialize_with = "crate::source_time::required")]
         updated_at: DateTime<Utc>,
     }
     let mut latest = HashMap::new();
     for line in bytes.rsplit(|&b| b == b'\n') {
-        if let Ok(row) = serde_json::from_slice::<Name>(line) {
+        if let Ok(row) = trellis_local::storage::decode_json::<Name>(line) {
             if !row.id.is_empty() && !latest.contains_key(&row.id) {
                 latest.insert(
                     row.id.clone(),
@@ -283,6 +291,7 @@ pub(crate) fn open_rollout(root: &Path, value: &str, id: &str) -> Option<fs::Fil
 // reasoning and final answers never enter a Session or any persistent store.
 #[derive(Deserialize)]
 struct Event<'a> {
+    #[serde(deserialize_with = "crate::source_time::required")]
     timestamp: DateTime<Utc>,
     #[serde(rename = "type")]
     kind: &'a str,
@@ -319,7 +328,7 @@ struct Turn<'a> {
 
 fn latest_turn<'a>(id: &str, bytes: &'a [u8], now: DateTime<Utc>) -> Option<Turn<'a>> {
     for line in bytes.rsplit(|&b| b == b'\n') {
-        let Ok(event) = serde_json::from_slice::<Event>(line) else {
+        let Ok(event) = trellis_local::storage::decode_json::<Event>(line) else {
             continue;
         };
         if event.kind != "event_msg"
@@ -396,6 +405,50 @@ mod tests {
         assert_eq!(s.workspace, "project");
         assert_eq!(s.updated_at, "1970-01-01T00:00:41.000Z");
         assert_eq!(s.state, "unknown");
+    }
+
+    #[test]
+    fn millisecond_index_is_ordered_and_keeps_child_flags_out_of_titles() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT, name TEXT, updated_at_ms INTEGER, thread_source TEXT, archived_at INTEGER);
+            INSERT INTO threads VALUES ('a','子 Agent 这个词只是标题',1001,'cli',NULL),
+             ('b','整理报告',1002,'subagent',NULL),('c','归档',1003,'cli',1004);").unwrap();
+        let rows = from_db(&db).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0.id, "b");
+        assert!(rows[0].0.hints.child);
+        assert_eq!(serde_json::to_value(&rows[0].0).unwrap()["child"], true);
+        assert!(!rows[1].0.hints.child);
+        assert!(rows[1].0.workspace.is_empty());
+        assert!(rows[1].1.is_empty());
+        db.execute_batch("ALTER TABLE threads DROP COLUMN archived_at")
+            .unwrap();
+        assert!(from_db(&db).is_err());
+    }
+
+    #[test]
+    fn mixed_codex_schema_uses_explicit_clocks_and_structured_origin() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE Threads(Id, Source, Updated_At, Updated_At_Ms, Archived, Deleted_At);
+            INSERT INTO threads VALUES ('a','{"extra":0, "subagent": {}}', '41', NULL, 0,NULL),
+              ('b','"subagent"', 99,'41001', '0',NULL),
+              ('c','{"subagent":null}',42, 'bad',0,NULL),
+              ('d','bad',42,'2025-03-01T00:00:00Z',0,NULL),
+              ('e','cli',45, NULL,0,45),
+              ('f','cli',99999999999999, NULL,0,NULL);"#,
+        )
+        .unwrap();
+        let rows = from_db(&db).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|(s, _)| (s.id.as_str(), s.hints.child))
+                .collect::<Vec<_>>(),
+            [("d", false), ("c", false), ("b", true), ("a", true)]
+        );
+        assert_eq!(rows[2].0.updated_at, "1970-01-01T00:00:41.001Z");
+        let names = from_index(br#"{"id":"s","thread_name":"local","updated_at":"1700000000"}"#);
+        assert_eq!(names[0].updated_at, "2023-11-14T22:13:20.000Z");
     }
 
     #[test]

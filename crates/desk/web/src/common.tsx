@@ -1,3 +1,4 @@
+import { PagedList } from './pagedList'
 import { useState, type ReactNode } from 'react'
 import { logoFor } from './clients'
 import { TaskStatus } from './taskStatus'
@@ -34,7 +35,7 @@ import {
   sessionPanel,
   sessionKey,
   stateNames,
-  tasks,
+  pages,
   lanes,
   single,
   itemTitle,
@@ -74,7 +75,7 @@ export function Empty({
 }) {
   return (
     <div className={'empty ' + (success ? 'success' : '')}>
-      <span>{success ? <CheckCheck /> : <Inbox />}</span>
+      <span className="emptyIcon">{success ? <CheckCheck /> : <Inbox />}</span>
       <strong>{title}</strong>
       {children}
     </div>
@@ -85,14 +86,15 @@ export function Title({
   children,
   sub,
 }: {
-  title: ReactNode
+  title?: ReactNode
   children?: ReactNode
   sub?: ReactNode
 }) {
+  const { page } = useDesk()
   return (
     <div className="heading">
       <div>
-        <h1>{title}</h1>
+        <h1>{title ?? pages[page]}</h1>
         {sub && <div className="headingSub">{sub}</div>}
       </div>
       <div className="tools">{children}</div>
@@ -151,16 +153,52 @@ export function Filter({
     </label>
   )
 }
-export function AgentSelect() {
-  const { page, go, scope, agents } = useDesk()
+const tabsByAgent = { sessions: '会话', tasks: '任务', memory: '记忆', upkeep: '长期维护' }
+export function AgentNav() {
+  const { scope, go, page } = useDesk()
+  if (!scope) return null
   return (
-    <select aria-label="选择 Agent" value={scope} onChange={(e) => go(page, e.target.value)}>
-      <option value="">全部 Agent</option>
-      {agents.map((a) => (
-        <option key={a.id} value={a.id}>
-          {a.name}
+    <div className="agentNav">
+      {(Object.keys(tabsByAgent) as (keyof typeof tabsByAgent)[]).map((k) => (
+        <button
+          key={k}
+          aria-current={page === k ? 'page' : undefined}
+          className={page === k ? 'active' : ''}
+          onClick={() => go(k, scope)}
+        >
+          {tabsByAgent[k]}
+        </button>
+      ))}
+    </div>
+  )
+}
+export function AgentOptions({
+  all = '全部 Agent',
+  missing,
+}: {
+  all?: string | null
+  missing?: string
+}) {
+  const { agents } = useDesk()
+  return (
+    <>
+      {all != null && <option value="">{all}</option>}
+      {missing && !agents.some((a) => a.id === missing) && (
+        <option value={missing}>{missing} · 来源暂不可用</option>
+      )}
+      {agents.map(({ id, name }) => (
+        <option key={id} value={id}>
+          {name}
         </option>
       ))}
+    </>
+  )
+}
+export function AgentSelect() {
+  const { page, go, scope } = useDesk()
+  return (
+    <select aria-label="选择 Agent" value={scope} onChange={(e) => go(page, e.target.value)}>
+      <AgentOptions />
     </select>
   )
 }
@@ -172,11 +210,24 @@ export function State({ state, label }: { state: string; label?: string }) {
     </span>
   )
 }
-export function DispatchButton({s,linked}:{s:Session;linked:Task[]}) {
-  const {open}=useDesk()
-  return <button className="dispatchBtn" title="派单或移交任务" onClick={()=>
-    open(linked.length===1?{type:'handoff',id:linked[0].id}:{type:'handoff',agent:s.agent,sid:s.id})
-  }><Send size={14}/>派单</button>
+export function DispatchButton({ s, linked }: { s: Session; linked: Task[] }) {
+  const { open } = useDesk()
+  return (
+    <button
+      className="dispatchBtn"
+      title="派单或移交任务"
+      onClick={() =>
+        open(
+          linked.length === 1
+            ? { type: 'handoff', id: linked[0].id }
+            : { type: 'handoff', agent: s.agent, sid: s.id },
+        )
+      }
+    >
+      <Send size={14} />
+      派单
+    </button>
+  )
 }
 export function SessionRow({ s }: { s: Session }) {
   const { open, pinned, save, agentName, sessionTasks } = useDesk()
@@ -190,13 +241,14 @@ export function SessionRow({ s }: { s: Session }) {
     confirmed[0] ||
     linked[0]
   const showTask = t && s.state === 'unknown' && t.status !== 'unsure'
+  const status = t ? (t.blocked ? '已阻塞' : lanes[t.status]) : ''
   const subject = itemTitle(s)
   const original = originalTitle(s)
   const sub =
     s.topicTask && t
       ? [
           linked.length > 1 ? linked.length + ' 项任务' : '',
-          t.blocked ? '已阻塞' : lanes[t.status],
+          showTask ? '' : status,
           subject !== original ? '原会话 · ' + original : folder(s.workspace) || s.detail,
         ]
           .filter(Boolean)
@@ -209,10 +261,12 @@ export function SessionRow({ s }: { s: Session }) {
             confirmed.length +
             ' 已完成 · ' +
             t.title
-          : t.found.source + ' · ' + lanes[t.status] + ' · ' + t.title
+          : [t.found.source, !showTask && status, t.title !== subject && t.title]
+              .filter(Boolean)
+              .join(' · ')
         : t
           ? [
-              (t.blocked ? '已阻塞' : tasks[t.status]) + ' ' + t.progress + '%',
+              (showTask ? '' : status + ' ') + t.progress + '%',
               t.blocked_reason || t.next_action || t.summary || t.title,
             ]
               .filter(Boolean)
@@ -247,17 +301,14 @@ export function SessionRow({ s }: { s: Session }) {
         </div>
         {showTask ? (
           <span title="来自关联任务的进度，会话未提供独立状态">
-            <State
-              state={t.blocked ? 'failed' : t.status}
-              label={t.blocked ? '已阻塞' : tasks[t.status]}
-            />
+            <State state={t.blocked ? 'failed' : t.status} label={status} />
           </span>
         ) : (
           <State state={s.state} />
         )}
         <time title={time(s.updated_at)}>{age(s.updated_at)}</time>
       </button>
-      {!!linked.length&&<DispatchButton s={s} linked={linked}/>}
+      {!!linked.length && <DispatchButton s={s} linked={linked} />}
       <button
         className={'ico pin ' + (pin ? 'marked' : '')}
         onClick={() =>
@@ -271,18 +322,10 @@ export function SessionRow({ s }: { s: Session }) {
   )
 }
 export function Sessions({ items, max = 40 }: { items: Session[]; max?: number }) {
-  const [n, setN] = useState(max)
   return (
-    <>
-      {items.slice(0, n).map((s) => (
-        <SessionRow key={sessionKey(s)} s={s} />
-      ))}
-      {n < items.length && (
-        <button className="more" onClick={() => setN(n + max)}>
-          再显示 {Math.min(max, items.length - n)} 个会话
-        </button>
-      )}
-    </>
+    <PagedList items={items} step={max} unit="个" label="会话">
+      {(s) => <SessionRow key={sessionKey(s)} s={s} />}
+    </PagedList>
   )
 }
 export function Progress({ t }: { t: Task }) {
@@ -310,6 +353,49 @@ export function MirrorLink({ t }: { t: Task }) {
     </button>
   )
 }
+export function EvidenceHints({
+  project = false,
+  query = '',
+}: {
+  project?: boolean
+  query?: string
+}) {
+  const { data, open } = useDesk()
+  const list = (data.relations || []).flatMap((r) => {
+    const prior = project ? r.project : r.follow
+    if (
+      !prior ||
+      ![r.current, prior.text, r.project?.name].some((s) =>
+        s?.toLowerCase().includes(query.trim().toLowerCase()),
+      )
+    )
+      return []
+    return [{ r, prior }]
+  })
+  if (!list.length) return null
+  return (
+    <details className="box relationHints">
+      <summary>
+        助手找到 {list.length} 条{project ? '项目归属线索' : '可能的任务补充'} · 仅供核对
+      </summary>
+      {list.map(({ r, prior }) => (
+        <div key={r.sid + r.at}>
+          <strong>{project ? '可能属于「' + r.project?.name + '」' : '可能延续此前任务'}</strong>
+          <p>{r.current}</p>
+          <button
+            className="textBtn"
+            onClick={() => open({ type: 'locate', agent: 'codex', sid: prior.sid })}
+          >
+            查看此前请求所在会话
+          </button>
+          <p>
+            {new Date(prior.at).toLocaleDateString()} · {prior.text}
+          </p>
+        </div>
+      ))}
+    </details>
+  )
+}
 export function TaskRow({ t, latest }: { t: Task; latest?: boolean }) {
   const { open, taskAgent, agentName, taskSessions } = useDesk()
   const origins = taskSessions(t)
@@ -331,9 +417,7 @@ export function TaskRow({ t, latest }: { t: Task; latest?: boolean }) {
           {latest && <span className="latestTopic">最近任务</span>}
         </div>
         <div className="rowSub">
-          <span>
-            {agentName(taskAgent(t))}
-          </span>
+          <span>{agentName(taskAgent(t))}</span>
           <Progress t={t} />
         </div>
       </button>
@@ -362,7 +446,9 @@ export function DocRow({ d, compact = false }: { d: Doc; compact?: boolean }) {
       <span className={'square ' + (d.kind || '')}>{icon}</span>
       <div className="grow">
         <strong className="ellipsis" title={d.title}>
-          {d.flags?.length ? '待核对 · ' : ''}{d.layer === '全局指令' ? '规则 · ' : ''}{d.title || d.rel_path}
+          {d.flags?.length ? '待核对 · ' : ''}
+          {d.layer === '全局指令' ? '规则 · ' : ''}
+          {d.title || d.rel_path}
         </strong>
         {!compact && <div className="excerpt ellipsis">{single(d.content.slice(0, 300))}</div>}
         <div className="sub ellipsis">
@@ -433,7 +519,12 @@ export function Tabs({
   return (
     <div className="tabs">
       {Object.entries(items).map(([k, v]) => (
-        <button key={k} className={active === k ? 'active' : ''} onClick={() => set(k)}>
+        <button
+          key={k}
+          aria-pressed={active === k}
+          className={active === k ? 'active' : ''}
+          onClick={() => set(k)}
+        >
           {v}
         </button>
       ))}

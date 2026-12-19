@@ -12,54 +12,24 @@ use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use std::{
     collections::{HashMap, HashSet},
-    env, fs,
+    fs,
     io::Read,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 const ID: &str = "gemini-cli";
 const MIB: u64 = 1024 * 1024;
 
 pub fn scan() -> Result<(Vec<Session>, Vec<Extracted>)> {
-    let Some(home) = env::var_os("GEMINI_CLI_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(env::home_dir)
-    else {
-        return Ok(Default::default());
-    };
-    // Check the override from the root down, before even listing .gemini.
-    if !home.is_absolute()
-        || home.components().any(|c| c == Component::ParentDir)
-        || home.to_string_lossy().replace('\\', "/").starts_with("//")
-        || home
-            .ancestors()
-            .collect::<Vec<_>>()
-            .iter()
-            .rev()
-            .any(|p| !regular_path(p, true))
-    {
-        return Ok(Default::default());
-    }
-    let mut roots = vec![home.join(".gemini")];
-    // macOS Seatbelt stores history in a separate persistent runtime root.
-    if cfg!(target_os = "macos") && regular_path(&home.join(".cache"), true) {
-        roots.push(home.join(".cache/.gemini"));
+    let dir = trellis_local::client_paths::gemini()?;
+    let mut roots = vec![dir.clone()];
+    // macOS Seatbelt can keep a separate persistent runtime root.
+    if cfg!(target_os = "macos") {
+        if let Some(home) = dir.parent() {
+            roots.push(home.join(".cache/.gemini"));
+        }
     }
     scan_roots(&roots)
-}
-
-fn read_small(path: &Path, limit: u64) -> Option<String> {
-    if !regular_path(path, false) {
-        return None;
-    }
-    let mut text = String::new();
-    fs::File::open(path)
-        .ok()?
-        .take(limit + 1)
-        .read_to_string(&mut text)
-        .ok()?;
-    (text.len() as u64 <= limit).then_some(text)
 }
 
 fn registry(root: &Path) -> HashMap<String, String> {
@@ -68,8 +38,7 @@ fn registry(root: &Path) -> HashMap<String, String> {
         projects: HashMap<String, String>,
     }
     let mut paths = HashMap::new();
-    if let Some(index) = read_small(&root.join("projects.json"), MIB)
-        .and_then(|text| serde_json::from_str::<Index>(&text).ok())
+    if let Ok(index) = trellis_local::storage::read_json::<Index>(&root.join("projects.json"), MIB)
     {
         for (path, folder) in index.projects {
             // Do not guess if two workspaces claim the same short ID.
@@ -89,7 +58,7 @@ fn scan_roots(roots: &[PathBuf]) -> Result<(Vec<Session>, Vec<Extracted>)> {
             break;
         }
         let tmp = root.join("tmp");
-        if !regular_path(root, true) || !regular_path(&tmp, true) {
+        if !trellis_local::storage::directory(root)? || !regular_path(&tmp, true) {
             continue;
         }
         let index = registry(root);
@@ -101,7 +70,8 @@ fn scan_roots(roots: &[PathBuf]) -> Result<(Vec<Session>, Vec<Extracted>)> {
                 continue;
             }
             // Marker contents are for display only. Never follow the path.
-            let workspace = read_small(&dir.join(".project_root"), 4096)
+            let workspace = trellis_local::storage::read_text(&dir.join(".project_root"), 4096)
+                .ok()
                 .or_else(|| index.get(project.file_name().to_str()?).cloned())
                 .map(|s| s.trim().to_owned())
                 .filter(|s| {
@@ -167,7 +137,7 @@ fn scan_roots(roots: &[PathBuf]) -> Result<(Vec<Session>, Vec<Extracted>)> {
 fn sample(path: &Path, jsonl: bool, budget: &mut u64) -> Option<Vec<u8>> {
     const LIMIT: u64 = 16 * MIB;
     const HEADER: u64 = 32 * 1024;
-    let mut file = fs::File::open(path).ok()?;
+    let mut file = trellis_local::storage::open_regular(path).ok()?;
     let size = file.metadata().ok()?.len();
     let mut bytes = Vec::new();
     let cap = size.min(LIMIT);
@@ -196,7 +166,9 @@ struct Record<'a> {
     kind: Option<&'a str>,
     subagent_metadata: Option<serde::de::IgnoredAny>,
     summary: Option<String>,
+    #[serde(default, deserialize_with = "crate::source_time::optional")]
     start_time: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "crate::source_time::optional")]
     last_updated: Option<DateTime<Utc>>,
     #[serde(borrow)]
     messages: Option<Vec<&'a RawValue>>,
@@ -209,6 +181,7 @@ struct Record<'a> {
     id: Option<&'a str>,
     #[serde(rename = "type")]
     role: Option<&'a str>,
+    #[serde(default, deserialize_with = "crate::source_time::optional")]
     timestamp: Option<DateTime<Utc>>,
     #[serde(borrow)]
     content: Option<&'a RawValue>,
@@ -230,16 +203,15 @@ struct History<'a> {
 impl<'a> History<'a> {
     fn parse(bytes: &'a [u8], jsonl: bool) -> Option<Self> {
         let mut chat = Self::default();
-        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
         if jsonl {
             for line in bytes.split(|b| *b == b'\n') {
                 // A partially written last event must not erase earlier turns.
-                if let Ok(row) = serde_json::from_slice(line) {
+                if let Ok(row) = trellis_local::storage::decode_json(line) {
                     chat.apply(row)?;
                 }
             }
         } else {
-            chat.apply(serde_json::from_slice(bytes).ok()?)?;
+            chat.apply(trellis_local::storage::decode_json(bytes).ok()?)?;
         }
         (chat.id.len() == 36
             && uuid::Uuid::try_parse(chat.id).is_ok()
@@ -422,15 +394,17 @@ impl<'a> History<'a> {
         if let Some((items, at)) = plan {
             for item in items {
                 let (status, blocked) = match item.status.as_str() {
-                    "pending" => ("todo", false),
-                    "in_progress" => ("doing", false),
-                    "completed" => ("done", false),
                     "blocked" => ("todo", true),
-                    "cancelled" => {
+                    "cancelled" | "canceled" => {
                         requests.remove(&item.description);
                         continue;
                     }
-                    _ => continue,
+                    value => {
+                        let Some(status) = crate::extract::checklist_status(value) else {
+                            continue;
+                        };
+                        (status, false)
+                    }
                 };
                 let order = requests.remove(&item.description).map_or(0, |v| v.0);
                 add(item.description, status, blocked, order, at.clone());
@@ -630,7 +604,7 @@ mod tests {
 
     #[test]
     fn native_files_and_registry_are_read_only_and_deduplicated() {
-        let root = env::temp_dir().join(format!("trellis-gemini-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("trellis-gemini-{}", uuid::Uuid::new_v4()));
         let roots = std::slice::from_ref(&root);
         assert!(scan_roots(roots).unwrap().0.is_empty());
         let project = root.join("tmp/example");
@@ -680,7 +654,8 @@ mod tests {
     #[test]
     fn large_jsonl_samples_the_header_and_latest_whole_events_within_budget() {
         use std::io::{Seek, SeekFrom, Write};
-        let path = env::temp_dir().join(format!("trellis-gemini-{}.jsonl", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("trellis-gemini-{}.jsonl", uuid::Uuid::new_v4()));
         let mut file = fs::File::create_new(&path).unwrap();
         writeln!(file, "{}", header()).unwrap();
         file.seek(SeekFrom::Start(17 * MIB)).unwrap();

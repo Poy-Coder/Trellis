@@ -27,7 +27,10 @@ pub fn router(ctx: AppCtx) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/state", get(get_state))
-        .route("/api/discovery",post(discovery).layer(axum::extract::DefaultBodyLimit::max(128*1024)))
+        .route(
+            "/api/discovery",
+            post(discovery).layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
+        )
         .route("/api/capability-orders", post(capability_order))
         .route(
             "/api/work-methods",
@@ -78,7 +81,8 @@ pub fn router(ctx: AppCtx) -> Router {
             "/api/assistant/history",
             get(assistant_history).delete(clear_assistant_history),
         )
-        .route("/mcp", post(mcp::mcp_post).get(mcp::mcp_get))
+        .route(mcp::PATH, mcp::endpoint())
+        .route(mcp::PATH_SLASH, mcp::endpoint())
         .with_state(ctx)
 }
 
@@ -98,6 +102,8 @@ struct StateOptions {
 }
 #[derive(serde::Serialize)]
 struct StateResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recognition: Option<Value>,
     #[serde(flatten)]
     state: AppState,
     session_activity: Vec<Value>,
@@ -120,6 +126,7 @@ async fn get_state(
         .map(|orders| orders.into_iter().partition(|o| o.is_job()))
         .unzip();
     Ok(Json(StateResponse {
+        recognition: ctx.store.recognition_scope().ok().flatten(),
         state,
         session_activity: ctx.store.session_activity().map_err(api_error)?,
         capability_orders,
@@ -128,11 +135,14 @@ async fn get_state(
 }
 
 async fn discovery(
-    State(ctx):State<AppCtx>,
-    axum::Extension(desktop):axum::Extension<crate::gateway::DesktopRequest>,
-    Json(request):Json<Value>,
-)->ApiResult<Value>{
-    ctx.store.manage_discovery(desktop,&request).map(Json).map_err(api_error)
+    State(ctx): State<AppCtx>,
+    axum::Extension(desktop): axum::Extension<crate::gateway::DesktopRequest>,
+    Json(request): Json<Value>,
+) -> ApiResult<Value> {
+    ctx.store
+        .manage_discovery(desktop, &request)
+        .map(Json)
+        .map_err(api_error)
 }
 
 async fn work_methods(
@@ -140,6 +150,13 @@ async fn work_methods(
     axum::Extension(desktop): axum::Extension<crate::gateway::DesktopRequest>,
     Json(request): Json<Value>,
 ) -> ApiResult<Value> {
+    if request["action"] == "recognize" {
+        return ctx
+            .store
+            .recognize(desktop, &request)
+            .map(Json)
+            .map_err(api_error);
+    }
     ctx.store
         .verified_methods(desktop, &request)
         .map(Json)

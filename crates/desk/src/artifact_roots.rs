@@ -4,7 +4,6 @@ use super::{check, component, field, rows, Index, Source};
 use crate::{
     cli::directory,
     delegation::{hash, supported, workspace_label},
-    myagents::regular_path,
 };
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -88,11 +87,8 @@ pub(super) fn add(dir: &Path, index: &mut Index<'_>) -> Result<()> {
     if !config.try_exists()? {
         return Ok(());
     }
-    ensure!(
-        regular_path(&config, false) && config.metadata()?.len() <= 64 * 1024,
-        "项目目录配置不可用"
-    );
-    let roots: Vec<Config> = serde_json::from_slice(&fs::read(config)?)?;
+    let roots: Vec<Config> =
+        trellis_local::storage::read_json(&config, 64 * 1024).context("项目目录配置不可用")?;
     let mut budget = 4096;
     let mut visited = BTreeSet::new();
     for root in roots.into_iter().take(32) {

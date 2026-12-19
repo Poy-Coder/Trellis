@@ -1,3 +1,4 @@
+import { PagedList } from './pagedList'
 import { useState } from 'react'
 import {
   ArrowRight,
@@ -116,8 +117,7 @@ function Listing({ agent }: { agent: string }) {
   const d = useDesk()
   const [q, setQ] = useState(''),
     [kind, setKind] = useState(''),
-    [showing, setShowing] = useState('main'),
-    [limit, setLimit] = useState(50)
+    [showing, setShowing] = useState('main')
   const list = d.capabilities.inventory.filter((e) => !agent || e.agent === agent)
   const visible = list.filter((e) => e.mode !== 'cache')
   const needs = visible.filter((e) => e.review)
@@ -165,7 +165,6 @@ function Listing({ agent }: { agent: string }) {
             aria-pressed={showing === value}
             onClick={() => {
               setShowing(value)
-              setLimit(50)
             }}
           >
             <Glyph size={17} />
@@ -211,61 +210,56 @@ function Listing({ agent }: { agent: string }) {
             <span>交给原 Agent</span>
           </div>
         )}
-        {rows.slice(0, limit).map((e) => (
-          <div className="capRow" key={e.id}>
-            <button className="capBrowse" onClick={() => show(d, e)}>
-              <span className="capItem">
-                <Icon e={e} />
-                <span className="grow">
-                  <strong className="ellipsis">{e.name}</strong>
-                  <span className="ellipsis">
-                    {kinds[e.kind]}
-                    {e.version ? ' · ' + e.version : ''} · {e.description || e.origin}
+        <PagedList items={rows} scope={JSON.stringify([agent, showing, q, kind])} step={50}>
+          {(e) => (
+            <div className="capRow" key={e.id}>
+              <button className="capBrowse" onClick={() => show(d, e)}>
+                <span className="capItem">
+                  <Icon e={e} />
+                  <span className="grow">
+                    <strong className="ellipsis">{e.name}</strong>
+                    <span className="ellipsis">
+                      {kinds[e.kind]}
+                      {e.version ? ' · ' + e.version : ''} · {e.description || e.origin}
+                    </span>
                   </span>
                 </span>
-              </span>
-              <span className="capOwner">
-                <Logo id={e.agent} size={19} />
-                <span className="grow">
-                  <span className="ellipsis">{d.agentName(e.agent)}</span>
-                  <small className="ellipsis">
-                    {e.scope
-                      ? name(d, e.scope)
-                      : e.parent
-                        ? d.capabilities.byId.get(e.parent)?.name
-                        : '用户目录'}
+                <span className="capOwner">
+                  <Logo id={e.agent} size={19} />
+                  <span className="grow">
+                    <span className="ellipsis">{d.agentName(e.agent)}</span>
+                    <small className="ellipsis">
+                      {e.scope
+                        ? name(d, e.scope)
+                        : e.parent
+                          ? d.capabilities.byId.get(e.parent)?.name
+                          : '用户目录'}
+                    </small>
+                  </span>
+                </span>
+                <span className="capUsage" title={e.last ? time(e.last.at) : ''}>
+                  {e.last ? age(e.last.at) : '未知'}
+                  <small>
+                    {e.last
+                      ? actions[e.last.action]
+                      : e.read
+                        ? '有读取记录'
+                        : e.visible
+                          ? '曾在开场列出'
+                          : '缺少调用记录'}
                   </small>
                 </span>
-              </span>
-              <span className="capUsage" title={e.last ? time(e.last.at) : ''}>
-                {e.last ? age(e.last.at) : '未知'}
-                <small>
-                  {e.last
-                    ? actions[e.last.action]
-                    : e.read
-                      ? '有读取记录'
-                      : e.visible
-                        ? '曾在开场列出'
-                        : '缺少调用记录'}
-                </small>
-              </span>
-              <Status e={e} />
-            </button>
-            <Dispatch compact e={e} />
-          </div>
-        ))}
-        {limit < rows.length && (
-          <button className="more" onClick={() => setLimit(limit + 50)}>
-            再看 50 项
-          </button>
-        )}
+                <Status e={e} />
+              </button>
+              <Dispatch compact e={e} />
+            </div>
+          )}
+        </PagedList>
         {!rows.length && (
           <Empty
             success={showing === 'review'}
             title={showing === 'review' ? '当前没有匹配的复核项' : '没有匹配的能力'}
-          >
-            {!list.length ? '等待盘点，或在读取来源中核对读取范围。' : '试试其他用途或范围。'}
-          </Empty>
+          />
         )}
         {!rows.length &&
           showing === 'main' &&
@@ -273,9 +267,6 @@ function Listing({ agent }: { agent: string }) {
           q.trim().length >= 2 &&
           q.length <= 60 && <MissingAlias rows={visible} q={q} done={() => setKind('')} />}
       </section>
-      <p className="capFoot">
-        按来源分别统计。同一插件与其包含的技能各有记录。未观察到调用时保留为未知。
-      </p>
     </>
   )
 }
@@ -298,14 +289,7 @@ export function CapabilitiesPage() {
   return (
     <div className="capPage">
       <Title
-        title="技能与插件"
-        sub={
-          view === 'methods'
-            ? '工作方法 · 仅限接入本机中枢的 Agent'
-            : at
-              ? '上次核对 ' + time(at) + ' · 本机记录'
-              : '正在等待首次本机盘点'
-        }
+        sub={view === 'methods' ? undefined : at ? '上次核对 ' + time(at) : '正在等待首次本机盘点'}
       >
         {view !== 'methods' && (
           <>
@@ -396,7 +380,7 @@ function Bindings({ e }: { e: Capability }) {
   return (
     <div className="capBlock">
       <Section title="项目与任务依赖" />
-      <p>设置优先或排除只影响本机建议。项目优先仍需符合任务用途。</p>
+      <p>仅影响本机建议。</p>
       {ids.map((id) => (
         <div className="capFlex" key={id}>
           <button className="textBtn" onClick={() => d.open({ type: 'thread', id })}>
@@ -447,7 +431,7 @@ function Bindings({ e }: { e: Capability }) {
       {r.tasks?.map((id) => (
         <div className="capFlex" key={id}>
           <button className="textBtn" onClick={() => d.open({ type: 'task', id })}>
-            {d.recent.find((t) => t.id === id)?.title || '原任务暂不可用'}
+            {d.taskBy(id)?.title || '原任务暂不可用'}
           </button>
           <button
             className="ico"
@@ -544,7 +528,7 @@ export function CapabilityDetail({ id, task }: { id: string; task?: string }) {
     void save(d, e, { until: localDay(due) })
   }
   const includes = (e.parent ? [d.capabilities.byId.get(e.parent)!] : e.children).filter(Boolean)
-  const session = d.sessions.find((s) => s.id === e.last?.session && s.agent === e.agent)
+  const session = d.sessionBy(e.agent, e.last?.session)
   return (
     <div className="capDetail">
       <div className="capFlex">
@@ -944,33 +928,39 @@ export function ProjectCapabilities({ id, upkeep }: { id?: string; upkeep?: Upke
   const hub = upkeep?.refs.filter((r) => r.kind === 'project') || []
   const project =
     id || (hub.length === 1 ? digest('hub', hub[0].id) : digest('maintained', upkeep?.id))
-  const list = d.capabilities.inventory.filter(
-    (e) =>
+  const [q, setQ] = useState('')
+  const list: Capability[] = []
+  const candidates: Capability[] = []
+  for (const e of d.capabilities.inventory) {
+    if (
       e.scope === project ||
       e.rule.projects?.includes(project) ||
       e.contrary.has(project) ||
-      (e.scoped.has(project) && e.scoped.get(project) !== 'unverified'),
-  )
-  const [q, setQ] = useState('')
+      (e.scoped.has(project) && e.scoped.get(project) !== 'unverified')
+    )
+      list.push(e)
+    else if (!e.scope && e.mode !== 'cache') candidates.push(e)
+  }
+  if (!list.length && !candidates.length) return null
   return (
     <details className="capProject">
-      <summary>项目能力 · {list.length}</summary>
-      {list.map((e) => (
-        <button className="capLink" key={e.id} onClick={() => show(d, e)}>
-          <Logo id={e.agent} size={16} />
-          {e.name}
-          <span className="spacer" />
-          {e.contrary.has(project)
-            ? '有停用决定'
-            : modes[e.scoped.get(project) || e.mode] || '待核对'}
-        </button>
-      ))}
-      <Filter q={q} set={setQ} placeholder="按用途查找并设为项目优先" />
+      <summary>{list.length ? '项目能力 · ' + list.length : '添加项目能力'}</summary>
+      <PagedList items={list} step={12} label="能力" className="textBtn">
+        {(e) => (
+          <button className="capLink" key={e.id} onClick={() => show(d, e)}>
+            <Logo id={e.agent} size={16} />
+            {e.name}
+            <span className="spacer" />
+            {e.contrary.has(project)
+              ? '有停用决定'
+              : modes[e.scoped.get(project) || e.mode] || '待核对'}
+          </button>
+        )}
+      </PagedList>
+      {candidates.length > 0 && <Filter q={q} set={setQ} placeholder="按用途查找并设为项目优先" />}
       {q.trim() &&
-        d.capabilities.inventory
-          .filter(
-            (e) => !list.includes(e) && !e.scope && e.mode !== 'cache' && matchesCapability(e, q),
-          )
+        candidates
+          .filter((e) => matchesCapability(e, q))
           .slice(0, 8)
           .map((e) => (
             <button

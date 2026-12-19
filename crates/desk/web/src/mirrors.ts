@@ -1,3 +1,4 @@
+import { sourceKey, sessionKey, linkKey } from './identity'
 import { pathKey } from './evidence'
 import { watchId } from './projectLinks'
 import type { Data, Job, Session, Task } from './store'
@@ -24,12 +25,12 @@ export function findMirrors(data: Data, sessions: Session[], tasks: Task[]) {
   ])
   const tracked = new Set((local.tracking?.rules || []).map((x) => x.id))
   const linked = new Set([
-    ...local.links.map((x) => JSON.stringify([x.agent, x.session])),
+    ...local.links.map((x) => linkKey(x)),
     ...data.hub.tasks
       .filter((t) => t.session_ref)
-      .map((t) => JSON.stringify([t.driver_agent, t.session_ref])),
+      .map((t) => sourceKey(t.driver_agent, t.session_ref)),
   ])
-  const protectedSession = (s: Session) => linked.has(JSON.stringify([s.agent, s.id]))
+  const protectedSession = (s: Session) => linked.has(sessionKey(s))
   const pair = (a: Session, b: Endpoint) => {
     const key = stable(JSON.stringify(['run', a.agent, a.id, b.agent, b.id]))
     incidents.set(a, { key, peer: b })
@@ -64,7 +65,7 @@ export function findMirrors(data: Data, sessions: Session[], tasks: Task[]) {
   const ambiguous = new Set<string>()
   for (const s of sessions) {
     if (s.agent !== 'claude-code' && s.agent !== 'myagents') continue
-    const key = JSON.stringify([s.agent, s.id])
+    const key = sessionKey(s)
     if (identities.has(key)) ambiguous.add(s.id)
     identities.add(key)
     if (s.agent === 'claude-code') claude.set(s.id, s)

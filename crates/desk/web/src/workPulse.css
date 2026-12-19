@@ -45,7 +45,26 @@
   overflow-wrap: anywhere;
 }
 .workPulse.box {
-  padding: 14px 18px;
+  padding: 8px 14px;
+  margin-top: 18px;
+}
+.workPulse.box > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text);
+  min-height: 34px;
+}
+.workPulse.box > summary span {
+  color: var(--muted);
+  font-size: 12px;
+  margin-right: auto;
+}
+.workPulse.box > summary svg:first-child {
+  color: var(--accent);
+}
+.workPulse.box[open] > summary svg:last-child {
+  transform: rotate(90deg);
 }
 .workPulse h3,
 .workPulse button {

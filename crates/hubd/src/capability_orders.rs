@@ -806,13 +806,8 @@ mod tests {
                 }
             })
             .is_err());
-        let call = |who: &str, tool: &str, args: Value| {
-            handle_tool_call(
-                &ctx,
-                agent(who),
-                &json!({"params":{"name":tool,"arguments":args}}),
-            )
-        };
+        let call =
+            |who: &str, tool: &str, args: Value| handle_tool_call(&ctx, agent(who), tool, &args);
         let get = |who: &str| call(who, "get_context", json!({})).unwrap();
         assert_eq!(get("codex")["capability_orders"][0]["task_id"], id);
         assert!(!get("myagents").to_string().contains(id));

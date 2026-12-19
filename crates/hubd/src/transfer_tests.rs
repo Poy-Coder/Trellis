@@ -50,6 +50,12 @@ fn replay_scoped_methods() -> Result<()> {
         let mut p: Option<Pick> = serde_json::from_value(result["pick"].clone())?;
         if let Some(ref mut one) = p {
             one.case = 0;
+            let original = methods.get(one.method).context("旧方法编号越界")?;
+            one.method = j
+                .pool
+                .iter()
+                .position(|v| &v.recipe == original)
+                .context("候选已变化，不能复用旧模型回复")?;
         }
         let saved = j.save(&db.lock(), p.as_slice())?;
         assert_eq!(p.is_some(), saved);
@@ -77,6 +83,40 @@ fn proposal() -> Value {
     json!({"decision":"extract","action_quote":"核对来源回报与待办清单","quote":"发现来源已完成但旧表仍挂起",
  "recipe":{"keyword":"清单滞后","title":"核对来源状态和旧表","metric":"rework","steps":"比对两边已有记录","verify":"核验已结项的条目","avoid":"来源不明时先跳过",
  "transfer":{"when":"多端状态可能存在差异","principle":"比对原始进度与展示记录","boundary":"记录冲突时保留待核实"}}})
+}
+#[test]
+fn old_method_can_survive_the_recent_twelve_cutoff() -> Result<()> {
+    let db = Store::open(std::path::Path::new(":memory:"), false)?;
+    db.manage_methods(&json!({"action":"toggle","enabled":true,"automatic":true}))?;
+    let t = db.create_task(&CreateTaskRequest {
+        title: "验证筛选".into(),
+        summary: Some("重新核对原始进度与展示记录".into()),
+        ..Default::default()
+    })?;
+    let access = db.task_access(&t.id, &json!({"action":"query"}))?;
+    db.task_access(
+        &t.id,
+        &json!({"action":"claim","agent":"codex","version":access["version"]}),
+    )?;
+    let c = db.lock();
+    let original = create(
+        &c,
+        &t.project_id,
+        "codex",
+        &serde_json::from_value(proposal()["recipe"].clone())?,
+    )?;
+    for i in 0..12 {
+        let mut r = proposal()["recipe"].clone();
+        r["title"] = json!(format!("预算表格复核方法{i}"));
+        r["keyword"] = json!(format!("预算表格{i}"));
+        r["transfer"]["when"] = json!("需要按币种汇总预算");
+        r["transfer"]["principle"] = json!("核验币种和汇率");
+        create(&c, &t.project_id, "codex", &serde_json::from_value(r)?)?;
+    }
+    let pool = candidates(&c, &t.id, "codex")?;
+    assert_eq!(pool.len(), 12);
+    assert_eq!(pool[0].id, original);
+    Ok(())
 }
 #[test]
 fn extraction_requires_both_exact_fields_and_distinct_boundary() -> Result<()> {

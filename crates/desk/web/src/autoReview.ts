@@ -1,3 +1,4 @@
+import { sourceKey, sessionKey } from './identity'
 import { watchId } from './projectLinks'
 import { localDeliveries, type Delivery } from './deliveries'
 import type { Data, Doc, Task } from './store'
@@ -290,7 +291,7 @@ function authoritative(t: Task, e: Observation) {
 // the static topic reader. A later receipt reuses the original identity.
 export function newActions(data: Data, docs: Doc[], hints: Continuation[], known: Task[]) {
   const actions = new Map<string, Continuation>()
-  const visible = new Set(data.sessions.map((s) => JSON.stringify([s.agent, s.id])))
+  const visible = new Set(data.sessions.map((s) => sessionKey(s)))
   const sourceKey = (agent?: string, session?: string, workspace?: string) =>
     JSON.stringify([agent, session || '', session ? '' : workspace])
   const bySource = new Map<string, Task[]>()
@@ -326,7 +327,7 @@ export function newActions(data: Data, docs: Doc[], hints: Continuation[], known
       e.historical &&
       e.role === 'user' &&
       !!e.session &&
-      !visible.has(JSON.stringify([e.agent, e.session]))
+      !visible.has(sourceKey(e.agent, e.session))
     if (
       (!checked && !oldRequest && e.kind !== 'todo') ||
       !e.agent ||
@@ -486,10 +487,10 @@ export function reconcile(data: Data, found: Task[]) {
     group.push(t)
     map.set(key, group)
   }
-  const direct = (agent?: string, sid?: string) => JSON.stringify([agent, sid])
   for (const t of tasks) {
-    if (t.session_ref) add(threads, direct(t.driver_agent, t.session_ref), t)
-    for (const origin of t.otherOrigins || []) add(threads, direct(origin.agent, origin.session), t)
+    if (t.session_ref) add(threads, sourceKey(t.driver_agent, t.session_ref), t)
+    for (const origin of t.otherOrigins || [])
+      add(threads, sourceKey(origin.agent, origin.session), t)
     const ref = t.continuation?.memory || t.continuation?.review
     if (ref?.path) add(docs, JSON.stringify([t.driver_agent, ref.workspace, ref.path]), t)
     for (const text of new Set([
@@ -500,7 +501,7 @@ export function reconcile(data: Data, found: Task[]) {
     }
   }
   function candidates(e: Observation) {
-    const rows = new Set<Task>(e.session ? threads.get(direct(e.agent, e.session)) : undefined)
+    const rows = new Set<Task>(e.session ? threads.get(sourceKey(e.agent, e.session)) : undefined)
     if (e.path)
       for (const t of docs.get(JSON.stringify([e.agent, e.workspace, e.path])) || []) rows.add(t)
     const line = normalize(e.text)

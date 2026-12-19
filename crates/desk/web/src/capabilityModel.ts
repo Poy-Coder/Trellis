@@ -1,3 +1,4 @@
+import { sourceKey, linkKey, sessionKey } from './identity'
 import type { Alert, Desk, Task, Data } from './store'
 import type { Inputs, Thread } from './projectLinks'
 import { localDay, stable } from './upkeepModel'
@@ -242,7 +243,6 @@ const key = (...s: string[]) => JSON.stringify(s)
 const byTime = (a: Usage, b: Usage) => b.at.localeCompare(a.at)
 const use = (v: Usage) => ['invoke', 'ok', 'fail'].includes(v.action)
 const groupKey = (agent: string, kind: string, name: string) => key(agent, kind, name)
-const sessionKey = (e: Usage) => key(e.agent, e.session)
 const aliases = (r: Preference) =>
   r.aliases
     ?.split(/[,，、\s/]+/)
@@ -333,8 +333,8 @@ export function buildCapabilities(
   const taskById = new Map(input.recent.map((t) => [t.id, t]))
   const taskBySession = new Map<string, Task[]>()
   for (const t of input.recent) {
-    const refs = new Set(input.taskSessions(t).map((s) => key(s.agent, s.id)))
-    if (t.session_ref && t.driver_agent) refs.add(key(t.driver_agent, t.session_ref))
+    const refs = new Set(input.taskSessions(t).map((s) => sessionKey(s)))
+    if (t.session_ref && t.driver_agent) refs.add(sourceKey(t.driver_agent, t.session_ref))
     for (const k of refs) {
       const list = taskBySession.get(k) || []
       list.push(t)
@@ -345,10 +345,10 @@ export function buildCapabilities(
     const link = taskById.get(v.task)
     if (v.task)
       return link &&
-        (input.taskAgent(link) === v.agent || taskBySession.get(sessionKey(v))?.includes(link))
+        (input.taskAgent(link) === v.agent || taskBySession.get(linkKey(v))?.includes(link))
         ? link
         : undefined
-    const list = taskBySession.get(sessionKey(v))
+    const list = taskBySession.get(linkKey(v))
     return list?.length === 1 ? list[0] : undefined
   }
   const unassigned: Usage[] = []
@@ -366,7 +366,7 @@ export function buildCapabilities(
       list = list.filter((x) => x.version === v.version)
     if (v.ref_id) list = direct && list.includes(direct) ? [direct] : []
     else if (list.length > 1 || list[0]?.scope) {
-      const ps = graph.bySession.get(sessionKey(v)) || []
+      const ps = graph.bySession.get(linkKey(v)) || []
       const exact = list.filter((e) => e.scope && ps.length === 1 && ps[0].id === e.scope)
       list = exact.length ? exact : list.filter((e) => !e.scope)
     }
@@ -384,7 +384,7 @@ export function buildCapabilities(
   const maintenance = new Set<string>()
   for (const j of input.data.jobs || []) {
     if (j.mode === 'recurring' && j.status !== 'done')
-      for (const sid of j.sessions) maintenance.add(key(j.agent, sid))
+      for (const sid of j.sessions) maintenance.add(sourceKey(j.agent, sid))
   }
   const decisions = new Map<string, { at: string; title: string; id: string }[]>()
   for (const d of [...input.data.local.notes, ...input.data.hub.memory_docs]) {
@@ -432,7 +432,7 @@ export function buildCapabilities(
       rule.projects?.length ||
       dependencies.length ||
       rule.jobs?.length ||
-      calls.some((v) => maintenance.has(sessionKey(v))) ||
+      calls.some((v) => maintenance.has(linkKey(v))) ||
       used.some((t) => t.status !== 'done')
     )
     const stale = !!src?.error || !!e.unverified
@@ -523,7 +523,7 @@ export function buildCapabilities(
               Date.parse(v.at) >= through - 60 * day &&
               Date.parse(v.at) <= through,
           )
-          .map(sessionKey),
+          .map(linkKey),
       ).size >= 10
     )
     if (idle) problems.push('建议缩小范围')

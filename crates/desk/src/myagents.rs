@@ -11,7 +11,6 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::{
     collections::HashMap,
-    env,
     fs::File,
     path::{Path, PathBuf},
 };
@@ -27,7 +26,9 @@ struct Row {
     unified_session: Option<serde_json::Value>,
     title: Option<String>,
     agent_dir: Option<String>,
+    #[serde(default, deserialize_with = "crate::source_time::optional")]
     last_active_at: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "crate::source_time::optional")]
     created_at: Option<DateTime<Utc>>,
     stats: Option<Stats>,
     origin: Option<Origin>,
@@ -48,22 +49,6 @@ struct Origin {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Task {
-    id: String,
-    deleted: Option<bool>,
-    last_execution: Option<Execution>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Execution {
-    session_id: String,
-    at: i64,
-    success: bool,
-}
-
-#[derive(Deserialize)]
 struct Goals<'a> {
     #[serde(borrow)]
     goals: Vec<&'a RawValue>,
@@ -73,43 +58,46 @@ struct Goals<'a> {
 #[serde(rename_all = "camelCase")]
 struct Goal {
     session_id: String,
+    #[serde(deserialize_with = "crate::source_time::required")]
     updated_at: DateTime<Utc>,
     status: String,
 }
 
 pub(crate) fn read_index(path: PathBuf) -> Result<String> {
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
-    let mut data = String::from_utf8(trellis_local::storage::read_limited(&path, MAX_BYTES)?)?;
-    if data.starts_with('\u{feff}') {
-        data.remove(0);
-    }
-    Ok(data)
+    trellis_local::storage::read_text(&path, MAX_BYTES)
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    env::var_os("MYAGENTS_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|p| p.join(".myagents")))
+    trellis_local::client_paths::myagents().ok()
 }
 
 pub fn scan() -> Result<Vec<Session>> {
+    scan_with_jobs(&crate::jobs::scan().unwrap_or_default())
+}
+
+pub(crate) fn scan_with_jobs(jobs: &crate::jobs::Index) -> Result<Vec<Session>> {
     let home = home_dir().context("未找到 MyAgents 目录")?;
     let index = home.join("sessions.json");
-    let tasks = home.join("tasks.jsonl");
+    if !trellis_local::storage::directory(&home)?
+        || !trellis_local::storage::regular(&index, false)?
+    {
+        return Ok(Vec::new());
+    }
     let goals = home.join("session_goals.json");
-    let mut sessions = crate::file_cache::read(
+    let mut sessions = crate::file_cache::timed(
         &index,
         "myagents-index",
-        (
-            crate::file_cache::stamp(&tasks),
-            crate::file_cache::stamp(&goals),
-        ),
+        (&jobs.executions, crate::file_cache::stamp(&goals)),
         || {
             let data = read_index(index.clone()).ok()?;
-            let tasks = read_index(tasks).unwrap_or_default();
             let goals = read_index(goals).unwrap_or_default();
-            parse(&data, &tasks, &goals).ok()
+            parse(&data, jobs, &goals).ok()
+        },
+        |rows| {
+            rows.iter()
+                .filter_map(crate::file_cache::session_lifetime)
+                .min()
         },
     )
     .context("无法读取 MyAgents 会话索引")?;
@@ -142,6 +130,7 @@ struct Op {
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Turn {
+    #[serde(deserialize_with = "crate::source_time::required")]
     started_at: DateTime<Utc>,
     duration_ms: Option<i64>,
     status: String,
@@ -186,7 +175,7 @@ fn last_turn(root: &Path, id: &str) -> Option<Turn> {
 fn latest_update(lines: &[u8]) -> Option<Turn> {
     for line in lines.rsplit(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         // A partially-written last record must not resurrect a prior turn.
-        let entry = serde_json::from_slice::<events::Record<Op>>(line).ok()?;
+        let entry = trellis_local::storage::decode_json::<events::Record<Op>>(line).ok()?;
         let Some(batch) = entry.batch else { continue };
         for op in batch.operations.into_iter().rev() {
             if op.kind == "turn-update" {
@@ -234,20 +223,13 @@ fn apply_turn(session: &mut Session, turn: Turn, now: DateTime<Utc>) {
     session.updated_at = at.max(last).to_rfc3339_opts(SecondsFormat::Millis, true);
 }
 
-pub(crate) fn parse(index: &str, tasks: &str, goals: &str) -> Result<Vec<Session>> {
+pub(crate) fn sessions_from_index(index: &str) -> Result<Vec<Session>> {
+    parse(index, &Default::default(), "")
+}
+
+fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Session>> {
     let rows: Vec<&RawValue> =
         serde_json::from_str(index).map_err(|_| anyhow::anyhow!("MyAgents 会话索引格式异常"))?;
-    let mut executions = HashMap::new();
-    for line in tasks.lines() {
-        let Ok(task) = serde_json::from_str::<Task>(line) else {
-            continue;
-        };
-        if task.deleted != Some(true) {
-            if let Some(run) = task.last_execution {
-                executions.insert(task.id, run);
-            }
-        }
-    }
     let mut latest_goals: HashMap<String, Goal> = HashMap::new();
     if let Ok(entries) = serde_json::from_str::<Goals>(goals) {
         for entry in entries.goals {
@@ -286,17 +268,18 @@ pub(crate) fn parse(index: &str, tasks: &str, goals: &str) -> Result<Vec<Session
         };
         // A recurring task's "running" flag describes the schedule. Only a
         // matching execution, newer than the session activity, has an outcome.
-        if let Some(run) = row.cron_task_id.as_ref().and_then(|id| executions.get(id)) {
-            if let Some(at) = DateTime::from_timestamp_millis(run.at)
-                .filter(|at| run.session_id == row.id && *at >= updated)
-            {
-                updated = at;
-                (state, detail) = if run.success {
-                    ("done", "本次自动执行已完成")
-                } else {
-                    ("failed", "本次自动执行失败")
-                };
-            }
+        if let Some(run) = row
+            .cron_task_id
+            .as_ref()
+            .and_then(|id| jobs.executions.get(id))
+            .filter(|run| run.session_id.as_ref() == Some(&row.id) && run.at >= updated)
+        {
+            updated = run.at;
+            (state, detail) = if run.success {
+                ("done", "本次自动执行已完成")
+            } else {
+                ("failed", "本次自动执行失败")
+            };
         }
         if let Some(goal) = latest_goals
             .get(&row.id)
@@ -373,6 +356,10 @@ pub(crate) fn parse(index: &str, tasks: &str, goals: &str) -> Result<Vec<Session
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(index: &str, tasks: &str, goals: &str) -> Result<Vec<Session>> {
+        super::parse(index, &crate::jobs::parse(tasks).unwrap_or_default(), goals)
+    }
 
     #[test]
     fn v2_latest_turn_only_and_no_partial_fallback() {

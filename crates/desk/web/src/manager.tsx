@@ -16,7 +16,7 @@ import {
 import Markdown from 'react-markdown'
 import gfm from 'remark-gfm'
 import { useDesk, request, copy, age } from './store'
-import { Title, Logo } from './common'
+import { AgentOptions, Title, Logo } from './common'
 import { scopedSignals } from './attention'
 import { NextUp } from './focus'
 import { type Source } from './brief'
@@ -47,17 +47,11 @@ type Message = {
 }
 type Turn = { reply: string } | { ticket: string; calls: ToolCall[] }
 const examples = [
-  '哪些约定还没落实？',
-  '哪些变化需要我介入？',
-  '各项目进展如何？',
   '上次做到哪了？',
-  '提取所有任务',
+  '哪些约定还没落实？',
+  '各项目进展如何？',
   '今日日报',
   '本周周报',
-  '哪些能并行？',
-  '3 天没更新的任务',
-  '长期维护有哪些？',
-  '哪些技能有同名版本？',
 ]
 const shortcuts = [
   { icon: Inbox, label: '先看什么', q: '哪些事项需要我优先处理？', key: 'attention' },
@@ -66,9 +60,9 @@ const shortcuts = [
   { icon: NotebookText, label: '回顾记忆', q: '最近有哪些记忆？', key: 'memory' },
 ]
 function Evidence({ row, i }: { row: Source; i: number }) {
-  const { agentName, open, recent, plan } = useDesk()
+  const { agentName, open, taskBy, plan } = useDesk()
   const [edit, setEdit] = useState<Proposal>()
-  const task = row.panel.type === 'task' ? recent.find((t) => t.id === row.panel.id) : undefined
+  const task = row.panel.type === 'task' ? taskBy(row.panel.id) : undefined
   const waiting = task
     ? plan.byTask.get(task.id)
     : row.panel.type === 'session' &&
@@ -162,7 +156,9 @@ function Reply({ entry: m }: { entry: Message }) {
           <div className="toolTrail">
             {m.results.map((r, i) => (
               <span key={i}>
-                {r.items.some(i => i.panel.type === 'capability') ? '技能与插件' : toolNames[r.name]}
+                {r.items.some((i) => i.panel.type === 'capability')
+                  ? '技能与插件'
+                  : toolNames[r.name]}
                 {r.items.length ? ' · ' + r.items.length : ''}
               </span>
             ))}
@@ -188,7 +184,9 @@ function Reply({ entry: m }: { entry: Message }) {
             (r, i) =>
               r.outline && (
                 <details className="taskOutline" key={i}>
-                  <summary>查看完整清单 · 按{r.name==='analyze_progress'?'项目':' Agent '}分组</summary>
+                  <summary>
+                    查看完整清单 · 按{r.name === 'analyze_progress' ? '项目' : ' Agent '}分组
+                  </summary>
                   <button className="textBtn" onClick={() => copy(r.outline!, toast)}>
                     <ClipboardCopy size={14} />
                     复制完整清单
@@ -346,7 +344,7 @@ export function Manager() {
     const v = raw.trim()
     const local = capabilityQuestion(d, scope, v)
     if (local) {
-      publish(v, [{ ...local, name:'list_tasks' }])
+      publish(v, [{ ...local, name: 'list_tasks' }])
       return
     }
     if (
@@ -433,7 +431,7 @@ export function Manager() {
   ]
   return (
     <section className="manager">
-      <Title title="管理助手">
+      <Title>
         <div className="line">
           {models.buttons}
           <button className="btn" onClick={() => d.open({ type: 'discover' })}>
@@ -459,12 +457,7 @@ export function Manager() {
             value={scope}
             onChange={(e) => setScope(e.target.value)}
           >
-            <option value="">全部 Agent</option>
-            {d.agents.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
-              </option>
-            ))}
+            <AgentOptions />
           </select>
         </div>
       </Title>
@@ -550,7 +543,7 @@ export function Manager() {
                 ask(q)
               }
             }}
-            placeholder={info ? '向管理助手提问…' : '试试「现在先做什么」或「上次做到哪了」…'}
+            placeholder={info ? '向管理助手提问…' : '询问任务、会话或记忆…'}
           />
           <div className="line">
             {models.selector}
@@ -567,7 +560,6 @@ export function Manager() {
               </label>
             )}
             <span className="spacer" />
-            <span className="sendHelp">Enter 提问</span>
             <button
               aria-label="提问"
               className="sendAsk"

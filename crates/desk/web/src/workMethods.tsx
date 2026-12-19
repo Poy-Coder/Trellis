@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, CheckCircle2, FlaskConical, Plus, RefreshCw, ShieldCheck } from 'lucide-react'
 import { request, time, useDesk } from './store'
-import { supportsMcp } from './clients'
+import { mcpAgents } from './clients'
 import { ReviewForm, ReviewRecord, type Review } from './methodReviews'
 import './workMethods.css'
 
 export type Recipe = {
-  transfer?: {when:string;principle:string;boundary:string}
+  transfer?: { when: string; principle: string; boundary: string }
   title: string
   keyword: string
   metric: 'seconds' | 'rework'
@@ -37,10 +37,27 @@ type Card = {
   wins: number
   ready: boolean
 }
-type Model = {id:string; revision:string; name:string; model:string; available:boolean; base_url:string;reason?:string}
+type Model = {
+  id: string
+  revision: string
+  name: string
+  model: string
+  available: boolean
+  base_url: string
+  reason?: string
+}
 type State = {
   choices?: Model[]
-  learning?: {enabled:boolean;profile?:Model;preflight?:boolean;counts?:Record<string,number>;checks?:Record<string,number>}
+  learning?: {
+    enabled: boolean
+    paused?: boolean
+    profile?: Model
+    preflight?: boolean
+    recognition?: boolean
+    recognition_stats?: Record<string, number>
+    counts?: Record<string, number>
+    checks?: Record<string, number>
+  }
   enabled: boolean
   automatic?: boolean
   items: Card[]
@@ -70,9 +87,18 @@ function RecipeDetails({ recipe: r }: { recipe: Recipe }) {
     <dl className="wmDetails">
       <dt>匹配</dt>
       <dd>
-        {r.transfer?'任务摘要':'任务标题'}含「{r.keyword}」或带同名标签 · 对比{metricName(r)}
+        {r.transfer ? '任务摘要' : '任务标题'}含「{r.keyword}」或带同名标签 · 对比{metricName(r)}
       </dd>
-      {r.transfer && <><dt>适用条件</dt><dd>{r.transfer.when}</dd><dt>检查原则</dt><dd>{r.transfer.principle}</dd><dt>适用边界</dt><dd>{r.transfer.boundary}</dd></>}
+      {r.transfer && (
+        <>
+          <dt>适用条件</dt>
+          <dd>{r.transfer.when}</dd>
+          <dt>检查原则</dt>
+          <dd>{r.transfer.principle}</dd>
+          <dt>适用边界</dt>
+          <dd>{r.transfer.boundary}</dd>
+        </>
+      )}
       {fields.slice(2).map(([name, label]) => (
         <div key={name}>
           <dt>{label}</dt>
@@ -99,7 +125,7 @@ function TrialForm({
   busy: boolean
 }) {
   const d = useDesk()
-  const agents = d.h.agents.filter((a) => supportsMcp(a.id) && a.id === a.kind)
+  const agents = mcpAgents(d.h.agents)
   const initial = source?.recipe ?? review?.response?.proposal ?? (seed ? example : undefined)
   return (
     <form
@@ -226,7 +252,7 @@ function Results({ card }: { card: Card }) {
     <div className="wmResults">
       <p>旧方法 → 新方法 · 数值由 Agent 回报，请核对两次工作的范围是否一致</p>
       {card.samples.map((s) => {
-        const task = d.h.tasks.find((t) => t.id === s.task)
+        const task = d.hubTasks.get(s.task)
         return (
           <div key={s.task} className="wmResult">
             <div>
@@ -288,7 +314,7 @@ function Method({
   useEffect(() => {
     if (confirm) confirmArea.current?.scrollIntoView({ block: 'nearest' })
   }, [confirm])
-  const project = d.h.projects.find((p) => p.id === c.project)?.name || '原项目'
+  const project = d.projectName(c.project) || '原项目'
   const canShare = c.mode === 'trial' && c.ready
   const retry = c.mode === 'paused' || (c.mode === 'shared' && !c.ready)
   const act = (action: string, message: string) =>
@@ -425,36 +451,137 @@ function Method({
   )
 }
 
-function CheckTools({state,run,busy}:{state:State;run:Run;busy:boolean}){
-  const [selection,select]=useState('')
-  const [preflight,setPreflight]=useState(true)
-  const {profile,enabled,counts={},checks={},preflight:checking}=state.learning??{}
-  const choices=state.choices??[]
-  const model=choices.find(m=>m.id===selection && m.available)
-  const failed=(counts.failed||0)+(checks.failed||0)
-  const paused=enabled&&(!profile||counts.unavailable||checks.unavailable)
-  return <section className="box wmBlock wmChecks">
-    <div className="capFlex"><ShieldCheck size={18}/><h3>交付前检查</h3>
-      <small>{paused?'调用已暂停':enabled?checking?'已启用':'仅复盘':'未启用'}</small>
-      <span className="spacer" />
-      {enabled&&<button className="btn" disabled={busy} onClick={()=>run({action:'learning',enabled:false},'已停用，队列已清空')}>停用并清空队列</button>}</div>
-    <p>Trellis 从同一项目、同一执行端的已验收任务中找出反复出现的要求。内置助手只判断是否适用，缺少证据时由原执行端补查一次。</p>
-    {enabled&&<><b>{profile?.name} {profile?.model}</b>
-      <div className="capFlex">近七天 · 待补查 {checks.asked||0} · 补查后有回报 {checks.supplied||0} · 仍无依据 {checks.unconfirmed||0} · 已提炼 {counts.trial||0} · 调用失败 {failed}</div></>}
-    {!!paused && <p role="alert">请核对原客户端的模型配置，再重新选择。失败的调用不会自动重发。</p>}
-    <details><summary>{enabled?'调整检查范围和模型':'配置工作经验助手'}</summary>
-      {!choices.length?<p>演示模式不调用真实模型。正式模式下可从本机配置选择，或先在管理助手中添加可用模型。</p>:<>
-      <select aria-label="检查模型" value={selection} onChange={e=>select(e.target.value)}>
-        <option value="">选择本机模型</option>
-        {choices.map(m=><option key={m.id} value={m.id} disabled={!m.available}>{m.name} · {m.model} · {m.base_url} {m.available?'':m.reason}</option>)}
-      </select>
-      <label><input type="checkbox" checked={preflight} onChange={e=>setPreflight(e.target.checked)} /> 查找重复要求并在交付前核对证据</label>
-      <p>仅发送启用后新派的任务摘要、方法原则，以及验收后的执行回报、核验短句和适用方法。{preflight?'查重会附上最近最多 24 条同项目本端已验收任务的过滤摘要。':''}内容可能含业务细节并产生费用。每 24 小时最多 12 次，切换会清空原队列。</p>
-      {model&&<p><b>{model.model}</b> · {model.base_url}</p>}
-      <button className="btn primary" disabled={!model||busy} onClick={async()=>{if(model&&await run({action:'learning',enabled:true,id:model.id,revision:model.revision,transfer:true,preflight},'已启用工作经验助手'))select('')}}>确认范围并启用</button>
-      </>}
-    </details>
-  </section>
+function CheckTools({ state, run, busy }: { state: State; run: Run; busy: boolean }) {
+  const [selection, select] = useState('')
+  const [preflight, setPreflight] = useState(true)
+  const [recognition, setRecognition] = useState(false)
+  const { profile, enabled, counts = {}, checks = {}, preflight: checking } = state.learning ?? {}
+  const choices = state.choices ?? []
+  const model = choices.find((m) => m.id === selection && m.available)
+  const stats = state.learning?.recognition_stats || {}
+  const failed = (counts.failed || 0) + (checks.failed || 0) + (stats.failed || 0)
+  const paused =
+    enabled &&
+    (state.learning?.paused ??
+      (!profile || counts.unavailable || checks.unavailable || stats.unavailable))
+  return (
+    <section className="box wmBlock wmChecks">
+      <div className="capFlex">
+        <ShieldCheck size={18} />
+        <h3>交付前检查</h3>
+        <small>
+          {paused ? '调用已暂停' : enabled ? (checking ? '已启用' : '仅复盘') : '未启用'}
+        </small>
+        <span className="spacer" />
+        {enabled && (
+          <button
+            className="btn"
+            disabled={busy}
+            onClick={() => run({ action: 'learning', enabled: false }, '已停用，队列已清空')}
+          >
+            停用并清空队列
+          </button>
+        )}
+      </div>
+      {enabled && (
+        <>
+          <b>
+            {profile?.name} {profile?.model}
+          </b>
+          <div className="capFlex">
+            近七天 · 待补查 {checks.asked || 0} · 补查后有回报 {checks.supplied || 0} · 仍无依据{' '}
+            {checks.unconfirmed || 0} · 已提炼 {counts.trial || 0} · 调用失败 {failed}
+          </div>
+        </>
+      )}
+      {state.learning?.recognition && (
+        <p>
+          辅助识别已开启 · 已核对 {stats.checked || 0} 项 · 只展示线索，不合并任务、不改项目或记忆。
+        </p>
+      )}
+      {!!paused && (
+        <p role="alert">请核对原客户端的模型配置，再重新选择。失败的调用不会自动重发。</p>
+      )}
+      <details>
+        <summary>{enabled ? '调整检查范围和模型' : '配置工作经验助手'}</summary>
+        {!choices.length ? (
+          <p>演示模式不调用真实模型。正式模式下可从本机配置选择，或先在管理助手中添加可用模型。</p>
+        ) : (
+          <>
+            <select
+              aria-label="检查模型"
+              value={selection}
+              onChange={(e) => select(e.target.value)}
+            >
+              <option value="">选择本机模型</option>
+              {choices.map((m) => (
+                <option key={m.id} value={m.id} disabled={!m.available}>
+                  {m.name} · {m.model} · {m.base_url} {m.available ? '' : m.reason}
+                </option>
+              ))}
+            </select>
+            <label>
+              <input
+                type="checkbox"
+                checked={preflight}
+                onChange={(e) => setPreflight(e.target.checked)}
+              />{' '}
+              查找重复要求并在交付前核对证据
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={recognition}
+                onChange={(e) => setRecognition(e.target.checked)}
+              />{' '}
+              辅助识别任务、项目与规则冲突
+            </label>
+            {recognition && (
+              <p>
+                额外发送开启后 Codex 新请求短句，每条最多附同工作区 4
+                条过滤后的旧请求。规则仅发送动作类别。每天最多 2
+                批，计入总限额。只给线索，不改归属或原文。
+              </p>
+            )}
+            <p>
+              经验复用会发送启用后新派的任务摘要、方法原则，以及验收后的执行回报、核验短句和适用方法。
+              {preflight ? '查重会附上最近最多 24 条同项目本端已验收任务的过滤摘要。' : ''}
+              内容可能含业务细节并产生费用。每 24 小时最多 12 次，切换会清空原队列。
+            </p>
+            {model && (
+              <p>
+                <b>{model.model}</b> · {model.base_url}
+              </p>
+            )}
+            <button
+              className="btn primary"
+              disabled={!model || busy}
+              onClick={async () => {
+                if (
+                  model &&
+                  (await run(
+                    {
+                      action: 'learning',
+                      enabled: true,
+                      id: model.id,
+                      revision: model.revision,
+                      transfer: true,
+                      preflight,
+                      recognition,
+                    },
+                    '已启用工作经验助手',
+                  ))
+                )
+                  select('')
+              }}
+            >
+              确认范围并启用
+            </button>
+          </>
+        )}
+      </details>
+    </section>
+  )
 }
 
 export function WorkMethods() {
@@ -466,7 +593,7 @@ export function WorkMethods() {
   const [error, setError] = useState('')
   useEffect(() => {
     let active = true
-    request<State>('work-methods', { action: 'view',list_models:true })
+    request<State>('work-methods', { action: 'view', list_models: true })
       .then((data) => {
         if (active) setState(data)
       })
@@ -491,7 +618,7 @@ export function WorkMethods() {
       loading = true
       const before = revision.current
       try {
-        const data = await request<State>('work-methods', { action: 'view',list_models:true })
+        const data = await request<State>('work-methods', { action: 'view', list_models: true })
         if (active && before === revision.current) setState(data)
       } catch {
         // Transient connection errors can retry on the next tick.
@@ -513,7 +640,7 @@ export function WorkMethods() {
     setBusy(true)
     setError('')
     try {
-      const data = await request<State>('work-methods', {...args,list_models:true})
+      const data = await request<State>('work-methods', { ...args, list_models: true })
       setState(data)
       if (!data.enabled) setForm(null)
       if (
@@ -556,7 +683,6 @@ export function WorkMethods() {
   const { policy: p, enabled: on, automatic, items, reviews = [] } = state
   const pending = reviews.filter((r) => !r.method && !r.automatic)
   const following = reviews.filter((r) => !r.method && r.automatic)
-  const compact = !!(on && (automatic || items.length || form || pending.length))
   const rules = (
     <>
       <p>
@@ -584,10 +710,9 @@ export function WorkMethods() {
   )
   const sorted = items
     .filter((c) =>
-      [
-        d.h.projects.find((p) => p.id === c.project)?.name ?? '',
-        ...fields.map(([key]) => c.recipe[key]),
-      ].some((v) => v.toLowerCase().includes(query.trim().toLowerCase())),
+      [d.projectName(c.project) ?? '', ...fields.map(([key]) => c.recipe[key])].some((v) =>
+        v.toLowerCase().includes(query.trim().toLowerCase()),
+      ),
     )
     .sort((a, b) => Number(b.mode === 'trial' && b.ready) - Number(a.mode === 'trial' && a.ready))
   return (
@@ -597,7 +722,7 @@ export function WorkMethods() {
           <span className="wmIcon">
             <FlaskConical size={19} />
           </span>
-          <h2>{compact ? '本机方法 · ' + items.length : '把好方法留给下一次'}</h2>
+          <h2>本机方法{items.length ? ' · ' + items.length : ''}</h2>
           <span className={'wmBadge ' + (on ? 'ready' : '')}>{on ? '实验已开启' : '默认关闭'}</span>
           <span className="spacer" />
           <button
@@ -632,11 +757,8 @@ export function WorkMethods() {
         {automatic !== undefined && !state.learning?.enabled && (
           <div className="wmAutomatic">
             <div>
-              <b>{automatic ? '正在随任务积累' : '照常验收，下次接手就能用'}</b>
-              <p>
-                Agent
-                随交付留下有依据的做法。你验收任务后，原客户端在同项目自动试用。无需整理旧聊天，跨客户端共享仍由你确认。
-              </p>
+              <b>{automatic ? '正在随任务积累' : '验收后自动试用'}</b>
+              <p>仅在原项目和原客户端试用，跨客户端共享须经你确认。</p>
               {automatic && <p>停止后，待验收的候选改为手动核对，已有方法继续可用。</p>}
             </div>
             <button
@@ -653,12 +775,9 @@ export function WorkMethods() {
             </button>
           </div>
         )}
-        {!compact && rules}
         <details className="wmGuide">
-          <summary>
-            {compact ? '查看试用门槛、共享范围和数据保留方式' : '怎么开始？哪些数据会保留？'}
-          </summary>
-          {compact && rules}
+          <summary>试用门槛、共享范围与数据保留</summary>
+          {rules}
           <p>
             只支持通过 MCP 接入的中枢任务。打开实验后，必要时请重新连接客户端。Agent
             认领或读取任务接续包时会得到匹配方法，可以自行决定是否采用。
@@ -674,7 +793,7 @@ export function WorkMethods() {
           </p>
         </details>
       </section>
-      <CheckTools state={state} run={run} busy={busy}/>
+      <CheckTools state={state} run={run} busy={busy} />
       {error && (
         <div className="capFlex wmError" role="alert">
           {error}

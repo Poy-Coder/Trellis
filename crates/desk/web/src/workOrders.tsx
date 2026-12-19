@@ -1,3 +1,4 @@
+import { PagedList } from './pagedList'
 import { useState, useEffect } from 'react'
 import { ArrowUpRight, Clipboard, Send } from 'lucide-react'
 import { useDesk, type Task, request, copy, time } from './store'
@@ -328,8 +329,7 @@ export function WorkQueue({
   ids?: Set<string>
   thread?: string
 }) {
-  const d = useDesk(),
-    [limit, more] = useState(12)
+  const d = useDesk()
   const [open, toggle] = useState(!!expanded)
   const orders = (d.h.work_orders || [])
     .filter(
@@ -348,14 +348,10 @@ export function WorkQueue({
         {kind === 'artifacts' ? '产物工单' : '原端核对工单'} · {orders.filter(activeOrder).length}{' '}
         未结 · {orders.filter((o) => o.status === 'review').length} 待验收
       </summary>
-      {open &&
-        orders
-          .slice(0, limit)
-          .map((o) => <OrderRow key={o.id + o.revision} o={o} snapshot={snapshot} />)}
-      {orders.length > limit && (
-        <button className="textBtn" onClick={() => more(limit + 24)}>
-          查看更多工单
-        </button>
+      {open && (
+        <PagedList items={orders} initial={12} step={24} label="工单" className="textBtn">
+          {(o) => <OrderRow key={o.id + o.revision} o={o} snapshot={snapshot} />}
+        </PagedList>
       )}
     </details>
   )

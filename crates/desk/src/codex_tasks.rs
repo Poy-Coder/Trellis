@@ -69,17 +69,18 @@ pub(crate) fn tasks(sessions: &[Session], signals: &mut WorkSignals) -> Vec<Extr
     // human instruction. Reuse the stamped cache, and never reread this larger
     // window on every heartbeat of an active client.
     let mut history_budget = 256 * MIB;
-    let Ok(mut query) =
-        index.prepare("SELECT rollout_path FROM threads WHERE id=?1 AND archived=0")
-    else {
+    let Ok(mut query) = thread_query(&index) else {
         return out;
     };
     for (i, s) in selected.into_iter().take(LIMIT).enumerate() {
-        let Ok(path) = query.query_row([&s.id], |r| r.get::<_, String>(0)) else {
+        let child = s.hints.child;
+        let Ok((path, first)) = query.query_row(rusqlite::params![s.id, !child], |row| {
+            let path = row.get::<_, String>(0).unwrap_or_default();
+            Ok((path, first_requests(row, s)))
+        }) else {
             continue;
         };
         let mut batch = Batch::default();
-        let child = s.hints.child;
         if i < EVENT_LIMIT {
             if let Some(file) = super::rollout_path(&root, &path, &s.id) {
                 let history_limit = if history_ready(s, Utc::now().timestamp()) {
@@ -132,7 +133,7 @@ pub(crate) fn tasks(sessions: &[Session], signals: &mut WorkSignals) -> Vec<Extr
             batch.goal = indexed_goal(db, s);
         }
         if !child {
-            batch.add_first(first_requests(&index, s).unwrap_or_default());
+            batch.add_first(first.unwrap_or_default());
             batch.mark_unfinished(s);
             batch.merge_topics();
             if !batch.signals.is_empty() {
@@ -207,14 +208,21 @@ fn indexed_goal(db: &Connection, s: &Session) -> Option<Extracted> {
     goal(s, &title, &state, DateTime::from_timestamp_millis(updated)?)
 }
 
-fn first_requests(db: &Connection, s: &Session) -> Option<Vec<Extracted>> {
-    let sql = "SELECT substr(first_user_message,1,512),created_at FROM threads WHERE id=?1 AND archived=0";
-    let (text, created): (String, i64) = db
-        .prepare_cached(sql)
-        .ok()?
-        .query_row([&s.id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .ok()?;
-    let at = DateTime::from_timestamp(created, 0)?;
+fn thread_query(db: &Connection) -> anyhow::Result<rusqlite::Statement<'_>> {
+    let fields = super::thread_columns(db)?;
+    let visible = fields.visible();
+    let path = fields.optional("rollout_path");
+    let first = fields.optional("first_user_message");
+    let created = super::thread_stamp(&fields, "created_at_ms", "created_at");
+    Ok(db.prepare(&format!(
+        "SELECT {path}, CASE WHEN ?2 THEN substr({first},1,512) END, {created}
+          FROM threads WHERE id=?1 AND {visible}"
+    ))?)
+}
+
+fn first_requests(row: &rusqlite::Row<'_>, s: &Session) -> Option<Vec<Extracted>> {
+    let text: String = row.get(1).ok()?;
+    let at = DateTime::from_timestamp_millis(row.get(2).ok()?)?;
     Some(
         request_titles(request_body(&text)?)
             .into_iter()
@@ -358,6 +366,7 @@ impl Batch {
 
 #[derive(Deserialize)]
 struct Record<'a> {
+    #[serde(deserialize_with = "crate::source_time::required")]
     timestamp: DateTime<Utc>,
     #[serde(rename = "type")]
     kind: &'a str,
@@ -425,11 +434,89 @@ fn user_text(raw: &str, legacy: bool) -> Option<String> {
 fn request_body(text: &str) -> Option<&str> {
     let mut body = text.trim();
     if let Some(files) = body.strip_prefix("# Files mentioned by the user:") {
-        body = files.split_once("\n## My request:")?.1.trim();
+        body = files
+            .split_once("\n## My request:")
+            .or_else(|| files.split_once("\n# My request for Codex:"))?
+            .1
+            .trim();
     }
     (body.len() <= 4096).then_some(body)
 }
 
+// Read only after separate desktop opt-in. Keep a gap for filtered turns so
+// a pronoun cannot be resolved against a non-adjacent request.
+pub(crate) fn recognition_turns(
+    root: &std::path::Path,
+    path: &str,
+    id: &str,
+    budget: &mut u64,
+) -> Vec<(i64, Option<String>)> {
+    let Some(file) = super::rollout_path(root, path, id) else {
+        return vec![];
+    };
+    let size = file
+        .metadata()
+        .map_or(0, |m| m.len())
+        .min(64 * MIB)
+        .min(*budget);
+    *budget -= size;
+    if size == 0 {
+        return vec![];
+    }
+    crate::file_cache::read(file, "recognition-turns", (id, size), || {
+        let bytes = super::rollout_tail(root, path, id, size)?;
+        Some(read_turns(&bytes, id))
+    })
+    .unwrap_or_default()
+}
+fn read_turns(bytes: &[u8], id: &str) -> Vec<(i64, Option<String>)> {
+    let mut out = vec![];
+    let mut seen = std::collections::HashSet::new();
+    for line in bytes.rsplit(|&v| v == b'\n') {
+        if out.len() >= 48 {
+            break;
+        }
+        if line.len() > 512 * 1024 {
+            if line[..256].windows(9).any(|v| v == b"event_msg") {
+                out.push((0, None))
+            }
+            continue;
+        }
+        let Ok(r) = trellis_local::storage::decode_json::<Record>(line) else {
+            continue;
+        };
+        if r.kind != "event_msg" || r.thread_id.is_some_and(|s| s != id) || r.timestamp > Utc::now()
+        {
+            continue;
+        }
+        let raw = r.payload.get();
+        let Ok(h) = serde_json::from_str::<Header>(raw) else {
+            continue;
+        };
+        if h.thread_id.is_some_and(|s| s != id)
+            || h.item
+                .as_ref()
+                .and_then(|it| it.thread_id)
+                .is_some_and(|s| s != id)
+        {
+            continue;
+        }
+        if h.kind != "user_message"
+            && !(h.kind == "item_completed" && h.item.is_some_and(|i| i.kind == "UserMessage"))
+        {
+            continue;
+        }
+        let text = user_text(raw, h.kind == "user_message")
+            .map(|v| v.trim().trim_end_matches(['?', '？']).trim().to_owned())
+            .filter(|v| {
+                crate::extract::ordinary_request(v) && trellis_local::experience::safe_excerpt(v)
+            });
+        if seen.insert((r.timestamp.timestamp(), text.clone())) {
+            out.push((r.timestamp.timestamp_millis(), text))
+        }
+    }
+    out
+}
 fn resume_request(text: &str) -> bool {
     matches!(
         text.trim()
@@ -483,7 +570,7 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
         {
             continue;
         }
-        let Ok(record) = serde_json::from_slice::<Record>(line) else {
+        let Ok(record) = trellis_local::storage::decode_json::<Record>(line) else {
             continue;
         };
         let raw = record.payload.get();
@@ -596,7 +683,7 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
                                 // Preserve the first occurrence's key and any existing manual
                                 // choice. Suffix newer ones by their own immutable turn identity.
                                 let previous = &mut batch.requests[idx];
-                                let suffix = newer_turn.as_deref().unwrap_or(&previous.updated_at);
+                                let suffix = newer_turn.unwrap_or(&previous.updated_at);
                                 previous.key.push_str(&format!(
                                     ":r{:016x}",
                                     crate::identity::bytes(suffix)
@@ -674,11 +761,11 @@ fn read_plan(s: &Session, raw: &str, from_call: bool, at: DateTime<Utc>) -> Opti
     let steps = data["plan"].as_array()?;
     let mut rows: Vec<Extracted> = Vec::new();
     for step in steps.iter().take(64) {
-        let state = match step["status"].as_str() {
-            Some("completed") => "done",
-            Some("in_progress") => "doing",
-            Some("pending") => "todo",
-            _ => continue,
+        let Some(state) = step["status"]
+            .as_str()
+            .and_then(crate::extract::checklist_status)
+        else {
+            continue;
         };
         if let Some(row) = step["step"]
             .as_str()
@@ -701,6 +788,25 @@ mod tests {
         super::super::session("abc".into(), "Demo", "", Utc::now())
     }
 
+    #[test]
+    fn only_local_public_user_events_can_anchor_a_relation() {
+        let events = [
+            json!({"type":"user_message","message":"核查跨会话任务状态"}),
+            json!({"type":"user_message","message":"不要保存这份私人请求"}),
+            json!({"type":"user_message","message":"来自其他线程的消息","thread_id":"elsewhere"}),
+            json!({"type":"item_completed","item":{"type":"UserMessage","thread_id":"elsewhere","content":[{"type":"Text","text":"其他会话的任务"}]}}),
+            json!({"type":"agent_message","message":"检查清单并发布"}),
+        ];
+        let bytes = events
+            .into_iter()
+            .map(|v| row("event_msg", v))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let turns = read_turns(bytes.as_bytes(), "s");
+        assert_eq!(turns.len(), 2);
+        assert!(turns[0].1.is_none());
+        assert_eq!(turns[1].1.as_deref(), Some("核查跨会话任务状态"));
+    }
     #[test]
     fn completed_turn_can_reuse_history_immediately() {
         let mut s = demo();
@@ -1162,6 +1268,26 @@ mod tests {
     }
 
     #[test]
+    fn task_index_supports_ms_only_missing_rollouts_and_excludes_archive() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads(id, archived_at, first_user_message, created_at_ms);
+            INSERT INTO threads VALUES ('abc',NULL,'Prepare release notes',123456),
+            ('gone',1,'Restore deleted files',123457);",
+        )
+        .unwrap();
+        let s = demo();
+        let mut q = thread_query(&db).unwrap();
+        let run = |id: &str, user: bool, q: &mut rusqlite::Statement<'_>| {
+            q.query_row(rusqlite::params![id, user], |r| Ok(first_requests(r, &s)))
+        };
+        let items = run("abc", true, &mut q).unwrap().unwrap();
+        assert_eq!(items[0].updated_at, "1970-01-01T00:02:03.456Z");
+        assert!(run("abc", false, &mut q).unwrap().is_none());
+        assert!(run("gone", true, &mut q).is_err());
+    }
+
+    #[test]
     fn indexed_goal_and_first_request_have_distinct_evidence() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
@@ -1180,7 +1306,12 @@ mod tests {
         let done = indexed_goal(&db, &s).unwrap();
         assert_eq!(r.key, done.key);
         assert_eq!(done.status, "done");
-        let first = first_requests(&db, &s).unwrap().remove(0);
+        let first = thread_query(&db)
+            .unwrap()
+            .query_row(rusqlite::params![s.id, true], |r| Ok(first_requests(r, &s)))
+            .unwrap()
+            .unwrap()
+            .remove(0);
         assert!(first.status.is_empty());
         assert_eq!(first.updated_at, "1970-01-01T00:00:42.000Z");
     }

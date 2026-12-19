@@ -34,10 +34,15 @@ mod myagents;
 mod navigate;
 mod opencode;
 mod projects;
+mod recognition;
+mod records;
 mod review;
 #[cfg(windows)]
 mod shortcuts;
+mod source_db;
+mod source_time;
 mod sources;
+mod transcripts;
 #[cfg(any(windows, target_os = "macos"))]
 mod wake;
 #[cfg(all(feature = "web", any(windows, target_os = "macos")))]
@@ -118,14 +123,6 @@ impl App {
                 }
             }
         }
-        // Latest memory snapshots are immutable. Keep unchanged bodies in the UI.
-        let mut hash = std::hash::DefaultHasher::new();
-        for item in hub["memory_docs"].as_array().into_iter().flatten() {
-            std::hash::Hash::hash(&item["id"].as_str(), &mut hash);
-            std::hash::Hash::hash(&item["sha256"].as_str(), &mut hash);
-            std::hash::Hash::hash(&item["task_ids"].to_string(), &mut hash);
-        }
-        let rev = std::hash::Hasher::finish(&hash).to_string();
         // A client may append user messages before updating its session
         // index. Only explicit refresh bypasses the normal scan cache.
         if p["rescan"] == true {
@@ -135,7 +132,6 @@ impl App {
         let mut out = sources::scan(&self.dir, &hub, self.demo, &self.cache);
         discovery::extend(self, &mut out)?;
         out["hub"] = hub;
-        out["rev"] = json!(rev);
         out["local"] = local::read(&self.local.lock().unwrap())?;
         #[cfg(windows)]
         if !self.demo && !self.preview {
@@ -163,18 +159,18 @@ impl App {
                 window::search_scope(self, &out).unwrap_or_else(|_| json!({"unavailable":true}));
         }
         if !self.demo && !self.preview {
-            out["rule_docs"]=json!(memory_checks::global_rules());
+            out["rule_docs"] = json!(memory_checks::global_rules());
         }
-        memory_checks::inspect(&mut out,chrono::Local::now().date_naive());
-        // Invalidate cached badges at midnight and when another file changes.
-        let mut hash=std::hash::DefaultHasher::new();
-        std::hash::Hash::hash(&rev,&mut hash);
-        for doc in out["hub"]["memory_docs"].as_array().into_iter().flatten(){
-            std::hash::Hash::hash(&doc["flags"].to_string(),&mut hash);
+        let rules = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checks
+            .inspect(&mut out, chrono::Local::now().date_naive());
+        if !self.demo && !self.preview && out["hub"]["recognition"].is_object() {
+            recognition::annotate(self, &mut out, rules);
         }
-        let revision=std::hash::Hasher::finish(&hash).to_string();
-        out["rev"]=json!(revision);
-        if p["rev"]==revision{out["hub"]["memory_docs"]=Value::Null}
+        records::compact(&mut out, p);
         Ok(out)
     }
 
@@ -223,7 +219,7 @@ impl App {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .find(|x| format!("auto:{}", json!([x["agent"], x["session"], x["key"]])) == id)
+                    .find(|x| crate::identity::auto_id(x) == id)
                     .context("任务已离开来源，请重新查询")?;
                 local::change(&mut self.local.lock().unwrap(), source, &p)
             }
@@ -258,7 +254,7 @@ impl App {
             "new-project" => self.hub_request("projects", Some(&p)),
             #[cfg(all(feature = "native", not(feature = "web")))]
             "discovery" if !self.preview => self.hub_request("discovery", Some(&p)),
-            "work-methods" if !self.preview || self.demo => {
+            "work-methods" if (!self.preview || self.demo) && p["action"] != "recognize" => {
                 self.hub_request("work-methods", Some(&p))
             }
             "edit-task" if valid_id => self.hub_request(&format!("tasks/{id}"), Some(&p)),

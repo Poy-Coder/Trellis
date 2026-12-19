@@ -1,7 +1,7 @@
 //! Structured client metadata and opt-in local reports. No matching against
 //! free-form chat, shell command lines, tool results or generated documents.
 use super::*;
-use chrono::{DateTime, SecondsFormat};
+use chrono::SecondsFormat;
 use serde_json::value::RawValue;
 use std::{
     collections::{HashMap, HashSet},
@@ -33,11 +33,7 @@ pub(super) struct Event {
     report: bool,
 }
 fn iso(v: &Value) -> Option<String> {
-    let dt = if let Some(ms) = v.as_i64() {
-        DateTime::from_timestamp_millis(ms)?
-    } else {
-        v.as_str()?.parse::<DateTime<Utc>>().ok()?
-    };
+    let dt = crate::source_time::optional(v).ok()??;
     if dt > Utc::now() + chrono::Duration::minutes(10) || dt.timestamp() < 946684800 {
         return None;
     }
@@ -62,8 +58,7 @@ pub(super) fn report(base: &Path, p: &Profile, prev: &Source) -> Result<Source> 
     if prev.cursors.get("file") == Some(&tag) {
         return Ok(prev.clone());
     }
-    let raw: Value =
-        serde_json::from_slice(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))?;
+    let raw: Value = trellis_local::storage::decode_json(&bytes)?;
     ensure!(raw["agent"] == p.agent, "来源标识不匹配");
     let rows = raw["events"].as_array().context("缺少事件列表")?;
     ensure!(rows.len() <= 8000, "事件过多");
@@ -416,7 +411,7 @@ fn parse(agent: &str, id: &str, bytes: &[u8]) -> Vec<Event> {
     {
         // Quickly skip prose, reasoning and unrelated results. Parse only the
         // few shapes above, never run or store a tool's arguments or output.
-        let Ok(raw) = std::str::from_utf8(line) else {
+        let Ok(raw) = std::str::from_utf8(trellis_local::storage::without_bom(line)) else {
             continue;
         };
         // Be conservative about a maintenance thread. Stop at the handoff,
@@ -632,8 +627,10 @@ pub(super) fn native(p: &Profile, prev: &Source, force: bool) -> Result<Source> 
     let mut index = HashSet::new();
     let files = inputs(p, prev.offset, &mut index)?;
     ensure!(!files.is_empty() || prev.sampled == 0, "会话来源暂不可用");
-    let mut out = Source::default();
-    out.indexed = index.len();
+    let mut out = Source {
+        indexed: index.len(),
+        ..Source::default()
+    };
     if RECENT + prev.offset + BACKFILL < index.len() {
         out.offset = prev.offset + BACKFILL
     }

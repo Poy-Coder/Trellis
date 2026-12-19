@@ -6,7 +6,6 @@ The loopback Hub intentionally knows only the three original clients.
 
 import argparse
 import json
-import os
 import shutil
 import sqlite3
 import subprocess
@@ -23,7 +22,7 @@ from uuid import uuid4
 from playwright.sync_api import expect, sync_playwright
 from smoke_bridge import prepare_stub
 from smoke_codex import Hub, snapshot
-from smoke_desk import BIN, HOST, port
+from smoke_desk import BIN, HOST, client_environment, port
 
 
 ORIGINAL = {"myagents": "MyAgents", "dsh": "DSH", "codex": "Codex"}
@@ -59,7 +58,8 @@ class OldHub(Hub):
 
 
 def append(path, event):
-    with path.open("a", encoding="utf-8") as log:
+    # Exercise Windows exports with a single BOM and ordinary appended rows.
+    with path.open("a", encoding="utf-8-sig" if not path.exists() else "utf-8") as log:
         log.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
@@ -67,7 +67,7 @@ def fixture(home):
     claude = home / ".claude/projects/-demo" / f"{SHARED}.jsonl"
     gemini = home / ".gemini/tmp/demo/chats" / f"session-2026-01-01T10-01-{SHARED[:8]}.jsonl"
     opencode = home / ".local/share/opencode/opencode.db"
-    work = home / ".workbuddy"
+    work = home / "自定义 WB"
     project = work / "projects/local" / f"{SHARED}.jsonl"
     # Another product, another profile. Do not assume the default user or drive.
     session = home / "local/DoubaoWork/User Data/Profile 2/.doubaowork/agent_mode/workspace/.sessions" / DOUBAO_ID
@@ -78,7 +78,7 @@ def fixture(home):
         ("Claude Code", ".claude/CLAUDE.md"),
         ("Gemini CLI", ".gemini/GEMINI.md"),
         ("OpenCode", ".config/opencode/AGENTS.md"),
-        ("WorkBuddy", ".workbuddy/MEMORY.md"),
+        ("WorkBuddy", work / "MEMORY.md"),
         ("豆包工作", session / "memory/MEMORY.md"),
     ]:
         doc = home / path
@@ -87,6 +87,24 @@ def fixture(home):
 
     start = datetime.now(timezone.utc) - timedelta(minutes=2)
     workspace = str(home / "demo")
+    dsh = home / "离线目录/dsh profile/storages/session_projcache/sessions/session-demo.json"
+    dsh.parent.mkdir(parents=True)
+    append(dsh, dict(record=dict(
+        identity=dict(cwd=workspace, createdAt=int(start.timestamp() * 1000)),
+        rows=dict(title=dict(val="整理离线笔记"), sessionListMetadata=dict(val=dict(blank=False))))))
+    (home / ".myagents").mkdir()
+    append(home / ".myagents/sessions.json", [
+        dict(id="a", title="本机账本", lastActiveAt=int(start.timestamp() * 1000)),
+        dict(id="unreadable", lastActiveAt="invalid"),  # must not drop the valid row
+    ])
+    codex = home / ".codex"
+    codex.mkdir()
+    with closing(sqlite3.connect(codex / "state_8.sqlite")) as db:
+        db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY, name TEXT, updated_at_ms INTEGER, archived_at INTEGER)")
+        db.executemany("INSERT INTO threads VALUES(?,?,?,?)", [
+            (SHARED, "整理测试资料", int(start.timestamp() * 1000), None),
+            (str(uuid4()), "已归档资料", int(start.timestamp() * 1000), 1)])
+        db.commit()
     with closing(sqlite3.connect(work / "workbuddy.db")) as db:
         db.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY,cwd TEXT,title TEXT,status TEXT,updated_at INTEGER)")
         db.execute("INSERT INTO sessions VALUES(?,?,?,?,?)",
@@ -105,7 +123,7 @@ def fixture(home):
     append(log, dict(role="tool", tool_call_id="c1", content="ok"))
     append(claude, dict(type="custom-title", sessionId=SHARED, customTitle="采购讨论"))
     append(gemini, dict(sessionId=SHARED, projectHash="demo", kind="main", startTime=start.isoformat()))
-    (gemini.parent.parent / ".project_root").write_text(workspace, encoding="utf-8")
+    (gemini.parent.parent / ".project_root").write_text(workspace, encoding="utf-8-sig")
     with closing(sqlite3.connect(opencode)) as db:
         db.executescript("""
             CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT,
@@ -125,12 +143,14 @@ def fixture(home):
             old, new, _ = CLIENTS[name]
             return (old, "新任务：" + new, "请继续")[seq]
 
-        append(claude, dict(type="user", cwd=workspace, sessionId=SHARED, timestamp=stamp,
+        # A client upgrade may change the timestamp representation mid-log.
+        at = (stamp, int(now.timestamp()), str(int(now.timestamp() * 1000)))[seq]
+        append(claude, dict(type="user", cwd=workspace, sessionId=SHARED, timestamp=at,
                             message=dict(role="user", content=prompt("Claude Code"))))
-        append(gemini, dict(type="user", id=str(uuid4()), timestamp=stamp,
+        append(gemini, dict(type="user", id=str(uuid4()), timestamp=at,
                             content=[dict(text=prompt("Gemini CLI"))]))
         append(project, dict(type="message", sessionId=SHARED, role="user",
-                             timestamp=int(now.timestamp() * 1000),
+                             timestamp=at,
                              content=[dict(type="input_text",
                                 text=f"<user_query>{prompt('WorkBuddy')}</user_query>")]))
         with assignment.open("a", encoding="utf-8") as f:
@@ -158,11 +178,15 @@ def exercise(page, url, home, turn):
         expect(image).to_be_visible()
         image.evaluate("image => image.decode()")
     sidebar.get_by_title("全部会话", exact=True).click()
+    for name, expected in zip(ORIGINAL.values(), ["本机账本", "整理离线笔记", "整理测试资料"]):
+        expect(page.locator(".sessionRow").filter(has_text=name).locator(".rowTitle strong")).to_have_text(expected)
+    expect(page.locator(".sessionRow")).to_have_count(8)
+    expect(page.get_by_text("已归档资料", exact=True)).to_have_count(0)
     for name, (old, _, _) in CLIENTS.items():
         row = page.locator(".sessionRow").filter(has_text=name)
         expect(row.locator(".rowTitle strong")).to_have_text(old)
     assert snapshot(home) == original, "Reading the initial client profiles changed source files"
-    print("PASS eight offline client icons and automatic discovery with a minimal paired Hub")
+    print("PASS eight offline clients, redirected homes, mixed schemas and a minimal paired Hub")
 
     turn(1)
     turn(2)
@@ -272,14 +296,11 @@ def main():
         stack.callback(stub.shutdown)
         ui = port()
         url = f"http://{HOST}:{ui}"
-        env = dict(os.environ, USERPROFILE=str(home), HOME=str(home), APPDATA=tmp,
-                   LOCALAPPDATA=str(home / "local"),
-                   MYAGENTS_HOME=str(home / ".myagents"), CODEX_HOME=str(home / ".codex"),
-                   CLAUDE_CONFIG_DIR=str(home / ".claude"), GEMINI_CLI_HOME=str(home),
-                   XDG_DATA_HOME=str(home / ".local/share"), XDG_CONFIG_HOME=str(home / ".config"),
-                   OPENCODE_DB="opencode.db")
-        for key in ("TRELLIS_WORKBUDDY_HOME", "TRELLIS_DOUBAO_HOME"):
-            env.pop(key, None)
+        env = client_environment(
+            home, TRELLIS_DSH_HOME=home / "离线目录" / "dsh profile",
+            GEMINI_CLI_HOME=home / ".gemini", TRELLIS_WORKBUDDY_HOME=home / "自定义 WB",
+            OPENCODE_DB=home / ".local/share/opencode/opencode.db",
+        )
         proc = subprocess.Popen(
             [exe, "--data-dir", root / "data", "--port", str(stub.server_port), "--preview", ui],
             cwd=root, env=env, creationflags=subprocess.CREATE_NO_WINDOW,

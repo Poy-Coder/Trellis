@@ -2,30 +2,21 @@
 //! share its store. Only the project transcripts and session task files are
 //! opened. A message's cwd is a display value, never a new search root.
 use crate::{
-    extract::{ordinary_request, request_titles, safe_text},
+    extract::{ordinary_request, request_label as label, request_titles, safe_text},
     myagents::regular_path,
+    transcripts::{self, sample},
     Extracted, Session,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{de::IgnoredAny, Deserialize};
 use serde_json::value::RawValue;
-use std::{
-    collections::{BTreeMap, HashSet},
-    fs,
-    io::{Read, Seek, SeekFrom},
-    path::Path,
-};
+use std::{collections::HashSet, fs, path::Path};
 
 const AGENT: &str = "claude-code";
 const KIB: usize = 1024;
-const HEAD: usize = 64 * KIB;
-
 pub fn scan() -> Result<(Vec<Session>, Vec<Extracted>)> {
-    match crate::cli::claude_home() {
-        Some(path) => scan_home(&path),
-        None => Ok(Default::default()),
-    }
+    scan_home(&trellis_local::client_paths::claude()?)
 }
 
 fn scan_home(home: &Path) -> Result<(Vec<Session>, Vec<Extracted>)> {
@@ -50,8 +41,8 @@ fn scan_home(home: &Path) -> Result<(Vec<Session>, Vec<Extracted>)> {
         if seen.contains(&id) {
             continue;
         }
-        let limit = if rank < 8 { 4096 * KIB } else { 256 * KIB };
-        let Some((session, mut requests)) = crate::file_cache::timed(
+        let limit = transcripts::window(rank);
+        let Some((session, requests)) = crate::file_cache::timed(
             &path,
             "claude-session",
             limit,
@@ -64,45 +55,13 @@ fn scan_home(home: &Path) -> Result<(Vec<Session>, Vec<Extracted>)> {
             continue;
         };
         seen.insert(id);
-        let mut list = read_tasks(&tasks, &session.id, &mut budget, AGENT, "Claude Code 任务");
-        // The task file is authoritative, but its mtime is not a topic switch.
-        requests.retain(|r| {
-            if let Some(t) = list.iter_mut().find(|t| t.title == r.title) {
-                t.topic_order = r.topic_order;
-                false
-            } else {
-                true
-            }
-        });
+        let mut list =
+            transcripts::read_tasks(&tasks, &session.id, &mut budget, AGENT, "Claude Code 任务");
+        transcripts::merge_requests(&mut list, requests);
         sessions.push(session);
         rows.extend(list);
-        rows.extend(requests);
     }
     Ok((sessions, rows))
-}
-
-// Preserve the opening title and recent turns. Discard both partial records
-// around a gap and do not attempt to follow parent UUIDs across that gap.
-pub(crate) fn sample(path: &Path, limit: usize) -> std::io::Result<(Vec<u8>, Option<usize>)> {
-    let mut file = fs::File::open(path)?;
-    let size = file.metadata()?.len();
-    let mut data = vec![];
-    if size <= limit as u64 {
-        file.take(limit as u64).read_to_end(&mut data)?;
-        return Ok((data, None));
-    }
-    (&mut file).take(HEAD as u64).read_to_end(&mut data)?;
-    let gap = data.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1);
-    data.truncate(gap);
-    let tail = (limit - HEAD) as u64;
-    file.seek(SeekFrom::Start(size - tail))?;
-    file.take(tail).read_to_end(&mut data)?;
-    let first = data[gap..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(data.len(), |n| gap + n + 1);
-    data.drain(gap..first);
-    Ok((data, Some(gap)))
 }
 
 #[derive(Deserialize)]
@@ -121,7 +80,8 @@ struct Record<'a> {
     api_error: Option<bool>,
     tool_use_result: Option<IgnoredAny>,
     cwd: Option<String>,
-    timestamp: Option<&'a str>,
+    #[serde(default, deserialize_with = "crate::source_time::optional")]
+    timestamp: Option<DateTime<Utc>>,
     custom_title: Option<String>,
     ai_title: Option<String>,
     summary: Option<String>,
@@ -192,13 +152,6 @@ fn stamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn label(v: &str) -> Option<String> {
-    if !ordinary_request(v) {
-        return None;
-    }
-    Some(v.trim().lines().next()?.chars().take(120).collect())
-}
-
 fn parse(
     id: &str,
     data: &[u8],
@@ -213,7 +166,7 @@ pub(crate) fn review_lines(id: &str) -> Vec<(bool, String)> {
     if uuid::Uuid::try_parse(id).is_err() {
         return lines;
     }
-    let Some(home) = crate::cli::claude_home() else {
+    let Ok(home) = trellis_local::client_paths::claude() else {
         return lines;
     };
     let root = home.join("projects");
@@ -265,7 +218,7 @@ fn parse_with_review(
         }
         let mut records = vec![];
         for line in bytes.split(|b| *b == b'\n') {
-            let Ok(r) = serde_json::from_slice::<Record>(line) else {
+            let Ok(r) = trellis_local::storage::decode_json::<Record>(line) else {
                 continue;
             };
             if r.session_id.is_some_and(|sid| sid != id)
@@ -317,7 +270,7 @@ fn parse_with_review(
             if r.kind != m.role {
                 continue;
             }
-            let event_time = r.timestamp.and_then(|v| v.parse().ok());
+            let event_time = r.timestamp;
             let at = event_time.unwrap_or(modified);
             if at > now + chrono::Duration::seconds(30) {
                 continue;
@@ -341,24 +294,14 @@ fn parse_with_review(
                     }
                     state = ("unknown", "已读取用户请求");
                     for title in request_titles(&text) {
-                        // Keep the newest mention of up to 64 requests, without
-                        // letting tool output or brief replies displace them.
-                        if let Some(pos) = requests.iter().position(|r| r.title == title) {
-                            requests.remove(pos);
-                        } else if requests.len() == 64 {
-                            requests.remove(0);
-                        }
-                        requests.push(Extracted {
-                            agent: AGENT.into(),
-                            session: id.into(),
-                            key: format!("request-{:016x}", crate::identity::bytes(&title)),
+                        transcripts::push_request(
+                            &mut requests,
+                            AGENT,
+                            id,
                             title,
-                            status: String::new(),
-                            blocked: false,
-                            source: "用户请求".into(),
-                            updated_at: stamp(at),
-                            topic_order: messages + 1,
-                        });
+                            stamp(at),
+                            messages + 1,
+                        );
                     }
                 }
                 "assistant" => {
@@ -424,103 +367,6 @@ fn parse_with_review(
         },
         requests,
     ))
-}
-
-// The on-disk schema is best effort. Never guess a shared team task-list ID
-// or use tool prompts as proof that a TaskCreate/TaskUpdate succeeded.
-pub(crate) fn read_tasks(
-    root: &Path,
-    id: &str,
-    budget: &mut usize,
-    agent: &str,
-    source: &str,
-) -> Vec<Extracted> {
-    #[derive(Clone, Deserialize, serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Item {
-        id: String,
-        subject: String,
-        status: String,
-        #[serde(default)]
-        blocked_by: Vec<String>,
-    }
-    let dir = root.join(id);
-    if *budget == 0 || !regular_path(&dir, true) {
-        return vec![];
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return vec![];
-    };
-    let mut items = BTreeMap::new();
-    for entry in entries.take(128).flatten() {
-        let path = entry.path();
-        let Some(key) = path
-            .file_name()
-            .and_then(|v| v.to_str())
-            .and_then(|v| v.strip_suffix(".json"))
-        else {
-            continue;
-        };
-        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) || !regular_path(&path, false)
-        {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.len() > (*budget).min(64 * KIB) as u64 {
-            continue;
-        }
-        *budget -= meta.len() as usize;
-        let Some(item) = crate::file_cache::read(&path, "checklist", agent, || {
-            let bytes = trellis_local::storage::read_limited(&path, 64 * KIB as u64).ok()?;
-            let item = serde_json::from_slice::<Item>(&bytes).ok()?;
-            (safe_text(&item.subject) && item.id == key).then_some(item)
-        }) else {
-            continue;
-        };
-        if item.id != key {
-            continue;
-        }
-        let status = match item.status.as_str() {
-            "pending" => "todo",
-            "in_progress" => "doing",
-            "completed" => "done",
-            _ => continue,
-        };
-        let Some(title) = label(&item.subject) else {
-            continue;
-        };
-        let Ok(at) = meta.modified() else { continue };
-        items.insert(
-            item.id,
-            (
-                Extracted {
-                    agent: agent.into(),
-                    session: id.into(),
-                    key: format!("task-{key}"),
-                    title,
-                    status: status.into(),
-                    blocked: false,
-                    source: source.into(),
-                    updated_at: stamp(at.into()),
-                    topic_order: 0,
-                },
-                item.blocked_by,
-            ),
-        );
-    }
-    let incomplete: HashSet<_> = items
-        .iter()
-        .filter(|(_, (r, _))| r.status != "done")
-        .map(|(k, _)| k.clone())
-        .collect();
-    items
-        .into_values()
-        .map(|(mut r, dependencies)| {
-            r.blocked =
-                r.status != "done" && dependencies.iter().any(|key| incomplete.contains(key));
-            r
-        })
-        .collect()
 }
 
 #[cfg(test)]

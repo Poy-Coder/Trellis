@@ -5,7 +5,8 @@ use anyhow::Result;
 use myagents::regular_path;
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
-use std::{collections::HashMap, fs, io::Read};
+use std::{collections::HashMap, io::Read};
+use trellis_local::storage;
 
 const TAIL: u64 = 2 * 1024 * 1024;
 const MAX_TEXT: usize = 32 * 1024;
@@ -263,7 +264,7 @@ fn codex_events(data: &[u8], id: &str, out: &mut impl PublicText) {
     // response_item even with role=user can contain injected instructions.
     let parse = |raw| serde_json::from_str::<Event>(raw).ok();
     for line in data.split(|&b| b == b'\n') {
-        let Ok(record) = serde_json::from_slice::<Event>(line) else {
+        let Ok(record) = storage::decode_json::<Event>(line) else {
             continue;
         };
         if record.kind != "event_msg" || record.thread_id.is_some_and(|v| v != id) {
@@ -325,7 +326,7 @@ fn codex_events(data: &[u8], id: &str, out: &mut impl PublicText) {
 }
 
 fn read_dsh(id: &str, out: &mut impl PublicText) -> Option<()> {
-    let root = std::env::home_dir()?.join(".dsh/storages/session_projcache/sessions");
+    let root = dsh::index_dir().ok()?;
     if !regular_path(&root, true) {
         return None;
     }
@@ -334,19 +335,7 @@ fn read_dsh(id: &str, out: &mut impl PublicText) -> Option<()> {
         .into_iter()
         .find(|s| s.agent == "dsh" && s.id == id)?;
     let path = root.join(format!("{}.json", known.id));
-    if !regular_path(&path, false) {
-        return None;
-    }
-    let mut buf = Vec::new();
-    const LIMIT: u64 = 4 * 1024 * 1024;
-    fs::File::open(path)
-        .ok()?
-        .take(LIMIT + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() as u64 > LIMIT {
-        return None;
-    }
+    let buf = storage::read_limited(&path, dsh::MAX_PROJECTION_BYTES).ok()?;
     dsh_outline(&buf, out)
 }
 
@@ -389,7 +378,7 @@ fn dsh_outline(data: &[u8], out: &mut impl PublicText) -> Option<()> {
         prompt: Option<String>,
         response: Option<String>,
     }
-    let rows = serde_json::from_slice::<Projection>(data).ok()?.record.rows;
+    let rows = storage::decode_json::<Projection>(data).ok()?.record.rows;
     if rows.session_list_metadata.val?.blank
         || rows
             .subagent
@@ -435,7 +424,7 @@ impl MyAgentIndex {
         }
         let data = myagents::read_index(index).ok()?;
         let mut desktop = HashMap::new();
-        for s in myagents::parse(&data, "", "").ok()? {
+        for s in myagents::sessions_from_index(&data).ok()? {
             let allowed = s.agent == "myagents" && s.detail == "桌面会话";
             desktop
                 .entry(s.id)
@@ -822,7 +811,7 @@ pub(crate) fn artifact_paths(
             return None;
         }
         let data = myagents::read_index(index).ok()?;
-        let ids: std::collections::HashSet<_> = myagents::parse(&data, "", "")
+        let ids: std::collections::HashSet<_> = myagents::sessions_from_index(&data)
             .ok()?
             .into_iter()
             .filter(|s| s.detail == "桌面会话")
@@ -832,9 +821,9 @@ pub(crate) fn artifact_paths(
     };
     let codex = has("codex").then(codex_index).flatten();
     let my = has("myagents").then(my_index).flatten();
-    let dsh = std::env::home_dir()
-        .map(|d| d.join(".dsh/storages/session_projcache/sessions"))
-        .filter(|d| has("dsh") && regular_path(d, true));
+    let dsh = dsh::index_dir()
+        .ok()
+        .filter(|d| has("dsh") && crate::cli::directory(d));
     for session in sessions {
         let id = session["id"].as_str().unwrap_or("");
         if id.is_empty()
@@ -884,10 +873,7 @@ pub(crate) fn artifact_paths(
             Some("dsh") => {
                 let Some(root) = &dsh else { continue };
                 let path = root.join(format!("{id}.json"));
-                if !regular_path(&path, false) {
-                    continue;
-                }
-                let Ok(file) = fs::File::open(path) else {
+                let Ok(file) = storage::open_regular(&path) else {
                     continue;
                 };
                 if !file.metadata().is_ok_and(|m| m.len() <= PROJECTION) {
@@ -968,10 +954,16 @@ mod tests {
             json!({"type":"event_msg","payload":{"type":"user_message","message":"只保留失败原因"}}),
         ];
         let data = events.map(|row| row.to_string()).join("\n");
-        let mut out = Snippets::default();
-        codex_events(data.as_bytes(), "selected", &mut out);
+        let parse = |bytes: &[u8]| {
+            let mut out = Snippets::default();
+            codex_events(bytes, "selected", &mut out);
+            out.finish()
+        };
+        let marked = format!("\u{feff}{data}");
+        let out = parse(data.as_bytes());
+        assert_eq!(parse(marked.as_bytes()), out);
         assert_eq!(
-            out.finish(),
+            out,
             [
                 "用户｜整理上周的测试报告",
                 "助手｜已汇总通过项，剩下两个异常。",
@@ -989,7 +981,7 @@ mod tests {
         }}});
         let read = |v: &Value| {
             let mut out = Snippets::default();
-            dsh_outline(v.to_string().as_bytes(), &mut out);
+            dsh_outline(format!("\u{feff}{v}").as_bytes(), &mut out);
             out.finish()
         };
         assert_eq!(read(&data), ["用户｜请设计报告", "助手｜标题已排版"]);

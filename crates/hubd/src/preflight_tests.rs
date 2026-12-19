@@ -1,4 +1,18 @@
 use super::*;
+#[test]
+fn repeated_clauses_need_distinct_history_and_omit_explicit_requests() {
+    let mut case = Case {
+        current: "整理展会资料".into(),
+        history: vec![
+            "更新合同 核对附件的签署日期".into(),
+            "归档申请 核对附件的签署日期".into(),
+            "按号码排序 按号码排序".into(),
+        ],
+    };
+    assert_eq!(repeats(&case), vec![vec![0, 1]]);
+    case.current.push_str(" 核对附件的签署日期");
+    assert!(repeats(&case).is_empty())
+}
 fn choice() -> Choice {
     Choice {
         case: 0,

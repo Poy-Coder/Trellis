@@ -1,3 +1,5 @@
+import { useState } from 'react'
+import { sessionKey } from './identity'
 import { Activity, ChevronRight } from 'lucide-react'
 import { age, sessionPanel, time, useDesk, copy, type Session } from './store'
 import { reconcile, reviewGaps, checklistText, followText, watchRun } from './followThrough'
@@ -28,7 +30,9 @@ function progress(s: Session, r?: Round) {
 
 export function WorkPulse() {
   const d = useDesk()
-  const since = Date.now() - 86400000
+  const [expanded, setExpanded] = useState(false)
+  const now = Date.now()
+  const since = now - 86400000
   const groups = reconcile(d.sessions, d.sessionTasks, d.scope)
   const gaps = d.work.list
     .filter(
@@ -47,7 +51,7 @@ export function WorkPulse() {
     .reverse()
   const interruptedRuns = new Map(
     d.work.list
-      .filter((r) => r.status === 'interrupted' && r.last > Date.now() - 1800000)
+      .filter((r) => r.status === 'interrupted' && r.last > now - 1800000)
       .map((r) => [r.session.id, r]),
   )
   const items = d.sessions.flatMap((s) => {
@@ -58,10 +62,7 @@ export function WorkPulse() {
       .find((t) => t.work === r && r != null && !t.localState && !t.pause)
     const live = s.state === 'active' || s.state === 'waiting' || s.state === 'failed'
     const interrupted =
-      r?.status === 'interrupted' &&
-      s.state !== 'active' &&
-      r.last > Date.now() - 86400000 &&
-      !d.seen(s)
+      r?.status === 'interrupted' && s.state !== 'active' && r.last > since && !d.seen(s)
     const prior = s.agent === 'codex' ? interruptedRuns.get(s.id) : undefined
     const recentStop =
       prior &&
@@ -73,11 +74,7 @@ export function WorkPulse() {
         : undefined
     const watch = r && !d.work.muted.has(r) && !d.seen(s) && watchRun(s, r)
     if (!live && !interrupted && !recentStop && !watch) return []
-    if (
-      s.state !== 'active' &&
-      !interrupted &&
-      (d.seen(s) || Date.parse(s.updated_at) < Date.now() - 86400000)
-    )
+    if (s.state !== 'active' && !interrupted && (d.seen(s) || Date.parse(s.updated_at) < since))
       return []
     const current = r?.status === 'open' || interrupted ? r : undefined
     const hint = [
@@ -106,7 +103,7 @@ export function WorkPulse() {
   })
   if (!items.length && !receipts.length && !groups.length && !gaps.length) return null
   const render = ({ s, label, hint, description, chase }: (typeof items)[number]) => (
-    <div className="pulseLine" key={JSON.stringify([s.agent, s.id])}>
+    <div className="pulseLine" key={sessionKey(s)}>
       <button onClick={() => d.open(sessionPanel(s))}>
         <span>
           <strong>
@@ -128,133 +125,145 @@ export function WorkPulse() {
     </div>
   )
   return (
-    <section className="box workPulse">
-      <h3>
+    <details className="box workPulse" onToggle={(e) => setExpanded(e.currentTarget.open)}>
+      <summary>
         <Activity size={17} />
-        执行近况
-      </h3>
-      {items.slice(0, 2).map(render)}
-      {items.length > 2 && (
-        <details>
-          <summary>另外 {items.length - 2} 个会话</summary>
-          {items.slice(2).map(render)}
-        </details>
-      )}
-      {!!groups.length && (
-        <details className="pulseChecks">
-          <summary>
-            已核对 {groups.length} 个会话的清单 · {closedCount} 项已勾完 · {openCount} 项未结
-          </summary>
-          <small>按来源清单和当前状态核对。历史未结项仅供复查，不会自动重启或验收。</small>
-          {unresolved.map((g) => (
-            <div key={JSON.stringify([g.s.agent, g.s.id])} className="pulseGroup">
-              <div className="pulseLine">
-                <button onClick={() => d.open(sessionPanel(g.s))}>
-                  <span>
-                    <strong>
-                      {d.agentName(g.s.agent)} · {g.kind}
-                    </strong>{' '}
-                    · {g.open.length} 项
-                    <small>
-                      {time(new Date(g.stamp).toISOString())} · {g.closed.length} 项已勾完
-                      {g.blocked.length ? ' · ' + g.blocked.length + ' 项需优先核对' : ''}
-                    </small>
-                  </span>
-                </button>
-                <button className="pulseCopy" onClick={() => copy(checklistText(g), d.toast)}>
-                  复制核对要求
-                </button>
-              </div>
-              <div className="pulseTasks">
-                {g.open.map((t) => (
-                  <button key={t.id} onClick={() => d.open({ type: 'task', id: t.id })}>
-                    <b>
-                      {t.hold
-                        ? '暂停'
-                        : t.conflict
-                          ? '冲突'
-                          : t.blocked
-                            ? '阻塞'
-                            : t.status === 'doing'
-                              ? '进行中'
-                              : t.status === 'review'
-                                ? '待验收'
-                                : t.status === 'todo'
-                                  ? '待办'
-                                  : '待核对'}
-                    </b>
-                    <span>{t.title}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          ))}
-          {groups.length > unresolved.length && (
+        <strong>执行近况</strong>
+        <span>
+          {[
+            items.length && items.length + ' 个会话',
+            openCount && openCount + ' 项未结',
+            gaps.length && gaps.length + ' 轮待核对',
+            receipts.length && receipts.length + ' 轮已回报',
+          ]
+            .filter(Boolean)
+            .join(' · ') || closedCount + ' 项已勾完'}
+        </span>
+        <ChevronRight size={16} />
+      </summary>
+      {expanded && (
+        <>
+          {items.slice(0, 2).map(render)}
+          {items.length > 2 && (
             <details>
-              <summary>另有 {groups.length - unresolved.length} 个会话的清单已勾完</summary>
-              {groups
-                .filter((g) => !g.open.length)
-                .map((g) => (
-                  <button
-                    key={JSON.stringify([g.s.agent, g.s.id])}
-                    onClick={() => d.open(sessionPanel(g.s))}
-                  >
-                    {d.agentName(g.s.agent)} · {time(new Date(g.stamp).toISOString())} ·{' '}
-                    {g.closed.length} 项
-                  </button>
-                ))}
+              <summary>另外 {items.length - 2} 个会话</summary>
+              {items.slice(2).map(render)}
             </details>
           )}
-        </details>
+          {!!groups.length && (
+            <details className="pulseChecks">
+              <summary>
+                已核对 {groups.length} 个会话的清单 · {closedCount} 项已勾完 · {openCount} 项未结
+              </summary>
+              <small>按来源清单和当前状态核对。历史未结项仅供复查，不会自动重启或验收。</small>
+              {unresolved.map((g) => (
+                <div key={sessionKey(g.s)} className="pulseGroup">
+                  <div className="pulseLine">
+                    <button onClick={() => d.open(sessionPanel(g.s))}>
+                      <span>
+                        <strong>
+                          {d.agentName(g.s.agent)} · {g.kind}
+                        </strong>{' '}
+                        · {g.open.length} 项
+                        <small>
+                          {time(new Date(g.stamp).toISOString())} · {g.closed.length} 项已勾完
+                          {g.blocked.length ? ' · ' + g.blocked.length + ' 项需优先核对' : ''}
+                        </small>
+                      </span>
+                    </button>
+                    <button className="pulseCopy" onClick={() => copy(checklistText(g), d.toast)}>
+                      复制核对要求
+                    </button>
+                  </div>
+                  <div className="pulseTasks">
+                    {g.open.map((t) => (
+                      <button key={t.id} onClick={() => d.open({ type: 'task', id: t.id })}>
+                        <b>
+                          {t.hold
+                            ? '暂停'
+                            : t.conflict
+                              ? '冲突'
+                              : t.blocked
+                                ? '阻塞'
+                                : t.status === 'doing'
+                                  ? '进行中'
+                                  : t.status === 'review'
+                                    ? '待验收'
+                                    : t.status === 'todo'
+                                      ? '待办'
+                                      : '待核对'}
+                        </b>
+                        <span>{t.title}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+              {groups.length > unresolved.length && (
+                <details>
+                  <summary>另有 {groups.length - unresolved.length} 个会话的清单已勾完</summary>
+                  {groups
+                    .filter((g) => !g.open.length)
+                    .map((g) => (
+                      <button key={sessionKey(g.s)} onClick={() => d.open(sessionPanel(g.s))}>
+                        {d.agentName(g.s.agent)} · {time(new Date(g.stamp).toISOString())} ·{' '}
+                        {g.closed.length} 项
+                      </button>
+                    ))}
+                </details>
+              )}
+            </details>
+          )}
+          {!!gaps.length && (
+            <details className="pulseGaps">
+              <summary>近 24 小时 · {gaps.length} 轮仍有条件或依据待核对</summary>
+              {gaps.map((r) => (
+                <div key={r.session.id + '-' + r.start} className="pulseLine">
+                  <button onClick={() => d.open(sessionPanel(r.session))}>
+                    <span>
+                      <strong>{roundLabel(r)}</strong> · {time(new Date(r.start).toISOString())}
+                      <small>{reviewGaps(r).join(' · ')}</small>
+                    </span>
+                  </button>
+                  <button className="pulseCopy" onClick={() => copy(followText(r), d.toast)}>
+                    复制跟进语
+                  </button>
+                </div>
+              ))}
+            </details>
+          )}
+          {!!receipts.length && (
+            <details>
+              <summary>近 24 小时 · {receipts.length} 轮有交付和核验回报</summary>
+              <small>以下来自执行端的回报，验收状态保持不变。</small>
+              {receipts.map((r) => (
+                <button
+                  key={r.session.id + '-' + r.start}
+                  onClick={() => d.open(sessionPanel(r.session))}
+                >
+                  <span>
+                    <strong>
+                      {d.agentName(r.session.agent)} · {roundLabel(r)}
+                    </strong>
+                    <small>
+                      {[
+                        r.evidence?.flags.includes('backup') && '提及备份',
+                        r.evidence?.flags.includes('private') && '提及隐私检查',
+                        r.evidence?.flags.includes('real') && '提及真实任务',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ') || '有校验记录'}
+                    </small>
+                  </span>
+                  <time>{time(new Date(r.last).toISOString())}</time>
+                  <ChevronRight size={15} />
+                </button>
+              ))}
+            </details>
+          )}
+        </>
       )}
-      {!!gaps.length && (
-        <details className="pulseGaps">
-          <summary>近 24 小时 · {gaps.length} 轮仍有条件或依据待核对</summary>
-          {gaps.map((r) => (
-            <div key={r.session.id + '-' + r.start} className="pulseLine">
-              <button onClick={() => d.open(sessionPanel(r.session))}>
-                <span>
-                  <strong>{roundLabel(r)}</strong> · {time(new Date(r.start).toISOString())}
-                  <small>{reviewGaps(r).join(' · ')}</small>
-                </span>
-              </button>
-              <button className="pulseCopy" onClick={() => copy(followText(r), d.toast)}>
-                复制跟进语
-              </button>
-            </div>
-          ))}
-        </details>
-      )}
-      {!!receipts.length && (
-        <details>
-          <summary>近 24 小时 · {receipts.length} 轮有交付和核验回报</summary>
-          <small>以下来自执行端的回报，验收状态保持不变。</small>
-          {receipts.map((r) => (
-            <button
-              key={r.session.id + '-' + r.start}
-              onClick={() => d.open(sessionPanel(r.session))}
-            >
-              <span>
-                <strong>
-                  {d.agentName(r.session.agent)} · {roundLabel(r)}
-                </strong>
-                <small>
-                  {[
-                    r.evidence?.flags.includes('backup') && '提及备份',
-                    r.evidence?.flags.includes('private') && '提及隐私检查',
-                    r.evidence?.flags.includes('real') && '提及真实任务',
-                  ]
-                    .filter(Boolean)
-                    .join(' · ') || '有校验记录'}
-                </small>
-              </span>
-              <time>{time(new Date(r.last).toISOString())}</time>
-              <ChevronRight size={15} />
-            </button>
-          ))}
-        </details>
-      )}
-    </section>
+    </details>
   )
 }
 

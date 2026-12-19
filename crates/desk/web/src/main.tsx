@@ -1,3 +1,4 @@
+import { restoreSnapshot } from './snapshot'
 import { withEvidence } from './autoReview'
 import { pendingRescans } from './capabilityModel'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
@@ -19,7 +20,6 @@ import {
   Plus,
   RefreshCw,
   Settings2,
-  Database,
   LoaderCircle,
   TriangleAlert,
   ChevronRight,
@@ -51,33 +51,23 @@ import { CapabilitiesPage } from './capabilities'
 import './style.css'
 import './focus.css'
 
-const nav = {
-  overview: LayoutDashboard,
-  assistant: Sparkles,
-  resume: BookMarked,
-  projects: GitBranch,
-  upkeep: Wrench,
-  attention: Inbox,
-  sessions: MessagesSquare,
-  tasks: SquareKanban,
-  memory: BookOpen,
-  artifacts: Files,
-  capabilities: Blocks,
-}
-const navPages = Object.keys(nav) as Array<keyof typeof nav>
+// Sidebar order, icon and view stay together. Keep Manager mounted so
+// navigation doesn't discard a draft or interrupt a pending local query.
 const views = {
-  capabilities: CapabilitiesPage,
-  projects: ProjectsPage,
-  upkeep: UpkeepPage,
-  artifacts: Artifacts,
-  resume: Resume,
-  overview: Overview,
-  attention: Attention,
-  sessions: AllSessions,
-  tasks: Board,
-  memory: Library,
-  settings: Settings,
-}
+  overview: [LayoutDashboard, Overview],
+  attention: [Inbox, Attention],
+  resume: [BookMarked, Resume],
+  projects: [GitBranch, ProjectsPage],
+  tasks: [SquareKanban, Board],
+  sessions: [MessagesSquare, AllSessions],
+  artifacts: [Files, Artifacts],
+  memory: [BookOpen, Library],
+  upkeep: [Wrench, UpkeepPage],
+  capabilities: [Blocks, CapabilitiesPage],
+  assistant: [Sparkles, Manager],
+  settings: [Settings2, Settings],
+} as const
+const navPages = (Object.keys(views) as Page[]).filter((k) => k !== 'settings')
 
 type MarkChange = { id: string; state: string; expected: string }
 
@@ -112,22 +102,23 @@ function App() {
     const n = ++round.current
     setLoading(true)
     try {
+      const prior = current.current
       const d = await request<Data>('state', {
-        rev: current.current?.rev,
+        rev: prior?.rev,
+        sections: prior?.sections || {},
         rescan,
-        capRev: current.current?.capabilities?.revision,
+        capRev: prior?.capabilities?.revision,
       })
       if (n !== round.current) return
+      restoreSnapshot(d, prior)
       if (d.activity) {
         d.activity = await withEvidence(d.activity, current.current?.activity, () =>
           request('review-evidence', {}),
         )
         if (n !== round.current) return
       }
-      d.capabilities ??= current.current?.capabilities
       const latest = current.current?.local.tracking
       if (latest && latest.revision > (d.local.tracking?.revision ?? -1)) d.local.tracking = latest
-      d.hub.memory_docs ??= current.current?.hub.memory_docs || []
       current.current = d
       setData(d)
       setSynced(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
@@ -364,8 +355,8 @@ function App() {
         )}
       </div>
     )
-  const { h, sessions, agents, plan } = model
-  const PageView = page === 'assistant' ? null : views[page]
+  const { h, sources, plan } = model
+  const PageView = views[page][1]
   return (
     <Context.Provider
       value={{
@@ -396,14 +387,18 @@ function App() {
           </button>
           <div
             className="navScroll"
-            style={{ '--nav-rows': navPages.length + agents.length } as CSSProperties}
+            style={{ '--nav-rows': navPages.length + sources.length } as CSSProperties}
           >
             <nav>
               {navPages.map((k) => {
-                const Icon = nav[k]
+                const [Icon] = views[k]
                 return (
                   <button
-                    className={page === k && !scope ? 'selected' : ''}
+                    className={
+                      (k === 'artifacts' ? 'categoryStart ' : '') +
+                      (page === k && !scope ? 'selected' : '')
+                    }
+                    aria-current={page === k && !scope ? 'page' : undefined}
                     key={k}
                     onClick={() => go(k)}
                     title={pages[k]}
@@ -425,38 +420,40 @@ function App() {
               </button>
             </div>
             <nav className="sources">
-              {agents.map((a) => (
+              {sources.map(({ agent: a, items, visible, running, issues }) => (
                 <button
                   title={a.name}
                   key={a.id}
-                  className={scope === a.id ? 'selected' : ''}
+                  className={scope === a.id ? 'selected' : visible ? '' : 'dormant'}
+                  aria-current={scope === a.id ? 'page' : undefined}
                   onClick={() => go('sessions', a.id)}
                 >
                   <Logo id={a.id} size={21} />
                   <span className="ellipsis">{a.name}</span>
-                  <small>{sessions.filter((s) => s.agent === a.id).length}</small>
+                  {issues.length ? (
+                    <TriangleAlert className="sourceWarning" size={14} aria-label="索引异常" />
+                  ) : (
+                    items.length > 0 && (
+                      <small className={running ? 'live' : ''}>{items.length}</small>
+                    )
+                  )}
                 </button>
               ))}
             </nav>
           </div>
-          <nav className="bottom">
-            <button
-              title="接入设置"
-              className={page === 'settings' ? 'selected' : ''}
-              onClick={() => go('settings')}
-            >
-              <Settings2 size={18} />
-              <span>接入设置</span>
-            </button>
-          </nav>
-          <button className="hubStatus" onClick={() => go('settings')} title={h.server.endpoint}>
+          <button
+            className={'hubStatus' + (page === 'settings' ? ' selected' : '')}
+            onClick={() => go('settings')}
+            title={pages.settings}
+            aria-current={page === 'settings' ? 'page' : undefined}
+          >
             <span className="dbIcon">
-              <Database size={17} />
+              <Settings2 size={18} />
               <i className={failure ? 'bad' : ''} />
             </span>
             <div>
-              <strong>{failure ? 'Hub 连接中断' : '本地 Hub'}</strong>
-              <span>{h.server.demo ? '演示数据库' : failure ? '等待恢复' : '已连接'}</span>
+              <strong>{pages.settings}</strong>
+              <span title={h.server.endpoint}>{failure ? 'Hub 连接中断' : '本地 Hub'}</span>
             </div>
             <ChevronRight size={15} />
           </button>
@@ -509,7 +506,7 @@ function App() {
               <div className="manageMount" hidden={page !== 'assistant'}>
                 <Manager />
               </div>
-              {PageView && <PageView key={page + scope + JSON.stringify(pageFilter)} />}
+              {page !== 'assistant' && <PageView key={page + scope + JSON.stringify(pageFilter)} />}
             </main>
           </div>
         </div>

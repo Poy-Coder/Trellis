@@ -13,7 +13,6 @@ use serde_json::{value::RawValue, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env, fs,
-    io::Read,
     path::{Component, Path, PathBuf},
     time::SystemTime,
 };
@@ -229,16 +228,7 @@ fn memories(records: Vec<Record>) -> Vec<Value> {
 }
 
 fn small(path: &Path) -> Option<String> {
-    if !regular_path(path, false) {
-        return None;
-    }
-    let mut s = String::new();
-    fs::File::open(path)
-        .ok()?
-        .take(256 * 1024 + 1)
-        .read_to_string(&mut s)
-        .ok()?;
-    (s.len() <= 256 * 1024).then_some(s)
+    trellis_local::storage::read_text(path, 256 * 1024).ok()
 }
 
 // The first user turn can exist ONLY in assignment.md. Ignore the role and
@@ -297,12 +287,12 @@ struct Todo {
 
 fn status(s: &str) -> Option<(&'static str, bool)> {
     match s {
-        "pending" | "todo" | "待办" | "未开始" | "待处理" => Some(("todo", false)),
+        "todo" | "待办" | "未开始" | "待处理" => Some(("todo", false)),
         "blocked" | "阻塞" | "已阻塞" => Some(("todo", true)),
-        "in_progress" | "running" | "进行中" | "执行中" => Some(("doing", false)),
-        "completed" | "done" | "已完成" | "完成" => Some(("done", false)),
+        "running" | "进行中" | "执行中" => Some(("doing", false)),
+        "done" | "已完成" | "完成" => Some(("done", false)),
         "review" | "待审核" => Some(("review", false)),
-        _ => None,
+        other => crate::extract::checklist_status(other).map(|status| (status, false)),
     }
 }
 
@@ -541,11 +531,10 @@ impl View {
         // over the current title or be counted as a new task.
         let mut reached_last = assigned.len() <= 1;
         for line in bytes.split(|b| *b == b'\n').take(32768) {
-            let line = line.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(line);
             if line.len() > 512 * 1024 {
                 continue;
             }
-            let Ok(row) = serde_json::from_slice::<Row>(line) else {
+            let Ok(row) = trellis_local::storage::decode_json::<Row>(line) else {
                 continue;
             };
             let content = || plain(row.content?);
@@ -620,8 +609,8 @@ fn sample(r: &Record, budget: &mut u64) -> View {
             view.message(true, text);
         }
         let file = folder.join("trajectory.jsonl");
-        let reader = (*budget > 0 && regular_path(&file, false))
-            .then(|| fs::File::open(file).ok())
+        let reader = (*budget > 0)
+            .then(|| trellis_local::storage::open_regular(&file).ok())
             .flatten();
         if let Some(mut reader) = reader {
             let cap = (*budget).min(8 * MIB);
@@ -659,9 +648,6 @@ pub(crate) fn lesson_messages(id: &str) -> Vec<(bool, String)> {
     let mut rows = vec![];
     for (_, folder) in record.systems.iter().take(3) {
         let path = folder.join("trajectory.jsonl");
-        if !regular_path(&path, false) {
-            continue;
-        }
         let Ok(mut f) = trellis_local::storage::open_regular(&path) else {
             continue;
         };
@@ -670,7 +656,7 @@ pub(crate) fn lesson_messages(id: &str) -> Vec<(bool, String)> {
         };
         rows.push((true, String::new()));
         for line in bytes.split(|b| *b == b'\n').take(32768) {
-            let Ok(row) = serde_json::from_slice::<Row>(line) else {
+            let Ok(row) = trellis_local::storage::decode_json::<Row>(line) else {
                 rows.push((true, String::new()));
                 continue;
             };

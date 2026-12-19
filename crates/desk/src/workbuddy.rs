@@ -1,19 +1,19 @@
 //! WorkBuddy's desktop index is authoritative. JSONL and task files can
 //! outlive a deleted session, so never discover sessions from them alone.
+use crate::source_db::{millis, stamp, Columns};
 use crate::{
     cli::{directory, read_doc},
     extract::{ordinary_request, request_titles, safe_text},
-    myagents::regular_path,
+    transcripts::{self, sample},
     Extracted, Session,
 };
-use anyhow::{ensure, Result};
-use chrono::{DateTime, SecondsFormat, Utc};
+use anyhow::Result;
+use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use std::{
     collections::{HashMap, HashSet},
-    env, fs,
-    io::Read,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -22,17 +22,16 @@ const MIB: usize = 1024 * 1024;
 type Work = (Vec<Session>, Vec<Extracted>);
 
 fn home() -> Option<PathBuf> {
-    match env::var_os("TRELLIS_WORKBUDDY_HOME") {
-        Some(p) => Some(PathBuf::from(p)),
-        None => env::home_dir().map(|h| h.join(".workbuddy")),
-    }
-    .filter(|p| directory(p))
+    trellis_local::client_paths::workbuddy()
+        .ok()
+        .filter(|p| directory(p))
 }
 
 pub fn scan() -> Result<Work> {
-    let Some(root) = home() else {
+    let root = trellis_local::client_paths::workbuddy()?;
+    if !trellis_local::storage::directory(&root)? {
         return Ok(Work::default());
-    };
+    }
     read_at(&root)
         .map_err(|_| anyhow::anyhow!("无法只读打开 WorkBuddy 会话库，请检查目录权限和客户端版本"))
 }
@@ -44,10 +43,6 @@ pub(crate) fn valid_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
         && uuid::Uuid::try_parse(id).is_ok())
         || ((16..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn stamp(ms: i64) -> Option<String> {
-    Some(DateTime::from_timestamp_millis(ms)?.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
 fn state(status: &str, updated: i64) -> (&'static str, &'static str) {
@@ -69,37 +64,22 @@ pub(crate) fn indexed(root: &Path) -> Result<Vec<Session>> {
     let Some(db) = crate::opencode::open_local(&root.join("workbuddy.db"))? else {
         return Ok(vec![]);
     };
-    ensure!(
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_list
-        WHERE schema='main' AND name='sessions' AND type='table')",
-            [],
-            |r| r.get::<_, bool>(0)
-        )?,
-        "没有会话表"
-    );
-    let fields = db
-        .prepare("SELECT name FROM pragma_table_info('sessions')")?
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
-    let optional = |field: &'static str| {
-        if fields.contains(field) {
-            field
-        } else {
-            "NULL"
-        }
-    };
+    let fields = Columns::read(&db, "sessions")?;
+    fields.require(&["id", "updated_at"])?;
+    let optional = |name| fields.optional(name);
+    let updated = millis("updated_at");
+    let activity = millis(optional("last_activity_at"));
+    let status = optional("status");
+    let visible = fields.visible();
     // Avoid session_settings, plugin contexts, account information and model configuration.
     let sql = format!(
         "SELECT id,substr({},1,512),substr({},1,512),substr({},1,2049),
-        lower({}),updated_at,{} FROM sessions WHERE {} IS NULL
-        AND length(id) BETWEEN 16 AND 36 ORDER BY updated_at DESC,id LIMIT 256",
+        lower(trim({status})) AS state,{updated} AS modified_ms,{activity} FROM sessions
+        WHERE {visible} AND COALESCE(lower(trim({status})), '') NOT IN ('deleted', 'archived')
+        AND length(id) BETWEEN 16 AND 36 ORDER BY modified_ms DESC,id LIMIT 256",
         optional("custom_title"),
         optional("title"),
-        optional("cwd"),
-        optional("status"),
-        optional("last_activity_at"),
-        optional("deleted_at")
+        optional("cwd")
     );
     let mut statement = db.prepare(&sql)?;
     let mut rows = statement.query([])?;
@@ -110,10 +90,7 @@ pub(crate) fn indexed(root: &Path) -> Result<Vec<Session>> {
             continue;
         };
         let status = row.get::<_, String>(4).unwrap_or_default();
-        if !valid_id(&id)
-            || matches!(status.as_str(), "deleted" | "archived")
-            || !seen.insert(id.clone())
-        {
+        if !valid_id(&id) || !seen.insert(id.clone()) {
             continue;
         }
         let Ok(ms) = row.get::<_, i64>(5) else {
@@ -176,10 +153,10 @@ fn read_at(root: &Path) -> Result<Work> {
     let mut budget = if directory(&dir) { 4 * MIB } else { 0 };
     let mut tasks = vec![];
     for (rank, s) in sessions.iter_mut().enumerate() {
-        let mut list = crate::claude::read_tasks(&dir, &s.id, &mut budget, AGENT, "WorkBuddy 任务");
+        let mut list = transcripts::read_tasks(&dir, &s.id, &mut budget, AGENT, "WorkBuddy 任务");
         if let Some(file) = files.get(&s.id).filter(|_| rank < 128) {
-            let size = if rank < 8 { 4 * MIB } else { MIB / 4 };
-            if let Ok((data, gap)) = crate::claude::sample(file, size) {
+            let size = transcripts::window(rank);
+            if let Ok((data, gap)) = sample(file, size) {
                 let mut requests = vec![];
                 let count = messages(&s.id, &data, gap, |user, raw, ms, order| {
                     if !user {
@@ -189,31 +166,12 @@ fn read_at(root: &Path) -> Result<Work> {
                         return;
                     };
                     for title in request_titles(&text) {
-                        if let Some(row) = list.iter_mut().find(|r| r.title == title) {
-                            row.topic_order = order;
-                            continue;
-                        }
-                        if let Some(i) = requests.iter().position(|r: &Extracted| r.title == title)
-                        {
-                            requests.remove(i);
-                        } else if requests.len() == 64 {
-                            requests.remove(0);
-                        }
-                        requests.push(Extracted {
-                            agent: AGENT.into(),
-                            session: s.id.clone(),
-                            key: format!("request-{:016x}", crate::identity::bytes(&title)),
-                            title,
-                            status: String::new(),
-                            blocked: false,
-                            source: "用户请求".into(),
-                            updated_at: ms.and_then(stamp).unwrap_or_else(|| s.updated_at.clone()),
-                            topic_order: order,
-                        })
+                        let at = ms.and_then(stamp).unwrap_or_else(|| s.updated_at.clone());
+                        transcripts::push_request(&mut requests, AGENT, &s.id, title, at, order);
                     }
                 });
                 s.messages = gap.is_none().then_some(count);
-                list.extend(requests);
+                transcripts::merge_requests(&mut list, requests);
             }
         }
         tasks.extend(list);
@@ -234,6 +192,7 @@ struct Event<'a> {
     role: Option<&'a str>,
     #[serde(borrow)]
     content: Option<&'a RawValue>,
+    #[serde(default, deserialize_with = "crate::source_time::millis")]
     timestamp: Option<i64>,
     status: Option<&'a str>,
 }
@@ -249,7 +208,7 @@ fn messages(
     for part in [head, tail] {
         let records: Vec<_> = part
             .split(|b| *b == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Event>(line).ok())
+            .filter_map(|line| trellis_local::storage::decode_json::<Event>(line).ok())
             .filter(|e| {
                 e.session_id == Some(id)
                     && matches!(
@@ -343,36 +302,34 @@ fn verified_root(id: &str) -> Option<PathBuf> {
         .then_some(root)
 }
 
-#[cfg(all(feature = "native", not(feature = "web")))]
-pub(crate) fn lesson_messages(id: &str) -> Vec<(bool, String)> {
+fn visit_verified_messages(id: &str, mut visit: impl FnMut(bool, Option<String>)) {
     let Some(root) = verified_root(id) else {
-        return vec![];
+        return;
     };
     let Some(path) = transcripts(&root).remove(id) else {
-        return vec![];
+        return;
     };
-    let Ok((data, gap)) = crate::claude::sample(&path, 2 * MIB) else {
-        return vec![];
+    let Ok((data, gap)) = sample(&path, 2 * MIB) else {
+        return;
     };
-    let mut rows = vec![];
     messages(id, &data[gap.unwrap_or(0)..], None, |user, text, _, _| {
-        rows.push((user, visible_text(user, text).unwrap_or_default()));
+        visit(user, visible_text(user, text));
+    });
+}
+
+#[cfg(all(feature = "native", not(feature = "web")))]
+pub(crate) fn lesson_messages(id: &str) -> Vec<(bool, String)> {
+    let mut rows = vec![];
+    visit_verified_messages(id, |user, text| {
+        rows.push((user, text.unwrap_or_default()));
     });
     rows
 }
+
 pub fn snippets(id: &str) -> Vec<(bool, String)> {
-    let Some(root) = verified_root(id) else {
-        return vec![];
-    };
-    let Some(path) = transcripts(&root).remove(id) else {
-        return vec![];
-    };
-    let Ok((data, gap)) = crate::claude::sample(&path, 2 * MIB) else {
-        return vec![];
-    };
     let mut result = vec![];
-    messages(id, &data[gap.unwrap_or(0)..], None, |user, text, _, _| {
-        if let Some(t) = visible_text(user, text) {
+    visit_verified_messages(id, |user, text| {
+        if let Some(t) = text {
             if result.len() == 8 {
                 result.remove(0);
             }
@@ -404,17 +361,7 @@ fn read_artifacts(root: &Path, id: &str) -> Vec<String> {
         return vec![];
     }
     let path = folder.join(format!("{id}.json"));
-    if !regular_path(&path, false) {
-        return vec![];
-    }
-    let Ok(file) = fs::File::open(path) else {
-        return vec![];
-    };
-    let mut buf = vec![];
-    if file.take(2 * MIB as u64 + 1).read_to_end(&mut buf).is_err() || buf.len() > 2 * MIB {
-        return vec![];
-    }
-    let Ok(index) = serde_json::from_slice::<Index>(&buf) else {
+    let Ok(index) = trellis_local::storage::read_json::<Index>(&path, 2 * MIB as u64) else {
         return vec![];
     };
     index
@@ -484,7 +431,7 @@ mod tests {
     const ID: &str = "00000000-0000-4000-8000-000000000001";
 
     fn test_home() -> PathBuf {
-        let root = env::temp_dir().join(format!("workbuddy-#%-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("workbuddy-#%-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         #[cfg(not(windows))]
         let root = root.canonicalize().unwrap();
@@ -504,6 +451,47 @@ mod tests {
         ] {
             assert!(!valid_id(&bad));
         }
+    }
+
+    #[test]
+    fn tombstones_do_not_consume_the_scan_limit() {
+        let root = test_home();
+        let db = Connection::open(root.join("workbuddy.db")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE sessions(id, updated_at, status, is_deleted);
+         INSERT INTO sessions VALUES ('{ID}',1700000000,NULL,0);
+         WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<300)
+         INSERT INTO sessions SELECT printf('%032x',n),1700000000+n,' Archived ',0 FROM ids;
+         INSERT INTO sessions VALUES ('11111111111111111111111111111111',1700000123,'done',1);"
+        ))
+        .unwrap();
+        drop(db);
+        let sessions = indexed(&root).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, ID);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mixed_dates_and_archive_fields_preserve_visible_order() {
+        let root = test_home();
+        let db = Connection::open(root.join("workbuddy.db")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE sessions (id, updated_at, archived_at);
+         INSERT INTO sessions VALUES ('{ID}','2023-11-14T22:13:20.000Z',NULL),
+         ('11111111111111111111111111111111',1700000001000,NULL),
+         ('22222222222222222222222222222222','1700000002',NULL),
+         ('33333333333333333333333333333333',1700000003000,1700000004000),
+         ('44444444444444444444444444444444','damaged',NULL);"
+        ))
+        .unwrap();
+        drop(db);
+        let sessions = indexed(&root).unwrap();
+        assert_eq!(sessions.len(), 3);
+        assert!(sessions[0].id.starts_with('2'));
+        assert_eq!(sessions[2].id, ID);
+        assert_eq!(sessions[2].updated_at, "2023-11-14T22:13:20.000Z");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

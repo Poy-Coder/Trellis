@@ -4,23 +4,18 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::{
     env,
-    io::Read,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 type Reader = fn() -> anyhow::Result<(Vec<Session>, Vec<Extracted>)>;
-pub const CLIENTS: [(&str, &str, Reader); 5] = [
-    ("claude-code", "Claude Code", crate::claude::scan),
-    ("gemini-cli", "Gemini CLI", crate::gemini::scan),
-    ("opencode", "OpenCode", crate::opencode::scan),
-    ("workbuddy", "WorkBuddy", crate::workbuddy::scan),
-    ("doubao", "豆包工作", crate::doubao::scan),
+const READERS: [(&str, Reader); 5] = [
+    ("claude-code", crate::claude::scan),
+    ("gemini-cli", crate::gemini::scan),
+    ("opencode", crate::opencode::scan),
+    ("workbuddy", crate::workbuddy::scan),
+    ("doubao", crate::doubao::scan),
 ];
-
-pub fn is_native(id: &str) -> bool {
-    CLIENTS.iter().any(|c| c.0 == id)
-}
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
@@ -42,7 +37,7 @@ impl Cache {
             }
         }
         let mut result = Snapshot::default();
-        for (id, _, read) in CLIENTS {
+        for (id, read) in READERS {
             match read() {
                 Ok((mut sessions, mut tasks)) => {
                     result.sessions.append(&mut sessions);
@@ -51,19 +46,12 @@ impl Cache {
                 Err(e) => result.errors.push(json!({"id":id,"error":e.to_string()})),
             }
         }
-        if let Some(home) = env::home_dir() {
-            let root = |key: &str| {
-                env::var_os(key)
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
-            };
-            let claude = claude_home().unwrap_or_else(|| home.join(".claude"));
-            let gemini = root("GEMINI_CLI_HOME")
-                .unwrap_or_else(|| home.clone())
-                .join(".gemini");
-            let opencode = root("XDG_CONFIG_HOME")
-                .unwrap_or_else(|| home.join(".config"))
-                .join("opencode");
+        use trellis_local::client_paths;
+        if let (Ok(claude), Ok(gemini), Ok(opencode)) = (
+            client_paths::claude(),
+            client_paths::gemini(),
+            client_paths::opencode_config(),
+        ) {
             result.docs = memory(&claude, &gemini, &opencode, &mut result.errors);
         }
         result.docs.extend(crate::workbuddy::memory());
@@ -71,13 +59,6 @@ impl Cache {
         self.0 = Some((Instant::now(), result.clone()));
         result
     }
-}
-
-pub(crate) fn claude_home() -> Option<PathBuf> {
-    env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|p| p.join(".claude")))
 }
 
 // Both clients store one JSONL per session under projects/<project>.
@@ -174,11 +155,7 @@ fn memory(claude: &Path, gemini: &Path, opencode: &Path, errors: &mut Vec<Value>
     let config = claude.join("settings.json");
     let settings = if regular_path(&config, false) {
         crate::file_cache::read(&config, "claude-settings", (), || {
-            let bytes = trellis_local::storage::read_limited(&config, 1024 * 1024).ok()?;
-            serde_json::from_slice::<ClaudeSettings>(
-                bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes),
-            )
-            .ok()
+            trellis_local::storage::read_json::<ClaudeSettings>(&config, 1024 * 1024).ok()
         })
         .unwrap_or_else(|| {
             errors.push(
@@ -246,19 +223,7 @@ pub(crate) fn read_doc(agent: &str, path: &Path, layer: &str) -> Option<Value> {
 }
 fn read_markdown(agent: &str, path: &Path, layer: &str) -> Option<Value> {
     const MAX: u64 = 64 * 1024;
-    if !regular_path(path, false) {
-        return None;
-    }
-    let file = trellis_local::storage::open_regular(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if meta.len() > MAX {
-        return None;
-    }
-    let mut raw = String::new();
-    file.take(MAX + 1).read_to_string(&mut raw).ok()?;
-    if raw.len() as u64 > MAX {
-        return None;
-    }
+    let (raw, meta) = trellis_local::storage::read_document(path, MAX).ok()?;
     let content = trellis_local::privacy::scrub(&raw);
     let file_name = path.file_name()?.to_str()?;
     if content.len() as u64 > MAX
@@ -301,7 +266,7 @@ mod tests {
     #[test]
     #[ignore = "explicit opt-in to scan the current user's local work clients"]
     fn local_office_counts() {
-        for (id, _, scan) in CLIENTS {
+        for (id, scan) in READERS {
             if !matches!(id, "workbuddy" | "doubao") {
                 continue;
             }
@@ -364,7 +329,7 @@ mod tests {
         assert!(docs.iter().any(|d| d["title"] == "项目备忘"));
         assert!(docs
             .iter()
-            .all(|d| is_native(d["source_id"].as_str().unwrap())));
+            .all(|d| trellis_local::clients::builtin(d["source_id"].as_str().unwrap()).is_some()));
         let custom = root.join("dedicated");
         fs::create_dir(&custom).unwrap();
         fs::write(

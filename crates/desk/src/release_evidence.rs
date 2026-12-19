@@ -5,7 +5,7 @@ use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, io::Read, path::Path};
+use std::{collections::BTreeMap, path::Path};
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
@@ -72,12 +72,7 @@ pub(super) fn read(dir: &Path) -> Result<Value> {
         root.join("crates/desk/Cargo.toml").is_file() && root.join("scripts/release.py").is_file(),
         "发布回执未绑定当前工作区"
     );
-    let mut bytes = vec![];
-    fs::File::open(&path)?
-        .take(131073)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 131072, "发布回执过大");
-    let reports: Vec<Receipt> = serde_json::from_slice(&bytes)?;
+    let reports: Vec<Receipt> = trellis_local::storage::read_json(&path, 128 * 1024)?;
     ensure!(
         reports.len() <= 64 && reports.iter().all(validate),
         "发布回执不完整"

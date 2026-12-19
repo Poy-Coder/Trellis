@@ -1,6 +1,7 @@
 """Local project linking and follow-up. Runs against disposable demo data only."""
 
 import argparse
+import re
 from pathlib import Path
 import sqlite3
 from contextlib import closing
@@ -72,7 +73,9 @@ def exercise(page, folder, url, screenshots):
     with page.expect_response("**/desk/project-sync"):
         page.goto(url)
     go("项目跟进")
-    expect(page.locator(".projectSummary")).to_contain_text("已从")
+    summary = page.locator(".projectSummary")
+    expect(summary).to_contain_text("项跟进中")
+    expect(summary).to_have_attribute("title", re.compile("^开始跟进于 .+"))
     expect(card).to_have_count(1)
     expect(card).to_contain_text("2 个会话")
     expect(card).to_contain_text(milestone)

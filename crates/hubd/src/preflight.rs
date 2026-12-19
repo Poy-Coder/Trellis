@@ -23,11 +23,51 @@ struct Case {
     current: String,
     history: Vec<String>,
 }
+fn repeats(case: &Case) -> Vec<Vec<usize>> {
+    let mut groups = std::collections::BTreeMap::<&str, Vec<usize>>::new();
+    for (id, text) in case.history.iter().enumerate() {
+        if !eligible(text) {
+            continue;
+        }
+        for part in text.split(|c: char| c.is_whitespace() || "，。；！、".contains(c)) {
+            if (6..=38).contains(&part.chars().count())
+                && allowed(part)
+                && !case.current.contains(part)
+            {
+                let ids = groups.entry(part).or_default();
+                if ids.last() != Some(&id) {
+                    ids.push(id)
+                }
+            }
+        }
+    }
+    let mut ids: Vec<_> = groups.into_values().filter(|v| v.len() > 1).collect();
+    ids.sort_by_key(|v| (std::cmp::Reverse(v.len()), v[0]));
+    ids.dedup();
+    ids.truncate(3);
+    ids
+}
 fn messages(cases: &[Case]) -> Vec<Value> {
-    let v:Vec<_>=cases.iter().enumerate().map(|(i,x)|json!({"case":i,"current":x.current,"history":x.history.iter().enumerate().map(|(j,t)|json!({"id":j,"text":t})).collect::<Vec<_>>()})).collect();
+    use trellis_local::evidence::ranked;
+    let mut rows = Vec::new();
+    for (i, case) in cases.iter().enumerate() {
+        let history: Vec<_> = case
+            .history
+            .iter()
+            .enumerate()
+            .map(|(j, t)| json!({"id":j,"text":t}))
+            .collect();
+        let mut row = json!({"case":i,"current":case.current,"history":history});
+        let docs: Vec<_> = case.history.iter().map(String::as_str).collect();
+        let hits = ranked(&case.current, &docs, 6);
+        row["leads"] = json!(hits.iter().map(|h| h.index).collect::<Vec<_>>());
+        row["repeated"] = json!(repeats(case));
+        rows.push(row);
+    }
+    let system=format!("{PICK}\n编号越小越新。leads 是相似工作编号，repeated 每组编号含多次逐字重复且本次省略的短句。先核对重复最多的组，若其中重复的是仍适用的具体验收动作，优先逐字引用它。否则根据相似工作回查独立证据。避免重复当前目标、泛泛效果指标或一次性选择。始终检查全部较新约束，不能因排序继承权限。");
     vec![
-        json!({"role":"system","content":PICK}),
-        json!({"role":"user","content":json!(v).to_string()}),
+        json!({"role":"system","content":system}),
+        json!({"role":"user","content":json!(rows).to_string()}),
     ]
 }
 fn contains(s: &str, words: &str) -> bool {
@@ -172,14 +212,13 @@ fn reserve(c: &Connection) -> Result<Option<Job>> {
         [],
     )?;
     c.execute("UPDATE delivery_checks SET state='failed' WHERE state='running' AND started<unixepoch()-300",[])?;
+    if !can_call(c, Purpose::Background)? {
+        return Ok(None);
+    }
     let row: Option<(String, String, String)> = c
         .query_row(
             "SELECT task,owner,token FROM delivery_checks
- WHERE state='queued' AND (SELECT count(*) FROM learner_calls WHERE at>unixepoch()-86400)<6
- AND NOT EXISTS(SELECT 1 FROM learner_jobs WHERE state='unavailable')
- AND NOT EXISTS(SELECT 1 FROM learner_suggestions WHERE state='unavailable')
- AND NOT EXISTS(SELECT 1 FROM delivery_checks WHERE state='unavailable')
- ORDER BY rowid LIMIT 1",
+             WHERE state='queued' ORDER BY rowid LIMIT 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -247,12 +286,10 @@ impl Store {
             let Some(j) = j else { return Ok(()) };
             j
         };
-        let cfg = self.learner_config(&j.id, &j.revision);
-        let unavailable = cfg.is_err();
-        let result = cfg.and_then(|cfg| {
+        let result = self.learner_call(&j.id, &j.revision, |cfg| {
             ensure!(j.live(&self.lock(), "running")?, "授权已变更");
             let cases = std::slice::from_ref(&j.case);
-            let r = crate::model::manager_completion(&cfg, &messages(cases), vec![])?;
+            let r = crate::model::manager_completion(cfg, &messages(cases), vec![])?;
             parse(&r, cases)
         });
         let mut g = self.lock();
@@ -261,16 +298,7 @@ impl Store {
             Ok(p) if p.len() == 1 && j.save(&tx, &p[0])? => ("ready", "已找到两条依据"),
             Ok(p) if p.is_empty() => ("skipped", "无适用要求"),
             Ok(_) => ("rejected", "依据不足或已失效"),
-            Err(e)
-                if unavailable
-                    || matches!(
-                        e.to_string().as_str(),
-                        "模型返回 HTTP 401" | "模型返回 HTTP 403"
-                    ) =>
-            {
-                ("unavailable", "配置不可用，已暂停")
-            }
-            Err(_) => ("failed", "调用失败，略过本轮"),
+            Err(failure) => failure.report(),
         };
         tx.execute(
             "UPDATE delivery_checks SET state=?1 WHERE token=?2 AND state='running'",

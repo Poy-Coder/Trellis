@@ -13,11 +13,7 @@ export function DesktopOptions({ prompt = false }: { prompt?: boolean }) {
       <div className="winOption">
         <div className="grow">
           <strong>{prompt ? '把 Trellis 放到常用位置' : 'Windows 快捷方式'}</strong>
-          <p>
-            {prompt
-              ? '可随时在接入设置中添加。'
-              : '快捷方式指向当前程序。移动程序目录后，请删除旧快捷方式再创建。'}
-          </p>
+          <p>{prompt ? '可随时在接入设置中添加。' : '移动程序后需重建快捷方式。'}</p>
         </div>
         <div className="winButtons">
           <button className="btn" disabled={busy} onClick={() => shortcut('desktop')}>
@@ -41,7 +37,7 @@ export function DesktopOptions({ prompt = false }: { prompt?: boolean }) {
             <strong>本机运行记录</strong>
             <p className={recording ? undefined : 'dangerText'}>
               {recording
-                ? '记录工作台和 Hub 的启停、运行时间与错误类型，不含会话内容。'
+                ? '仅记录启停、运行时间与错误类型，不含会话内容。'
                 : '工作台无法写入运行记录，请检查数据目录的权限和可用空间。'}
             </p>
             {previous && (

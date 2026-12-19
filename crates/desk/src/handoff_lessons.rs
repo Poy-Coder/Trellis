@@ -56,7 +56,7 @@ fn myagents_turns(data: &[u8], id: &str, out: &mut Turns) {
     let mut lines = data.split(|b| *b == b'\n').filter(|l| !l.is_empty());
     let Some(head) = lines
         .next()
-        .and_then(|l| serde_json::from_slice::<Value>(l).ok())
+        .and_then(|l| storage::decode_json::<Value>(l).ok())
     else {
         return;
     };
@@ -92,7 +92,7 @@ fn myagents_turns(data: &[u8], id: &str, out: &mut Turns) {
         batch: Batch<'a>,
     }
     for line in lines {
-        let Ok(row) = serde_json::from_slice::<Row>(line) else {
+        let Ok(row) = storage::decode_json::<Row>(line) else {
             return;
         };
         let b = row.batch;
@@ -167,7 +167,7 @@ fn codex_turns(data: &[u8], id: &str, out: &mut Turns) {
         if line.len() > 512 * 1024 || !line.windows(9).any(|w| w == b"event_msg") {
             continue;
         }
-        let Ok(record) = serde_json::from_slice::<Event>(line) else {
+        let Ok(record) = storage::decode_json::<Event>(line) else {
             continue;
         };
         if record.kind != "event_msg" || record.thread_id.is_some_and(|t| t != id) {
@@ -288,7 +288,7 @@ pub(crate) fn check_later_requests(d: &Value, blocked: &HashSet<(&str, &str)>, m
             if line.len() > 512 * 1024 || !line.windows(9).any(|b| b == b"event_msg") {
                 continue;
             }
-            let Ok(r) = serde_json::from_slice::<Event>(line) else {
+            let Ok(r) = storage::decode_json::<Event>(line) else {
                 continue;
             };
             if r.kind != "event_msg" || r.thread_id.is_some_and(|t| t != id) {

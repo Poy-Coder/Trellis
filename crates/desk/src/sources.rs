@@ -3,7 +3,11 @@ use anyhow::{ensure, Result};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, fs, io::Read, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -24,7 +28,9 @@ pub struct Session {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionHints {
-    #[serde(skip)]
+    // Only native indexes can identify background threads. File feeds have
+    // this cleared below, but cached native sessions must round-trip the flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub child: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_id: Option<String>,
@@ -54,33 +60,27 @@ struct Memory {
 
 fn decode_feed(id: &str, bytes: &[u8]) -> Result<External> {
     ensure!(
-        !crate::cli::is_native(id) && !trellis_local::custom_mcp(id),
-        "该标识已用于内置来源，请为 JSON 上报使用其他文件名"
+        !trellis_local::reserved_source(id),
+        "该标识已保留，请为 JSON 上报使用其他文件名"
     );
     ensure!(
         (1..=48).contains(&id.len())
             && id
                 .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-            && !matches!(
-                id,
-                "codex" | "myagents" | "dsh" | "all" | "local" | "__proto__" | "constructor"
-            ),
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'),
         "文件名请使用独立的小写英文标识"
     );
-    let mut data: External =
-        serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes))?;
+    let mut data: External = trellis_local::storage::decode_json(bytes)?;
     ensure!(
         !data.name.trim().is_empty() && data.name.chars().count() <= 48,
         "请提供 Agent 名称"
     );
-    let mut ids = HashSet::new();
+    let mut sessions = HashMap::new();
     for s in &mut data.sessions {
         ensure!(
             !s.id.trim().is_empty()
                 && s.id == s.id.trim()
                 && s.id.len() <= 1024
-                && ids.insert(&s.id)
                 && !s.title.trim().is_empty(),
             "会话标识重复或缺少标题"
         );
@@ -94,6 +94,7 @@ fn decode_feed(id: &str, bytes: &[u8]) -> Result<External> {
         DateTime::parse_from_rfc3339(&s.updated_at)?;
         // Only a native adapter can attest to a shared SDK session.
         s.hints.shared_sdk = None;
+        s.hints.child = false;
         if let Some(key) = &s.hints.question_id {
             ensure!(
                 (1..=128).contains(&key.len())
@@ -104,15 +105,21 @@ fn decode_feed(id: &str, bytes: &[u8]) -> Result<External> {
             );
         }
         s.agent = id.to_owned();
-    }
-    for s in &mut data.sessions {
         s.expire_activity();
+        ensure!(
+            sessions.insert(&s.id, &s.updated_at).is_none(),
+            "会话标识重复"
+        );
     }
-    let mut mem_ids = HashSet::new();
+    let mut task_keys = HashSet::new();
     for t in &mut data.tasks {
-        let Some(s) = data.sessions.iter().find(|s| s.id == t.session) else {
+        let Some(&at) = sessions.get(&t.session) else {
             anyhow::bail!("任务没有匹配的会话")
         };
+        ensure!(
+            task_keys.insert((&t.session, &t.key)),
+            "同一会话内的任务编号重复"
+        );
         ensure!(
             !t.title.trim().is_empty()
                 && !t.key.trim().is_empty()
@@ -121,8 +128,9 @@ fn decode_feed(id: &str, bytes: &[u8]) -> Result<External> {
         );
         t.agent = id.into();
         t.source = "客户端上报".into();
-        t.updated_at = s.updated_at.clone();
+        t.updated_at.clone_from(at);
     }
+    let mut mem_ids = HashSet::new();
     for m in &data.memories {
         ensure!(
             !m.id.is_empty() && mem_ids.insert(&m.id) && !m.title.trim().is_empty(),
@@ -134,12 +142,7 @@ fn decode_feed(id: &str, bytes: &[u8]) -> Result<External> {
 }
 
 fn load_feed(path: &Path, id: &str) -> Result<External> {
-    let mut bytes = vec![];
-    const LIMIT: u64 = 8 * 1024 * 1024;
-    fs::File::open(path)?
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= LIMIT as usize, "文件超过 8 MiB");
+    let bytes = trellis_local::storage::read_limited(path, 8 * 1024 * 1024)?;
     decode_feed(id, &bytes)
 }
 
@@ -157,10 +160,12 @@ pub fn scan(
     let mut jobs = vec![];
     let path = dir.join(if demo { "demo-feeds" } else { "feeds" });
     if !demo {
-        match crate::jobs::scan() {
-            Ok(list) => jobs = list,
-            Err(e) => errors.push(json!({"id":"myagents-jobs","error":e.to_string()})),
-        }
+        let index = crate::jobs::scan().unwrap_or_else(|e| {
+            errors.push(json!({"id":"myagents-jobs","error":e.to_string()}));
+            Default::default()
+        });
+        let myagents = myagents::scan_with_jobs(&index);
+        jobs = index.rows;
         match dsh::scan_work(hub) {
             Ok((mut items, mut tasks)) => {
                 sessions.append(&mut items);
@@ -169,7 +174,7 @@ pub fn scan(
             Err(e) if not_installed(&e) => (),
             Err(e) => errors.push(json!({"id":"dsh","error":e.to_string()})),
         }
-        for (id, result) in [("codex", codex::scan()), ("myagents", myagents::scan())] {
+        for (id, result) in [("codex", codex::scan()), ("myagents", myagents)] {
             match result {
                 Ok(mut items) => sessions.append(&mut items),
                 Err(e) if not_installed(&e) => (),
@@ -182,14 +187,15 @@ pub fn scan(
         errors.append(&mut native.errors);
         extras.append(&mut native.docs);
         // A desktop upgrade can coexist with an older running Hub.
-        for (id, name, _) in crate::cli::CLIENTS {
+        for client in trellis_local::clients::BUILTINS.iter() {
+            let id = client.id.as_str();
             if !hub["agents"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .any(|a| a["id"] == id)
             {
-                feeds.push(json!({"id":id, "name":name, "kind":"native"}));
+                feeds.push(json!({"id":id, "name":client.name, "kind":"native"}));
             }
         }
     }
@@ -292,19 +298,11 @@ fn replay_native_checklists() {
                 ])
             })
             .collect();
-        if matches!(
-            s["agent"].as_str(),
-            Some(
-                "myagents"
-                    | "dsh"
-                    | "codex"
-                    | "opencode"
-                    | "claude-code"
-                    | "workbuddy"
-                    | "gemini"
-                    | "doubao"
-            )
-        ) {
+        if s["agent"]
+            .as_str()
+            .and_then(trellis_local::clients::builtin)
+            .is_some()
+        {
             println!(
                 "CHECK {}",
                 json!([i, s["agent"], s["state"], s["updated_at"], rows])
@@ -407,7 +405,7 @@ mod tests {
         let input = |question: &str| {
             serde_json::to_vec(&json!({
                 "name":"Example", "sessions":[{
-                    "id":"s", "title":"demo", "state":"waiting", "shared_sdk":true,
+                    "id":"s", "title":"demo", "state":"waiting", "shared_sdk":true, "child":true,
                     "question_id":question, "updated_at":"2026-10-17T10:00:00Z"
                 }]
             }))
@@ -417,6 +415,7 @@ mod tests {
         let hints = &feed.sessions[0].hints;
         assert_eq!(hints.question_id.as_deref(), Some("turn_1.r:2"));
         assert!(hints.shared_sdk.is_none());
+        assert!(!hints.child);
         assert!(decode_feed("new-agent", &input("a\nb")).is_err());
         assert!(decode_feed("new-agent", &input(&"x".repeat(129))).is_err());
     }
@@ -446,21 +445,44 @@ mod tests {
     }
 
     #[test]
+    fn feed_task_ids_are_scoped_and_cannot_shadow_native_hints() {
+        let mut data = json!({
+            "name":"test",
+            "sessions":[
+                {"id":"s1","title":"one","state":"idle","updated_at":"2026-01-01T00:00:00Z","child":true,"shared_sdk":true},
+                {"id":"s2","title":"two","state":"done","updated_at":"2026-01-02T00:00:00Z"}
+            ],
+            "tasks":[{"key":"k","session":"s1","title":"draft"},{"key":"k","session":"s2","title":"verify"}]
+        });
+        let decode = |v: &Value| decode_feed("writer", v.to_string().as_bytes());
+        let parsed = decode(&data).unwrap();
+        assert!(!parsed.sessions[0].hints.child);
+        assert_eq!(parsed.sessions[0].hints.shared_sdk, None);
+        assert_eq!(parsed.tasks[1].updated_at, parsed.sessions[1].updated_at);
+        data["tasks"][1]["session"] = json!("s1");
+        assert!(decode(&data).is_err());
+        data["tasks"][1]["session"] = json!("s3");
+        assert!(decode(&data).is_err());
+    }
+
+    #[test]
     fn external_keys_are_isolated() {
         let data=br#"{"name":"Example","sessions":[{"id":"s","agent":"dsh","title":"demo","state":"waiting","updated_at":"2026-10-17T10:00:00Z"}]}"#;
         assert_eq!(
             decode_feed("new-agent", data).unwrap().sessions[0].agent,
             "new-agent"
         );
-        assert!(decode_feed("dsh", data).is_err());
+        assert!(decode_feed("mapped-0123456789abcdef", data).is_err());
+        assert!(decode_feed("mapped-personal", data).is_ok());
+        assert!(decode_feed("mcp-personal", data).is_ok());
         assert!(decode_feed("mcp-0123456789abcdef0123456789abcdef", data).is_err());
         let stale=br#"{"name":"Test","sessions":[{"id":"1","title":"task","state":"active","updated_at":"2001-01-01T00:00:00Z"}]}"#;
         assert_eq!(
             decode_feed("writer", stale).unwrap().sessions[0].state,
             "unknown"
         );
-        for (id, _, _) in crate::cli::CLIENTS {
-            assert!(decode_feed(id, data).is_err());
+        for client in trellis_local::clients::BUILTINS.iter() {
+            assert!(decode_feed(&client.id, data).is_err());
         }
         assert!(decode_feed("new-agent", &data[..33]).is_err());
     }

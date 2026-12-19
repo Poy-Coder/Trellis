@@ -3,7 +3,6 @@ import argparse
 from contextlib import closing
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -14,7 +13,7 @@ import time
 import urllib.request
 from playwright.sync_api import expect, sync_playwright
 from preview_focus import demo
-from smoke_desk import BIN, HOST, port
+from smoke_desk import BIN, HOST, client_environment, port
 
 
 def legacy_data(data):
@@ -261,12 +260,7 @@ def verify_review(bin_dir):
             id="abc", name="report", kind="skill", action="ok", session="session1",
             at="2025-04-01T12:00:00Z", output="PRIVATE-OUTPUT")]}), encoding="utf-8")
         number = port()
-        env = dict(os.environ, USERPROFILE=str(home), HOME=str(home), LOCALAPPDATA=tmp, APPDATA=tmp,
-                   TRELLIS_WORKBUDDY_HOME=str(home / ".workbuddy"), TRELLIS_DOUBAO_HOME=str(home / ".doubao"),
-                   CODEX_HOME=str(codex), MYAGENTS_HOME=str(home / ".myagents"),
-                   CLAUDE_CONFIG_DIR=str(home / ".claude"), GEMINI_CLI_HOME=str(home),
-                   XDG_DATA_HOME=str(home / ".local/share"), XDG_CONFIG_HOME=str(home / ".config"),
-                   OPENCODE_DB=str(home / "opencode.db"), TRELLIS_DATA_DIR=str(data))
+        env = client_environment(home, CODEX_HOME=codex, TRELLIS_DATA_DIR=data)
         args = ["--port", number, "--data-dir", data]
         settings = dict(cwd=root, env=env, creationflags=subprocess.CREATE_NO_WINDOW)
         proc = subprocess.Popen([root / "hubd.exe", *args], **settings)

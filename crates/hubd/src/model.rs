@@ -7,6 +7,18 @@ use std::time::Duration;
 
 const MAX_REPLY: u64 = 2 * 1024 * 1024;
 
+// Keep the status code typed. Background tasks must not depend on the
+// localized wording of a provider error to decide whether to pause.
+#[derive(Debug)]
+pub(crate) struct HttpStatus(pub u16);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "模型返回 HTTP {}", self.0)
+    }
+}
+impl std::error::Error for HttpStatus {}
+
 pub(crate) fn manager_completion(
     config: &ModelConfig,
     messages: &[Value],
@@ -29,7 +41,10 @@ pub(crate) fn manager_completion(
     let mut response = request
         .send_json(&body)
         .map_err(|_| anyhow::anyhow!("模型连接失败"))?;
-    ensure!(response.status().is_success(), "模型返回 HTTP {}",response.status().as_u16());
+    ensure!(
+        response.status().is_success(),
+        HttpStatus(response.status().as_u16())
+    );
     let bytes = response
         .body_mut()
         .with_config()

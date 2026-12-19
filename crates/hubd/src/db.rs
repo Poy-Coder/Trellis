@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
+use trellis_local::clients::{Client, BUILTINS};
 
 #[path = "capability_orders.rs"]
 pub(crate) mod capability_orders;
@@ -185,10 +186,10 @@ pub struct Store {
 
 #[path = "access.rs"]
 mod access;
-#[path="discovery.rs"]
-mod discovery;
 #[path = "activity.rs"]
 mod activity;
+#[path = "discovery.rs"]
+mod discovery;
 #[path = "memory_policy.rs"]
 mod memory_policy;
 #[path = "memory_pool.rs"]
@@ -219,20 +220,7 @@ pub(crate) enum ConfirmedEdit {
     Labels(Vec<String>),
 }
 
-struct AgentSeed<'a> {
-    id: &'a str,
-    name: &'a str,
-    kind: &'a str,
-    tagline: &'a str,
-    description: &'a str,
-    accent: &'a str,
-    capabilities: &'a [&'a str],
-    model_hint: &'a str,
-    transport: &'a str,
-    ord: i64,
-}
-
-fn insert_agent_if_missing(conn: &Connection, seed: &AgentSeed<'_>) -> Result<()> {
+fn insert_agent_if_missing(conn: &Connection, seed: &Client, ord: i64) -> Result<()> {
     let exists: Option<String> = conn
         .query_row(
             "SELECT id FROM agents WHERE id = ?1",
@@ -250,121 +238,23 @@ fn insert_agent_if_missing(conn: &Connection, seed: &AgentSeed<'_>) -> Result<()
         params![
             seed.id,
             seed.name,
-            seed.kind,
+            seed.id,
             seed.tagline,
             seed.description,
             seed.accent,
-            serde_json::to_string(seed.capabilities)?,
+            serde_json::to_string(&seed.capabilities)?,
             seed.model_hint,
-            seed.transport,
+            if seed.mcp { "HTTP MCP" } else { "本机只读" },
             access::disabled(),
-            seed.ord
+            ord
         ],
     )?;
     Ok(())
 }
 
 fn ensure_agents(conn: &Connection) -> Result<()> {
-    let seeds = [
-        AgentSeed {
-            id: "myagents",
-            name: "MyAgents",
-            kind: "myagents",
-            tagline: "桌面 Agent 工作台",
-            description: "多 Runtime 的本地工作台，负责记忆整理、日常协作与任务执行。",
-            accent: "#E3A03C",
-            capabilities: &["工作区记忆", "多 Runtime", "MCP 工具", "任务执行"],
-            model_hint: "多模型 · Runtime 可切换",
-            transport: "HTTP MCP",
-            ord: 0,
-        },
-        AgentSeed {
-            id: "dsh",
-            name: "DSH",
-            kind: "dsh",
-            tagline: "DeepSeek Harness",
-            description: "长程任务的执行中枢，擅长通过 MCP 调用工具并保持工作连续性。",
-            accent: "#5D7CDB",
-            capabilities: &["MCP 工具", "长程执行", "会话记忆", "可编程"],
-            model_hint: "DeepSeek Harness",
-            transport: "HTTP MCP",
-            ord: 1,
-        },
-        AgentSeed {
-            id: "codex",
-            name: "Codex",
-            kind: "codex",
-            tagline: "OpenAI Codex",
-            description: "编码执行与原生长期记忆，适合实现、验证与代码库内的连续工作。",
-            accent: "#2F3E38",
-            capabilities: &["代码执行", "原生记忆", "MCP 工具", "任务拆解"],
-            model_hint: "OpenAI Codex",
-            transport: "HTTP MCP",
-            ord: 2,
-        },
-        AgentSeed {
-            id: "claude-code",
-            name: "Claude Code",
-            kind: "claude-code",
-            tagline: "Anthropic Claude Code",
-            description: "按项目跟进本地会话、任务清单与项目记忆。",
-            accent: "#CE674B",
-            capabilities: &["会话记录", "任务清单", "项目记忆", "MCP 工具"],
-            model_hint: "Claude Code",
-            transport: "HTTP MCP",
-            ord: 3,
-        },
-        AgentSeed {
-            id: "gemini-cli",
-            name: "Gemini CLI",
-            kind: "gemini-cli",
-            tagline: "Google Gemini CLI",
-            description: "查看各工作区的会话、用户请求与执行清单。",
-            accent: "#4279E7",
-            capabilities: &["会话记录", "任务清单", "MCP 工具"],
-            model_hint: "Gemini CLI",
-            transport: "HTTP MCP",
-            ord: 4,
-        },
-        AgentSeed {
-            id: "opencode",
-            name: "OpenCode",
-            kind: "opencode",
-            tagline: "OpenCode",
-            description: "从本地会话库跟进多模型任务和待办状态。",
-            accent: "#4D5265",
-            capabilities: &["会话记录", "任务清单", "MCP 工具"],
-            model_hint: "OpenCode",
-            transport: "HTTP MCP",
-            ord: 5,
-        },
-        AgentSeed {
-            id: "workbuddy",
-            name: "WorkBuddy",
-            kind: "workbuddy",
-            tagline: "腾讯 WorkBuddy",
-            description: "跟进本机工作会话、任务清单、产物和记忆。",
-            accent: "#129B82",
-            capabilities: &["工作会话", "任务清单", "产物", "记忆", "MCP 工具"],
-            model_hint: "WorkBuddy",
-            transport: "HTTP MCP",
-            ord: 6,
-        },
-        AgentSeed {
-            id: "doubao",
-            name: "豆包工作",
-            kind: "doubao",
-            tagline: "豆包工作",
-            description: "只读查看本机工作任务、交付文件和任务记忆。",
-            accent: "#3377DB",
-            capabilities: &["工作会话", "任务清单", "产物", "任务记忆"],
-            model_hint: "豆包工作",
-            transport: "本机只读",
-            ord: 7,
-        },
-    ];
-    for seed in &seeds {
-        insert_agent_if_missing(conn, seed)?;
+    for (ord, client) in BUILTINS.iter().enumerate() {
+        insert_agent_if_missing(conn, client, ord as i64)?;
     }
     Ok(())
 }
@@ -693,18 +583,17 @@ impl Store {
         let id = format!("mcp-{}", uuid::Uuid::new_v4().simple());
         insert_agent_if_missing(
             &tx,
-            &AgentSeed {
-                id: &id,
-                name,
-                kind: &id,
-                tagline: "自定义 MCP 客户端",
-                description: "通过本机 MCP 上报会话并处理授权任务",
-                accent: "#398675",
-                capabilities: &["会话状态", "授权任务"],
-                model_hint: "自定义",
-                transport: "HTTP MCP",
-                ord: 100 + count as i64,
+            &Client {
+                id: id.clone(),
+                name: name.into(),
+                tagline: "自定义 MCP 客户端".into(),
+                description: "通过本机 MCP 上报会话并处理授权任务".into(),
+                accent: "#398675".into(),
+                capabilities: vec!["会话状态".into(), "授权任务".into()],
+                model_hint: "自定义".into(),
+                mcp: true,
             },
+            100 + count as i64,
         )?;
         crate::memory::ensure_sources(&tx)?;
         tx.commit()?;
@@ -1558,7 +1447,7 @@ impl Store {
         detail: &str,
     ) -> Result<Task> {
         let progress = Self::move_progress(conn, &current, status)?;
-        let lane_order = Self::next_lane_order(&conn, &current.project_id, status)?;
+        let lane_order = Self::next_lane_order(conn, &current.project_id, status)?;
         let now = now_iso();
         let (driver_agent, session_ref) = if status == TaskStatus::Todo {
             (None, None)
@@ -1581,8 +1470,8 @@ impl Store {
                 task_id
             ],
         )?;
-        append_event(&conn, actor, "task.move", task_id, Some(detail))?;
-        load_task_conn(&conn, task_id)
+        append_event(conn, actor, "task.move", task_id, Some(detail))?;
+        load_task_conn(conn, task_id)
     }
 
     pub fn resolve_inbox(
@@ -1925,16 +1814,21 @@ impl Store {
             .or_else(|| arg_str(args, "evidence"));
         let evidence = collect_strings(args.get("evidence"));
 
-        if !self.demo && status==TaskStatus::Review && current.status!=TaskStatus::Review {
+        if !self.demo && status == TaskStatus::Review && current.status != TaskStatus::Review {
             // One optional evidence check. A tool failure must not lose a delivery.
-            let mut deferred=None;
-            if let Ok(sp)=conn.savepoint(){
-                if let Ok(out)=work_methods::learning::preflight::before_delivery(&sp,&current,agent,&evidence,args){
+            let mut deferred = None;
+            if let Ok(sp) = conn.savepoint() {
+                if let Ok(out) = work_methods::learning::preflight::before_delivery(
+                    &sp, &current, agent, &evidence, args,
+                ) {
                     sp.commit()?;
-                    deferred=out;
+                    deferred = out;
                 }
             }
-            if deferred.is_some(){conn.commit()?;return Ok((current,deferred));}
+            if deferred.is_some() {
+                conn.commit()?;
+                return Ok((current, deferred));
+            }
         }
         let lane_order = if status != current.status {
             Self::next_lane_order(&conn, &current.project_id, status)?
@@ -1986,11 +1880,18 @@ impl Store {
         // part on bad data, so ordinary progress never needs resubmission.
         let outcome = if let Some(sample) = args.get("work_method") {
             let sp = conn.savepoint()?;
-            let mut sample=sample.clone();
-            if sample["id"].is_string() && sample["checked"]==true && sample.get("evidence").is_none()
-                && sample.get("baseline").is_none() && sample.get("actual").is_none() {
-                if let Some(receipt)=evidence.iter().find(|s|trellis_local::experience::check_receipt(s)) {
-                    sample["evidence"]=serde_json::json!(receipt);
+            let mut sample = sample.clone();
+            if sample["id"].is_string()
+                && sample["checked"] == true
+                && sample.get("evidence").is_none()
+                && sample.get("baseline").is_none()
+                && sample.get("actual").is_none()
+            {
+                if let Some(receipt) = evidence
+                    .iter()
+                    .find(|s| trellis_local::experience::check_receipt(s))
+                {
+                    sample["evidence"] = serde_json::json!(receipt);
                 }
             }
             Some(match work_methods::record(&sp, &task, agent, &sample) {
@@ -2003,10 +1904,18 @@ impl Store {
         } else {
             None
         };
-        if !self.demo && task.status==TaskStatus::Review && current.status!=TaskStatus::Review && args.get("work_method").is_none() {
+        if !self.demo
+            && task.status == TaskStatus::Review
+            && current.status != TaskStatus::Review
+            && args.get("work_method").is_none()
+        {
             // A failed optional enqueue cannot roll back delivery.
-            if let Ok(sp)=conn.savepoint(){
-                if work_methods::learning::queue(&sp,&task,agent,summary.as_deref(),&evidence).is_ok(){let _=sp.commit();}
+            if let Ok(sp) = conn.savepoint() {
+                if work_methods::learning::queue(&sp, &task, agent, summary.as_deref(), &evidence)
+                    .is_ok()
+                {
+                    let _ = sp.commit();
+                }
             }
         }
         conn.commit()?;

@@ -6,7 +6,6 @@ No real Hub process, desktop agent, credentials or model provider is needed.
 
 import argparse
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -22,7 +21,7 @@ from threading import Thread
 from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
-from smoke_desk import BIN, HOST, port
+from smoke_desk import BIN, HOST, client_environment, port
 
 
 TURN = "/api/manager/turn"
@@ -368,7 +367,7 @@ def main():
         stack.callback(stub.shutdown)
         ui = port()
         url = f"http://{HOST}:{ui}"
-        env = dict(os.environ, USERPROFILE=tmp, HOME=tmp, MYAGENTS_HOME=tmp, CODEX_HOME=tmp)
+        env = client_environment(root)
         proc = subprocess.Popen(
             [exe, "--data-dir", tmp, "--port", str(stub.server_port), "--preview", ui],
             cwd=root, env=env, creationflags=subprocess.CREATE_NO_WINDOW,

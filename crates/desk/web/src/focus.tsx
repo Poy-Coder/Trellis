@@ -151,7 +151,7 @@ export function SignalRow({ group, tab }: { group: Signal; tab: string }) {
   )
 }
 
-export function NextUp({ scope = '', assistant = false }: { scope?: string; assistant?: boolean }) {
+export function useNextChoice(scope = '') {
   const d = useDesk()
   const [selected, setSelected] = useState('')
   const list = useMemo(() => choices(d.plan, d.taskAgent, scope), [d.plan, d.taskAgent, scope])
@@ -163,6 +163,24 @@ export function NextUp({ scope = '', assistant = false }: { scope?: string; assi
         list.findIndex((c) => key(c) === selected),
       )
   const choice = list[index]
+  const next = list[(index + 1) % list.length]
+  return { choice, index, count: list.length, scope, cycle: () => setSelected(key(next)) }
+}
+
+export function NextUp({ scope = '', assistant = false }: { scope?: string; assistant?: boolean }) {
+  const selection = useNextChoice(scope)
+  return <NextCard selection={selection} assistant={assistant} />
+}
+
+export function NextCard({
+  selection,
+  assistant = false,
+}: {
+  selection: ReturnType<typeof useNextChoice>
+  assistant?: boolean
+}) {
+  const d = useDesk()
+  const { choice, index, scope, count, cycle } = selection
   const brief = useMemo(
     () =>
       choice?.task &&
@@ -181,7 +199,6 @@ export function NextUp({ scope = '', assistant = false }: { scope?: string; assi
         <Sparkles size={19} />
         <div className="grow">
           <strong>{later ? '其余提醒已推迟' : '暂时没有明确需要你处理的事'}</strong>
-          <div>未确认的请求和执行中的会话会继续保留。</div>
         </div>
         <button className="textBtn" onClick={() => d.go(later ? 'attention' : 'resume', scope)}>
           {later ? '查看提醒' : '继续工作'}
@@ -201,7 +218,6 @@ export function NextUp({ scope = '', assistant = false }: { scope?: string; assi
       ? { ...a.panel, type: 'reply' }
       : a.panel
     : panel
-  const next = list[(index + 1) % list.length]
   const label = direct
     ? a.kind === '待回复'
       ? '拟回复'
@@ -282,16 +298,16 @@ export function NextUp({ scope = '', assistant = false }: { scope?: string; assi
               </button>
             )}
             {g && <Later group={g} />}
-            {list.length > 1 && (
-              <button className="textBtn" onClick={() => setSelected(key(next))}>
-                {index + 1 === list.length ? '回到首项' : '换一项'}
+            {count > 1 && (
+              <button className="textBtn" onClick={cycle}>
+                {index + 1 === count ? '回到首项' : '换一项'}
                 <ChevronRight size={14} />
               </button>
             )}
           </>
         )}
       </div>
-      {assistant && <span className="localCaption">本机建议 · {list.length} 项可查看</span>}
+      {assistant && <span className="localCaption">本机建议 · {count} 项可查看</span>}
       {focus && t && !assistant && (
         <div className="focusWork">
           {brief?.last && brief.last !== step && brief.last !== t.title && (
@@ -388,7 +404,7 @@ export function Returns({ query }: { query: string }) {
 
 export function Checkpoint({ id }: { id: string }) {
   const d = useDesk()
-  const t = d.recent.find((t) => t.id === id)
+  const t = d.taskBy(id)
   if (!t) return <Empty title="这项任务暂不可用">请核对来源或在「继续工作」查找暂存记录。</Empty>
   const { s, shared, last, memory, point } = checkpoint(d, t)
   const group = d.plan.byTask.get(t.id)

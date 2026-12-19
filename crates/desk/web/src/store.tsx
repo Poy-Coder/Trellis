@@ -1,20 +1,23 @@
+import {
+  addToGroup,
+  directSessionKeys,
+  groupBy,
+  indexById,
+  linkKey,
+  sessionKey,
+  sourceKey,
+} from './identity'
 import { createContext, useContext } from 'react'
 import { buildCapabilities, type Inventory, type Order } from './capabilityModel'
 import { buildPlan, type Timer } from './attention'
 import { watchRun } from './followThrough'
-import { roundLabel } from './workSignals'
-import { attachWork, type WorkSignal, type Round } from './workSignals'
+import { roundLabel, attachWork, type WorkSignal, type Round } from './workSignals'
 import { questionStamp, waitingOnUser } from './waiting'
 import { findMirrors } from './mirrors'
-import { requestTime } from './evidence'
+import { indexLocalTasks } from './localTasks'
+import { summarizeAgents, isSecondary } from './activity'
 import { buildProjects, projectSignals, type Tracking } from './projectModel'
-import {
-  combineMirrors,
-  newActions,
-  reconcile,
-  type Activity,
-  type Observation,
-} from './autoReview'
+import type { Activity, Observation } from './autoReview'
 import {
   type Upkeep,
   type UpkeepRef,
@@ -23,16 +26,10 @@ import {
   localDay,
   stable,
 } from './upkeepModel'
-import {
-  memoryWork,
-  reviewedWork,
-  sessionWork,
-  type Continuation,
-  type ReviewItem,
-  type MemoryClosure,
-} from './continuation'
+import type { Continuation, ReviewItem } from './continuation'
 export type Agent = { id: string; name: string; kind: string; last_seen?: string }
 export type Session = {
+  child?: boolean
   desk_thread?: string
   agent: string
   id: string
@@ -100,7 +97,7 @@ export type Extracted = {
   topic_order?: number
 }
 export type Doc = {
-  flags?: {line:number;reason:string}[]
+  flags?: { line: number; reason: string }[]
   task?: string
   task_ids?: string[]
   excerpt?: string
@@ -159,6 +156,13 @@ export type Item = {
   evidence: string[]
 }
 export type Data = {
+  relations?: {
+    sid: string
+    at: number
+    current: string
+    follow?: { sid: string; text: string; at: number } | null
+    project?: { sid: string; text: string; at: number; name: string } | null
+  }[]
   rule_docs?: Doc[]
   checks_partial?: boolean
   work_signals?: Record<string, WorkSignal[]>
@@ -178,6 +182,7 @@ export type Data = {
   extracted: Extracted[]
   jobs: Job[]
   rev: string
+  sections?: Record<string, string>
   feeds: Agent[]
   feed_docs: Doc[]
   sessions: Session[]
@@ -292,20 +297,8 @@ export const inboxNames: Record<string, string> = {
   proposal: '任务建议',
   progress: '进度反馈',
 }
-export type Page =
-  | 'capabilities'
-  | 'projects'
-  | 'upkeep'
-  | 'overview'
-  | 'sessions'
-  | 'tasks'
-  | 'memory'
-  | 'attention'
-  | 'settings'
-  | 'assistant'
-  | 'artifacts'
-  | 'resume'
-export const pages: Record<Page, string> = {
+export type Page = keyof typeof pages
+export const pages = {
   capabilities: '技能与插件',
   projects: '项目跟进',
   upkeep: '长期维护',
@@ -319,9 +312,7 @@ export const pages: Record<Page, string> = {
   attention: '待处理',
   settings: '接入设置',
 }
-export const nameOf = (a: Agent[], id?: string) =>
-  a.find((i) => i.id === id)?.name || id || '未分配'
-export const sessionKey = (s: Pick<Session, 'agent' | 'id'>) => JSON.stringify([s.agent, s.id])
+export { sessionKey }
 export const sessionPanel = (s: Session): Panel => ({ type: 'session', agent: s.agent, sid: s.id })
 export const refOf = (s: Session) => ({ agent: s.agent, session: s.id })
 const timedStamp = (s: Session) => s.updated_at + '|' + s.state
@@ -399,213 +390,35 @@ export type Alert = {
 export function index(data: Data) {
   const { hub: h, local: l } = data
   const agents = [...h.agents, ...data.feeds]
+  const agentIndex = indexById(agents)
+  const projectIndex = indexById(h.projects)
+  const hubTasks = indexById(h.tasks)
   // Display titles are derived afresh on each sync. Never rewrite the original
   // object (it may be reused on refresh) or use a title for session identity.
   const sessions: Session[] = data.sessions
     .map((s) => ({ ...s, topic: undefined, topicTask: undefined, multipleTopics: false }))
     .sort((a, b) => order(a.updated_at, b.updated_at))
   const bySession = new Map(sessions.map((s) => [sessionKey(s), s]))
-  const topics = new Map<Session, Map<string, number>>()
+  const linksByTask = groupBy(l.links, (link) => link.task)
   const docs = [...l.notes, ...data.feed_docs, ...h.memory_docs].sort((a, b) =>
     order(a.captured_at, b.captured_at),
   )
-  let found: Task[] = []
-  const hidden: Task[] = []
-  for (const x of data.extracted) {
-    const s = bySession.get(sessionKey({ agent: x.agent, id: x.session }))
-    if (!s) continue
-    const existing = h.tasks.find(
-      (t) =>
-        t.title.trim() === x.title &&
-        !(
-          t.status === 'done' &&
-          (/:r[0-9a-f]{16}$/i.test(x.key) || Date.parse(x.updated_at) > Date.parse(t.updated_at))
-        ) &&
-        ((t.driver_agent === x.agent && t.session_ref === x.session) ||
-          l.links.some((m) => m.task === t.id && m.agent === x.agent && m.session === x.session)),
-    )
-    const id = 'auto:' + JSON.stringify([x.agent, x.session, x.key])
-    const localState = l.flags[id]
-    if (x.topic_order && localState !== 'hidden') {
-      const orders = topics.get(s) || new Map<string, number>()
-      const taskId = existing?.id ?? id
-      orders.set(taskId, Math.max(orders.get(taskId) || 0, x.topic_order))
-      topics.set(s, orders)
-    }
-    if (existing) continue
-    const review = data.review
-    let receipt: string | undefined, recheck: string | undefined, receiptAt: string | undefined
-    if (
-      review &&
-      !localState &&
-      !l.pauses?.[id] &&
-      !x.blocked &&
-      Number.isFinite(Date.parse(x.updated_at)) &&
-      localDay(new Date(x.updated_at)) <= review.as_of
-    ) {
-      const ref = [x.agent, x.session, x.key, x.title]
-      // For an explicit checklist step also lock the decision to the exact
-      // source status and edit time. Any later revision wins automatically.
-      if (!x.status || x.status === 'unsure') {
-        const signature = stable(JSON.stringify(ref))
-        const cutoff = review.receipt_dates?.[signature] || review.as_of
-        // A legacy day alone cannot order two identical requests on the same day.
-        const at = review.receipt_times?.[signature]
-        const inScope = at
-          ? Date.parse(x.updated_at) <= Date.parse(at)
-          : localDay(new Date(x.updated_at)) < cutoff
-        if (inScope && localDay(new Date(x.updated_at)) <= cutoff) {
-          receipt = review.receipts?.[signature]
-          receiptAt = receipt ? at : undefined
-        }
-      } else if (x.status === 'todo' || x.status === 'doing') {
-        const signature = stable(JSON.stringify([...ref, x.status, x.updated_at]))
-        receipt = review.receipts?.[signature]
-        recheck = review.rechecks?.[signature]
-      }
-    }
-    const reviewed = receipt ? 'done' : recheck ? 'unsure' : ''
-    const status = (localState !== 'hidden' && localState) || reviewed || x.status || 'unsure'
-    const task: Task = {
-      receipt,
-      receiptAt,
-      next_action: recheck,
-      id,
-      title: x.title,
-      driver_agent: x.agent,
-      session_ref: x.session,
-      project_id: '',
-      branch_id: '',
-      summary: '',
-      priority: l.meta?.[id]?.priority || 'medium',
-      progress: status === 'done' ? 100 : 0,
-      status,
-      updated_at: x.updated_at,
-      blocked: x.blocked && !localState,
-      labels: l.meta?.[id]?.labels || [],
-      found: reviewed ? { ...x, source: recheck || '历史复盘', status } : x,
-      localState,
-    }
-    ;(localState === 'hidden' ? hidden : found).push(task)
-  }
-  // Resolve clear next actions even when the client has no open checklist.
-  // Leave all manual decisions and all reported task states intact.
-  const occupied = new Set<string>()
-  const known = [...h.tasks, ...found, ...hidden]
-  const knownIds = new Set<string>()
-  const perSession = new Map<string, Task[]>()
-  const perAgent = new Map<string, Task[]>()
-  function track(t: Task) {
-    const agent = t.driver_agent || ''
-    const id = JSON.stringify([agent, t.session_ref])
-    knownIds.add(t.id)
-    if (!perSession.has(id)) perSession.set(id, [])
-    perSession.get(id)!.push(t)
-    if (!perAgent.has(agent)) perAgent.set(agent, [])
-    perAgent.get(agent)!.push(t)
-  }
-  for (const t of known) {
-    track(t)
-    if (t.session_ref) occupied.add(sessionKey({ agent: t.driver_agent || '', id: t.session_ref }))
-  }
-  for (const link of l.links) occupied.add(sessionKey({ agent: link.agent, id: link.session }))
-  function include(x: Continuation) {
-    const id = 'auto:' + JSON.stringify([x.agent, x.memory || x.review ? '' : x.session, x.key])
-    if (
-      knownIds.has(id) ||
-      (x.session
-        ? perSession.get(JSON.stringify([x.agent, x.session]))
-        : perAgent.get(x.agent)
-      )?.some(
-        (t) =>
-          t.driver_agent === x.agent &&
-          !(x.topic_order && t.found?.topic_order && requestTime(x) !== requestTime(t.found)) &&
-          (!x.session || t.session_ref === x.session) &&
-          (!t.continuation?.memory ||
-            (t.continuation.memory.workspace === x.memory?.workspace &&
-              t.continuation.memory.path === x.memory?.path)) &&
-          (t.title === x.title ||
-            t.title === x.next ||
-            (x.next.length > 7 && t.title.includes(x.next))),
-      )
-    )
-      return
-    const localState = l.flags[id]
-    const status = (localState !== 'hidden' && localState) || x.status
-    const task: Task = {
-      id,
-      title: x.title,
-      summary: x.source,
-      next_action: x.next,
-      driver_agent: x.agent,
-      session_ref: x.session || undefined,
-      project_id: '',
-      branch_id: '',
-      priority: l.meta?.[id]?.priority || 'medium',
-      progress: status === 'done' ? 100 : 0,
-      status,
-      updated_at: x.updated_at,
-      blocked: false,
-      labels: l.meta?.[id]?.labels || [],
-      found: x,
-      continuation: x,
-      localState,
-    }
-    ;(localState === 'hidden' ? hidden : found).push(task)
-    track(task)
-    known.push(task)
-    return task
-  }
-  for (const s of sessions) {
-    const x = sessionWork(s)
-    if (!x) continue
-    if (!occupied.has(sessionKey(s))) include(x)
-    else {
-      const linked = perSession.get(JSON.stringify([s.agent, s.id])) || []
-      const t = linked[0]
-      if (linked.length === 1 && t.found && !t.localState && t.status === 'unsure') {
-        t.status = 'todo'
-        t.next_action = x.next
-        t.continuation = x
-      }
-    }
-  }
-  const memoryHistory: MemoryClosure[] = []
-  const hints = docs.flatMap((doc) => memoryWork(doc, memoryHistory))
-  const covered = new Set<string>()
-  const closedMemory = new Set(
-    memoryHistory.map(({ step }) => JSON.stringify([step.agent, step.key])),
+  const { found, hidden, memoryHistory, retiredWork, topics } = indexLocalTasks(
+    data,
+    sessions,
+    bySession,
+    docs,
+    linksByTask,
   )
-  for (const item of data.review?.items || []) {
-    const id = 'auto:' + JSON.stringify([item.agent, '', item.key])
-    if (closedMemory.has(JSON.stringify([item.agent, item.key])) && !l.flags[id] && !l.pauses?.[id])
-      continue
-    const x = reviewedWork(item, docs, hints)
-    if (!x) continue
-    const t = include(x)
-    if (!t) continue
-    for (const key of item.covers) {
-      const id = 'auto:' + JSON.stringify([item.agent, '', key])
-      // A separate manual decision makes the subtask independently actionable.
-      if (!l.flags[id] && !l.pauses?.[id] && !l.meta?.[id] && !l.links.some((r) => r.task === id))
-        covered.add(id)
-    }
-  }
-  for (const x of newActions(data, docs, hints, known)) include(x)
-  for (const x of hints) {
-    if (!covered.has('auto:' + JSON.stringify([x.agent, '', x.key]))) include(x)
-  }
-  found = combineMirrors(data, found)
-  reconcile(data, found)
-  const retiredWork = found.filter((t) => t.retired)
-  found = found.filter((t) => !t.retired)
   const recent = [...h.tasks, ...found]
     .map((t) => ({ ...t, pause: l.pauses?.[t.id] }) as Task)
     .sort((a, b) => order(a.updated_at, b.updated_at))
+  const byTaskId = indexById(recent)
+  const taskBy = (id?: string) => (id ? byTaskId.get(id) : undefined)
   const paused = Object.entries(l.pauses || {})
     .map(
       ([id, p]) =>
-        recent.find((t) => t.id === id) ||
+        byTaskId.get(id) ||
         ({
           id,
           missing: true,
@@ -629,24 +442,27 @@ export function index(data: Data) {
         (a.pause!.resume || '9999').localeCompare(b.pause!.resume || '9999') ||
         order(a.pause!.at, b.pause!.at),
     )
+  const resumableTask = (id?: string) => taskBy(id) ?? paused.find((t) => t.id === id)
   const jobs = data.jobs.slice().sort((a, b) => order(a.updated_at, b.updated_at))
-  const sessionJobs = (s: Session) =>
-    jobs.filter((j) => j.agent === s.agent && j.sessions.includes(s.id))
-  const markOf = (s: Session) => l.marks.find((m) => m.agent === s.agent && m.session === s.id)
+  const jobsBySession = new Map<string, Job[]>()
+  for (const job of jobs) {
+    for (const id of new Set(job.sessions)) {
+      addToGroup(jobsBySession, sourceKey(job.agent, id), job)
+    }
+  }
+  const sessionJobs = (s: Session) => jobsBySession.get(sessionKey(s)) || []
+  const marks = new Map(l.marks.map((m) => [linkKey(m), m]))
+  const markOf = (s: Session) => marks.get(sessionKey(s))
   const pinned = (s: Session) => !!markOf(s)?.pinned
   const explicit = (s: Session, t: Task) => s.agent === t.driver_agent && s.id === t.session_ref
-  const manual = new Map<string, Set<Session>>()
-  for (const link of l.links) {
-    const s = bySession.get(sessionKey({ agent: link.agent, id: link.session }))
-    if (!s) continue
-    const refs = manual.get(link.task) || new Set<Session>()
-    refs.add(s)
-    manual.set(link.task, refs)
-  }
+  const sessionBy = (agent?: string, id?: string) => bySession.get(sourceKey(agent, id))
+  const linkedSessions = new Map<Task, Session[]>()
   const taskSessions = (t: Task) => {
-    const refs = new Set(manual.get(t.id))
-    if (t.driver_agent && t.session_ref) {
-      const s = bySession.get(sessionKey({ agent: t.driver_agent, id: t.session_ref }))
+    const cached = linkedSessions.get(t)
+    if (cached) return cached
+    const refs = new Set<Session>()
+    for (const key of directSessionKeys(t, linksByTask.get(t.id))) {
+      const s = bySession.get(key)
       if (s) refs.add(s)
     }
     for (const proof of [
@@ -655,21 +471,18 @@ export function index(data: Data) {
       ...(t.conflict || (t.proof ? [t.proof] : [])),
     ]) {
       if (!proof.agent || !proof.session) continue
-      const source = bySession.get(sessionKey({ agent: proof.agent, id: proof.session }))
+      const source = sessionBy(proof.agent, proof.session)
       if (source) refs.add(source)
     }
-    return [...refs].sort((a, b) => order(a.updated_at, b.updated_at))
+    const result = [...refs].sort((a, b) => order(a.updated_at, b.updated_at))
+    linkedSessions.set(t, result)
+    return result
   }
   const linked = (s: Session, t: Task) =>
     explicit(s, t) || taskSessions(t).some((ref) => ref.agent === s.agent && ref.id === s.id)
   const grouped = new Map<string, Task[]>()
   for (const t of recent) {
-    for (const s of taskSessions(t)) {
-      const key = sessionKey(s)
-      const rows = grouped.get(key) || []
-      rows.push(t)
-      grouped.set(key, rows)
-    }
+    for (const s of taskSessions(t)) addToGroup(grouped, sessionKey(s), t)
   }
   const sessionTasks = (s: Session) => grouped.get(sessionKey(s)) || []
   for (const s of sessions) {
@@ -712,10 +525,7 @@ export function index(data: Data) {
   type Endpoint = Session | Job
   const ref = (x: Endpoint) => ('mode' in x ? jobRef(x) : refOf(x))
   const version = (x: Endpoint) => ('mode' in x ? jobStamp(x) : stamp(x))
-  const saved = (x: Endpoint) => {
-    const r = ref(x)
-    return l.marks.find((m) => m.agent === r.agent && m.session === r.session)?.seen
-  }
+  const saved = (x: Endpoint) => marks.get(linkKey(ref(x)))?.seen
   const runToken = (x: Endpoint) => stable(JSON.stringify([ref(x), version(x)]))
   // One explicit read covers both exact endpoints even if one client is
   // temporarily unavailable. Restoring from either side clears the owner.
@@ -750,14 +560,17 @@ export function index(data: Data) {
     const peer = incidents.get(x)?.peer
     return { ...ref(x), stamp: version(x) + (peer ? '#' + runToken(peer) : '') }
   }
-  const taskAgent = (t: Task) => t.driver_agent || l.links.find((m) => m.task === t.id)?.agent
+  const taskAgent = (t: Task) => t.driver_agent || linksByTask.get(t.id)?.[0].agent
   const inAgent = (t: Task, id: string) =>
     !id ||
     t.driver_agent === id ||
     !!t.otherOrigins?.some((s) => s.agent === id) ||
-    l.links.some((m) => m.task === t.id && m.agent === id)
-  const agentName = (id?: string) => nameOf(agents, id)
-  const projectName = (id: string) => h.projects.find((p) => p.id === id)?.name
+    !!linksByTask.get(t.id)?.some((m) => m.agent === id)
+  const library = [...(data.rule_docs || []), ...docs]
+  const sources = summarizeAgents(agents, sessions, library, recent, jobs, data.errors, inAgent)
+  const secondary = (s: Session) => isSecondary(s, pinned(s), sessionTasks(s))
+  const agentName = (id?: string) => (id && agentIndex.get(id)?.name) || id || '未分配'
+  const projectName = (id: string) => projectIndex.get(id)?.name
   const sessionMatch = (s: Session, q: string) =>
     matches(
       q,
@@ -793,7 +606,7 @@ export function index(data: Data) {
   for (const j of jobs) {
     if ((j.status === 'blocked' || j.last?.ok === false) && !jobSeen(j)) {
       alerts.push({
-        key: 'j' + JSON.stringify([j.agent, j.id]),
+        key: 'j' + sourceKey(j.agent, j.id),
         incident: incidents.get(j)?.key,
         reasonKey: failedRun(j) ? jobStamp(j) : undefined,
         kind: jobStatus(j),
@@ -974,8 +787,16 @@ export function index(data: Data) {
     sessionJobs,
     h,
     agents,
+    sources,
     sessions,
+    secondary,
+    sessionBy,
+    bySession,
+    taskBy,
+    hubTasks,
+    resumableTask,
     docs,
+    library,
     recent,
     paused,
     alerts: plan.waiting.flatMap((group) => group.alerts),

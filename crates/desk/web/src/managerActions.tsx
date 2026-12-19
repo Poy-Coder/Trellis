@@ -378,7 +378,7 @@ export function ChangeCard({ plan, onDismiss }: { plan: Proposal; onDismiss: () 
         ? prio[t.priority]
         : lanes[t.status]
   const after = field === 'labels' ? labels.join('、') || '无' : allowed[value]
-  const next = d.recent.find((a) => a.id === t.id)
+  const next = d.taskBy(t.id)
   const stale =
     !next ||
     next.updated_at !== t.updated_at ||

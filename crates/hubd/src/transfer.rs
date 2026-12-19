@@ -174,7 +174,7 @@ fn candidates(c: &Connection, task: &str, owner: &str) -> Result<Vec<Card>> {
     }) {
         return Ok(vec![]);
     }
-    Ok(all
+    let mut pool: Vec<_> = all
         .into_iter()
         .filter(|v| {
             v.owner == owner
@@ -182,8 +182,21 @@ fn candidates(c: &Connection, task: &str, owner: &str) -> Result<Vec<Card>> {
                 && v.recipe.transfer.is_some()
                 && v.recipe.validate().is_ok()
         })
-        .take(12)
-        .collect())
+        .collect();
+    let docs: Vec<_> = pool
+        .iter()
+        .filter_map(|v| v.recipe.transfer.as_ref())
+        .map(|p| format!("{} {}", p.condition, p.principle))
+        .collect();
+    let refs: Vec<_> = docs.iter().map(String::as_str).collect();
+    let hits = trellis_local::evidence::ranked(&t.summary, &refs, 12);
+    let mut order = vec![usize::MAX; pool.len()];
+    for (i, h) in hits.iter().enumerate() {
+        order[h.index] = i
+    }
+    let mut rows: Vec<_> = pool.drain(..).enumerate().collect();
+    rows.sort_by_key(|(i, _)| order[*i]);
+    Ok(rows.into_iter().take(12).map(|(_, v)| v).collect())
 }
 fn reserve(c: &Connection) -> Result<Option<Search>> {
     let Some((profile, revision)) = binding(c)? else {
@@ -201,16 +214,14 @@ fn reserve(c: &Connection) -> Result<Option<Search>> {
         "UPDATE learner_suggestions SET state='failed' WHERE state='searching' AND started<?1",
         [now - 300],
     )?;
-    // Limit speculative calls to half the shared budget, leaving room for checks.
+    if !can_call(c, Purpose::Background)? {
+        return Ok(None);
+    }
     let row: Option<(String, String, String)> = c
         .query_row(
             "SELECT task,owner,token FROM learner_suggestions
- WHERE state='waiting' AND (SELECT count(*) FROM learner_calls WHERE at>?1)<6
- AND NOT EXISTS(SELECT 1 FROM learner_jobs WHERE state='unavailable')
- AND NOT EXISTS(SELECT 1 FROM learner_suggestions WHERE state='unavailable')
- AND NOT EXISTS(SELECT 1 FROM delivery_checks WHERE state='unavailable')
- ORDER BY created,rowid LIMIT 1",
-            [now - 86400],
+             WHERE state='waiting' ORDER BY created,rowid LIMIT 1",
+            [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
@@ -314,27 +325,16 @@ impl Store {
             let Some(j) = j else { return Ok(()) };
             j
         };
-        let cfg = self.learner_config(&j.profile, &j.revision);
-        let unavailable = cfg.is_err();
-        let result = cfg.and_then(|cfg| {
+        let result = self.learner_call(&j.profile, &j.revision, |cfg| {
             ensure!(j.current(&self.lock())?, "任务或授权已变更");
-            j.choose(&cfg)
+            j.choose(cfg)
         });
         let mut g = self.lock();
         let tx = g.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (state, label) = match result {
             Ok(p) if j.save(&tx, &p)? => ("suggested", "已匹配，尚未验证"),
             Ok(_) => ("abstained", "未推荐"),
-            Err(e)
-                if unavailable
-                    || matches!(
-                        e.to_string().as_str(),
-                        "模型返回 HTTP 401" | "模型返回 HTTP 403"
-                    ) =>
-            {
-                ("unavailable", "配置不可用，已暂停")
-            }
-            Err(_) => ("failed", "调用失败"),
+            Err(failure) => failure.report(),
         };
         tx.execute(
             "UPDATE learner_suggestions SET state=?1 WHERE token=?2 AND state='searching'",

@@ -1,16 +1,13 @@
 //! Shared native UI and offline replay. Neither titles nor assistant text are
 //! inputs. Signals have already passed the source/role checks in work_signals.
-use serde_json::{json, Value};
+pub(crate) use crate::records::{rows as items, text};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 const DAY: i64 = 86_400_000;
 const CHECKS: [&str; 4] = ["backup", "real", "private", "format"];
 const INTENTS: [&str; 4] = ["release", "upgrade", "review", "default"];
-pub fn items(v: &Value) -> &[Value] {
-    v.as_array().map(Vec::as_slice).unwrap_or_default()
-}
-pub fn text(v: &Value) -> &str {
-    v.as_str().unwrap_or_default()
-}
 pub fn stamp(v: &Value) -> i64 {
     chrono::DateTime::parse_from_rfc3339(text(v))
         .map(|t| t.timestamp_millis())
@@ -291,8 +288,18 @@ pub(crate) fn checklist(agent: &str, source: &str) -> bool {
             | ("opencode" | "gemini" | "gemini-cli", "会话待办")
     )
 }
+// Row indices stay attached to their snapshot. Building this once keeps
+// the immediate-mode desktop from joining every task on every frame.
+#[derive(Debug, Default, PartialEq)]
+pub struct SessionRow {
+    pub index: usize,
+    pub pinned: bool,
+    pub background: bool,
+    pub candidates: Vec<usize>,
+}
 #[derive(Debug, Default, PartialEq)]
 pub struct Report {
+    pub sessions: Vec<SessionRow>,
     pub rounds: Vec<Round>,
     pub groups: Vec<Group>,
 }
@@ -301,12 +308,27 @@ pub fn analyze(data: &Value, now: i64) -> Report {
     let mut rows = vec![];
     let mut groups = vec![];
     let mut muted = HashSet::new();
+    let pinned: HashSet<_> = items(&data["local"]["marks"])
+        .iter()
+        .filter(|r| r["pinned"] == true)
+        .map(|r| (text(&r["agent"]), text(&r["session"])))
+        .collect();
+    let linked: HashSet<_> = items(&data["local"]["links"])
+        .iter()
+        .map(|r| (text(&r["agent"]), text(&r["session"])))
+        .chain(
+            items(&data["hub"]["tasks"])
+                .iter()
+                .map(|t| (text(&t["driver_agent"]), text(&t["session_ref"]))),
+        )
+        .collect();
+    let mut display = Vec::with_capacity(sessions.len());
     let mut by_session = HashMap::new();
-    for task in items(&data["extracted"]) {
+    for (index, task) in items(&data["extracted"]).iter().enumerate() {
         by_session
             .entry((text(&task["agent"]), text(&task["session"])))
             .or_insert_with(Vec::new)
-            .push(task);
+            .push((index, task));
     }
     for (i, s) in sessions.iter().enumerate() {
         let (agent, id) = (text(&s["agent"]), text(&s["id"]));
@@ -317,13 +339,32 @@ pub fn analyze(data: &Value, now: i64) -> Report {
             session: i,
             ..Default::default()
         };
-        for t in by_session.get(&(agent, id)).into_iter().flatten() {
-            let key = format!("auto:{}", json!([agent, id, t["key"]]));
-            let ignore = !data["local"]["flags"][&key].is_null()
-                || !data["local"]["pauses"][&key].is_null()
-                || t["missing"] == true
-                || !t["continuation"].is_null();
+        let pin = pinned.contains(&(agent, id));
+        let mut row = SessionRow {
+            index: i,
+            pinned: pin,
+            background: s["child"] == true
+                && !pin
+                && !linked.contains(&(agent, id))
+                && !matches!(text(&s["state"]), "active" | "waiting" | "failed"),
+            candidates: vec![],
+        };
+        for &(index, t) in by_session.get(&(agent, id)).into_iter().flatten() {
+            let key = crate::identity::auto_id(t);
+            let marked =
+                !data["local"]["flags"][&key].is_null() || !data["local"]["pauses"][&key].is_null();
+            let ignore = marked || t["missing"] == true || !t["continuation"].is_null();
             let blocked = t["blocked"] == true || t["conflict"] == true || t["hold"] == true;
+            if marked || blocked || matches!(text(&t["status"]), "todo" | "doing" | "review") {
+                row.background = false;
+            }
+            if !ignore
+                && t["status"] != "done"
+                && t["desk_ref"].is_string()
+                && row.candidates.len() < 3
+            {
+                row.candidates.push(index);
+            }
             if ignore || blocked || t["status"] == "done" {
                 if let Some(at) = t["topic_order"].as_i64() {
                     muted.insert((i, at));
@@ -343,10 +384,14 @@ pub fn analyze(data: &Value, now: i64) -> Report {
                 g.blocked += usize::from(blocked)
             }
         }
+        display.push(row);
         if g.open + g.closed > 0 {
             groups.push(g)
         }
     }
+    display.sort_by_cached_key(|r| {
+        std::cmp::Reverse((r.pinned, stamp(&sessions[r.index]["updated_at"])))
+    });
     groups.sort_by_key(|g| std::cmp::Reverse((g.blocked > 0, g.open > 0, g.updated)));
     rows.sort_by_key(|r| r.start);
     let mut history: HashMap<(String, &str), Vec<usize>> = HashMap::new();
@@ -388,6 +433,7 @@ pub fn analyze(data: &Value, now: i64) -> Report {
         }
     }
     Report {
+        sessions: display,
         rounds: rows,
         groups,
     }

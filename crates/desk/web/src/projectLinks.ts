@@ -1,3 +1,4 @@
+import { sessionKey } from './identity'
 import type { Data, Session, Task } from './store'
 import { stable, type Upkeep, upkeepRefs } from './upkeepModel'
 import { safe } from './recall'
@@ -38,7 +39,6 @@ export const defaultRule = (id: string): Rule => ({
   name: '',
   due: '',
 })
-const key = (agent: string, id: string) => JSON.stringify([agent, id])
 const normalize = (s: string) => s.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
 const unique = <T>(values: Iterable<T>) => {
   const rows = new Set(values)
@@ -105,8 +105,7 @@ export function connectProjects(input: Inputs, rules: Map<string, Rule>) {
     for (const alias of u.aliases || []) if (label(alias)) add(names, normalize(alias), link.id)
     for (const r of upkeepRefs(u)) {
       if (r.kind === 'task') add(u.refs.includes(r) ? assigned : suggested, r.id, link.id)
-      if (r.kind === 'session' && u.refs.includes(r))
-        add(explicitSessions, key(r.agent, r.id), link.id)
+      if (r.kind === 'session' && u.refs.includes(r)) add(explicitSessions, sessionKey(r), link.id)
     }
   }
   const links = new Map<string, Link>()
@@ -145,7 +144,7 @@ export function connectProjects(input: Inputs, rules: Map<string, Rule>) {
         ? { id: rule.target, name: catalog.get(rule.target)?.name || rule.name, basis: '手动关联' }
         : undefined
     const direct = assigned.get(t.id)
-    const via = new Set(refs.flatMap((s) => [...(explicitSessions.get(key(s.agent, s.id)) || [])]))
+    const via = new Set(refs.flatMap((s) => [...(explicitSessions.get(sessionKey(s)) || [])]))
     let link = manual || hub.get(t.project_id)
     if (!link) {
       if ((direct?.size || 0) > 1) ambiguous.add(t.id)
@@ -239,7 +238,7 @@ export function connectProjects(input: Inputs, rules: Map<string, Rule>) {
   }
   const unattached = new Map<string, { link: Link; rows: Session[] }>()
   for (const s of sessions) {
-    const sid = key(s.agent, s.id)
+    const sid = sessionKey(s)
     const attached = new Set(sessionTasks(s).map((t) => byTask.get(t.id)!))
     if (!attached.size && !s.multipleTopics) {
       const specific = explicitSessions.get(sid)
@@ -260,7 +259,7 @@ export function connectProjects(input: Inputs, rules: Map<string, Rule>) {
     if (rows.length > 1) {
       const thread = ensure(link)
       thread.sessions = rows
-      for (const s of rows) bySession.set(key(s.agent, s.id), [thread])
+      for (const s of rows) bySession.set(sessionKey(s), [thread])
     }
   const sameNames = new Map<string, Thread[]>()
   for (const thread of threads.values()) {

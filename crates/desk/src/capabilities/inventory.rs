@@ -19,8 +19,7 @@ pub(super) fn json_file(path: &Path) -> Result<Value> {
     match optional(path, 2 * 1024 * KIB)? {
         None => Ok(json!({})),
         Some(bytes) => {
-            let v: Value =
-                serde_json::from_slice(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))?;
+            let v: Value = trellis_local::storage::decode_json(&bytes)?;
             ensure!(v.is_object(), "不是对象");
             Ok(v)
         }
@@ -161,7 +160,9 @@ fn config(p: &Profile) -> Result<Config> {
     let mut c = Config::default();
     if p.agent == "codex" {
         if let Some(bytes) = optional(&p.config(), 2 * 1024 * KIB)? {
-            let doc = Document::parse(std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}'))?;
+            let doc = Document::parse(std::str::from_utf8(trellis_local::storage::without_bom(
+                &bytes,
+            ))?)?;
             for (k, dst) in [("plugins", true), ("mcp_servers", false)] {
                 for (key, block) in doc
                     .get(k)
@@ -601,9 +602,7 @@ impl Inventory<'_> {
                     }
                     self.remaining -= meta.len();
                     let bytes = file(&manifest, 256 * KIB)?;
-                    let Ok(v) = serde_json::from_slice::<Value>(
-                        bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes),
-                    ) else {
+                    let Ok(v) = trellis_local::storage::decode_json::<Value>(&bytes) else {
                         self.source.partial = true;
                         continue;
                     };

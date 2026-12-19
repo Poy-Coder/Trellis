@@ -53,14 +53,14 @@ When you deliver a budget, the spreadsheet is only part of what you gained. You 
 
 ## Download and try the demo
 
-[Trellis v0.17.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.17.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/SHA256SUMS.txt).
+[Trellis v0.18.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.18.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.18.0/SHA256SUMS.txt).
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 installer, recommended | [Trellis-v0.17.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-windows-x64-setup.exe) |
-| Windows x64 portable | [Trellis-v0.17.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-windows-x64.zip) |
-| Apple Silicon, macOS 14 or later | [Trellis-v0.17.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-macos-arm64.zip) |
-| Intel, macOS 14 or later | [Trellis-v0.17.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-macos-x86_64.zip) |
+| Windows x64 installer, recommended | [Trellis-v0.18.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.18.0/Trellis-v0.18.0-windows-x64-setup.exe) |
+| Windows x64 portable | [Trellis-v0.18.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.18.0/Trellis-v0.18.0-windows-x64.zip) |
+| Apple Silicon, macOS 14 or later | [Trellis-v0.18.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.18.0/Trellis-v0.18.0-macos-arm64.zip) |
+| Intel, macOS 14 or later | [Trellis-v0.18.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.18.0/Trellis-v0.18.0-macos-x86_64.zip) |
 
 **Try a handoff.** Run `.\Trellis.exe --demo` in the application folder on Windows or `open -a Trellis --args --demo` on macOS. Open 任务看板, choose a task and select 生成交接工单. Demo mode skips real client data.
 
@@ -95,7 +95,7 @@ On first launch in normal mode, you can add a desktop or Start menu shortcut. Se
 
 ## Supported clients
 
-Trellis reads local records from MyAgents, DeepSeek Harness, Codex, Claude Code, Gemini CLI, OpenCode, WorkBuddy and Doubao Work. Built-in icons work offline. For the three CLI adapters, copy the session resume command and run it from the original project directory.
+Trellis reads local records from MyAgents, DeepSeek Harness, Codex, Claude Code, Gemini CLI, OpenCode, WorkBuddy and Doubao Work. Built-in icons work offline. See [local directory overrides](docs/INTEGRATION.md#自定义目录) for non-default profiles. For the three CLI adapters, copy the session resume command and run it from the original project directory.
 
 Open WorkBuddy session links, configure optional MCP reporting or follow local tasks from Doubao Work and Doubao desktop. For custom data folders, set `TRELLIS_WORKBUDDY_HOME` to the directory containing `workbuddy.db` or `TRELLIS_DOUBAO_HOME` to the work mode's `workspace` or `.sessions` directory. Restart Trellis after changing these. Ordinary Doubao chats, cloud-only sessions and Feishu data are outside this reader's scope.
 

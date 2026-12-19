@@ -1,3 +1,5 @@
+import { PagedList } from './pagedList'
+import { sourceKey } from './identity'
 import { ArtifactDrawer, artifactGroups, SpaceSummary } from './artifactDrawers'
 import { WorkQueue } from './workOrders'
 import { VersionList } from './versionList'
@@ -167,15 +169,14 @@ export function upkeepArtifacts(rows: Artifact[], d: Desk, u: Upkeep) {
   const tasks = new Set<string>(),
     sessions = new Set<string>(),
     memories = new Set<string>()
-  const key = (agent: string, id: string) => JSON.stringify([agent, id])
   for (const { ref, panel, children } of evidence(d, u)) {
-    if (ref.kind === 'memory' && panel?.id) memories.add(key(ref.agent, panel.id))
-    if (ref.kind === 'session') sessions.add(key(ref.agent, ref.id))
+    if (ref.kind === 'memory' && panel?.id) memories.add(sourceKey(ref.agent, panel.id))
+    if (ref.kind === 'session') sessions.add(sourceKey(ref.agent, ref.id))
     if (ref.kind === 'task') tasks.add(ref.id)
     for (const t of children || []) tasks.add(t.id)
     if (ref.kind === 'job') {
       const job = d.jobs.find((j) => j.id === ref.id && j.agent === ref.agent)
-      for (const id of job?.sessions || []) sessions.add(key(ref.agent, id))
+      for (const id of job?.sessions || []) sessions.add(sourceKey(ref.agent, id))
     }
   }
   return rows.flatMap((row) => {
@@ -183,8 +184,8 @@ export function upkeepArtifacts(rows: Artifact[], d: Desk, u: Upkeep) {
     const sources = row.sources.filter(
       (s) =>
         tasks.has(taskId(s)) ||
-        (s.kind === 'memory' && memories.has(key(s.agent, s.id))) ||
-        sessions.has(key(s.agent, sessionId(s))),
+        (s.kind === 'memory' && memories.has(sourceKey(s.agent, s.id))) ||
+        sessions.has(sourceKey(s.agent, sessionId(s))),
     )
     return sources.length ? [{ ...row, sources }] : []
   })
@@ -266,8 +267,8 @@ function fileIcon(row: Artifact) {
 function SourceLinks({ source: s }: { source: Source }) {
   const d = useDesk()
   const sid = sessionId(s)
-  const ses = d.sessions.find((x) => x.agent === s.agent && x.id === sid)
-  const task = d.recent.find((x) => x.id === taskId(s))
+  const ses = d.sessionBy(s.agent, sid)
+  const task = d.taskBy(taskId(s))
   const doc =
     s.kind === 'memory' &&
     d.docs.find((x) => x.id === s.id && (!s.agent || x.source_id === s.agent))
@@ -458,13 +459,11 @@ function FilesPage({
   const [versions, setVersions] = useState(!!filter?.versions)
   const [kind, setKind] = useState('')
   const [sort, setSort] = useState('latest')
-  const [limit, setLimit] = useState(40)
   const [expanded, expand] = useState('')
   const [revealing, setRevealing] = useState('')
-  const task = filter?.task ? d.recent.find((t) => t.id === filter.task) : undefined
+  const task = filter?.task ? d.taskBy(filter.task) : undefined
   const upkeep = d.upkeep.find((u) => u.id === filter?.upkeep)
-  const session =
-    filter?.session && d.sessions.find((s) => s.agent === filter.agent && s.id === filter.session)
+  const session = filter?.session && d.sessionBy(filter.agent, filter.session)
   const scoped = useMemo(() => {
     const related = task ? d.taskSessions(task) : []
     const base = filter?.upkeep
@@ -523,14 +522,10 @@ function FilesPage({
   const options = Object.entries(kinds).filter(
     ([k]) => group === 'all' || (group === 'candidate' && ['log', 'temp', 'cache'].includes(k)),
   )
-  function resetRows() {
-    setLimit(40)
-    expand('')
-  }
   function choose(next: Group) {
     setGroup(next)
     setKind('')
-    resetRows()
+    expand('')
   }
   async function reveal(row: Artifact) {
     if (revealing) return
@@ -596,11 +591,6 @@ function FilesPage({
             文档版本{!versions && families.length ? ' · ' + families.length : ''}
           </button>
         </div>
-        <small>
-          {versions
-            ? '只看当前范围的文档，核对后交给原 Agent。'
-            : '按同名文档找副本、修订稿和备份。'}
-        </small>
       </div>
       {versions ? (
         <VersionList
@@ -618,26 +608,28 @@ function FilesPage({
         />
       ) : (
         <>
-          <div className="afStats">
-            {stats.map(({ id, title, icon: Icon, hint, count, size }) => (
-              <button
-                key={id}
-                className={'box afMetric af-' + id}
-                aria-pressed={id === group}
-                onClick={() => choose(id)}
-                title={hint}
-              >
-                <span className="afMetricTitle">
-                  <Icon size={17} />
-                  {title}
-                </span>
-                <span className="afNumber">
-                  <strong>{count.toLocaleString()}</strong>
-                  <small>{size}</small>
-                </span>
-              </button>
-            ))}
-          </div>
+          {data.items.length > 0 && (
+            <div className="afStats">
+              {stats.map(({ id, title, icon: Icon, hint, count, size }) => (
+                <button
+                  key={id}
+                  className={'box afMetric af-' + id}
+                  aria-pressed={id === group}
+                  onClick={() => choose(id)}
+                  title={hint}
+                >
+                  <span className="afMetricTitle">
+                    <Icon size={17} />
+                    {title}
+                  </span>
+                  <span className="afNumber">
+                    <strong>{count.toLocaleString()}</strong>
+                    <small>{size}</small>
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
           <WorkQueue
             kind="artifacts"
             snapshot={data}
@@ -649,74 +641,80 @@ function FilesPage({
             thread={session ? session.desk_thread : undefined}
           />
           <section className="box afResults" aria-label="文件列表">
-            <div className="afTools">
-              <Filter
-                q={query}
-                set={(v) => {
-                  resetRows()
-                  setQuery(v)
-                }}
-                placeholder="搜索文件名、路径或来源"
-              />
-              <div className="spacer" />
-              <select
-                aria-label="引用来源"
-                value={source}
-                onChange={(e) => {
-                  resetRows()
-                  setSource(e.target.value)
-                }}
-              >
-                <option value="">全部来源</option>
-                <option value="memory">记忆引用</option>
-                <option value="task">任务与事件</option>
-                <option value="session">会话引用</option>
-                <option value="cache">构建目录</option>
-                <option value="output">产物目录</option>
-              </select>
-              {options.length > 0 && (
-                <select
-                  aria-label="文件类型"
-                  value={kind}
-                  onChange={(e) => {
-                    resetRows()
-                    setKind(e.target.value)
-                  }}
-                >
-                  <option value="">全部类型</option>
-                  {options.map(([k, title]) => {
-                    const subset = rows.filter((r) => r.kind === k && fits(r, group, now))
-                    return (
-                      <option value={k} key={k}>
-                        {title} · {subset.length} 份 · {sizeOf(subset)}
-                      </option>
-                    )
-                  })}
-                </select>
-              )}
-              <select
-                aria-label="文件排序"
-                value={sort}
-                onChange={(e) => {
-                  resetRows()
-                  setSort(e.target.value)
-                }}
-              >
-                <option value="latest">最近修改</option>
-                <option value="largest">大小优先</option>
-                <option value="oldest">最早修改</option>
-              </select>
-            </div>
-            <div className="afSummary">
-              <span role="status">
-                {groups.length} 组 · {list.length} 个文件 · {total}
-              </span>
-              <span className="afCaption">
-                <Info size={14} />
-                {active.hint}
-              </span>
-            </div>
-            <SpaceSummary rows={list} previous={previous} />
+            {data.items.length > 0 && (
+              <>
+                <div className="afTools">
+                  <Filter
+                    q={query}
+                    set={(v) => {
+                      expand('')
+                      setQuery(v)
+                    }}
+                    placeholder="搜索文件名、路径或来源"
+                  />
+                  <div className="spacer" />
+                  <select
+                    aria-label="引用来源"
+                    value={source}
+                    onChange={(e) => {
+                      expand('')
+                      setSource(e.target.value)
+                    }}
+                  >
+                    <option value="">全部来源</option>
+                    <option value="memory">记忆引用</option>
+                    <option value="task">任务与事件</option>
+                    <option value="session">会话引用</option>
+                    <option value="cache">构建目录</option>
+                    <option value="output">产物目录</option>
+                  </select>
+                  {options.length > 0 && (
+                    <select
+                      aria-label="文件类型"
+                      value={kind}
+                      onChange={(e) => {
+                        expand('')
+                        setKind(e.target.value)
+                      }}
+                    >
+                      <option value="">全部类型</option>
+                      {options.map(([k, title]) => {
+                        const subset = rows.filter((r) => r.kind === k && fits(r, group, now))
+                        return (
+                          <option value={k} key={k}>
+                            {title} · {subset.length} 份 · {sizeOf(subset)}
+                          </option>
+                        )
+                      })}
+                    </select>
+                  )}
+                  <select
+                    aria-label="文件排序"
+                    value={sort}
+                    onChange={(e) => {
+                      expand('')
+                      setSort(e.target.value)
+                    }}
+                  >
+                    <option value="latest">最近修改</option>
+                    <option value="largest">大小优先</option>
+                    <option value="oldest">最早修改</option>
+                  </select>
+                </div>
+                <div className="afSummary">
+                  <span role="status">
+                    {groups.length} 组 · {list.length} 个文件 · {total}
+                  </span>
+                  {group !== 'all' && group !== 'output' && (
+                    <span className="afCaption">
+                      <Info size={14} />
+                      {active.hint}
+                    </span>
+                  )}
+                </div>
+                <SpaceSummary rows={list} previous={previous} />
+              </>
+            )}
             {!list.length ? (
               <Empty title={data.items.length ? '没有匹配的文件' : '暂无可核实的本机文件'}>
                 {data.items.length ? (
@@ -732,18 +730,22 @@ function FilesPage({
                     清除所有筛选
                   </button>
                 ) : (
-                  <>
-                    <span>在记忆或任务中记录产物的完整本机路径，再回来重新核对。</span>
-                    <button className="textBtn" onClick={() => d.go('memory')}>
-                      查看记忆库
-                    </button>
-                  </>
+                  <button
+                    className="textBtn"
+                    onClick={() => d.open({ type: 'note', agent: d.scope })}
+                  >
+                    记下产物
+                  </button>
                 )}
               </Empty>
             ) : (
-              groups
-                .slice(0, limit)
-                .map((g) => (
+              <PagedList
+                items={groups}
+                scope={JSON.stringify([scope, source, group, kind, query, sort])}
+                step={40}
+                unit="组"
+              >
+                {(g) => (
                   <ArtifactDrawer
                     key={JSON.stringify([
                       g.id,
@@ -772,12 +774,8 @@ function FilesPage({
                       />
                     )}
                   />
-                ))
-            )}
-            {groups.length > limit && (
-              <button className="more" onClick={() => setLimit(limit + 40)}>
-                继续显示 · 还有 {groups.length - limit} 组
-              </button>
+                )}
+              </PagedList>
             )}
           </section>
         </>
@@ -835,14 +833,7 @@ export function Artifacts() {
   if (page !== 'artifacts') return null
   return (
     <div className="af">
-      <Title
-        title="产物与清理"
-        sub={
-          <div className="sub">
-            展开会话核对文件，勾选后可派回原会话或原 Agent。Trellis 不会删除文件。
-          </div>
-        }
-      >
+      <Title>
         <AgentSelect />
         <button
           className="btn"

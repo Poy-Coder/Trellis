@@ -263,7 +263,7 @@ nav button {
 .generic,
 .square,
 .dbIcon,
-.empty > span {
+.empty > .emptyIcon {
   display: inline-grid;
   place-items: center;
   border-radius: 10px;
@@ -352,7 +352,7 @@ nav button {
     gap: 2px;
   }
   .navScroll nav button {
-    height: clamp(28px, calc((100vh - 304px) / var(--nav-rows)), 42px);
+    height: clamp(28px, calc((100vh - 277px) / var(--nav-rows)), 42px);
   }
   .navScroll .sep {
     margin: 14px 25px 10px;
@@ -366,16 +366,10 @@ nav button {
     gap: 1px;
   }
   .navScroll nav button {
-    height: clamp(27px, calc((100vh - 252px) / var(--nav-rows)), 38px);
+    height: clamp(25px, calc((100vh - 228px) / var(--nav-rows)), 38px);
   }
   .navScroll .sep {
     margin-block: 9px 7px;
-  }
-  .sidebar .bottom button {
-    height: 36px;
-  }
-  .sidebar .bottom {
-    padding-bottom: 6px;
   }
   .sidebar .hubStatus {
     padding-block: 10px;
@@ -404,7 +398,8 @@ nav button:hover,
   background: var(--hover);
 }
 nav button.selected,
-nav button.selected svg {
+nav button.selected svg,
+.hubStatus.selected {
   background: var(--tint);
   color: var(--accent);
   font-weight: 600;
@@ -448,14 +443,35 @@ nav small {
   gap: 12px;
   font-size: 14px;
 }
-.bottom {
-  padding-bottom: 14px;
+.categoryStart {
+  margin-top: 10px;
+  position: relative;
+}
+.categoryStart::before {
+  content: '';
+  position: absolute;
+  inset: -6px 10px auto;
+  border-top: 1px solid var(--line);
+}
+.dormant:not(:hover) {
+  color: var(--muted);
+}
+.dormant:not(:hover) .logo {
+  opacity: 0.7;
+}
+.sources .sourceWarning {
+  margin-left: auto;
+  color: #bd5f17;
+}
+.sources .live {
+  color: #087a59;
+  font-weight: 600;
 }
 .hubStatus {
   flex-shrink: 0;
   gap: 11px;
   border-top: 1px solid var(--line);
-  padding: 18px 25px;
+  padding: 14px 25px;
   width: 100%;
   font-size: 13px;
 }
@@ -585,10 +601,26 @@ h2 {
   letter-spacing: 0;
   color: var(--muted);
 }
+.columns:has(.rail:empty) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.rail:empty {
+  display: none;
+}
+.headingSub {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
 .trendFilter {
+  margin: 24px 0 12px;
+  justify-content: space-between;
   font-size: 12px;
   color: var(--muted);
   gap: 10px;
+}
+.trendFilter h2 {
+  color: var(--text);
 }
 .trendFilter select {
   border-color: #e0e3eb;
@@ -614,7 +646,7 @@ h2 {
 }
 .agentCard {
   container-type: inline-size;
-  padding: 20px 22px 18px;
+  padding: 16px 20px;
   --chart: #7061ef;
   transition: box-shadow 0.18s;
 }
@@ -1033,13 +1065,13 @@ h2 {
   color: #454e65;
   font-size: 14px;
 }
-.empty > span {
+.empty > .emptyIcon {
   width: 44px;
   height: 44px;
   border-radius: 50%;
   margin-bottom: 5px;
 }
-.empty.success > span {
+.empty.success > .emptyIcon {
   background: #e4f8f1;
   color: #159970;
 }
@@ -1049,11 +1081,11 @@ h2 {
   font-size: 12px;
   gap: 5px;
 }
-.rail .empty > span {
+.rail .empty > .emptyIcon {
   width: 36px;
   height: 36px;
 }
-.rail .empty > span svg {
+.rail .empty > .emptyIcon svg {
   width: 21px;
 }
 .rail .empty strong {
@@ -1198,6 +1230,16 @@ em {
   grid-template-columns: minmax(0, 1fr);
   border-radius: 12px;
 }
+.projectList > .more,
+.board.suggestions > .more,
+.resumeGrid > .more {
+  grid-column: 1 / -1;
+}
+.lane > .more {
+  padding: 11px 3px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
 .laneTitle {
   position: sticky;
   top: 0;
@@ -1304,8 +1346,15 @@ em {
   padding: 0;
   min-height: 55px;
 }
+.localEndpoint {
+  color: var(--muted);
+  font-size: 12px;
+}
+.localEndpoint code {
+  white-space: nowrap;
+}
 .configRow {
-  padding: 17px 0;
+  padding: 12px 0;
   gap: 17px;
   border-top: 1px solid var(--line);
 }
@@ -1329,31 +1378,6 @@ em {
   min-height: 32px;
   padding: 0 12px;
 }
-.clientPicker {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  margin-bottom: 14px;
-}
-.clientPicker button {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  height: 49px;
-  font-weight: 500;
-  font-size: 13px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-}
-.clientPicker button:hover {
-  background: var(--hover);
-}
-.clientPicker button[aria-pressed='true'] {
-  border-color: var(--primary);
-  color: var(--accent);
-  background: var(--tint);
-}
 .clientSetup {
   background: #f8f9fc;
   border-radius: 12px;
@@ -1372,9 +1396,6 @@ em {
 .clientSetup code {
   color: #474f6b;
 }
-.clientSetup + h2 + button {
-  margin: 12px 0;
-}
 @media (max-width: 900px) {
   .configRow {
     flex-wrap: wrap;
@@ -1382,19 +1403,6 @@ em {
   .configRow > .grow {
     min-width: 145px;
   }
-}
-@media (max-width: 630px) {
-  .clientPicker {
-    grid-template-columns: 1fr 1fr;
-  }
-}
-.info p {
-  margin-bottom: 14px;
-}
-.info .line {
-  justify-content: space-between;
-  margin-top: 14px;
-  font-size: 13px;
 }
 .codeLine {
   background: #f6f7fb;
@@ -2291,7 +2299,6 @@ select.taskStatusSelect {
   height: 31px;
   font-size: 13px;
 }
-.extractHint,
 .pathHint {
   font-size: 13px;
   color: var(--muted);
@@ -2504,10 +2511,6 @@ main.manageMode {
   color: #a3a0c3;
   cursor: default;
 }
-.sendHelp {
-  font-size: 12px;
-  margin-right: 6px;
-}
 .privacy {
   display: flex;
   align-items: center;
@@ -2643,24 +2646,6 @@ main.manageMode {
   }
 }
 
-.detectedTotals {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 9px 11px;
-  border-radius: 9px;
-  font-size: 12px;
-  color: #584cbd;
-  background: #f4f2ff;
-  width: calc(100% - 36px);
-  margin: 0 18px 6px;
-}
-.detectedTotals span {
-  margin: 0 6px 0 auto;
-}
-.detectedTotals:hover {
-  background: var(--tint);
-}
 .taskEntry {
   position: relative;
   display: flex;

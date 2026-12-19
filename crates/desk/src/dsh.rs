@@ -12,16 +12,18 @@ use std::{fs, path::Path};
 #[path = "dsh_tasks.rs"]
 mod extraction;
 
-const INDEX: &str = ".dsh/storages/session_projcache/sessions";
+pub(crate) const MAX_PROJECTION_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(crate) fn index_dir() -> Result<std::path::PathBuf> {
+    Ok(trellis_local::client_paths::dsh()?.join("storages/session_projcache/sessions"))
+}
 
 pub fn scan() -> Result<Vec<Session>> {
-    let home = std::env::home_dir().context("找不到本机用户目录")?;
-    Ok(scan_dir(&home.join(INDEX), None)?.0)
+    Ok(scan_dir(&index_dir()?, None)?.0)
 }
 
 pub fn scan_work(hub: &Value) -> Result<(Vec<Session>, Vec<Extracted>)> {
-    let home = std::env::home_dir().context("找不到本机用户目录")?;
-    scan_dir(&home.join(INDEX), Some(hub))
+    scan_dir(&index_dir()?, Some(hub))
 }
 
 fn scan_dir(dir: &Path, hub: Option<&Value>) -> Result<(Vec<Session>, Vec<Extracted>)> {
@@ -79,8 +81,11 @@ fn scan_dir(dir: &Path, hub: Option<&Value>) -> Result<(Vec<Session>, Vec<Extrac
 }
 
 fn read<R: DeserializeOwned>(path: &Path) -> Option<Record<R>> {
-    let bytes = trellis_local::storage::read_limited(path, 4 * 1024 * 1024).ok()?;
-    Some(serde_json::from_slice::<Projection<R>>(&bytes).ok()?.record)
+    Some(
+        trellis_local::storage::read_json::<Projection<R>>(path, MAX_PROJECTION_BYTES)
+            .ok()?
+            .record,
+    )
 }
 
 fn visit<T>(
@@ -88,6 +93,9 @@ fn visit<T>(
     mut load: impl FnMut(&Path, &str) -> Option<T>,
     mut handle: impl FnMut(&str, T),
 ) -> Result<()> {
+    if !trellis_local::storage::directory(dir)? {
+        return Ok(());
+    }
     let entries = fs::read_dir(dir).context("未找到或无法读取 DSH 会话索引")?;
     let mut files = 0;
     let mut parsed = 0;
@@ -213,12 +221,12 @@ struct Navigation {
 /// DSH's Ctrl+K index hides child sessions. Only return a nonblank, persisted
 /// main session or a verified child's unique parent, never arbitrary input.
 pub fn navigation_id(session: &str) -> Option<String> {
-    let home = std::env::home_dir()?;
+    let home = trellis_local::client_paths::dsh().ok()?;
     let mut found = false;
     let mut parent = Vec::new();
     let mut main = false;
     visit(
-        &home.join(INDEX),
+        &index_dir().ok()?,
         |path, _| read::<Navigation>(path),
         |id, record| {
             let row = record.rows;
@@ -253,7 +261,11 @@ pub fn navigation_id(session: &str) -> Option<String> {
     let target = if main { session } else { &parent[0] };
     // Check native storage by metadata only. No path is constructed from
     // request data and no session file is opened.
-    for workspace in fs::read_dir(home.join(".dsh/sessions")).ok()?.flatten() {
+    let sessions = home.join("sessions");
+    if !crate::cli::directory(&sessions) {
+        return None;
+    }
+    for workspace in fs::read_dir(sessions).ok()?.flatten() {
         if !workspace.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
@@ -415,7 +427,10 @@ impl Record {
             state: state.into(),
             detail: parts.join(" · "),
             messages: None, // DSH counts turns, not messages.
-            hints: Default::default(),
+            hints: crate::sources::SessionHints {
+                child,
+                ..Default::default()
+            },
         })
     }
 }

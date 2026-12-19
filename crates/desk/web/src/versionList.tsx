@@ -1,3 +1,4 @@
+import { PagedList } from './pagedList'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   ArrowRight,
@@ -117,7 +118,6 @@ export function VersionList(props: Props) {
   const [format, setFormat] = useState('')
   const [view, setView] = useState<keyof typeof labels>('all')
   const [sort, setSort] = useState('completed')
-  const [limit, setLimit] = useState(20)
   const formatOf = (g: Family) => formatLabel(g.versions[0].file.document.ext)
   const found = families.filter((g) =>
     g.versions.some(
@@ -180,7 +180,6 @@ export function VersionList(props: Props) {
               aria-pressed={k === view}
               onClick={() => {
                 setView(k)
-                setLimit(20)
               }}
             >
               {labels[k]} {filtered.filter((g) => match(g, k)).length}
@@ -250,14 +249,16 @@ export function VersionList(props: Props) {
             名称相近仅供核对，最新修改不代表终稿。
           </span>
         </div>
-        {show.slice(0, limit).map((g, index) => (
-          <FamilyRow key={g.id} item={g} initial={index === 0} data={data} actions={props} />
-        ))}
-        {show.length > limit && (
-          <button className="more" onClick={() => setLimit(limit + 20)}>
-            继续显示 · 还有 {show.length - limit} 组
-          </button>
-        )}
+        <PagedList
+          items={show}
+          scope={JSON.stringify([view, query, source, format, sort])}
+          step={20}
+          unit="组"
+        >
+          {(g, index) => (
+            <FamilyRow key={g.id} item={g} initial={index === 0} data={data} actions={props} />
+          )}
+        </PagedList>
         {!show.length && (
           <Empty title="当前范围没有匹配的版本">
             <p>只检查已记录的文档和指定产物目录，保留业务日期，分开列出不同格式。</p>
@@ -369,7 +370,6 @@ function FamilyDetails({
   useEffect(() => {
     if (preview) previewRef.current?.scrollIntoView({ block: 'nearest' })
   }, [preview])
-  const [limit, more] = useState(24)
   const orders = (d.h.work_orders || []).filter(
     (o) => o.target.goal.kind === 'artifacts' && (!d.scope || o.target.agent === d.scope),
   )
@@ -479,161 +479,158 @@ function FamilyDetails({
           {error}
         </p>
       )}
-      {versions.slice(0, limit).map((v, i) => {
-        const f = v.file,
-          doc = f.document,
-          chosenNow = chosen.includes(v)
-        const order = occupied.get(f.id),
-          outcome = outcomes.get(f.id)
-        const n = sets.findIndex((group) => group.includes(f.id))
-        const open = expanded === f.id
-        const guard = guardLabel[doc.guard]
-        const src = f.sources[0]
-        return (
-          <div key={f.id} className={'dvFile' + (chosenNow ? ' chosen' : '')}>
-            <div className="dvFileLine">
-              <label className="dvPick">
-                <input
-                  type="checkbox"
-                  checked={chosenNow}
-                  aria-label={'选择版本 ' + f.name}
-                  disabled={!!order || (!chosenNow && chosen.length >= 16)}
-                  onChange={() =>
-                    pick(
-                      chosenNow
-                        ? selection.filter((x) => x !== f.id)
-                        : [...chosen.map((v) => v.file.id), f.id],
-                    )
-                  }
-                />
-              </label>
-              <button
-                className="dvName"
-                aria-expanded={open}
-                onClick={() => setExpanded(open ? '' : f.id)}
-                title={f.path}
-              >
-                <strong>{f.name}</strong>
-                <span className="dvTags">
-                  <span>
-                    {v.backup
-                      ? v.label === '备份目录'
-                        ? v.label
-                        : '备份或副本'
-                      : v.label || '未标版本'}
-                  </span>
-                  {i === 0 &&
-                    versions.length > 1 &&
-                    g.newest > 0 &&
-                    versions[1].file.modified_at !== f.modified_at && <span>最新修改</span>}
-                  {n >= 0 ? (
-                    <b>内容相同 · {n + 1}</b>
-                  ) : result && compared.includes(f.id) ? (
-                    <span>内容有差异</span>
-                  ) : null}
-                  {guard && <b className="held">{guard}</b>}
-                </span>
-              </button>
-              <button
-                className="dvOrigin"
-                onClick={() => setExpanded(open ? '' : f.id)}
-                title={src?.title}
-              >
-                <span>
-                  <Logo id={f.owner || src?.agent} size={15} />
-                  {f.owner ? d.agentName(f.owner) : f.shared ? '多个来源' : '来源未确认'}
-                </span>
-                <small className="ellipsis">
-                  {f.folder ? '目录补查 · 仅手动核对' : src?.title || usageLabel[doc.state]}
-                </small>
-              </button>
-              <span
-                className="dvSize"
-                title={f.size === null ? '' : f.size.toLocaleString('zh-CN') + ' 字节'}
-              >
-                {bytes(f.size)}
-                <small>{time(f.modified_at || undefined)}</small>
-              </span>
-              <div className="dvActions">
+      <PagedList items={versions} step={24} unit="份">
+        {(v, i) => {
+          const f = v.file,
+            doc = f.document,
+            chosenNow = chosen.includes(v)
+          const order = occupied.get(f.id),
+            outcome = outcomes.get(f.id)
+          const n = sets.findIndex((group) => group.includes(f.id))
+          const open = expanded === f.id
+          const guard = guardLabel[doc.guard]
+          const src = f.sources[0]
+          return (
+            <div key={f.id} className={'dvFile' + (chosenNow ? ' chosen' : '')}>
+              <div className="dvFileLine">
+                <label className="dvPick">
+                  <input
+                    type="checkbox"
+                    checked={chosenNow}
+                    aria-label={'选择版本 ' + f.name}
+                    disabled={!!order || (!chosenNow && chosen.length >= 16)}
+                    onChange={() =>
+                      pick(
+                        chosenNow
+                          ? selection.filter((x) => x !== f.id)
+                          : [...chosen.map((v) => v.file.id), f.id],
+                      )
+                    }
+                  />
+                </label>
                 <button
-                  className="textBtn"
-                  disabled={d.busy || !f.stamp}
-                  onClick={() =>
-                    d.save(
-                      'artifact-keep',
-                      { id: f.id, stamp: f.stamp, expected: !!f.kept, folder: f.folder },
-                      f.kept ? '已撤销手动保留' : '已保留这个文件位置',
-                    )
-                  }
-                >
-                  {f.kept ? '撤销保留' : '保留此份'}
-                </button>
-                <button
-                  className="ico"
-                  title="打开所在目录"
-                  aria-label={'打开版本目录 ' + f.name}
-                  disabled={!!actions.revealing}
-                  onClick={() => actions.reveal(f)}
-                >
-                  <FolderOpen size={16} />
-                </button>
-                <button
-                  className="ico"
-                  aria-label={'查看版本来源 ' + f.name}
+                  className="dvName"
                   aria-expanded={open}
                   onClick={() => setExpanded(open ? '' : f.id)}
+                  title={f.path}
                 >
-                  <ChevronDown size={15} />
+                  <strong>{f.name}</strong>
+                  <span className="dvTags">
+                    <span>
+                      {v.backup
+                        ? v.label === '备份目录'
+                          ? v.label
+                          : '备份或副本'
+                        : v.label || '未标版本'}
+                    </span>
+                    {i === 0 &&
+                      versions.length > 1 &&
+                      g.newest > 0 &&
+                      versions[1].file.modified_at !== f.modified_at && <span>最新修改</span>}
+                    {n >= 0 ? (
+                      <b>内容相同 · {n + 1}</b>
+                    ) : result && compared.includes(f.id) ? (
+                      <span>内容有差异</span>
+                    ) : null}
+                    {guard && <b className="held">{guard}</b>}
+                  </span>
                 </button>
+                <button
+                  className="dvOrigin"
+                  onClick={() => setExpanded(open ? '' : f.id)}
+                  title={src?.title}
+                >
+                  <span>
+                    <Logo id={f.owner || src?.agent} size={15} />
+                    {f.owner ? d.agentName(f.owner) : f.shared ? '多个来源' : '来源未确认'}
+                  </span>
+                  <small className="ellipsis">
+                    {f.folder ? '目录补查 · 仅手动核对' : src?.title || usageLabel[doc.state]}
+                  </small>
+                </button>
+                <span
+                  className="dvSize"
+                  title={f.size === null ? '' : f.size.toLocaleString('zh-CN') + ' 字节'}
+                >
+                  {bytes(f.size)}
+                  <small>{time(f.modified_at || undefined)}</small>
+                </span>
+                <div className="dvActions">
+                  <button
+                    className="textBtn"
+                    disabled={d.busy || !f.stamp}
+                    onClick={() =>
+                      d.save(
+                        'artifact-keep',
+                        { id: f.id, stamp: f.stamp, expected: !!f.kept, folder: f.folder },
+                        f.kept ? '已撤销手动保留' : '已保留这个文件位置',
+                      )
+                    }
+                  >
+                    {f.kept ? '撤销保留' : '保留此份'}
+                  </button>
+                  <button
+                    className="ico"
+                    title="打开所在目录"
+                    aria-label={'打开版本目录 ' + f.name}
+                    disabled={!!actions.revealing}
+                    onClick={() => actions.reveal(f)}
+                  >
+                    <FolderOpen size={16} />
+                  </button>
+                  <button
+                    className="ico"
+                    aria-label={'查看版本来源 ' + f.name}
+                    aria-expanded={open}
+                    onClick={() => setExpanded(open ? '' : f.id)}
+                  >
+                    <ChevronDown size={15} />
+                  </button>
+                </div>
               </div>
+              {(order || outcome) && (
+                <div className="dvTrail">
+                  {order && (
+                    <button
+                      className="textBtn"
+                      onClick={() => d.open({ type: 'order', id: order.id })}
+                    >
+                      工单 · {progress[order.status]}
+                    </button>
+                  )}
+                  {outcome && (
+                    <button
+                      className="textBtn"
+                      onClick={() => d.open({ type: 'order', id: outcome.order.id })}
+                    >
+                      原端说明 · {outcome.note}
+                    </button>
+                  )}
+                </div>
+              )}
+              {open && (
+                <div className="dvSource">
+                  <div className="dvRow">
+                    <strong>{usageLabel[doc.state]}</strong>
+                    <span>{f.assessment}</span>
+                  </div>
+                  <div className="dvRow">
+                    <span>{f.path}</span>
+                    <button className="textBtn" onClick={() => copy(f.path, d.toast)}>
+                      复制路径
+                    </button>
+                  </div>
+                  {f.folder ? (
+                    <span>目录补查只确认了文件位置，未找到能指向原 Agent 的记录。</span>
+                  ) : (
+                    actions.sources(f)
+                  )}
+                </div>
+              )}
             </div>
-            {(order || outcome) && (
-              <div className="dvTrail">
-                {order && (
-                  <button
-                    className="textBtn"
-                    onClick={() => d.open({ type: 'order', id: order.id })}
-                  >
-                    工单 · {progress[order.status]}
-                  </button>
-                )}
-                {outcome && (
-                  <button
-                    className="textBtn"
-                    onClick={() => d.open({ type: 'order', id: outcome.order.id })}
-                  >
-                    原端说明 · {outcome.note}
-                  </button>
-                )}
-              </div>
-            )}
-            {open && (
-              <div className="dvSource">
-                <div className="dvRow">
-                  <strong>{usageLabel[doc.state]}</strong>
-                  <span>{f.assessment}</span>
-                </div>
-                <div className="dvRow">
-                  <span>{f.path}</span>
-                  <button className="textBtn" onClick={() => copy(f.path, d.toast)}>
-                    复制路径
-                  </button>
-                </div>
-                {f.folder ? (
-                  <span>目录补查只确认了文件位置，未找到能指向原 Agent 的记录。</span>
-                ) : (
-                  actions.sources(f)
-                )}
-              </div>
-            )}
-          </div>
-        )
-      })}
-      {versions.length > limit && (
-        <button className="more" onClick={() => more(limit + 24)}>
-          还有 {versions.length - limit} 份
-        </button>
-      )}
+          )
+        }}
+      </PagedList>
       <div className="dvRow dvBar">
         <strong>已选 {chosen.length} 份</strong>
         {chosen.length > 0 ? (

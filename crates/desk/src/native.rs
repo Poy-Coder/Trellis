@@ -517,6 +517,51 @@ fn action(ui: &mut Ui, name: &str) -> bool {
     )
     .clicked()
 }
+fn relation_hints(ui: &mut Ui, d: &Value, q: &str, key: &str) {
+    let rows: Vec<_> = items(&d["relations"])
+        .iter()
+        .filter(|v| {
+            v[key].is_object()
+                && match_query(
+                    q,
+                    &[
+                        text(&v["current"]),
+                        text(&v[key]["text"]),
+                        text(&v[key]["name"]),
+                    ],
+                )
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    ui.collapsing(
+        format!(
+            "助手找到 {} 条{} · 仅供核对",
+            rows.len(),
+            if key == "project" {
+                "项目归属线索"
+            } else {
+                "可能的任务补充"
+            }
+        ),
+        |ui| {
+            for v in rows {
+                let prior = &v[key];
+                if let Some(name) = prior["name"].as_str() {
+                    ui.strong(format!("可能属于「{name}」"));
+                }
+                ui.label(text(&v["current"]));
+                ui.weak(format!(
+                    "{} · {}",
+                    time(prior["at"].as_i64().unwrap_or_default()),
+                    text(&prior["text"])
+                ));
+                ui.separator();
+            }
+        },
+    );
+}
 fn match_query(q: &str, texts: &[&str]) -> bool {
     q.is_empty() || texts.iter().any(|v| v.to_lowercase().contains(q))
 }
@@ -526,6 +571,7 @@ struct Screen {
     snapshot: Arc<Snapshot>,
     page: usize,
     query: String,
+    show_children: bool,
     notice: String,
     problem: String,
     tools: work::Tools,
@@ -538,7 +584,7 @@ const PAGES: [&str; 14] = [
     "工作任务",
     "会话记录",
     "派单记录",
-    "记忆与笔记",
+    "记忆与规则",
     "接入来源",
     "项目与收件箱",
     "交付物",
@@ -614,7 +660,6 @@ impl Screen {
                     Color32::LIGHT_GRAY,
                     format!("{} 个会话   ·   {} 个任务", sessions.len(), tasks.len()),
                 );
-                ui.colored_label(Color32::LIGHT_GRAY, "Rust 原生预览");
             });
         egui::CentralPanel::default()
             .frame(
@@ -675,7 +720,7 @@ impl Screen {
                         match self.page {
                             0 => self.pulse(ui, &snapshot, &mut send),
                             1 => self.tasks(ui, d, &q, &mut fits, &mut send),
-                            2 => self.sessions(ui, d, &q, &mut fits, &mut send),
+                            2 => self.sessions(ui, &snapshot, &q, &mut fits, &mut send),
                             3 => self.orders(ui, d, &q, &mut fits, &mut send),
                             4 => self.docs(ui, d, &q, &mut fits, &mut send),
                             5 => self.sources(ui, d, &q, &mut fits, &mut send),
@@ -748,9 +793,12 @@ impl Screen {
     ) {
         let h = &d["hub"];
         let tasks = items(&h["tasks"]);
+        if self.tools.project.is_empty() {
+            relation_hints(ui, d, q, "follow");
+        }
         for t in tasks.iter().chain(items(&d["extracted"])) {
             let agent = t["driver_agent"].as_str().unwrap_or(text(&t["agent"]));
-            let id = format!("auto:{}", json!([agent, t["session"], t["key"]]));
+            let id = crate::identity::auto_id(t);
             let key = t["id"].as_str().unwrap_or(&id);
             let flag = text(&d["local"]["flags"][key]);
             let paused = !d["local"]["pauses"][key].is_null();
@@ -802,16 +850,37 @@ impl Screen {
     fn sessions(
         &mut self,
         ui: &mut Ui,
-        d: &Value,
+        snapshot: &Snapshot,
         q: &str,
         fits: &mut impl FnMut() -> bool,
         send: &mut Option<Action>,
     ) {
+        let d = &snapshot.data;
         let h = &d["hub"];
         let sessions = items(&d["sessions"]);
-        let mut list: Vec<_> = sessions.iter().collect();
-        list.sort_by_cached_key(|s| std::cmp::Reverse((pinned(d, s), stamp(&s["updated_at"]))));
-        for s in list {
+        let list = &snapshot.report.sessions;
+        let children = list.iter().filter(|r| r.background).count();
+        let fold = q.is_empty() && children > 0 && children < list.len();
+        if fold
+            && ui
+                .link(format!(
+                    "{}子会话 {children}",
+                    if self.show_children {
+                        "收起"
+                    } else {
+                        "展开"
+                    }
+                ))
+                .clicked()
+        {
+            self.show_children = !self.show_children;
+            self.limit = 0;
+        }
+        for row in list {
+            if fold && !self.show_children && row.background {
+                continue;
+            }
+            let s = &sessions[row.index];
             let agent = text(&s["agent"]);
             if !match_query(q, &[agent, text(&s["workspace"]), text(&s["title"])]) || !fits() {
                 continue;
@@ -829,8 +898,8 @@ impl Screen {
                 );
                 ui.strong(text(&s["title"]));
                 ui.horizontal_wrapped(|ui| {
-                    let pin = pinned(d, s);
-                    if ui.button(if pin { "取消置顶" } else { "置顶" }).clicked() {
+                    let pin = row.pinned;
+                    if ui.button(if pin { "取消关注" } else { "关注" }).clicked() {
                         *send = Some(("pin", json!({"agent":agent,"session":s["id"],"value":!pin})))
                     }
                     if h["server"]["demo"] != true && ui.button("打开原端").clicked() {
@@ -841,19 +910,8 @@ impl Screen {
                     }
                     self.session_actions(ui, d, s, send);
                 });
-                let candidates = items(&d["extracted"])
-                    .iter()
-                    .filter(|t| {
-                        t["session"] == s["id"]
-                            && t["agent"] == agent
-                            && t["status"] != "done"
-                            && t["desk_ref"].is_string()
-                    })
-                    .filter(|t| {
-                        let key = format!("auto:{}", json!([agent, s["id"], t["key"]]));
-                        d["local"]["flags"][&key].is_null() && d["local"]["pauses"][&key].is_null()
-                    });
-                for t in candidates.take(3) {
+                for &index in &row.candidates {
+                    let t = &d["extracted"][index];
                     ui.horizontal_wrapped(|ui| {
                         self.dispatch(ui, t, agent, h);
                         ui.label(text(&t["title"]));
@@ -908,8 +966,9 @@ impl Screen {
         send: &mut Option<Action>,
     ) {
         let h = &d["hub"];
-        ui.label("记忆与规则 · 只读核对同来源同工作区中的相反指令、不同设置和明示期限。");
-        if d["checks_partial"]==true {ui.label("本轮已到检查上限，部分内容未核对。");}
+        if d["checks_partial"] == true {
+            ui.label("本轮已到检查上限，部分内容未核对。");
+        }
         for doc in items(&d["local"]["notes"])
             .iter()
             .chain(items(&d["rule_docs"]))
@@ -931,9 +990,15 @@ impl Screen {
                     ),
                 );
                 ui.push_id((text(&doc["id"]), text(&doc["source_id"]), title), |ui| {
-                    if doc["layer"]=="全局指令"{ui.strong(format!("规则文件 · {}",text(&doc["rel_path"])));}
-                    for alert in items(&doc["flags"]){
-                        ui.label(format!("第 {} 行 · {}",alert["line"],text(&alert["reason"])));
+                    if doc["layer"] == "全局指令" {
+                        ui.strong(format!("规则文件 · {}", text(&doc["rel_path"])));
+                    }
+                    for alert in items(&doc["flags"]) {
+                        ui.label(format!(
+                            "第 {} 行 · {}",
+                            alert["line"],
+                            text(&alert["reason"])
+                        ));
                     }
                     ui.collapsing(title, |ui| {
                         ui.label(body);
@@ -1198,9 +1263,4 @@ impl Screen {
             });
         }
     }
-}
-fn pinned(data: &Value, s: &Value) -> bool {
-    items(&data["local"]["marks"])
-        .iter()
-        .any(|m| m["session"] == s["id"] && m["agent"] == s["agent"] && m["pinned"] == true)
 }

@@ -33,7 +33,7 @@ pub(crate) struct Event<'a> {
     pub details: Option<&'a RawValue>,
 }
 pub(crate) fn operations(data: &[u8]) -> impl Iterator<Item = Event<'_>> {
-    serde_json::from_slice::<Record<Event>>(data)
+    trellis_local::storage::decode_json::<Record<Event>>(data)
         .ok()
         .and_then(|r| r.batch)
         .into_iter()
@@ -55,7 +55,8 @@ pub(crate) struct Message<'a> {
     pub id: &'a str,
     pub role: &'a str,
     pub content: Option<&'a RawValue>,
-    timestamp: Option<&'a RawValue>,
+    #[serde(default, deserialize_with = "crate::source_time::optional")]
+    pub timestamp: Option<DateTime<Utc>>,
     metadata: Option<Source<'a>>,
     message_kind: Option<&'a RawValue>,
     async_question_reply: Option<&'a RawValue>,
@@ -70,8 +71,5 @@ impl Message<'_> {
         self.message_kind.is_none()
             && self.async_question_reply.is_none()
             && self.metadata.as_ref().is_none_or(|m| m.source == "desktop")
-    }
-    pub(crate) fn time(&self) -> Option<DateTime<Utc>> {
-        serde_json::from_str(self.timestamp?.get()).ok()
     }
 }

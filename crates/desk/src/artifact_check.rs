@@ -110,8 +110,11 @@ fn enrich_with(
         (&state["extracted"], false),
     ] {
         for t in rows(list) {
-            let session = if reviewed { "" } else { field(t, "session") };
-            let id = format!("auto:{}", json!([t["agent"], session, t["key"]]));
+            let id = if reviewed {
+                crate::identity::review_id(t)
+            } else {
+                crate::identity::auto_id(t)
+            };
             let status = state["local"]["flags"][&id]
                 .as_str()
                 .filter(|s| *s != "hidden")
@@ -269,13 +272,7 @@ fn enrich_with(
         } else {
             "本机卷".to_string()
         };
-        let backup = [
-            "backup",
-            "备份",
-            "恢复点",
-            ".bak",
-            ".old",
-            "/backups/",
+        let reserved = [
             "/shared/",
             "/共享/",
             "/node_modules/",
@@ -283,9 +280,15 @@ fn enrich_with(
             "/.git/",
             "/交付/",
             "/客户/",
+            "/恢复点/",
         ]
         .iter()
         .any(|s| lower.contains(s));
+        let backup = reserved
+            || ["backup", "备份", "恢复点", ".bak", ".old"]
+                .iter()
+                .any(|s| lower.contains(s));
+        let unverified = incomplete || identity.is_none() || !f["modified_at"].is_string();
         let pin = pin_ref(path);
         let kept = manual.contains(pin.as_str());
         let (policy, reason) = if kept {
@@ -300,11 +303,7 @@ fn enrich_with(
             ("keep", "正式产物或交付副本，默认保留。")
         } else if f["kind"] == "script" {
             ("keep", "脚本可能仍被任务引用，保留并核对依赖。")
-        } else if identity.is_none()
-            || !f["modified_at"].is_string()
-            || owner.is_empty()
-            || incomplete
-        {
+        } else if unverified || owner.is_empty() {
             ("unknown", "文件标识、日期或来源不完整，仅供手动核实。")
         } else if lower.ends_with(".part") || lower.ends_with(".crdownload") {
             ("unknown", "下载可能尚未结束，请先确认。")
@@ -325,12 +324,7 @@ fn enrich_with(
             policy
         ]));
         let share_name = shareable(field(&f, "name"), 120);
-        let allowed = identity.is_some()
-            && supported(owner)
-            && !linked
-            && !incomplete
-            && share_name
-            && f["modified_at"].is_string();
+        let allowed = !unverified && supported(owner) && !linked && share_name;
         let mut extra = json!({"owner":owner,"thread":thread_id,"group_ref":group,"project":project,"disk":disk,
             "kept":kept,"system":!system.is_empty() && disk.eq_ignore_ascii_case(&system),"policy":policy,"candidate":policy=="candidate",
             "assessment":reason,"shared":shared,"share_name":share_name,"dispatchable":allowed,"stamp":stamp});
@@ -350,25 +344,13 @@ fn enrich_with(
             } else {
                 "unknown"
             };
-            let reserved = [
-                "/shared/",
-                "/共享/",
-                "/node_modules/",
-                "/toolchains/",
-                "/.git/",
-                "/交付/",
-                "/客户/",
-                "/恢复点/",
-            ]
-            .iter()
-            .any(|s| lower.contains(s));
             let guard = if kept {
                 "kept"
             } else if shared {
                 "shared"
             } else if protected {
                 "active"
-            } else if incomplete || identity.is_none() || !f["modified_at"].is_string() {
+            } else if unverified {
                 "incomplete"
             } else if reserved {
                 "reserved"

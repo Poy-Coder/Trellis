@@ -158,6 +158,7 @@ impl Screen {
         }
     }
     fn projects(&mut self, ui: &mut Ui, d: &Value, q: &str, send: &mut Option<Action>) {
+        relation_hints(ui, d, q, "project");
         let h = &d["hub"];
         ui.horizontal(|ui| {
             if action(ui, "新建项目") {
@@ -354,8 +355,7 @@ impl Screen {
         let active = view["learning"]["enabled"] == true;
         if view["choices"].is_array() {
             card(ui, |ui| {
-                ui.strong("工作经验助手 · Trellis 内置 Agent");
-                ui.label("从已验收的工作中提炼检查方法。新任务遇到相似风险时，给原执行端一条自检建议，交付后再核对有没有用上。");
+                ui.strong("工作经验助手");
                 ui.weak("只在原项目、原客户端试用。助手不能执行任务、代你验收或自行共享。");
                 let current = &view["learning"]["profile"];
                 if active {
@@ -366,8 +366,9 @@ impl Screen {
                             text(&current["model"]),
                             text(&current["base_url"])
                         ));
-                    } else {
-                        ui.label("所选配置已变更，调用已暂停，请重新选择。");
+                    }
+                    if view["learning"]["paused"] == true || !current.is_object() {
+                        ui.label("调用已暂停，请核对并重新选择模型。");
                     }
                     if view["learning"]["transfer"] != true {
                         ui.label("当前只复盘已验收任务。重新选择模型并确认后才会分析新派任务。");
@@ -383,8 +384,19 @@ impl Screen {
                         ));
                     }
                     let counts = &view["learning"]["counts"];
+                    let stats = &view["learning"]["recognition_stats"];
+                    if view["learning"]["recognition"] == true {
+                        ui.label(format!(
+                            "辅助识别 · 已核对 {} 项 · 失败 {} 项",
+                            stats["checked"].as_u64().unwrap_or_default(),
+                            stats["failed"].as_u64().unwrap_or_default()
+                        ));
+                    }
                     let n = |key: &str| counts[key].as_u64().unwrap_or(0);
-                    if n("unavailable") > 0 || checks["unavailable"].as_u64().unwrap_or(0) > 0 {
+                    if n("unavailable") > 0
+                        || checks["unavailable"].as_u64().unwrap_or(0) > 0
+                        || stats["unavailable"].as_u64().unwrap_or(0) > 0
+                    {
                         ui.label(
                             "模型配置无效或未通过身份验证。请检查原客户端配置，停用后重新选择。",
                         );
@@ -403,6 +415,22 @@ impl Screen {
                     }
                 }
                 let choices = items(&view["choices"]);
+                let key = egui::Id::unique("recognition-opt-in");
+                let mut recognition = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+                if ui
+                    .checkbox(&mut recognition, "辅助识别任务、项目与规则冲突")
+                    .changed()
+                {
+                    ui.data_mut(|d| d.insert_temp(key, recognition));
+                }
+                let extra = if recognition {
+                    "额外发送开启后 Codex 新请求短句，每条最多附同工作区 4 条过滤后的旧请求。规则仅发送动作类别。每天最多 2 批，计入总限额。只给线索，不修改归属和原文。"
+                } else {
+                    ""
+                };
+                if recognition {
+                    ui.weak(extra);
+                }
                 let ready = choices.iter().filter(|m| m["available"] == true).count();
                 ui.label(format!("找到 {} 个配置，{} 个可选择。只检查本机配置，未联网验证。可用顶部搜索筛选模型。",choices.len(),ready));
                 if ready == 0 {
@@ -413,10 +441,10 @@ impl Screen {
                         let (model,name,base)=(text(&m["model"]),text(&m["name"]),text(&m["base_url"]));
                         if !match_query(q,&[model,name,base]){continue;}
                         ui.horizontal_wrapped(|ui|{
-                            if current["id"]==m["id"] && view["learning"]["preflight"] == true {ui.colored_label(GREEN,"已选");}
+                            if current["id"]==m["id"] && view["learning"]["preflight"] == true && (view["learning"]["recognition"]==true)==recognition {ui.colored_label(GREEN,"已选");}
                             else if m["available"]!=true {ui.weak(text(&m["reason"]));}
                             else if ui.button("选用").clicked(){
-                                self.confirm=Some((format!("启用工作经验助手，使用 {name} 的 {model}？\n{base}\n新派任务会发送过滤后的任务摘要和本端方法原则。交付前还将对照启用后同项目原端最多 24 条已验收任务的过滤摘要，缺少证据时请原执行端补查一次。验收后会发送过滤后的摘要、执行回报、核验短句及适用方法。可能包含业务细节并产生费用。每 24 小时合计最多 12 次。只在原项目原端试用，不自动共享。切换将清空旧队列。"),("work-methods",json!({"action":"learning","enabled":true,"transfer":true,"preflight":true,"id":m["id"],"revision":m["revision"]}))));
+                                self.confirm=Some((format!("启用工作经验助手，使用 {name} 的 {model}？\n{base}\n新派任务会发送过滤后的任务摘要和本端方法原则。交付前还将对照启用后同项目原端最多 24 条已验收任务的过滤摘要，缺少证据时请原执行端补查一次。验收后会发送过滤后的摘要、执行回报、核验短句及适用方法。可能包含业务细节并产生费用。每 24 小时合计最多 12 次。只在原项目原端试用，不自动共享。切换将清空旧队列。{extra}"),("work-methods",json!({"action":"learning","enabled":true,"transfer":true,"recognition":recognition,"preflight":true,"id":m["id"],"revision":m["revision"]}))));
                             }
                             ui.strong(model);ui.label(name);ui.weak(base);
                         });
@@ -597,7 +625,6 @@ impl Screen {
     }
 
     fn discovery(&mut self, ui: &mut Ui, d: &Value, send: &mut Option<Action>) {
-        ui.label("选择本机记录，核对字段和预览后再保存映射。");
         ui.horizontal(|ui| {
             ui.label("来源名称");
             ui.text_edit_singleline(&mut self.tools.source);

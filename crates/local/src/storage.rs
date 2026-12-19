@@ -139,14 +139,48 @@ pub fn open_regular(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
-pub fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
+// Keep original bytes and same-handle metadata together. Version comparisons
+// and content hashes need the exact file, including a possible UTF-8 BOM.
+fn read_file(path: &Path, limit: u64) -> Result<(Vec<u8>, fs::Metadata)> {
     use std::io::Read;
     let file = open_regular(path)?;
-    ensure!(file.metadata()?.len() <= limit, "文件超过大小上限");
+    let meta = file.metadata()?;
+    ensure!(meta.len() <= limit, "文件超过大小上限");
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= limit, "文件读取时超过大小上限");
-    Ok(bytes)
+    Ok((bytes, meta))
+}
+
+pub fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    Ok(read_file(path, limit)?.0)
+}
+
+pub fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
+/// Strip one encoding marker only when decoding an individual file or
+/// complete JSONL row. Do not shift file offsets or change embedded text.
+pub fn decode_json<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> serde_json::Result<T> {
+    serde_json::from_slice(without_bom(bytes))
+}
+
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Result<T> {
+    Ok(decode_json(&read_limited(path, limit)?)?)
+}
+
+pub fn read_document(path: &Path, limit: u64) -> Result<(String, fs::Metadata)> {
+    let (mut bytes, meta) = read_file(path, limit)?;
+    let skip = bytes.len() - without_bom(&bytes).len();
+    if skip != 0 {
+        bytes.drain(..skip);
+    }
+    Ok((String::from_utf8(bytes)?, meta))
+}
+
+pub fn read_text(path: &Path, limit: u64) -> Result<String> {
+    Ok(read_document(path, limit)?.0)
 }
 
 /// Read an existing local SQLite snapshot without creating files in the client.
@@ -220,6 +254,32 @@ pub fn migrate(db: &Connection, steps: &[Migration]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_documents_accept_a_single_bom_without_changing_file_or_offsets() -> Result<()> {
+        let root = std::env::temp_dir().canonicalize()?;
+        let path = root.join(format!("trellis-{}.json", uuid::Uuid::new_v4()));
+        let text = "\"进度\u{feff}与交接\"";
+        for prefix in ["", "\u{feff}"] {
+            let raw = format!("{prefix}{text}");
+            let n = raw.len() as u64;
+            fs::write(&path, &raw)?;
+            let borrowed: &str = decode_json(raw.as_bytes())?;
+            assert_eq!(borrowed, "进度\u{feff}与交接");
+            assert_eq!(read_json::<String>(&path, n)?, borrowed);
+            let (doc, meta) = read_document(&path, n)?;
+            assert_eq!(doc, text);
+            assert_eq!(meta.len(), n);
+            assert!(read_text(&path, n - 1).is_err());
+            assert_eq!(read_limited(&path, n)?, raw.as_bytes());
+            assert_eq!(fs::read(&path)?, raw.as_bytes());
+        }
+        fs::write(&path, b"\xffinvalid")?;
+        assert!(read_text(&path, 512).is_err());
+        assert!(decode_json::<String>(b"\xef\xbb\xbf\xef\xbb\xbf\"x\"").is_err());
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
     #[test]
     fn failed_upgrade_rolls_back_and_newer_schema_is_not_downgraded() -> Result<()> {
         let db = Connection::open_in_memory()?;

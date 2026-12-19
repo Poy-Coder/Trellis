@@ -57,14 +57,14 @@ Trellis 还在成长。它能找回用过的工具，也能让 Agent 按共同�
 
 ## 下载与试用
 
-[Trellis v0.17.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.17.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/SHA256SUMS.txt) 核对文件。
+[Trellis v0.18.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.18.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.18.0/SHA256SUMS.txt) 核对文件。
 
 | 电脑 | 下载文件 |
 | --- | --- |
-| Windows x64 安装与升级，推荐 | [Trellis-v0.17.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-windows-x64-setup.exe) |
-| Windows x64 便携版 | [Trellis-v0.17.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-windows-x64.zip) |
-| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.17.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-macos-arm64.zip) |
-| Intel Mac，macOS 14 或更新 | [Trellis-v0.17.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-macos-x86_64.zip) |
+| Windows x64 安装与升级，推荐 | [Trellis-v0.18.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.18.0/Trellis-v0.18.0-windows-x64-setup.exe) |
+| Windows x64 便携版 | [Trellis-v0.18.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.18.0/Trellis-v0.18.0-windows-x64.zip) |
+| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.18.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.18.0/Trellis-v0.18.0-macos-arm64.zip) |
+| Intel Mac，macOS 14 或更新 | [Trellis-v0.18.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.18.0/Trellis-v0.18.0-macos-x86_64.zip) |
 
 **先试试交接。** Windows 在程序目录运行 `.\Trellis.exe --demo`，macOS 运行 `open -a Trellis --args --demo`。打开「任务看板」，点一条任务，选择「生成交接工单」。演示模式跳过真实客户端扫描。
 
@@ -116,7 +116,7 @@ MyAgents、DeepSeek Harness（DSH）、Codex、Claude Code、Gemini CLI、OpenCo
 | 其他客户端 | 接入助手映射本地文件，或使用 [JSON 上报](docs/SESSION_FEED.md) | 按来源提供的标识手动定位 |
 | 支持 MCP 的 Agent | [连接本机 Hub](docs/INTEGRATION.md)，主动上报进度和提交记忆建议 | 取决于执行客户端 |
 
-八个内置来源均支持本地只读识别和离线图标。在「接入设置 → 接入说明」查看默认路径和可选 MCP 配置。命令行客户端请在原项目目录运行恢复命令。[WorkBuddy 和豆包工作接入说明](docs/INTEGRATION.md#workbuddy-和豆包工作)列出两种系统的目录、手动指定位置的方法和云端限制。
+八个内置来源均支持本地只读识别和离线图标。在「接入设置 → 接入说明」查看默认路径和可选 MCP 配置。使用[自定义数据目录](docs/INTEGRATION.md#自定义目录)时请一并重启桌面端和 Hub。命令行客户端请在原项目目录运行恢复命令。[WorkBuddy 和豆包工作接入说明](docs/INTEGRATION.md#workbuddy-和豆包工作)列出两种系统的目录、手动指定位置的方法和云端限制。
 
 macOS 上，Codex 和 WorkBuddy 可请求打开原会话，MyAgents、DSH 和豆包工作会尝试唤起客户端，随后可复制搜索词手动定位。
 

@@ -1,3 +1,4 @@
+import { sourceKey, sessionKey } from './identity.ts'
 import type { Desk, Doc, Job, Task, Panel, Session } from './store'
 
 export const kinds = {
@@ -228,7 +229,7 @@ function projectRecords(
   // evidence for a suggestion. Shared portfolios and conflicting IDs veto it.
   const shared = new Map<string, Set<string>>()
   const assigned = new Map<string, Set<string>>()
-  const bySession = new Map(sessions.map((s) => [JSON.stringify([s.agent, s.id]), s]))
+  const bySession = new Map(sessions.map((s) => [sessionKey(s), s]))
   for (const s of sessions) {
     const root = rootPath(s.workspace || '')
     if (
@@ -246,7 +247,7 @@ function projectRecords(
     shared.get(root)!.add(s.agent)
   }
   for (const t of tasks) {
-    const s = bySession.get(JSON.stringify([t.driver_agent, t.session_ref]))
+    const s = bySession.get(sourceKey(t.driver_agent, t.session_ref))
     if (!s || !t.project_id) continue
     const k = rootPath(s.workspace || '')
     if (!assigned.has(k)) assigned.set(k, new Set())
@@ -354,7 +355,7 @@ function projectRecords(
   const linked = new Map<string, string[]>()
   for (const t of tasks) {
     if (!t.driver_agent || !t.session_ref) continue
-    const key = JSON.stringify([t.driver_agent, t.session_ref])
+    const key = sourceKey(t.driver_agent, t.session_ref)
     if (!linked.has(key)) linked.set(key, [])
     linked.get(key)!.push(t.title)
   }
@@ -367,7 +368,7 @@ function projectRecords(
       !Number.isFinite(Date.parse(e.at))
     )
       continue
-    const k = JSON.stringify([e.agent, e.session])
+    const k = sourceKey(e.agent, e.session)
     const items = intents.get(k) || []
     items.push(e)
     intents.set(k, items)
@@ -381,12 +382,12 @@ function projectRecords(
     )
       continue
     const name = projectName(folderName(s.workspace))
-    const titles = linked.get(JSON.stringify([s.agent, s.id])) || []
+    const titles = linked.get(sessionKey(s)) || []
     const root = rootPath(s.workspace)
     const key = scope(s.agent, s.workspace)
     if (!name || (assigned.get(root)?.size || 0) > 1) continue
     const ref: UpkeepRef = { kind: 'session', agent: s.agent, id: s.id }
-    const direct = intents.get(JSON.stringify([s.agent, s.id])) || []
+    const direct = intents.get(sessionKey(s)) || []
     for (const hint of direct) {
       const value = hint.text.trim()
       if (!value.includes(name) && !/(?:这个|该|本)项目/.test(value)) continue
@@ -647,10 +648,7 @@ export function collectUpkeep(
       if (match) for (const r of projectSources.get(match.id) || []) attach(r)
     }
     const ids = new Set(links.filter((r) => r.kind === 'project').map((r) => r.id))
-    const thread = (agent: string, id: string) => JSON.stringify([agent, id])
-    const threads = new Set(
-      links.filter((r) => r.kind === 'session').map((r) => thread(r.agent, r.id)),
-    )
+    const threads = new Set(links.filter((r) => r.kind === 'session').map((r) => sessionKey(r)))
     const hasMemory = (r?: UpkeepRef) => !!r && links.some((v) => sameRef(v, r))
     const roots = new Set<string>()
     const sameName = new Set<string>()
@@ -660,7 +658,7 @@ export function collectUpkeep(
           continue
         const root = unit(s.agent, rootPath(s.workspace))
         if (s.agent === u.agent) sameName.add(root)
-        if (threads.has(thread(s.agent, s.id))) roots.add(root)
+        if (threads.has(sessionKey(s))) roots.add(root)
       }
       for (const ref of u.refs) {
         if (ref.kind !== 'memory' || !ref.workspace || ref.agent !== u.agent) continue
@@ -685,7 +683,7 @@ export function collectUpkeep(
         (title.startsWith(u.title) &&
           /^\s*(?:修复|升级|迭代|部署|发版|回归|打包|维护|上线)/.test(title.slice(u.title.length))))
     function attachSession(s: Session) {
-      threads.add(thread(s.agent, s.id))
+      threads.add(sessionKey(s))
       attach({ kind: 'session', id: s.id, agent: s.agent })
     }
     for (const s of sessions) {
@@ -711,7 +709,7 @@ export function collectUpkeep(
       return { t, agent, direct, origin }
     })
     for (const { t, agent, direct, origin } of work) {
-      if (!direct && !origin.some((s) => threads.has(thread(s.agent, s.id)))) continue
+      if (!direct && !origin.some((s) => threads.has(sessionKey(s)))) continue
       related.add(t.id)
       if (t.continuation?.memory) attach(t.continuation.memory)
       if (!ids.has(t.project_id)) attach({ kind: 'task', id: t.id, agent })
@@ -719,7 +717,7 @@ export function collectUpkeep(
     for (const m of docs) {
       if (
         (m.task && related.has(m.task)) ||
-        (m.session && threads.has(thread(m.source_id, m.session)))
+        (m.session && threads.has(sourceKey(m.source_id, m.session)))
       )
         attach(memoryRef(m))
     }

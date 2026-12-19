@@ -1,3 +1,4 @@
+import { sessionKey, sourceKey } from './identity'
 import type { Data, Task } from './store'
 import { pathKey, personalCheck } from './evidence'
 import type { Observation } from './autoReview'
@@ -57,9 +58,9 @@ export function localDeliveries(
   collect: (t: Task, e: Observation) => void,
 ) {
   if (!data.activity?.deliveries?.length || data.activity.delivery_error) return
-  const sessions = new Map(data.sessions.map((s) => [JSON.stringify([s.agent, s.id]), s.workspace]))
+  const sessions = new Map(data.sessions.map((s) => [sessionKey(s), s.workspace]))
   const path = (t: Task) =>
-    sessions.get(JSON.stringify([t.driver_agent, t.session_ref])) ||
+    sessions.get(sourceKey(t.driver_agent, t.session_ref)) ||
     t.continuation?.review?.workspace ||
     ''
   const handled = new Set<string>()

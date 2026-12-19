@@ -1,3 +1,4 @@
+import { sourceKey, sessionKey } from './identity'
 import { independent } from './execution'
 import { watchId } from './projectLinks'
 import type { Alert, Data, Session, Task } from './store'
@@ -33,7 +34,6 @@ type Inputs = {
 
 const priority = (t?: Task) => ({ urgent: 4, high: 3, medium: 2, low: 1 })[t?.priority || ''] || 0
 const byDate = (a: string, b: string) => (Date.parse(b) || 0) - (Date.parse(a) || 0)
-const sessionId = (agent?: string, id?: string) => JSON.stringify([agent, id])
 const day = 86_400_000
 
 function cause(a: Alert) {
@@ -102,7 +102,7 @@ const weight = (a: Alert) =>
 export function buildPlan(input: Inputs, now = Date.now()) {
   const { data, recent, sessions, alerts, taskAgent, sessionTasks, taskSessions } = input
   const tasks = new Map(recent.map((t) => [t.id, t]))
-  const threads = new Map(sessions.map((s) => [sessionId(s.agent, s.id), s]))
+  const threads = new Map(sessions.map((s) => [sessionKey(s), s]))
   const pending = new Map<string, (Task | undefined)[]>()
   const unlock = new Map<string, number>()
   for (const dep of data.hub.task_dependencies || []) {
@@ -124,7 +124,7 @@ export function buildPlan(input: Inputs, now = Date.now()) {
     const p = a.panel
     let task = p.type === 'task' || p.type === 'pause' ? tasks.get(p.id!) : undefined
     if (p.type === 'session' && a.rank !== 4) {
-      const s = threads.get(sessionId(p.agent, p.sid))
+      const s = threads.get(sourceKey(p.agent, p.sid))
       if (s && !s.multipleTopics) {
         const linked = sessionTasks(s)
         const t = linked[0]
@@ -257,7 +257,7 @@ export function buildPlan(input: Inputs, now = Date.now()) {
     for (const ref of upkeepRefs(u)) if (ref.kind === 'task') retained.add(ref.id)
   }
   const pinned = new Set(
-    data.local.marks.filter((m) => m.pinned).map((m) => sessionId(m.agent, m.session)),
+    data.local.marks.filter((m) => m.pinned).map((m) => sourceKey(m.agent, m.session)),
   )
   const dependencies = new Set(
     (data.hub.task_dependencies || []).flatMap((dep) => [dep.task_id, dep.depends_on_task_id]),
@@ -312,17 +312,16 @@ export function buildPlan(input: Inputs, now = Date.now()) {
       !t.proof &&
       !t.fileUpdate &&
       !tracked.has(watchId(t)) &&
-      !pinned.has(sessionId(only.agent, only.id)) &&
+      !pinned.has(sessionKey(only)) &&
       Date.parse(only.updated_at) >= Date.parse(t.updated_at)
     )
-      requestThreads.set(t.id, sessionId(only.agent, only.id))
+      requestThreads.set(t.id, sessionKey(only))
     if (!(now - Date.parse(t.updated_at) >= 30 * day)) continue
     if ([t.proof?.at, t.fileUpdate?.at].some((at) => at && now - Date.parse(at) < 30 * day))
       continue
     if (
       refs.some(
-        (s) =>
-          pinned.has(sessionId(s.agent, s.id)) || ['active', 'waiting', 'failed'].includes(s.state),
+        (s) => pinned.has(sessionKey(s)) || ['active', 'waiting', 'failed'].includes(s.state),
       )
     )
       continue
@@ -342,7 +341,7 @@ export function buildPlan(input: Inputs, now = Date.now()) {
       !['doing', 'todo'].includes(t.status)
     )
       return false
-    const thread = threads.get(sessionId(t.driver_agent, t.session_ref))
+    const thread = threads.get(sourceKey(t.driver_agent, t.session_ref))
     if (thread && ['active', 'waiting', 'failed'].includes(thread.state)) return false
     return !taskSessions(t).some((s) => s.state === 'active' && s.agent === taskAgent(t))
   }

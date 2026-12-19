@@ -45,9 +45,26 @@
 
 ## 只读查看
 
-MyAgents、DSH、Codex、Claude Code、Gemini CLI、OpenCode、WorkBuddy 和豆包工作已内置适配器。它们在「接入设置」中默认可见，首次本地识别不需要 MCP，也不会启动客户端。第一次使用可打开一段已知会话，在工作台核对标题、来源与更新时间。新客户端可指定本地文件或目录，在接入助手中试读 JSON、JSONL、标准 SQLite 或 UTF-8 文本。核对标题、编号、状态与所属会话，再保存映射。
+MyAgents、DSH、Codex、Claude Code、Gemini CLI、OpenCode、WorkBuddy 和豆包工作已内置适配器。它们在「接入设置」中默认可见，首次本地识别不需要 MCP，也不会启动客户端。第一次使用可打开一段已知会话，在工作台核对标题、来源与更新时间。新客户端可指定本地文件或目录，在接入助手中试读 JSON、JSONL、标准 SQLite 或 UTF-8 文本。核对标题、编号、状态与所属会话，再保存映射。本地读取 JSON、JSONL 时兼容带或不带 BOM 的 UTF-8 文件，不会改写原件。
 
 把识别出的任务关联到中枢任务后，后续查询和交接可以沿关联返回源记录。字段不全、同名会话或客户端格式变更时，先核对任务详情里的依据。详见[读取范围、映射和原会话定位](DESKTOP.md)。
+
+### 自定义目录
+
+Trellis 按启动进程的环境变量选择数据目录。改动后从托盘或程序坞退出工作台，连同后台 Hub 一起重启。优先使用绝对路径。留空沿用默认位置，指定路径不可读时不会再尝试其他账号。
+
+| 客户端 | 环境变量 | 指向的位置 |
+| --- | --- | --- |
+| MyAgents | `MYAGENTS_HOME` | 含 `sessions.json` 或 `sessions-v2` 的目录，默认 `~/.myagents` |
+| DSH | `TRELLIS_DSH_HOME` | 含 `storages` 的目录，默认 `~/.dsh` |
+| Codex | `CODEX_HOME` | 含 `state_*.sqlite` 或 `session_index.jsonl` 的目录，默认 `~/.codex` |
+| Claude Code | `CLAUDE_CONFIG_DIR` | 含 `projects` 的目录，默认 `~/.claude` |
+| Gemini CLI | `GEMINI_CLI_HOME` | `.gemini` 的上级目录，也可直接指定 `.gemini` |
+| OpenCode | `XDG_DATA_HOME`、`XDG_CONFIG_HOME` | 分别在其 `opencode` 子目录找会话库和配置，默认位于 `~/.local/share`、`~/.config` 下 |
+| WorkBuddy | `TRELLIS_WORKBUDDY_HOME` | 含 `workbuddy.db` 的目录，默认 `~/.workbuddy` |
+| 豆包工作 | `TRELLIS_DOUBAO_HOME` | 选定配置的 `workspace` 或 `.sessions`，见下表 |
+
+OpenCode 可用 `OPENCODE_DB` 指定数据库绝对路径，或给出相对数据目录下 `opencode` 的文件名。设为 `:memory:` 时跳过会话库。
 
 ## WorkBuddy 和豆包工作
 
@@ -59,13 +76,13 @@ MyAgents、DSH、Codex、Claude Code、Gemini CLI、OpenCode、WorkBuddy 和豆�
 | 豆包工作独立客户端 | `%LOCALAPPDATA%\DoubaoWork\User Data` 或 `%APPDATA%\DoubaoWork` | `~/Library/Application Support/DoubaoWork` |
 | 豆包电脑版的工作模式 | `%LOCALAPPDATA%\Doubao\User Data` 或 `%APPDATA%\Doubao` | `~/Library/Application Support/Doubao` |
 
-**WorkBuddy** 会话以 `workbuddy.db` 为准。切换到自定义目录时，将 `TRELLIS_WORKBUDDY_HOME` 设为包含此文件的绝对目录。点「打开原会话」时，Trellis 会先核对本地索引，再请求客户端打开 `workbuddy://chat/<会话编号>`。此链接取决于客户端版本和注册情况。如果没有定位成功，可在 [WorkBuddy 全局搜索](https://www.workbuddy.cn/docs/workbuddy/Task-Management)中查找原标题。
+**WorkBuddy** 会话以 `workbuddy.db` 为准。点「打开原会话」时，Trellis 会先核对本地索引，再请求客户端打开 `workbuddy://chat/<会话编号>`。此链接取决于客户端版本和注册情况。如果没有定位成功，可在 [WorkBuddy 全局搜索](https://www.workbuddy.cn/docs/workbuddy/Task-Management)中查找原标题。
 
-**豆包工作** 覆盖[官方介绍的两种桌面入口](https://www.bytedance.com/newsroom/introducing-doubao-work?locale=zh)。按[火山引擎目录说明](https://docs.volcengine.com/docs/agent-toolkit/force-skill-installation-guide?lang=zh)，独立端从配置目录下的 `.doubaowork/agent_mode/workspace/.sessions` 读取。在豆包内使用工作模式时，对应目录是 `.doubao/agent_mode/workspace/.sessions`。支持默认配置、`Profile 2` 等编号配置和数字目录。多个本地配置可能同时出现在工作台。要限定到某个配置，请将 `TRELLIS_DOUBAO_HOME` 设为该配置中 `workspace` 或 `.sessions` 的绝对路径。相同会话编号取最近更新的一份。
+**豆包工作** 覆盖[官方介绍的两种桌面入口](https://www.bytedance.com/newsroom/introducing-doubao-work?locale=zh)。按[火山引擎目录说明](https://docs.volcengine.com/docs/agent-toolkit/force-skill-installation-guide?lang=zh)，独立端从配置目录下的 `.doubaowork/agent_mode/workspace/.sessions` 读取。在豆包内使用工作模式时，对应目录是 `.doubao/agent_mode/workspace/.sessions`。支持默认配置、`Profile 2` 等编号配置和数字目录。多个本地配置可能同时出现在工作台。相同会话编号取最近更新的一份。
 
 豆包工作只读取本地工作记录。普通聊天、仅在云端或飞书中的记录不在读取范围内。点击原会话会尝试打开来源客户端，请切换到创建任务的账号，用界面提供的原标题查找。交接时使用文本工单。Trellis 不会把工单自动发给客户端。
 
-自定义目录通过启动 Trellis 的进程环境传入。设置后请从托盘或程序坞完全退出并重新启动。指定无效目录后不会回退到其他账号。若旧上报使用 `workbuddy` 或 `doubao`，请先更换上报标识和文件名，避免与内置来源冲突。
+若旧上报使用 `workbuddy` 或 `doubao`，请先更换上报标识和文件名，避免与内置来源冲突。
 
 ## 连接 MCP
 
@@ -73,6 +90,8 @@ MyAgents、DSH、Codex、Claude Code、Gemini CLI、OpenCode、WorkBuddy 和豆�
 2. 正式版在「接入设置」选择对应来源的「接入说明」，点「复制私密 MCP 配置」。复制操作会使用系统剪贴板，请注意剪贴板历史和跨设备同步。配置只用于选定的客户端。若后台仍是旧版 Hub，请先重新启动配套的新版 Hub。
    每个客户端使用自己的令牌。Hub 保存摘要，签发时只提供一次配置。再次获取需要确认重新生成，旧令牌随即失效。撤销接入后，未认领的授权会取消，已认领的任务可在看板单独释放。
 3. 保存前备份客户端设置，保留其他已启用的 MCP 服务。重新载入配置或启动新会话。请用精确的回环地址 `127.0.0.1`。Hub 只接受本机原生客户端，浏览器来源的请求会被拒绝。
+
+Hub 接受 `/mcp` 和 `/mcp/`。使用 [`initialize` 握手](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)的客户端可协商 `2025-03-26`、`2025-06-18`、`2025-11-25`。`2026-07-28` 客户端可用 [`server/discover`](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) 查询能力，每次请求在 `params._meta` 里注明版本和客户端能力，并按 [Streamable HTTP 规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)发送匹配的版本、方法和工具名请求头。两种方式均使用已签发的独立令牌，协议发现不改变任务授权。
 
 | 客户端 | 如何应用工作台生成的配置 |
 | --- | --- |

@@ -404,7 +404,7 @@ fn scan_myagents(
     new_docs: &mut usize,
     unreadable: &mut usize,
 ) -> Result<MyAgentsScan> {
-    let home = env_home("MYAGENTS_HOME", ".myagents");
+    let home = trellis_local::client_paths::myagents()?;
     let mut workspaces: BTreeSet<PathBuf> = BTreeSet::new();
 
     // Deserialize only the workspace references. Never report config contents.
@@ -424,12 +424,7 @@ fn scan_myagents(
             *unreadable += 1;
             false
         }) {
-            let settings = storage::read_limited(&config, MAX_FILE_BYTES)
-                .ok()
-                .and_then(|b| {
-                    serde_json::from_slice::<Local>(b.strip_prefix(&[239, 187, 191]).unwrap_or(&b))
-                        .ok()
-                });
+            let settings = storage::read_json::<Local>(&config, MAX_FILE_BYTES).ok();
             if let Some(local) = settings {
                 for path in local.agents.into_iter().filter_map(|a| a.path).take(256) {
                     match storage::directory(&path) {
@@ -509,13 +504,10 @@ fn scan_myagents(
 }
 
 fn read_markdown(path: &Path, unreadable: &mut usize) -> Option<String> {
-    match storage::read_limited(path, MAX_FILE_BYTES)
-        .ok()
-        .and_then(|v| String::from_utf8(v).ok())
-    {
-        Some(text) if text.trim().is_empty() => None,
-        Some(text) => Some(text),
-        None => {
+    match storage::read_text(path, MAX_FILE_BYTES) {
+        Ok(text) if text.trim().is_empty() => None,
+        Ok(text) => Some(text),
+        Err(_) => {
             *unreadable += 1;
             None
         }
@@ -554,7 +546,7 @@ fn myagents_memory_files(workspace: &Path, unreadable: &mut usize) -> Vec<PathBu
 }
 
 fn scan_codex(conn: &Connection, new_docs: &mut usize, unreadable: &mut usize) -> Result<()> {
-    let home = env_home("CODEX_HOME", ".codex");
+    let home = trellis_local::client_paths::codex()?;
 
     let db_path = home.join("memories_1.sqlite");
     if !storage::directory(&home)? {
@@ -902,14 +894,6 @@ fn ingest_candidate(conn: &Connection, source_id: &str, candidate: Candidate) ->
 
 fn latest_count(conn: &Connection, source_id: &str) -> Result<i64> {
     Ok(conn.query_row("SELECT COUNT(*) FROM (SELECT workspace,rel_path FROM memory_docs WHERE source_id=?1 GROUP BY workspace,rel_path)",[source_id],|r|r.get(0))?)
-}
-
-fn env_home(variable: &str, default_folder: &str) -> PathBuf {
-    if let Some(value) = std::env::var_os(variable).filter(|v| !v.is_empty()) {
-        return PathBuf::from(value);
-    }
-    let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(default_folder)
 }
 
 fn has_markdown_ext(path: &Path) -> bool {

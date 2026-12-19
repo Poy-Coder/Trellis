@@ -1,6 +1,6 @@
+import { sourceKey } from './identity'
 import { WorkHistory } from './workPulse'
 import { watchRun } from './followThrough'
-import { DispatchButton } from './common'
 import './connect.css'
 import { guidance } from './workSignals'
 import { OrderReview, WorkAction } from './workOrders'
@@ -9,9 +9,10 @@ import { Handoff } from './handoff'
 import { CapabilityDetail, TaskCapabilities } from './capabilities'
 import { Checkpoint } from './focus'
 import { ReplyDraft } from './reply'
-import { clients, customMcp, manualLookup, resumeCommand } from './clients'
+import { clients, supportsMcp, customMcp, manualLookup, resumeCommand } from './clients'
 import { Discover } from './discover'
-import { PausePanel, FollowTools } from './resume'
+import { PausePanel } from './resume'
+import { FollowTools, OpenSession } from './taskActions'
 import { TaskProject, SessionProjects, ThreadView, TrackEditor } from './projects'
 import { clearsHubState } from './taskStatus'
 import { UpkeepDetail, UpkeepAction } from './upkeep'
@@ -23,7 +24,6 @@ import {
   X,
   ArrowLeft,
   ArrowRight,
-  ArrowUpRight,
   EyeOff,
   Copy,
   Plus,
@@ -65,7 +65,18 @@ import {
   jobStatus,
   matches,
 } from './store'
-import { Logo, DocRow, TaskRow, Progress, Empty, Filter, Section, State } from './common'
+import {
+  AgentOptions,
+  DispatchButton,
+  Logo,
+  DocRow,
+  TaskRow,
+  Progress,
+  Empty,
+  Filter,
+  Section,
+  State,
+} from './common'
 
 const headings = {
   capability: '能力详情',
@@ -262,8 +273,8 @@ type JumpResult = { mode: string; message: string; term?: string; parent?: boole
 // A panel can be revisited with Back. Only a fresh user click may start navigation.
 const attempts = new WeakMap<Panel, Promise<JumpResult>>()
 function Locate({ p }: { p: Panel }) {
-  const { sessions, h, agentName, open } = useDesk()
-  const s = sessions.find((s) => s.agent === p.agent && s.id === p.sid)
+  const { sessionBy, h, agentName, open } = useDesk()
+  const s = sessionBy(p.agent, p.sid)
   const [result, set] = useState<JumpResult>()
   const ready = !!s
   useEffect(() => {
@@ -273,7 +284,7 @@ function Locate({ p }: { p: Panel }) {
       const manual = h.server.demo
         ? '演示模式不会打开本机客户端。'
         : !clients.get(p.agent)?.locate
-          ? '来源未提供桌面跳转，可复制会话 ID 在原客户端查找。'
+          ? '请在原客户端按会话 ID 查找。'
           : ''
       attempts.set(
         p,
@@ -305,7 +316,7 @@ function Locate({ p }: { p: Panel }) {
           <strong>{agentName(s.agent)}</strong>
         </div>
         <h3>{originalTitle(s)}</h3>
-        <p>在原项目目录打开终端，复制并运行下方命令，即可接续这段会话。Trellis 不会执行命令。</p>
+        <p>在原项目目录的终端运行此命令。</p>
         <Code text={command} />
         {s.workspace && (
           <>
@@ -344,19 +355,6 @@ function Locate({ p }: { p: Panel }) {
         </button>
       </div>
     </>
-  )
-}
-function OpenSession({ s, compact = false }: { s: Session; compact?: boolean }) {
-  const { open } = useDesk()
-  return (
-    <button
-      className={compact ? 'ico' : 'btn primary'}
-      title="打开原会话"
-      onClick={() => open({ ...sessionPanel(s), type: 'locate' })}
-    >
-      {!compact && '打开原会话'}
-      <ArrowUpRight size={16} />
-    </button>
   )
 }
 function JobDetail({ p }: { p: Panel }) {
@@ -425,16 +423,16 @@ function JobDetail({ p }: { p: Panel }) {
       <div className="group">
         <Section title="客户端任务 ID" />
         <Code text={j.id} />
-        <p>只读同步。计划启用时仍可能未到执行时间。请在原客户端调整执行计划。</p>
+        <p>请在原客户端调整执行计划。</p>
       </div>
     </>
   )
 }
 function SessionDetail({ p }: { p: Panel }) {
   const { sessionJobs, go, toggleSeen, work } = useDesk()
-  const { sessions, agentName, pinned, seen, save, open, docs, sessionTasks, explicit, busy } =
+  const { sessionBy, agentName, pinned, seen, save, open, docs, sessionTasks, explicit, busy } =
     useDesk()
-  const s = sessions.find((s) => s.agent === p.agent && s.id === p.sid)
+  const s = sessionBy(p.agent, p.sid)
   if (!s) return <Missing />
   const ref = refOf(s),
     pin = pinned(s),
@@ -497,9 +495,6 @@ function SessionDetail({ p }: { p: Panel }) {
         <dt>最近记录</dt>
         <dd>{s.detail || stateNames[s.state]}</dd>
       </dl>
-      {s.state === 'unknown' && (
-        <p className="hint">来源未提供可确认的执行状态，保留最后更新时间。</p>
-      )}
       {(s.state === 'waiting' ||
         s.state === 'failed' ||
         (pin && s.state === 'done') ||
@@ -553,7 +548,6 @@ function SessionDetail({ p }: { p: Panel }) {
             )}
           </div>
         ))}
-        {!list.length && <p>尚未关联任务。关联后可以在这里查看进度和交接记录。</p>}
       </div>
       <div className="group">
         <Section title="会话记忆" count={memories.length}>
@@ -565,7 +559,6 @@ function SessionDetail({ p }: { p: Panel }) {
         {memories.map((d) => (
           <DocRow d={d} key={d.id} compact />
         ))}
-        {!memories.length && <p>可以在这里记录这次会话的决定、偏好或下一步。</p>}
       </div>
       <div className="group">
         <Section title="会话 ID" />
@@ -575,15 +568,15 @@ function SessionDetail({ p }: { p: Panel }) {
   )
 }
 function Link({ p }: { p: Panel }) {
-  const { sessions, recent, linked, taskMatch, save, back, busy } = useDesk()
+  const { sessionBy, recent, linked, taskMatch, save, back, busy } = useDesk()
   const [q, set] = useState('')
-  const s = sessions.find((s) => s.agent === p.agent && s.id === p.sid)
+  const s = sessionBy(p.agent, p.sid)
   if (!s) return <Missing />
   const list = recent.filter((t) => !t.found && !linked(s, t) && taskMatch(t, q))
   return (
     <>
       <Filter placeholder="搜索已有任务" q={q} set={set} />
-      <p>关联仅用于汇总进度，不会修改任务负责人或向 Agent 发送指令。</p>
+      <p>仅关联本机记录，不改负责人或派单。</p>
       {list.slice(0, 60).map((t) => (
         <button
           disabled={busy}
@@ -670,12 +663,12 @@ function RecognizedDetail({ t }: { t: Task }) {
             </button>
           ))}
         </div>
-        <p>手动标记仅在中枢生效，优先于客户端的后续更新。恢复来源状态后重新跟随同步。</p>
+        <p>手动标记优先于后续同步，仅在本机生效。</p>
       </div>
       {t.conflict && (
         <div className="reviewConflict">
           <strong>这一步有相反的回报</strong>
-          <p>先核对两个来源，再用上方状态确认。其他阶段保持原进度。</p>
+          <p>核对后只调整这一步。</p>
           {t.conflict.map((e, i) => {
             if (scope && e.agent !== scope)
               return <p key={i}>另有其他客户端的依据，切换到全部范围可核对。</p>
@@ -702,7 +695,7 @@ function RecognizedDetail({ t }: { t: Task }) {
         <details>
           <summary>关联来源 · {origins.length} 个会话</summary>
           {origins.map((ref) => (
-            <div key={JSON.stringify([ref.agent, ref.id])}>
+            <div key={sourceKey(ref.agent, ref.id)}>
               <button className="textBtn" onClick={() => open(sessionPanel(ref))}>
                 {agentName(ref.agent)} · {ref.title}
               </button>
@@ -724,10 +717,6 @@ function RecognizedDetail({ t }: { t: Task }) {
         <FollowTools t={t} />
         <WorkAction t={t} />
         <UpkeepAction link={{ kind: 'task', id: t.id, agent: x.agent }} />
-        <button className="btn" onClick={() => open({ type: 'handoff', id: t.id })}>
-          <Copy size={15} />
-          生成交接工单
-        </button>
         {s && (
           <button className="btn" onClick={() => open(sessionPanel(s))}>
             会话详情
@@ -805,8 +794,9 @@ function RecognizedDetail({ t }: { t: Task }) {
   )
 }
 function TaskDetail({ p }: { p: Panel }) {
-  const { h, recent, taskSessions, agentName, open, save, busy, projectName, toast } = useDesk()
-  const t = recent.find((t) => t.id === p.id)
+  const { h, taskBy, recent, taskSessions, agentName, open, save, busy, projectName, toast } =
+    useDesk()
+  const t = taskBy(p.id)
   const [confirm, setConfirm] = useState(p.confirmStatus || '')
   if (!t) return <Missing />
   if (t.found) return <RecognizedDetail t={t} />
@@ -902,10 +892,6 @@ function TaskDetail({ p }: { p: Panel }) {
         <FollowTools t={t} />
         <WorkAction t={t} />
         <UpkeepAction link={{ kind: 'task', id: t.id, agent: t.driver_agent || '' }} />
-        <button className="btn" onClick={() => open({ type: 'handoff', id: t.id })}>
-          <Copy size={15} />
-          生成交接工单
-        </button>
       </div>
       <Progress t={t} />
       {(t.blocked || t.waiting_on) && (
@@ -960,35 +946,37 @@ function TaskDetail({ p }: { p: Panel }) {
           ))}
         </div>
       )}
-      <div className="group">
-        <Section title="关联会话" count={linked.length} />
-        {linked.map((s) => (
-          <SessionJump key={sessionKey(s)} s={s} />
-        ))}
-        {!linked.length && <p>打开会话详情，可将会话关联到此任务。</p>}
-      </div>
-      <div className="group">
-        <Section title="进度记录" />
-        {events.map((e, i) => (
-          <div key={i} className="event">
-            <div>{e.detail || e.kind}</div>
-            <div className="sub">
-              {e.actor === 'user' ? '我' : agentName(e.actor)} · {time(e.at)}
+      {linked.length > 0 && (
+        <div className="group">
+          <Section title="关联会话" count={linked.length} />
+          {linked.map((s) => (
+            <SessionJump key={sessionKey(s)} s={s} />
+          ))}
+        </div>
+      )}
+      {events.length > 0 && (
+        <div className="group">
+          <Section title="进度记录" />
+          {events.map((e, i) => (
+            <div key={i} className="event">
+              <div>{e.detail || e.kind}</div>
+              <div className="sub">
+                {e.actor === 'user' ? '我' : agentName(e.actor)} · {time(e.at)}
+              </div>
             </div>
-          </div>
-        ))}
-        {!events.length && <p>暂无更新记录</p>}
-      </div>
+          ))}
+        </div>
+      )}
     </>
   )
 }
 function EditTask({ p }: { p: Panel }) {
-  const { recent, h, sessions, scope, agentName, busy, save, back, open } = useDesk()
-  const t = recent.find((t) => t.id === p.id)
+  const { taskBy, h, sessions, bySession, scope, agentName, busy, save, back, open } = useDesk()
+  const t = taskBy(p.id)
   const [project, setProject] = useState(t?.project_id || h.projects[0]?.id || '')
   const [q, setQ] = useState('')
-  const [selected, select] = useState(p.sid ? JSON.stringify([p.agent, p.sid]) : '')
-  const chosen = sessions.find((s) => sessionKey(s) === selected)
+  const [selected, select] = useState(p.sid ? sourceKey(p.agent, p.sid) : '')
+  const chosen = bySession.get(selected)
   const items = sessions.filter(
     (s) =>
       (!scope || s.agent === scope) &&
@@ -1172,12 +1160,12 @@ function NewProject() {
   )
 }
 function Note({ p }: { p: Panel }) {
-  const { agents, docs, sessions, recent, save, busy, back } = useDesk()
-  const task = p.task && recent.find((t) => t.id === p.task)
+  const { agents, docs, sessionBy, taskBy, save, busy, back } = useDesk()
+  const task = taskBy(p.task)
   const d = docs.find((d) => d.id === p.id)
   const [id, setId] = useState(d?.source_id || p.agent || agents[0]?.id)
   const sid = d?.session || p.sid
-  const s = sessions.find((s) => s.agent === id && s.id === sid)
+  const s = sessionBy(id, sid)
   if (p.id && !d) return <Missing />
   return (
     <form
@@ -1208,12 +1196,7 @@ function Note({ p }: { p: Panel }) {
           value={id}
           onChange={(e) => setId(e.target.value)}
         >
-          {id && !agents.some((a) => a.id === id) && <option value={id}>{id}</option>}
-          {agents.map((a) => (
-            <option key={a.id} value={a.id}>
-              {a.name}
-            </option>
-          ))}
+          <AgentOptions all={null} missing={id} />
         </select>
       </label>
       {sid && <div className="hint ellipsis">关联会话 · {s ? itemTitle(s) : sid}</div>}
@@ -1268,8 +1251,7 @@ function Note({ p }: { p: Panel }) {
   )
 }
 function Memory({ p }: { p: Panel }) {
-  const { docs: memories,data, recent, agentName, sessions, toast, save, open, busy, back } = useDesk()
-  const docs = [...(data.rule_docs??[]),...memories]
+  const { library: docs, recent, agentName, sessionBy, toast, save, open, busy, back } = useDesk()
   const [history, setHistory] = useState<Doc[]>([]),
     [v, setV] = useState(0),
     [del, setDel] = useState(false)
@@ -1277,7 +1259,7 @@ function Memory({ p }: { p: Panel }) {
   const cur = docs.find((d) => (p.ref ? sameRef(memoryRef(d), p.ref) : d.id === p.id))
   if (!cur) return <Missing />
   const d = history[v] || cur
-  const s = sessions.find((s) => s.agent === d.source_id && s.id === d.session)
+  const s = sessionBy(d.source_id, d.session)
   return (
     <>
       <div className="line">
@@ -1384,10 +1366,19 @@ function Memory({ p }: { p: Panel }) {
             <ArrowRight size={14} />
           </button>
         ))}
-      {!!d.flags?.length && <div className="box wmBlock">
-        <strong>待核对 · 只读提示</strong>
-        {d.flags.map(({line,reason},i)=><div key={i}><b>第 {line} 行 · {reason}</b><p style={{overflowWrap:'anywhere'}}>{d.content.split('\n')[line-1]}</p></div>)}
-      </div>}
+      {!!d.flags?.length && (
+        <div className="box wmBlock">
+          <strong>待核对 · 只读提示</strong>
+          {d.flags.map(({ line, reason }, i) => (
+            <div key={i}>
+              <b>
+                第 {line} 行 · {reason}
+              </b>
+              <p style={{ overflowWrap: 'anywhere' }}>{d.content.split('\n')[line - 1]}</p>
+            </div>
+          ))}
+        </div>
+      )}
       <div className="bodyText prose">
         <Markdown
           remarkPlugins={[gfm]}
@@ -1477,7 +1468,7 @@ function InboxDetail({ p }: { p: Panel }) {
   )
 }
 function Connect({ initial, removing }: { initial?: string; removing?: boolean }) {
-  const { h, data, toast, open, sync, sessions, scope, go } = useDesk()
+  const { h, data, toast, open, sync, sources, scope, go } = useDesk()
   const registered = h.agents.filter((a) => customMcp(a.id))
   const [id, setId] = useState(initial || 'codex')
   const [copying, setCopying] = useState(false)
@@ -1510,7 +1501,8 @@ function Connect({ initial, removing }: { initial?: string; removing?: boolean }
       setCopying(false)
     }
   }
-  const hasSetup = !!client.setup && !h.server.demo && h.agents.some((a) => a.id === id)
+  const setup = supportsMcp(id) && client.setup
+  const hasSetup = !!setup && !h.server.demo && h.agents.some((a) => a.id === id)
   const [confirmSetup, setConfirmSetup] = useState<
     'rotate' | 'revoke' | 'remove_registration' | undefined
   >(removing ? 'remove_registration' : undefined)
@@ -1567,8 +1559,9 @@ function Connect({ initial, removing }: { initial?: string; removing?: boolean }
     setError('')
     setConfirmSetup(undefined)
   }
-  const total = sessions.filter((s) => s.agent === id).length
-  const problem = data.errors.find((e) => e.id === id)
+  const activity = sources.find(({ agent }) => agent.id === id)
+  const total = activity?.items.length || 0
+  const problem = activity?.issues[0]
   const last = h.agents.find((a) => a.id === id)?.last_seen
   return (
     <div className="connectGrid">
@@ -1620,19 +1613,16 @@ function Connect({ initial, removing }: { initial?: string; removing?: boolean }
         )}
         {!customMcp(id) && (
           <div className="clientSetup">
-            <strong>本地自动识别</strong>
-            <p>开始一次会话后回到 Trellis 同步。只读本机记录，无需配置模型。</p>
+            <strong>本地自动识别 · 只读</strong>
             <code>{client.location}</code>
             {client.alternateLocation && <code>{client.alternateLocation}</code>}
             {client.scanHint && <p>{client.scanHint}</p>}
-            {client.locate?.guide && <p>{client.locate.guide}</p>}
-            {client.resume && <p>在会话详情点「打开原会话」可复制恢复命令。</p>}
           </div>
         )}
-        {client.setup ? (
+        {setup && (
           <div className="clientSetup connectMcp">
             <strong>接入 MCP {custom ? '' : '· 可选'}</strong>
-            <p>{client.setup}</p>
+            <p>{setup}</p>
             {last && <small>上次连接 · {time(last)}</small>}
             {custom && <code>{id}</code>}
             {hasSetup ? (
@@ -1711,8 +1701,6 @@ function Connect({ initial, removing }: { initial?: string; removing?: boolean }
               </p>
             </details>
           </div>
-        ) : (
-          <p className="hint">支持只读接入。移交时可通过派单生成通用文本。</p>
         )}
         {!h.server.demo && (
           <form
@@ -1745,7 +1733,7 @@ function Connect({ initial, removing }: { initial?: string; removing?: boolean }
         )}
         <details className="connectMore">
           <summary>高级接入 · 本地 JSON 与回调</summary>
-          <p>每 15 秒读取一次。示例见 docs/SESSION_FEED.md。不要传入凭据或完整对话。</p>
+          <p>每 15 秒读取。请勿传入凭据或完整对话。</p>
           <Code text={data.directory} />
           <button
             className="btn"
@@ -1771,7 +1759,8 @@ function GlobalSearch() {
     open,
     sessions,
     recent,
-    docs,
+    library: docs,
+    secondary,
     sessionMatch,
     taskMatch,
     docMatch,
@@ -1792,7 +1781,7 @@ function GlobalSearch() {
         label: '长期维护',
       })),
     ...sessions
-      .filter((s) => sessionMatch(s, q))
+      .filter((s) => (q.trim() ? sessionMatch(s, q) : !secondary(s)))
       .slice(0, 6)
       .map((s) => ({ p: sessionPanel(s), title: itemTitle(s), agent: s.agent, label: '会话' })),
     ...recent
@@ -1817,7 +1806,7 @@ function GlobalSearch() {
       .filter((d) => docMatch(d, q))
       .slice(0, 6)
       .map((d) => ({
-        p: { type: 'memory', id: d.id } as Panel,
+        p: { type: 'memory', id: d.id, ref: memoryRef(d) } as Panel,
         title: d.title,
         agent: d.source_id,
         label: '记忆',

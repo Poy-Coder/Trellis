@@ -2,7 +2,7 @@
 //! Discovery never executes anything it finds. Only confirmed mappings live in desk.db.
 use crate::{extract::safe_text, App, Extracted, Session};
 use anyhow::{bail, ensure, Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -554,7 +554,7 @@ fn sqlite(path: &Path, only: Option<&str>) -> Result<Vec<Collection>> {
 }
 
 fn contents(path: &Path, only: Option<&str>) -> Result<(String, Vec<Collection>, String)> {
-    let mut f = fs::File::open(path)?;
+    let mut f = trellis_local::storage::open_regular(path)?;
     let m = f.metadata()?;
     ensure!(m.is_file() && !reparse(&m), "请选择本机普通文件");
     let mut head = [0u8; 16];
@@ -579,14 +579,32 @@ fn contents(path: &Path, only: Option<&str>) -> Result<(String, Vec<Collection>,
     let bytes = if start > 0 {
         bytes.splitn(2, |b| *b == b'\n').nth(1).unwrap_or_default()
     } else {
-        bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes)
+        trellis_local::storage::without_bom(&bytes)
     };
-    let text = std::str::from_utf8(bytes).context("暂不支持二进制或非 UTF-8 文件")?;
+    // A concurrent JSONL append may stop midway through the last character.
+    // Ignore only that incomplete row. Interior encoding errors stay visible.
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) if lines && error.error_len().is_none() => {
+            let end = bytes
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .context("正在等待完整的 UTF-8 记录")?;
+            std::str::from_utf8(&bytes[..end])?
+        }
+        Err(_) => bail!("暂不支持二进制或非 UTF-8 文件"),
+    };
     ensure!(!text.contains('\0'), "不读取二进制文件");
     let mut collections = vec![];
     if let Ok(value) = serde_json::from_str::<Value>(text) {
         json_collections(&value, "$", 0, &mut collections);
-        return Ok(("json".into(), collections, String::new()));
+        let single_line = lines
+            && value.is_object()
+            && text.trim().lines().count() == 1
+            && collections.len() == 1
+            && collections[0].list == "$";
+        let kind = if single_line { "jsonl" } else { "json" };
+        return Ok((kind.into(), collections, String::new()));
     }
     let mut c = Collection::new("$");
     if lines || text.trim_start().starts_with('{') {
@@ -608,6 +626,10 @@ fn contents(path: &Path, only: Option<&str>) -> Result<(String, Vec<Collection>,
             return Ok(("jsonl".into(), vec![c], String::new()));
         }
     }
+    ensure!(
+        !matches!(ext.as_str(), "jsonl" | "ndjson"),
+        "未找到完整的 JSONL 记录"
+    );
     // Text is an explicit, local preview. Never include raw values in the model's schema summary.
     let cleaned = text
         .lines()
@@ -719,7 +741,11 @@ fn plan(c: &Collection, kind: &str, path: &Path) -> Value {
         (
             "updated",
             &[
+                "updatedatms",
                 "updatedat",
+                "timeupdated",
+                "lastupdatedat",
+                "lastactivityat",
                 "lastupdated",
                 "modifiedat",
                 "updated",
@@ -728,7 +754,9 @@ fn plan(c: &Collection, kind: &str, path: &Path) -> Value {
                 "mtime",
                 "date",
                 "time",
+                "createdatms",
                 "createdat",
+                "timecreated",
                 "created",
                 "更新时间",
                 "时间",
@@ -804,43 +832,26 @@ fn inspect(app: &App, p: &Value) -> Result<Value> {
     Ok(json!({"path":path,"kind":kind,"plans":plans,"sample":sample}))
 }
 
-fn stamp(raw: &str, default: &str) -> String {
-    if let Ok(t) = DateTime::parse_from_rfc3339(raw) {
-        return t.to_utc().to_rfc3339();
-    }
-    if let Ok(v) = raw.parse::<i64>() {
-        let ms = if v < 10_000_000_000 {
-            v.saturating_mul(1000)
-        } else {
-            v
-        };
-        if ms > 0 && ms < 4102444800000 {
-            if let Some(t) = DateTime::<Utc>::from_timestamp_millis(ms) {
-                return t.to_rfc3339();
-            }
+// A completed conversation alone never marks a mapped task complete. Only
+// apply the task column when the user explicitly chose a task mapping.
+fn mapped_status(raw: &str) -> (&'static str, &'static str, bool) {
+    match compact(raw).as_str() {
+        "active" | "running" | "inprogress" | "doing" | "working" | "执行中" | "进行中" => {
+            ("active", "doing", false)
         }
-    }
-    default.into()
-}
-fn session_state(s: &str) -> &'static str {
-    match s {
-        "active" | "running" | "inprogress" | "doing" | "执行中" | "进行中" => "active",
-        "waiting" | "needsinput" | "awaitinginput" | "待回复" => "waiting",
-        "idle" | "paused" | "空闲" => "idle",
-        "done" | "finished" | "complete" | "completed" | "success" | "已完成" | "结束" => {
-            "done"
+        "waiting" | "needsinput" | "awaitinginput" | "awaitinguserinput" | "待回复" => {
+            ("waiting", "", false)
         }
-        "failed" | "error" | "失败" => "failed",
-        _ => "unknown",
-    }
-}
-fn task_state(s: &str) -> &'static str {
-    match s {
-        "active" | "running" | "inprogress" | "doing" | "执行中" | "进行中" => "doing",
-        "todo" | "pending" | "open" | "blocked" | "待办" | "未开始" | "阻塞" => "todo",
-        "review" | "inreview" | "待验收" => "review",
-        "done" | "finished" | "complete" | "completed" | "success" | "已完成" => "done",
-        _ => "",
+        "idle" | "paused" | "空闲" => ("idle", "", false),
+        "done" | "finished" | "complete" | "completed" | "success" | "已完成" => {
+            ("done", "done", false)
+        }
+        "结束" => ("done", "", false),
+        "failed" | "error" | "失败" => ("failed", "", false),
+        "todo" | "pending" | "open" | "待办" | "未开始" => ("unknown", "todo", false),
+        "blocked" | "阻塞" | "已阻塞" => ("unknown", "todo", true),
+        "review" | "inreview" | "待验收" => ("unknown", "review", false),
+        _ => ("unknown", "", false),
     }
 }
 #[derive(Default)]
@@ -849,19 +860,15 @@ pub struct Batch {
     pub tasks: Vec<Extracted>,
     pub memories: Vec<Value>,
 }
-fn digest(s: &str) -> String {
-    // Stable IDs across restarts and reorderings. Not a security boundary.
-    let hash = s.as_bytes().iter().fold(14695981039346656037u64, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(1099511628211)
-    });
-    format!("{hash:016x}")
-}
 impl Profile {
     pub fn agent(&self) -> String {
-        format!("mapped-{}", digest(&self.name.trim().to_lowercase()))
+        format!(
+            "mapped-{}",
+            crate::identity::fnv_id(&self.name.trim().to_lowercase())
+        )
     }
     pub fn key(&self) -> String {
-        digest(&format!(
+        crate::identity::fnv_id(&format!(
             "{}|{}|{}",
             self.path.to_lowercase(),
             self.list,
@@ -880,13 +887,25 @@ impl Profile {
             "请选择记录用途"
         );
         let path = check_scope(app, &parse_path(&self.path))?;
-        let default_time = DateTime::<Utc>::from(fs::metadata(&path)?.modified()?).to_rfc3339();
+        let default_time = DateTime::<Utc>::from(fs::metadata(&path)?.modified()?);
         let (kind, mut collections, _) = contents(&path, Some(&self.list))?;
-        ensure!(self.kind == kind, "来源格式已变化，请重新检查");
+        // Older builds saved a one-record journal as JSON. Keep that exact
+        // root mapping usable after the writer appends another JSON object.
+        ensure!(
+            self.kind == kind
+                || (self.kind == "json"
+                    && kind == "jsonl"
+                    && self.list == "$"
+                    && matches!(extension(&path).as_str(), "jsonl" | "ndjson" | "log")),
+            "来源格式已变化，请重新检查"
+        );
         let c = collections
             .iter_mut()
             .find(|c| c.list == self.list)
             .context("找不到原数据集合")?;
+        self.project(c, default_time)
+    }
+    fn project(&self, c: &Collection, default_time: DateTime<Utc>) -> Result<Batch> {
         for column in self.fields.values().filter(|v| !v.is_empty()) {
             ensure!(c.columns.contains(column), "所选字段不存在，请调整映射")
         }
@@ -895,7 +914,25 @@ impl Profile {
         let agent = self.agent();
         let key = self.key();
         let mut seen = HashSet::new();
-        for r in &c.rows {
+        // Compare instants, not formatted strings. Newest valid rows win,
+        // breaking ties by the later journal entry. File mtime is display
+        // fallback only and never makes an undated turn look active.
+        let mut ordered: Vec<_> = c
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let at = self
+                    .fields
+                    .get("updated")
+                    .and_then(|k| r.get(k))
+                    .and_then(|raw| crate::source_time::parse(raw))
+                    .filter(|v| (1..4_102_444_800_000).contains(&v.timestamp_millis()));
+                (at, i, r)
+            })
+            .collect();
+        ordered.sort_unstable_by_key(|(at, i, _)| std::cmp::Reverse((*at, *i)));
+        for (at, _, r) in ordered {
             let get = |k: &str, n: usize| {
                 self.fields
                     .get(k)
@@ -919,17 +956,19 @@ impl Profile {
             let id = if id.is_empty()
                 || (self.mode == "tasks" && self.fields.get("session") == self.fields.get("id"))
             {
-                format!("{key}-{}", digest(&title))
+                format!("{key}-{}", crate::identity::fnv_id(&title))
             } else {
                 id
             };
             let detail = get("detail", if self.mode == "memories" { 3000 } else { 240 });
             let workspace = get("workspace", 300);
             let session = get("session", 256);
-            let updated = stamp(&get("updated", 50), &default_time);
-            let state = compact(&get("state", 36));
+            let updated = at
+                .unwrap_or(default_time)
+                .to_rfc3339_opts(SecondsFormat::Millis, true);
+            let (state, status, blocked) = mapped_status(&get("state", 36));
             if self.mode == "memories" {
-                if !detail.is_empty() && seen.insert(id.clone()) {
+                if !detail.is_empty() && seen.insert((String::new(), id.clone())) {
                     out.memories.push(json!({"id":format!("mapped:{key}:{id}"),"source_id":agent,"title":title,"content":detail,"session":session,"captured_at":updated,"kind":"feed"}))
                 }
                 continue;
@@ -940,17 +979,20 @@ impl Profile {
             } else {
                 id.clone()
             };
-            if is_task && seen.insert((id.clone() + "/") + &title) {
+            if is_task {
+                if !seen.insert((sid.clone(), id.clone())) {
+                    continue;
+                }
                 out.tasks.push(Extracted {
                     agent: agent.clone(),
                     session: sid.clone(),
                     title: title.clone(),
-                    key: format!("{key}-{}", digest(&id)),
+                    key: format!("{key}-{}", crate::identity::fnv_id(&id)),
                     source: "本地映射".into(),
                     topic_order: 0,
                     updated_at: updated.clone(),
-                    status: task_state(&state).into(),
-                    blocked: matches!(state.as_str(), "blocked" | "阻塞"),
+                    status: status.into(),
+                    blocked,
                 })
             }
             let mut s = Session {
@@ -960,10 +1002,10 @@ impl Profile {
                 detail,
                 workspace,
                 updated_at: updated,
-                state: if is_task {
+                state: if is_task || (state == "active" && at.is_none()) {
                     "unknown"
                 } else {
-                    session_state(&state)
+                    state
                 }
                 .into(),
                 messages: None,
@@ -971,13 +1013,7 @@ impl Profile {
             };
             s.expire_activity();
             if let Some(prev) = map.get_mut(&sid) {
-                let count = prev.messages.unwrap_or(1) + 1;
-                if s.updated_at >= prev.updated_at {
-                    s.messages = Some(count);
-                    *prev = s
-                } else {
-                    prev.messages = Some(count)
-                }
+                prev.messages = Some(prev.messages.unwrap_or(1) + 1);
             } else {
                 map.insert(sid, s);
             }
@@ -1119,9 +1155,75 @@ mod tests {
         assert!(!p.to_string().contains("api_key"));
         assert!(!p.to_string().contains("access_token"));
         assert!(private("credentials.json"));
-        assert_eq!(session_state("done"), "done");
-        assert_eq!(task_state("waiting"), "");
+        assert_eq!(mapped_status("done").0, "done");
+        assert_eq!(mapped_status("waiting").1, "");
     }
+    #[test]
+    fn journal_kind_is_stable_during_append() -> Result<()> {
+        let dir = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir)?;
+        let file = dir.join("活动.ndjson");
+        let line = "{\"id\":\"1\",\"title\":\"查看\"}\n";
+        for (data, expected) in [
+            (line.as_bytes().to_vec(), 1),
+            (line.repeat(2).into_bytes(), 2),
+            ([line.as_bytes(), b"{\"id\":\"\xe4\xb8"].concat(), 1),
+        ] {
+            fs::write(&file, data)?;
+            let (kind, rows, _) = contents(&file, Some("$"))?;
+            assert_eq!(kind, "jsonl");
+            assert_eq!(rows[0].rows.len(), expected);
+        }
+        fs::write(&file, b"{\"id\":\"\xff\"}\n")?;
+        assert!(contents(&file, None).is_err());
+        fs::write(&file, b"{\"id\":")?;
+        assert!(contents(&file, None).is_err());
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn latest_mapping_respects_session_and_explicit_time() -> Result<()> {
+        let mut c = Collection::new("$");
+        for (session, title, state, updated) in [
+            ("A", "初稿", "open", json!(1_700_000_000)),
+            ("B", "初稿", "已阻塞", json!("1700000001")),
+            (
+                "A",
+                "定稿",
+                "in_progress",
+                json!("2023-11-15T06:13:22+08:00"),
+            ),
+            ("A", "定稿", "completed", json!(1_700_000_002_000_i64)),
+            ("A", "过时", "pending", json!(1_700_000_001)),
+            ("A", "缺少时间", "waiting", Value::Null),
+            ("C", "待核实", "running", json!("not-a-date")),
+        ] {
+            c.add(row(
+                &json!({"id":"1","session_id":session,"title":title,"status":state,
+                "updated_at_ms":updated}),
+            ));
+        }
+        let mapping = plan(&c, "jsonl", Path::new("tasks.ndjson"));
+        let mut profile: Profile = serde_json::from_value(mapping)?;
+        assert_eq!(profile.fields["updated"], "updated_at_ms");
+        let batch = profile.project(&c, Utc::now())?;
+        assert_eq!(batch.tasks.len(), 3);
+        let a = batch.tasks.iter().find(|t| t.session == "A").unwrap();
+        let b = batch.tasks.iter().find(|t| t.session == "B").unwrap();
+        assert_eq!(a.key, b.key);
+        assert_eq!(a.title, "定稿");
+        assert_eq!(a.status, "done");
+        assert!(b.blocked);
+        assert_eq!(a.updated_at, "2023-11-14T22:13:22.000Z");
+        profile.mode = "sessions".into();
+        profile.fields.insert("id".into(), "session_id".into());
+        let sessions = profile.project(&c, Utc::now())?.sessions;
+        assert_eq!(sessions[0].title, "定稿");
+        assert_eq!(sessions[2].state, "unknown");
+        Ok(())
+    }
+
     #[test]
     fn sqlite_snapshot_no_user_sql_or_sidecars() -> Result<()> {
         let root = env::temp_dir().join(uuid::Uuid::new_v4().to_string());

@@ -17,8 +17,35 @@ pub(crate) fn text(s: &str) -> u64 {
     h.finish()
 }
 
+// DSH checklist keys and custom mappings shipped with FNV-1a.
+// Keep this encoding distinct from the older SipHash references.
+pub(crate) fn fnv_id(value: &str) -> String {
+    let digest = value.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
+    format!("{digest:016x}")
+}
+
 pub(crate) fn source(key: &str) -> String {
     format!("{:016x}", text(key))
+}
+
+// This encoding is shared with web/src/identity.ts and predates the current
+// adapters. A reviewed item keeps its ID when its source session changes.
+pub(crate) fn auto_id(task: &serde_json::Value) -> String {
+    task_key(task, crate::records::field(task, "session"))
+}
+
+pub(crate) fn review_id(task: &serde_json::Value) -> String {
+    task_key(task, "")
+}
+
+fn task_key(task: &serde_json::Value, session: &str) -> String {
+    let tuple = (&task["agent"], session, &task["key"]);
+    format!(
+        "auto:{}",
+        serde_json::to_string(&tuple).expect("JSON task key")
+    )
 }
 
 // Composite change stamps are invalidation hints only, never durable IDs.
@@ -32,7 +59,20 @@ pub(crate) fn stamp(value: impl Hash) -> u64 {
 mod tests {
     use super::*;
     #[test]
-    fn persisted_references_match_both_legacy_encodings() {
+    fn task_keys_preserve_legacy_marks_and_review_identity() {
+        let mut t = serde_json::json!({"agent":"writer","session":"s/问","key":"q\"2"});
+        let id = auto_id(&t);
+        let reviewed = review_id(&t);
+        assert_eq!(id, r#"auto:["writer","s/问","q\"2"]"#);
+        assert_eq!(reviewed, r#"auto:["writer","","q\"2"]"#);
+        t["session"] = serde_json::json!("s3");
+        assert_ne!(id, auto_id(&t));
+        assert_eq!(reviewed, review_id(&t));
+    }
+    #[test]
+    fn persisted_references_match_legacy_encodings() {
+        assert_eq!(fnv_id("hello"), "a430d84680aabd0b");
+        assert_eq!(fnv_id(""), "cbf29ce484222325");
         for s in [
             "",
             "project/sample.md",

@@ -195,10 +195,7 @@ pub(super) fn read_board(
 // DSH todo/write replaces the complete list and assigns no item IDs. Hide
 // raw text from keys while keeping identity across reorder and status changes.
 fn key(kind: &str, value: &str) -> String {
-    let digest = value.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-    });
-    format!("{kind}-{digest:016x}")
+    format!("{kind}-{}", crate::identity::fnv_id(value))
 }
 
 fn title(raw: &str) -> Option<String> {
@@ -222,10 +219,10 @@ fn title(raw: &str) -> Option<String> {
 
 fn status(raw: &str) -> &'static str {
     match raw {
-        "completed" | "complete" => "done",
-        "pending" | "paused" => "todo",
-        "in_progress" | "active" | "blocked" => "doing",
-        _ => "",
+        "complete" => "done",
+        "paused" => "todo",
+        "active" | "blocked" => "doing",
+        other => crate::extract::checklist_status(other).unwrap_or(""),
     }
 }
 

@@ -152,7 +152,7 @@ export function Discover({ p }: { p: Panel }) {
     <div className="discoverBody">
       <div className="discoverNote">
         <ShieldCheck size={17} />
-        <span>只读检查本机文件。仅在你确认后保存 Trellis 字段映射，不更改 Agent 的配置。</span>
+        <span>只读检查，确认后仅在本机保存映射。</span>
       </div>
       <fieldset disabled={disabled}>
         <label>
@@ -204,7 +204,7 @@ export function Discover({ p }: { p: Panel }) {
               )}
             </div>
             {!files.files.length ? (
-              <p>没有找到可读文件。请粘贴该客户端的数据目录或导出文件路径，可检查其他本机磁盘。</p>
+              <p>未找到可读文件，请指定数据目录或导出文件。</p>
             ) : (
               <details className="sourceFiles" open={!found}>
                 <summary>

@@ -55,7 +55,11 @@ impl Form {
         let Some(t) = items(&d["hub"]["tasks"])
             .iter()
             .find(|t| t["id"] == id)
-            .or_else(|| items(&d["extracted"]).iter().find(|t| auto_id(t) == id))
+            .or_else(|| {
+                items(&d["extracted"])
+                    .iter()
+                    .find(|t| crate::identity::auto_id(t) == id)
+            })
         else {
             return Some(String::new());
         };
@@ -251,9 +255,6 @@ pub(super) fn query(op: &str, p: &Value) -> bool {
         | "manager-trust" => true,
         _ => false,
     }
-}
-fn auto_id(t: &Value) -> String {
-    format!("auto:{}", json!([t["agent"], t["session"], t["key"]]))
 }
 fn priority() -> Field {
     Choice(
@@ -496,7 +497,7 @@ impl Screen {
     ) {
         let h = &d["hub"];
         let hub = t["id"].is_string();
-        let auto = auto_id(t);
+        let auto = crate::identity::auto_id(t);
         let id = t["id"].as_str().unwrap_or(&auto);
         let agent = text(&t[if hub { "driver_agent" } else { "agent" }]);
         let sid = text(&t[if hub { "session_ref" } else { "session" }]);

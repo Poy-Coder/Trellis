@@ -1,5 +1,6 @@
 //! The index reads metadata only. A separate explicit comparison can check
 //! verified local documents by reference. No file contents leave this module.
+use crate::records::{field, rows};
 use crate::{discovery::private, handoff, App};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -348,14 +349,6 @@ pub(crate) fn paths(text: &str) -> Vec<String> {
     out
 }
 
-fn field<'a>(v: &'a Value, key: &str) -> &'a str {
-    v[key].as_str().unwrap_or_default()
-}
-
-fn rows(v: &Value) -> &[Value] {
-    v.as_array().map_or(&[], Vec::as_slice)
-}
-
 #[derive(Clone, Default, PartialEq, Serialize)]
 struct Source {
     kind: &'static str,
@@ -515,7 +508,7 @@ impl<'a> Index<'a> {
         // Resolve its files through the same local path and existence checks.
         for t in rows(&state["review"]["items"]) {
             let mut source = Source::new("task", t, field(t, "agent"), field(t, "session"));
-            source.id = format!("auto:{}", json!([t["agent"], "", t["key"]]));
+            source.id = crate::identity::review_id(t);
             source.task = source.id.clone();
             for file in rows(&t["files"]) {
                 if let Some(path) = file.as_str().and_then(published_file) {
@@ -525,7 +518,7 @@ impl<'a> Index<'a> {
         }
         for t in rows(&state["extracted"]) {
             let mut source = Source::new("task", t, field(t, "agent"), field(t, "session"));
-            source.id = format!("auto:{}", json!([t["agent"], t["session"], t["key"]]));
+            source.id = crate::identity::auto_id(t);
             source.task = source.id.clone();
             index.add(&source, t, &["title"]);
         }

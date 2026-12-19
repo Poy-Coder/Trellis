@@ -1,7 +1,7 @@
+import { PagedList } from './pagedList'
 import { rootKey, stages } from './deliveries'
 import { taskRef } from './orderDelivery'
 import { WorkAction } from './workOrders'
-import { useState } from 'react'
 import { ArrowRight, Clock3, History, RefreshCw } from 'lucide-react'
 import { type Desk, type Task, lanes, time, useDesk } from './store'
 import { digest, type Thread, watchId } from './projectLinks'
@@ -89,7 +89,6 @@ export function projectBrief(d: Desk, p: Thread) {
 
 export function ProjectBrief({ project: p }: { project: Thread }) {
   const d = useDesk()
-  const [limit, more] = useState(4)
   const {
     id,
     previous,
@@ -144,19 +143,16 @@ export function ProjectBrief({ project: p }: { project: Thread }) {
               ? '关联范围已变化'
               : '暂无新的进度变化'}
           {missing > 0 && <small> · {missing} 项暂不在本组，未据此判完成</small>}
-          {changes.slice(0, limit).map((t) => (
-            <button key={t.id} onClick={() => inspect(t)}>
-              <span>
-                {t.conflict ? '有冲突' : t.blocked ? '受阻' : lanes[t.status] || '未判定'}
-              </span>
-              {safe(t.title, 72) || '核对来源'}
-            </button>
-          ))}
-          {limit < changes.length && (
-            <button className="textBtn" onClick={() => more(limit + 12)}>
-              查看更多变化
-            </button>
-          )}
+          <PagedList items={changes} initial={4} step={12} label="变化" className="textBtn">
+            {(t) => (
+              <button key={t.id} onClick={() => inspect(t)}>
+                <span>
+                  {t.conflict ? '有冲突' : t.blocked ? '受阻' : lanes[t.status] || '未判定'}
+                </span>
+                {safe(t.title, 72) || '核对来源'}
+              </button>
+            )}
+          </PagedList>
         </div>
       )}
       <div className="digestNext">
@@ -225,47 +221,41 @@ export function ProjectBrief({ project: p }: { project: Thread }) {
             Trellis v{deliveries[0].version} · {stages[deliveries[0].stage]}
           </summary>
           {d.data.activity?.delivery_error && <p>{d.data.activity.delivery_error}</p>}
-          {deliveries.slice(0, limit).map((r, i) => (
-            <details key={i}>
-              <summary>
-                {time(r.at)} · v{r.version} · {stages[r.stage]}
-              </summary>
-              <small>
-                {r.repo} · 提交 {r.commit.slice(0, 12)} · 本机发布脚本
-              </small>
-              {Object.entries(r.assets).map(([name, hash]) => (
-                <p key={name} style={{ overflowWrap: 'anywhere' }}>
-                  {name} · SHA-256 {hash}
-                </p>
-              ))}
-            </details>
-          ))}
-          {limit < deliveries.length && (
-            <button className="textBtn" onClick={() => more(limit + 12)}>
-              查看更早回执
-            </button>
-          )}
+          <PagedList items={deliveries} initial={4} step={12} label="回执" className="textBtn">
+            {(r, i) => (
+              <details key={i}>
+                <summary>
+                  {time(r.at)} · v{r.version} · {stages[r.stage]}
+                </summary>
+                <small>
+                  {r.repo} · 提交 {r.commit.slice(0, 12)} · 本机发布脚本
+                </small>
+                {Object.entries(r.assets).map(([name, hash]) => (
+                  <p key={name} style={{ overflowWrap: 'anywhere' }}>
+                    {name} · SHA-256 {hash}
+                  </p>
+                ))}
+              </details>
+            )}
+          </PagedList>
         </details>
       )}
       {receipts.length > 0 && (
         <details>
           <summary>查看依据与产物 · {receipts.length}</summary>
-          {receipts.slice(0, limit).map((t) => (
-            <button className="digestRow" key={t.id} onClick={() => inspect(t)}>
-              <span>{safe(t.title, 76)}</span>
-              <small>
-                {time(t.proof?.at || t.fileUpdate?.at || t.updated_at)} ·{' '}
-                {t.conflict
-                  ? '完成与返工记录冲突'
-                  : safe(t.proof?.text || t.receipt || t.fileUpdate?.text, 108)}
-              </small>
-            </button>
-          ))}
-          {limit < receipts.length && (
-            <button className="textBtn" onClick={() => more(limit + 12)}>
-              查看更多依据
-            </button>
-          )}
+          <PagedList items={receipts} initial={4} step={12} label="依据" className="textBtn">
+            {(t) => (
+              <button className="digestRow" key={t.id} onClick={() => inspect(t)}>
+                <span>{safe(t.title, 76)}</span>
+                <small>
+                  {time(t.proof?.at || t.fileUpdate?.at || t.updated_at)} ·{' '}
+                  {t.conflict
+                    ? '完成与返工记录冲突'
+                    : safe(t.proof?.text || t.receipt || t.fileUpdate?.text, 108)}
+                </small>
+              </button>
+            )}
+          </PagedList>
         </details>
       )}
       <div className="digestBottom">

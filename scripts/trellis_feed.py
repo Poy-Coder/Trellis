@@ -12,9 +12,19 @@ from pathlib import Path
 LIMIT = 8 * 1024 * 1024
 STATES = ("active", "waiting", "done", "failed", "idle", "unknown")
 TASK_STATES = ("todo", "doing", "review", "done")
+# Keep this single-file helper standalone. test_trellis_feed checks it against clients.json.
 RESERVED = {"codex", "myagents", "dsh", "claude-code", "gemini-cli", "opencode",
             "workbuddy", "doubao",
             "all", "local", "__proto__", "constructor"}
+
+
+def valid_agent(agent):
+    return (
+        bool(re.fullmatch(r"[a-z0-9_-]{1,48}", agent))
+        and agent not in RESERVED
+        and not re.fullmatch(r"mcp-[0-9a-f]{32}|mapped-[0-9a-f]{16}", agent)
+        and not re.fullmatch(r"con|prn|aux|nul|(?:com|lpt)[1-9]", agent)
+    )
 
 
 def boolean(text):
@@ -179,9 +189,7 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=Path(__file__).resolve().parents[1] / "data")
     parser.add_argument("--demo", action="store_true", help="改写入演示目录 demo-feeds")
     args = parser.parse_args()
-    if (not re.fullmatch(r"[a-z0-9_-]{1,48}", args.agent) or args.agent in RESERVED
-            or re.fullmatch(r"mcp-[0-9a-f]{32}", args.agent)
-            or re.fullmatch(r"con|prn|aux|nul|(?:com|lpt)[1-9]", args.agent)):
+    if not valid_agent(args.agent):
         parser.error("来源 ID 无效或已保留，请使用 1 至 48 个小写英文字母、数字、下划线或短横线")
     if not args.session or args.session != args.session.strip() or len(args.session.encode()) > 1024:
         parser.error("会话 ID 须为 1 至 1024 字节，首尾不能有空白")

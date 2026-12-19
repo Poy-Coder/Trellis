@@ -150,11 +150,11 @@ fn item(s: &Session, key: String, title: &str, status: &str, source: &str) -> Op
         key,
         title: title.lines().next()?.chars().take(84).collect(),
         status: match status {
-            "pending" | "todo" | "blocked" => "todo",
-            "in_progress" | "running" | "active" => "doing",
+            "todo" | "blocked" => "todo",
+            "running" | "active" => "doing",
             "review" | "waiting_for_user" => "review",
-            "complete" | "completed" | "done" => "done",
-            _ => "",
+            "complete" | "done" => "done",
+            other => crate::extract::checklist_status(other).unwrap_or(""),
         }
         .into(),
         blocked: matches!(status, "blocked" | "failed"),
@@ -395,7 +395,7 @@ fn extract_sample(s: &Session, data: &[u8], desktop: bool, gap: Option<usize>) -
             }
             if op.kind == "message-create" {
                 let Some(msg) = op.created() else { continue };
-                let Some(timestamp) = msg.time() else {
+                let Some(timestamp) = msg.timestamp else {
                     continue;
                 };
                 if tools {

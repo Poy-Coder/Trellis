@@ -3,7 +3,6 @@ import argparse
 from contextlib import contextmanager
 import ctypes as ct
 import json
-import os
 from pathlib import Path
 import shutil
 import struct
@@ -15,7 +14,7 @@ import urllib.request
 from playwright.sync_api import expect, sync_playwright
 
 from preview_focus import demo
-from smoke_desk import BIN, HOST, port
+from smoke_desk import BIN, HOST, client_environment, port
 
 
 def icons(exe):
@@ -65,12 +64,7 @@ def lifecycle(bin_dir):
         profile, data = root / "home", root / "data"
         profile.mkdir()
         data.mkdir()
-        env = dict(os.environ, USERPROFILE=str(profile), HOME=str(profile), LOCALAPPDATA=tmp, APPDATA=tmp,
-                   TRELLIS_WORKBUDDY_HOME=str(profile / ".workbuddy"), TRELLIS_DOUBAO_HOME=str(profile / ".doubao"),
-                   CODEX_HOME=str(profile / ".codex"), MYAGENTS_HOME=str(profile / ".myagents"),
-                   CLAUDE_CONFIG_DIR=str(profile / ".claude"), GEMINI_CLI_HOME=str(profile),
-                   XDG_DATA_HOME=str(profile / ".local/share"), XDG_CONFIG_HOME=str(profile / ".config"),
-                   OPENCODE_DB=str(profile / "opencode.db"), TRELLIS_DATA_DIR=str(data))
+        env = client_environment(profile, TRELLIS_DATA_DIR=data)
         number = port()
         args = ["--port", number, "--data-dir", data]
         settings = dict(cwd=root, env=env, creationflags=subprocess.CREATE_NO_WINDOW,

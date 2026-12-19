@@ -1,89 +1,86 @@
+import { PagedList } from './pagedList'
+import { linkKey } from './identity'
 import { useState } from 'react'
 import { ArrowRight, ArrowUpRight, Info } from 'lucide-react'
 import { type Desk, useDesk, time, sessionKey } from './store'
 import { Empty, Section } from './common'
 import { actions, kinds, type Usage } from './capabilityModel'
 
-const rowKey = (v: Usage) => JSON.stringify([v.agent, v.session])
 const label = (v: Usage) => [v.name, v.tool].filter(Boolean).join(' / ')
 const total = (rows: Usage[], field: 'chars' | 'tokens') =>
   rows.length && rows.every((r) => r[field] != null)
     ? rows.reduce((n, r) => n + r[field]!, 0).toLocaleString()
     : '未知'
 function source(d: Desk, v: Usage) {
-  return d.sessions.find((s) => s.agent === v.agent && s.id === v.session)
+  return d.sessionBy(v.agent, v.session)
 }
 export function EventList({ rows }: { rows: Usage[] }) {
-  const d = useDesk(),
-    [limit, setLimit] = useState(15)
+  const d = useDesk()
   return (
     <div className="capEvents">
-      {rows.slice(0, limit).map((v) => {
-        const s = source(d, v),
-          task = d.capabilities.eventTask(v),
-          entry = d.capabilities.eventEntry.get(v.id)
-        return (
-          <div className="capEvent" key={v.id}>
-            <div className="capFlex">
-              <strong>{label(v)}</strong>
-              <span>{actions[v.action]}</span>
-              {v.code && (
-                <span>
-                  {(
-                    {
-                      network: '网络',
-                      permission: '权限',
-                      dependency: '依赖',
-                      timeout: '超时',
-                    } as Record<string, string>
-                  )[v.code] || '其他'}
-                </span>
-              )}
-              <span className="spacer" />
-              <small>{time(v.at)}</small>
+      <PagedList items={rows} initial={15} step={30} label="依据" unit="条">
+        {(v) => {
+          const s = source(d, v),
+            task = d.capabilities.eventTask(v),
+            entry = d.capabilities.eventEntry.get(v.id)
+          return (
+            <div className="capEvent" key={v.id}>
+              <div className="capFlex">
+                <strong>{label(v)}</strong>
+                <span>{actions[v.action]}</span>
+                {v.code && (
+                  <span>
+                    {(
+                      {
+                        network: '网络',
+                        permission: '权限',
+                        dependency: '依赖',
+                        timeout: '超时',
+                      } as Record<string, string>
+                    )[v.code] || '其他'}
+                  </span>
+                )}
+                <span className="spacer" />
+                <small>{time(v.at)}</small>
+              </div>
+              <div className="capFlex">
+                <small>
+                  {v.report ? '本机上报' : '客户端记录'}
+                  {v.chars != null ? ' · ' + v.chars + ' 字符' : ''}
+                  {v.tokens != null ? ' · ' + v.tokens + ' tokens' : ''}
+                  {v.duration_ms != null ? ' · ' + v.duration_ms + ' ms' : ''}
+                </small>
+                {s && (
+                  <button
+                    className="textBtn"
+                    onClick={() => d.open({ type: 'session', agent: s.agent, sid: s.id })}
+                  >
+                    会话
+                    <ArrowUpRight size={13} />
+                  </button>
+                )}
+                {task && (
+                  <button className="textBtn" onClick={() => d.open({ type: 'task', id: task.id })}>
+                    任务
+                    <ArrowUpRight size={13} />
+                  </button>
+                )}
+                {entry ? (
+                  <button
+                    className="textBtn"
+                    onClick={() => d.open({ type: 'capability', id: entry })}
+                  >
+                    查看能力
+                    <ArrowUpRight size={13} />
+                  </button>
+                ) : (
+                  <small>未唯一匹配当前来源</small>
+                )}
+              </div>
             </div>
-            <div className="capFlex">
-              <small>
-                {v.report ? '本机上报' : '客户端记录'}
-                {v.chars != null ? ' · ' + v.chars + ' 字符' : ''}
-                {v.tokens != null ? ' · ' + v.tokens + ' tokens' : ''}
-                {v.duration_ms != null ? ' · ' + v.duration_ms + ' ms' : ''}
-              </small>
-              {s && (
-                <button
-                  className="textBtn"
-                  onClick={() => d.open({ type: 'session', agent: s.agent, sid: s.id })}
-                >
-                  会话
-                  <ArrowUpRight size={13} />
-                </button>
-              )}
-              {task && (
-                <button className="textBtn" onClick={() => d.open({ type: 'task', id: task.id })}>
-                  任务
-                  <ArrowUpRight size={13} />
-                </button>
-              )}
-              {entry ? (
-                <button
-                  className="textBtn"
-                  onClick={() => d.open({ type: 'capability', id: entry })}
-                >
-                  查看能力
-                  <ArrowUpRight size={13} />
-                </button>
-              ) : (
-                <small>未唯一匹配当前来源</small>
-              )}
-            </div>
-          </div>
-        )
-      })}
-      {limit < rows.length && (
-        <button className="more" onClick={() => setLimit(limit + 30)}>
-          查看更多依据
-        </button>
-      )}
+          )
+        }}
+      </PagedList>
     </div>
   )
 }
@@ -131,7 +128,7 @@ export function ContextImpact({ agent }: { agent: string }) {
   const groups = new Map<string, Usage[]>(),
     projects = new Map<string, string>()
   for (const e of events) {
-    const k = rowKey(e)
+    const k = linkKey(e)
     const ps = d.projects.bySession.get(k) || []
     for (const p of ps) if (!p.solo) projects.set(p.id, p.name)
     if (project && !ps.some((p) => p.id === project)) continue

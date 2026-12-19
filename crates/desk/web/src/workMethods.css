@@ -4,7 +4,8 @@
 .wmChecks summary { cursor:pointer; font-weight:600; }
 .wmPage .wmChecks details select { display:block; width:100%; max-width:540px; margin:14px 0; }
 .wmChecks details p { margin:12px 0; }
-.wmChecks label input { width:auto; vertical-align:middle; }
+.wmChecks details label { display:flex; align-items:center; gap:8px; margin:10px 0; cursor:pointer; }
+.wmChecks details label input { width:auto; margin:0; flex-shrink:0; }
 .wmAutomatic {
   display: flex;
   align-items: center;

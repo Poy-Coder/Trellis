@@ -1,3 +1,4 @@
+import { PagedList } from './pagedList'
 import { useState } from 'react'
 import {
   ArrowRight,
@@ -5,10 +6,9 @@ import {
   FolderOpen,
   GitBranch,
   Link2,
-  ListChecks,
   SlidersHorizontal,
 } from 'lucide-react'
-import { AlertRow, Empty, Filter, Logo, Section, Tabs, Title } from './common'
+import { AlertRow, Empty, Filter, Logo, Section, Tabs, Title, EvidenceHints } from './common'
 import {
   useDesk,
   age,
@@ -198,8 +198,7 @@ export function ProjectsPage() {
   const d = useDesk()
   const [q, set] = useState(''),
     [tab, setTab] = useState('active')
-  const { items, threads, groups, active, state, byProject, bySignal } = d.projects
-  const required = items.filter((w) => w.active && visibleSignal(d, w))
+  const { items, threads, groups, active, state, byProject } = d.projects
   const list = [...threads.values()].filter((p) => {
     const all = groups.get(p.id) || []
     if (tab === 'active' && !all.some((w) => w.active) && !byProject.has(p.id)) return false
@@ -232,109 +231,122 @@ export function ProjectsPage() {
   return (
     <>
       <Title
-        title="项目跟进"
         sub={
-          linked +
-          ' 个项目' +
-          (alone ? ' · ' + alone + ' 项单独跟进' : '') +
-          ' · ' +
-          active.size +
-          ' 项跟进中'
+          <span
+            className="projectSummary"
+            title={
+              state.since ? '开始跟进于 ' + time(new Date(state.since).toISOString()) : '首次同步中'
+            }
+          >
+            {linked +
+              ' 个项目' +
+              (alone ? ' · ' + alone + ' 项单独跟进' : '') +
+              ' · ' +
+              active.size +
+              ' 项跟进中'}
+          </span>
         }
       >
         <button className="btn" onClick={() => d.go('attention')}>
           查看待处理 <ArrowRight size={15} />
         </button>
       </Title>
-      <div className="box projectSummary">
-        <ListChecks size={22} />
-        <div>
-          <strong>
-            {bySignal.size ? bySignal.size + ' 项需要你查看' : '目前没有新的约定需要你介入'}
-          </strong>
-          <p>
-            {state.since
-              ? '已从 ' + time(new Date(state.since).toISOString()) + ' 开始比对。'
-              : '首次同步只记录现状。'}
-            普通进展留在这里，确认请求、约定到期和待核对的交付会进入待处理。
-          </p>
-          {(!!d.data.errors.length || d.data.activity?.error || d.failure) && (
-            <p role="status">部分来源暂不可用，跟进结果可能不完整。</p>
-          )}
-        </div>
-      </div>
+      <EvidenceHints project query={q} />
+      {(!!d.data.errors.length || d.data.activity?.error || d.failure) && (
+        <p role="status" className="warning">
+          部分来源暂不可用，跟进结果可能不完整。
+        </p>
+      )}
       <div className="filters projectFilters">
         <Tabs
           active={tab}
           set={setTab}
-          items={{ active: '跟进中', attention: '需要我', all: '全部项目', archive: '已收起' }}
+          items={{
+            active: '跟进中',
+            attention: '需要我 ' + byProject.size,
+            all: '全部项目',
+            archive: '已收起',
+          }}
         />
         <Filter q={q} set={set} placeholder="项目、约定或会话" />
       </div>
       <div className="projectList">
-        {list.map((p) => {
-          const rows = (groups.get(p.id) || []).filter(
-            (w) =>
-              tab === 'all' ||
-              (tab === 'attention'
-                ? required.includes(w)
-                : tab === 'archive'
-                  ? !w.active
-                  : w.active),
-          )
-          const done = lastDone(p)
-          const summary = projectBrief(d, p)
-          const first = rows.find((w) => w.active && visibleSignal(d, w)) || rows[0]
-          const notice = byProject.get(p.id)?.[0]?.primary
-          const owners = new Set(
-            [...p.tasks.map(d.taskAgent), ...p.sessions.map((s) => s.agent)].filter(Boolean),
-          )
-          return (
-            <article className={'box projectCard' + (notice ? ' needs' : '')} key={p.id}>
-              <button className="projectHead" onClick={() => view(d, p)}>
-                <FolderOpen size={20} />
-                <div className="grow">
-                  <strong>{nameOf(p)}</strong>
-                  <div className="sub">
-                    {p.solo
-                      ? '单独跟进'
-                      : p.sessions.length + ' 个会话 · ' + owners.size + ' 个来源'}{' '}
-                    · {p.tasks.length} 项任务
-                    {!!summary.changes.length && (
-                      <b className="digestChanges"> · {summary.changes.length} 项变化</b>
-                    )}
+        <PagedList
+          items={list}
+          scope={JSON.stringify([tab, q])}
+          initial={10}
+          step={16}
+          label="项目"
+          unit="个"
+        >
+          {(p) => {
+            const rows = (groups.get(p.id) || []).filter(
+              (w) => tab === 'all' || (tab === 'archive' ? !w.active : w.active),
+            )
+            const notices = byProject.get(p.id) || []
+            const count = tab === 'attention' ? notices.length : rows.length
+            const label = { active: '跟进中', attention: '待处理', archive: '已收起', all: '约定' }[
+              tab
+            ]
+            const done = lastDone(p)
+            const summary = projectBrief(d, p)
+            const first = rows.find((w) => w.active && visibleSignal(d, w)) || rows[0]
+            const notice = tab === 'archive' ? undefined : notices[0]?.primary
+            const owners = new Set(
+              [...p.tasks.map(d.taskAgent), ...p.sessions.map((s) => s.agent)].filter(Boolean),
+            )
+            return (
+              <article className={'box projectCard' + (notice ? ' needs' : '')} key={p.id}>
+                <button className="projectHead" onClick={() => view(d, p)}>
+                  <FolderOpen size={20} />
+                  <div className="grow">
+                    <strong>{nameOf(p)}</strong>
+                    <div className="sub">
+                      {p.solo
+                        ? '单独跟进'
+                        : p.sessions.length + ' 个会话 · ' + owners.size + ' 个来源'}{' '}
+                      · {p.tasks.length} 项任务
+                      {!!summary.changes.length && (
+                        <b className="digestChanges"> · {summary.changes.length} 项变化</b>
+                      )}
+                    </div>
                   </div>
-                </div>
-                {rows.length > 1 && <span>共 {rows.length} 项</span>}
-                <ChevronRight size={17} />
-              </button>
-              {(notice || first) && (
-                <button className="projectBrief" onClick={() => view(d, p)}>
-                  <span>{notice ? notice.kind : first.status}</span>
-                  <strong>
-                    {safe(notice ? notice.why || notice.what : first.action, 120) || '请核对原任务'}
-                  </strong>
+                  {count > 1 && (
+                    <span>
+                      {count} 项{label}
+                    </span>
+                  )}
+                  <ChevronRight size={17} />
                 </button>
-              )}
-              {done && (
-                <button className="projectBrief prior" onClick={() => inspect(d, done)}>
-                  <span>已完成</span>
-                  {safe(done.title, 80) || '查看原任务'}
-                </button>
-              )}
-              {!notice && !first && !done && p.sessions.length > 0 && (
-                <button
-                  className="projectBrief"
-                  onClick={() => d.open(sessionPanel(p.sessions[0]))}
-                >
-                  <span>最近会话</span>
-                  {safe(p.sessions[0].title, 96) || '查看原会话'}
-                </button>
-              )}
-              {!done && !first && <div className="sub">{[...p.bases].join(' · ')}</div>}
-            </article>
-          )
-        })}
+                {(notice || first) && (
+                  <button className="projectBrief" onClick={() => view(d, p)}>
+                    <span>{notice ? notice.kind : first.status}</span>
+                    <strong>
+                      {safe(notice ? notice.why || notice.what : first.action, 120) ||
+                        '请核对原任务'}
+                    </strong>
+                  </button>
+                )}
+                {done && (
+                  <button className="projectBrief prior" onClick={() => inspect(d, done)}>
+                    <span>已完成</span>
+                    {safe(done.title, 80) || '查看原任务'}
+                  </button>
+                )}
+                {!notice && !first && !done && p.sessions.length > 0 && (
+                  <button
+                    className="projectBrief"
+                    onClick={() => d.open(sessionPanel(p.sessions[0]))}
+                  >
+                    <span>最近会话</span>
+                    {safe(p.sessions[0].title, 96) || '查看原会话'}
+                  </button>
+                )}
+                {!done && !first && <div className="sub">{[...p.bases].join(' · ')}</div>}
+              </article>
+            )
+          }}
+        </PagedList>
       </div>
       {!list.length && (
         <Empty
@@ -346,13 +358,8 @@ export function ProjectsPage() {
                 ? '跟进中的约定都无需你介入'
                 : '这里暂时没有记录'
           }
-        >
-          {q ? '可以用会话标题或任务关键词查找。' : '可在任务详情中记下决定或调整项目关联。'}
-        </Empty>
+        />
       )}
-      <p className="projectFoot">
-        在「接续简报」里点「记下决定」，填入下一步即可加入跟进。工作台运行时会自动核对本机接入的来源。
-      </p>
     </>
   )
 }
@@ -360,8 +367,7 @@ export function ProjectsPage() {
 export function ThreadView({ id }: { id: string }) {
   const d = useDesk(),
     p = d.projects.threads.get(id)
-  const [q, set] = useState(''),
-    [count, more] = useState(8)
+  const [q, set] = useState('')
   if (!p) return <Empty title="这组记录已变化">请返回项目跟进重新打开。</Empty>
   const rows = d.projects.groups.get(id) || []
   const separate =
@@ -384,17 +390,15 @@ export function ThreadView({ id }: { id: string }) {
         <Link2 size={15} />
         {[...p.bases].join(' · ')}
       </div>
-      <p className="sub">原任务、会话和进度分别保留。可在跟进设置中手动调整关联。</p>
       <ProjectBrief key={p.id} project={p} />
       {!p.solo && <ProjectCapabilities id={id} />}
       {separate.map((g) => (
         <AlertRow key={g.id} a={g.primary} />
       ))}
-      <Section title="未落实" count={active.length} />
+      {!!active.length && <Section title="未落实" count={active.length} />}
       {active.map((w) => (
         <PromiseRow w={w} key={w.id} />
       ))}
-      {!active.length && <p>当前没有未落实的约定。</p>}
       {closed.length > 0 && (
         <details>
           <summary>已收起 · {closed.length}</summary>
@@ -406,62 +410,67 @@ export function ThreadView({ id }: { id: string }) {
       {notes.length > 0 && (
         <>
           <Section title="此前决定" count={notes.length} />
-          {notes.slice(0, 6).map((n) => (
-            <button
-              key={n.id}
-              className="projectHistory"
-              onClick={() => d.open({ type: 'memory', id: n.id })}
-            >
-              <span>{time(n.captured_at)}</span>
-              {safe(n.content, 120) || '查看原决定'}
-            </button>
-          ))}
+          <PagedList items={notes} initial={6} step={12} label="决定" className="textBtn">
+            {(n) => (
+              <button
+                key={n.id}
+                className="projectHistory"
+                onClick={() => d.open({ type: 'memory', id: n.id })}
+              >
+                <span>{time(n.captured_at)}</span>
+                {safe(n.content, 120) || '查看原决定'}
+              </button>
+            )}
+          </PagedList>
         </>
       )}
       {!!p.tasks.length && <Section title="任务脉络" count={p.tasks.length} />}
-      {p.tasks.slice(0, count).map((t) => (
-        <div className="historyRow" key={t.id}>
-          <button className="projectHistory" onClick={() => inspect(d, t)}>
-            <span>
-              {lanes[t.status]} · {d.agentName(d.taskAgent(t))} · {time(t.updated_at)}
-            </span>
-            {safe(t.title, 116) || '查看任务'}
-            <small>{d.projects.links.get(t.id)?.basis}</small>
-          </button>
-          <button className="ico" title="调整项目关联" onClick={() => settings(d, t)}>
-            <SlidersHorizontal size={16} />
-          </button>
-        </div>
-      ))}
-      {count < p.tasks.length && (
-        <button className="textBtn" onClick={() => more(count + 20)}>
-          查看更多任务
-        </button>
-      )}
+      <PagedList items={p.tasks} initial={8} step={20} label="任务" className="textBtn">
+        {(t) => (
+          <div className="historyRow" key={t.id}>
+            <button className="projectHistory" onClick={() => inspect(d, t)}>
+              <span>
+                {lanes[t.status]} · {d.agentName(d.taskAgent(t))} · {time(t.updated_at)}
+              </span>
+              {safe(t.title, 116) || '查看任务'}
+              <small>{d.projects.links.get(t.id)?.basis}</small>
+            </button>
+            <button className="ico" title="调整项目关联" onClick={() => settings(d, t)}>
+              <SlidersHorizontal size={16} />
+            </button>
+          </div>
+        )}
+      </PagedList>
       {!!p.sessions.length && (
         <>
           <Section title="来源会话" count={p.sessions.length} />
           {p.sessions.length > 8 && <Filter q={q} set={set} placeholder="筛选会话或 Agent" />}
-          {sessions.slice(0, count).map((s) => (
-            <button
-              key={sessionKey(s)}
-              className="projectHistory"
-              onClick={() => d.open(sessionPanel(s))}
-            >
-              <span>
-                {d.agentName(s.agent)} · {time(s.updated_at)}
-              </span>
-              {safe(
-                (d.projects.bySession.get(sessionKey(s))?.length || 0) > 1 ? s.title : itemTitle(s),
-                116,
-              ) || '打开会话'}
-            </button>
-          ))}
-          {count < sessions.length && (
-            <button className="textBtn" onClick={() => more(count + 20)}>
-              查看更多会话
-            </button>
-          )}
+          <PagedList
+            items={sessions}
+            scope={q}
+            initial={8}
+            step={20}
+            label="会话"
+            className="textBtn"
+          >
+            {(s) => (
+              <button
+                key={sessionKey(s)}
+                className="projectHistory"
+                onClick={() => d.open(sessionPanel(s))}
+              >
+                <span>
+                  {d.agentName(s.agent)} · {time(s.updated_at)}
+                </span>
+                {safe(
+                  (d.projects.bySession.get(sessionKey(s))?.length || 0) > 1
+                    ? s.title
+                    : itemTitle(s),
+                  116,
+                ) || '打开会话'}
+              </button>
+            )}
+          </PagedList>
         </>
       )}
     </div>
@@ -470,7 +479,7 @@ export function ThreadView({ id }: { id: string }) {
 
 export function TrackEditor({ p }: { p: Panel }) {
   const d = useDesk(),
-    t = d.recent.find((t) => t.id === p.task)
+    t = d.taskBy(p.task)
   const w = d.projects.items.find((w) => w.id === p.id)
   const original = d.projects.rules.get(p.id!) || defaultRule(p.id!)
   const [initial] = useState(original)
@@ -561,7 +570,7 @@ export function TrackEditor({ p }: { p: Panel }) {
           )}
         </>
       )}
-      <p className="sub">仅影响本机跟进。原任务状态、项目归属、原有待回复和验收提醒都会保留。</p>
+      <p className="sub">仅调整跟进，原任务和提醒保留。</p>
       {!valid && <p role="alert">请使用简短的项目名称，移除路径或敏感内容。</p>}
       {stale && <p role="alert">这项跟进的设置已改变，请返回重新打开。</p>}
       <div className="projectTools">

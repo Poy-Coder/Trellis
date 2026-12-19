@@ -469,6 +469,8 @@ test('matching Hub task keeps its own identity and a manual link does not change
   data.local.links.push({ agent: 'dsh', session: 'shared', task: 'published' })
   const d = index(data)
   assert.equal(d.recent.length, 2)
+  assert.equal(d.hubTasks.size, 1)
+  assert.equal(d.hubTasks.get('published'), data.hub.tasks[0])
   assert.equal(d.sessions[0].topicTask, 'published')
   assert.equal(d.sessionTasks(d.sessions[0])[0].status, 'review')
   assert.equal(itemTitle(d.sessions[1]), title)
@@ -561,4 +563,80 @@ test('handoff of an older subject omits unrelated session notes and first-title 
   assert.equal(f.title, first.title)
   assert.equal(f.sessionTitle, '')
   assert.deepEqual(f.notes, ['采购备注 · 核对发票'])
+})
+
+test('only quiet indexed child sessions are folded, and search can still find them', () => {
+  const data = fixture()
+  data.extracted = []
+  const child = data.sessions[0]
+  child.child = true
+  for (const state of ['active', 'waiting', 'failed', 'done', 'idle', 'unknown']) {
+    child.state = state
+    const d = index(data)
+    const s = d.sessionBy('codex', 'shared')
+    assert.equal(d.secondary(s), ['done', 'idle', 'unknown'].includes(state), state)
+    assert.equal(d.secondary(d.sessionBy('dsh', 'shared')), false)
+    assert.equal(d.sessionMatch(s, title), true)
+  }
+  data.local.marks = [{ agent: 'dsh', session: child.id, pinned: true }]
+  let d = index(data)
+  assert.equal(d.secondary(d.sessionBy(child.agent, child.id)), true)
+  data.local.marks[0].agent = child.agent
+  d = index(data)
+  assert.equal(d.secondary(d.sessionBy(child.agent, child.id)), false)
+  data.local.marks = []
+  data.extracted = [{ ...first, blocked: false, status: 'review' }]
+  d = index(data)
+  assert.equal(d.secondary(d.sessionBy(child.agent, child.id)), false)
+})
+
+test('agent summaries and task indexes keep the source even for identical session IDs', () => {
+  const data = fixture()
+  data.local.links = []
+  data.hub.agents = [
+    ...agents,
+    { id: 'gemini-cli', name: 'Gemini CLI' },
+    { id: 'opencode', name: 'OpenCode' },
+  ]
+  data.errors = [{ id: 'opencode', error: 'unreadable' }]
+  data.rule_docs = [
+    {
+      id: 'rule',
+      source_id: 'codex',
+      title: '规则',
+      content: '工作约定',
+      layer: '全局指令',
+      captured_at: older,
+    },
+  ]
+  const d = index(data)
+  const source = (id) => d.sources.find(({ agent }) => agent.id === id)
+  assert.equal(source('codex').documents, 1)
+  assert.equal(source('dsh').documents, 0)
+  assert.equal(d.library.length, 1)
+  assert.equal(d.docs.length, 0, 'local rules do not become model context')
+  assert.equal(source('codex').running, 1)
+  assert.equal(source('codex').open, 1)
+  assert.equal(source('dsh').open, 0)
+  assert.equal(source('gemini-cli').visible, false)
+  assert.equal(source('opencode').visible, true)
+  assert.equal(source('opencode').issues[0].error, 'unreadable')
+  const s = d.sessionBy('codex', 'shared')
+  const t = d.taskBy('auto:' + JSON.stringify(['codex', 'shared', 'first']))
+  assert.equal(t.title, first.title)
+  assert.equal(d.hubTasks.has(t.id), false, 'local inferences cannot be assigned as Hub work')
+  assert.deepEqual(d.taskSessions(t), [s])
+  assert.equal(d.sessionTasks(d.sessionBy('dsh', s.id)).length, 0)
+  assert.equal(d.sessionBy('missing', s.id), undefined)
+})
+
+test('missing pause targets remain resumable without appearing as current or authorized tasks', () => {
+  const data = fixture()
+  data.local.pauses.absent = { title: '待复查项目', at: older, agent: 'dsh' }
+  const d = index(data)
+  assert.equal(d.taskBy('absent'), undefined)
+  assert.equal(d.hubTasks.has('absent'), false)
+  assert.equal(d.resumableTask('absent').missing, true)
+  assert.equal(d.resumableTask('absent').title, '待复查项目')
+  assert.equal(d.resumableTask(d.recent[0].id), d.recent[0])
 })

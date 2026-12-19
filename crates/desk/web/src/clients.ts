@@ -1,3 +1,4 @@
+import registry from '../../../local/clients.json'
 import type { Session } from './store'
 import { mac } from './platform'
 
@@ -9,18 +10,16 @@ type Client = {
   alternateLocation?: string
   scanHint?: string
   setup?: string
-  locate?: { by: 'title' | 'id'; hint: string; parentHint?: string; guide?: string }
+  locate?: { by: 'title' | 'id'; hint: string; parentHint?: string }
   history?: boolean
   resume?: string
 }
 
 // This list is also the image allowlist. Never load URLs from feed data.
-export const clients = new Map<string, Client>([
+const details = new Map<string, Omit<Client, 'name' | 'logo'>>([
   [
     'myagents',
     {
-      name: 'MyAgents',
-      logo: 'myagents.png',
       summary: '会话、执行清单、定时任务与工作区记忆',
       location: '~/.myagents/sessions.json · sessions-v2',
       setup:
@@ -32,8 +31,6 @@ export const clients = new Map<string, Client>([
   [
     'dsh',
     {
-      name: 'DSH',
-      logo: 'dsh.png',
       summary: 'DeepSeek Harness 会话、团队待办与结项记录',
       location: '~/.dsh/storages/session_projcache/sessions',
       setup:
@@ -49,8 +46,6 @@ export const clients = new Map<string, Client>([
   [
     'codex',
     {
-      name: 'Codex',
-      logo: 'codex.png',
       summary: '本地会话、执行计划、目标与记忆快照',
       location: '~/.codex/state_*.sqlite · sessions',
       setup: '将配置中的 mcp_servers.trellis 节合并到用户目录的 .codex/config.toml。',
@@ -61,8 +56,6 @@ export const clients = new Map<string, Client>([
   [
     'claude-code',
     {
-      name: 'Claude Code',
-      logo: 'claude-code.png',
       summary: '项目会话、任务清单、项目记忆与全局指令',
       location: '~/.claude/projects · ~/.claude/tasks',
       setup:
@@ -73,8 +66,6 @@ export const clients = new Map<string, Client>([
   [
     'gemini-cli',
     {
-      name: 'Gemini CLI',
-      logo: 'gemini-cli.svg',
       summary: '项目会话、待办清单与全局 GEMINI.md',
       location: '~/.gemini/tmp/<项目>/chats',
       setup:
@@ -85,8 +76,6 @@ export const clients = new Map<string, Client>([
   [
     'opencode',
     {
-      name: 'OpenCode',
-      logo: 'opencode.svg',
       summary: '本地会话库、待办清单与全局 AGENTS.md',
       location: '~/.local/share/opencode/opencode.db',
       setup:
@@ -97,17 +86,13 @@ export const clients = new Map<string, Client>([
   [
     'workbuddy',
     {
-      name: 'WorkBuddy',
-      logo: 'workbuddy.png',
       summary: '本地会话、任务清单、工作记忆与产物索引',
       location: '~/.workbuddy/workbuddy.db · projects/ · tasks/',
-      scanHint:
-        '使用自定义数据目录时，将环境变量 TRELLIS_WORKBUDDY_HOME 设为该目录的绝对路径，再重启 Trellis。',
+      scanHint: '自定义目录可设 TRELLIS_WORKBUDDY_HOME，重启后生效。',
       setup:
         '在 WorkBuddy 的「连接器 → 自定义连接器」中合并 trellis 条目，保存后在能连接本机 Hub 的本地任务中启用。',
       locate: {
         by: 'title',
-        guide: '在会话详情点「打开原会话」可跳转到 WorkBuddy。若客户端不支持跳转，可按原标题搜索。',
         hint: '在 WorkBuddy 左上角搜索原标题，查看「任务」结果。',
       },
       history: true,
@@ -116,8 +101,6 @@ export const clients = new Map<string, Client>([
   [
     'doubao',
     {
-      name: '豆包工作',
-      logo: 'doubao.png',
       summary: '本地工作任务、会话记忆与产物',
       location: mac
         ? '~/Library/Application Support/DoubaoWork/Default/.doubaowork/agent_mode/workspace/.sessions'
@@ -126,16 +109,25 @@ export const clients = new Map<string, Client>([
         ? '~/Library/Application Support/Doubao/Default/.doubao/agent_mode/workspace/.sessions'
         : '%LOCALAPPDATA%/Doubao/User Data/Default/.doubao/agent_mode/workspace/.sessions',
       scanHint:
-        '以上为独立客户端和豆包内工作模式的常见位置。普通聊天、纯云端任务和飞书端记录不在读取范围内。也可将环境变量 TRELLIS_DOUBAO_HOME 设为 workspace 或 .sessions 的绝对路径，再重启 Trellis。',
+        '仅读取本机工作任务。自定义目录可将 TRELLIS_DOUBAO_HOME 指向 workspace 或 .sessions，重启后生效。',
       locate: { by: 'title', hint: '切换到创建任务时的账号，在豆包工作中按原标题查找。' },
       history: true,
     },
   ],
 ])
 
+export const clients = new Map<string, Client>(
+  registry.map(({ id, name, logo }) => [id, { name, logo, ...details.get(id)! }]),
+)
+const mcpClients = new Set(registry.filter((c) => c.mcp).map((c) => c.id))
+
 // Feed IDs, local mappings and free-form handoff names do not grant MCP access.
 export const customMcp = (id: string) => /^mcp-[a-f0-9]{32}$/.test(id)
-export const supportsMcp = (id: string) => customMcp(id) || !!clients.get(id)?.setup
+export const supportsMcp = (id: string) => customMcp(id) || mcpClients.has(id)
+
+export function mcpAgents<T extends { id: string; kind: string }>(agents: T[]) {
+  return agents.filter((agent) => agent.id === agent.kind && supportsMcp(agent.id))
+}
 
 export function manualLookup(
   session: Pick<Session, 'agent' | 'id' | 'title'>,
@@ -149,31 +141,17 @@ export function manualLookup(
   }
 }
 
-const aliases = new Map([
-  ['myagents', 'myagents'],
-  ['dsh', 'dsh'],
-  ['deepseekharness', 'dsh'],
-  ['codex', 'codex'],
-  ['openaicodex', 'codex'],
-  ['claudecode', 'claude-code'],
-  ['claude', 'claude-code'],
-  ['gemini', 'gemini-cli'],
-  ['geminicli', 'gemini-cli'],
-  ['opencode', 'opencode'],
-  ['workbuddy', 'workbuddy'],
-  ['腾讯workbuddy', 'workbuddy'],
-  ['tencentworkbuddy', 'workbuddy'],
-  ['豆包工作', 'doubao'],
-  ['豆包', 'doubao'],
-  ['doubao', 'doubao'],
-  ['doubaowork', 'doubao'],
-])
+const normalize = (label: string) => label.toLowerCase().replace(/[ _-]/g, '')
+const aliases = new Map<string, string>()
+for (const { id, name, aliases: names, logo } of registry) {
+  for (const label of [id, name, ...names]) aliases.set(normalize(label), '/agents/' + logo)
+}
 
 export function logoFor(id?: string, name?: string) {
   for (const label of [id, name]) {
     if (!label) continue
-    const brand = aliases.get(label.toLowerCase().replace(/[ _-]/g, ''))
-    if (brand) return '/agents/' + clients.get(brand)!.logo
+    const logo = aliases.get(normalize(label))
+    if (logo) return logo
   }
 }
 

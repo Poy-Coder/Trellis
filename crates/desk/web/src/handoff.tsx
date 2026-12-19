@@ -1,3 +1,4 @@
+import { AgentOptions } from './common'
 import { WorkAction } from './workOrders'
 import { guidance } from './workSignals'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -91,12 +92,12 @@ function taskFacts(d: Desk, task: Task) {
         Number(d.explicit(b, task)) - Number(d.explicit(a, task)) ||
         Number(b.agent === who) - Number(a.agent === who),
     )
-  const hub = !task.found && d.h.tasks.some((t) => t.id === task.id)
+  const hub = !task.found && d.hubTasks.has(task.id)
   const priority = hub || d.data.local.meta?.[task.id]?.priority ? prio[task.priority] : ''
   const pending: string[] = [],
     finished: string[] = []
   for (const dependency of d.h.task_dependencies.filter((dep) => dep.task_id === task.id)) {
-    const t = d.h.tasks.find((t) => t.id === dependency.depends_on_task_id)
+    const t = d.hubTasks.get(dependency.depends_on_task_id)
     const label = safe(t?.title, 56) || '前置任务待核实'
     if (t?.status === 'done') finished.push(label)
     else pending.push(t ? label + '（' + lanes[t.status] + '）' : label)
@@ -191,9 +192,7 @@ function jobFacts(d: Desk, job: Job) {
 
 export function prepareHandoff(d: Desk, p: Panel) {
   const job = p.agent ? d.jobs.find((j) => j.id === p.id && j.agent === p.agent) : undefined
-  const task = !p.agent
-    ? (d.recent.find((t) => t.id === p.id) ?? d.paused.find((t) => t.id === p.id))
-    : undefined
+  const task = !p.agent ? d.resumableTask(p.id) : undefined
   const base = job ? jobFacts(d, job) : task ? taskFacts(d, task) : undefined
   if (!base) return
   const session = base.sessions[0]
@@ -397,7 +396,7 @@ export function Handoff({ p }: { p: Panel }) {
   // Keep the preview stable across background refreshes while a user is editing.
   const [source] = useState(() => prepareHandoff(d, p))
   if (p.sid) {
-    const s = d.sessions.find((v) => v.agent === p.agent && v.id === p.sid)
+    const s = d.sessionBy(p.agent, p.sid)
     if (!s) return <p>会话已变化，请重新选择。</p>
     const tasks = d.sessionTasks(s)
     return (
@@ -637,7 +636,7 @@ function Composer({ source: f, initial }: { source: Facts; initial?: string }) {
   const d = useDesk()
   const [target, setTarget] = useState(initial ? d.capabilities.byId.get(initial)?.agent || '' : '')
   const [chosen, setChosen] = useState(initial || '')
-  const task = f.taskId && d.recent.find((t) => t.id === f.taskId)
+  const task = f.taskId && d.taskBy(f.taskId)
   const options = task && target && target !== ':custom' ? suggestions(d, task, target, true) : []
   const selected = options.find((r) => r.e.id === chosen)?.e
   const capability =
@@ -765,12 +764,7 @@ function Composer({ source: f, initial }: { source: Facts; initial?: string }) {
               if (!supportsMcp(id)) setMcp(false)
             }}
           >
-            <option value="">任意 Agent</option>
-            {d.agents.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
-              </option>
-            ))}
+            <AgentOptions all="任意 Agent" />
             <option value=":custom">自定义名称</option>
           </select>
           {target === ':custom' && (

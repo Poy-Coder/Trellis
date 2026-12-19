@@ -23,6 +23,17 @@ pub struct Extracted {
 
 pub(crate) use trellis_local::privacy::safe_text;
 
+/// Only explicit checklist values use this mapping. Session outcomes, goals,
+/// cancellations and blockers have their own meaning in each adapter.
+pub(crate) fn checklist_status(value: &str) -> Option<&'static str> {
+    match value {
+        "pending" => Some("todo"),
+        "in_progress" | "inProgress" | "in-progress" => Some("doing"),
+        "completed" => Some("done"),
+        _ => None,
+    }
+}
+
 pub(crate) fn request_label(text: &str) -> Option<String> {
     ordinary_request(text).then(|| {
         text.trim()
@@ -486,6 +497,7 @@ pub struct Cache {
     pub(crate) work_signals: crate::codex::WorkSignals,
     boards: HashMap<String, (u64, Instant, Vec<Extracted>)>,
     pub(crate) cli: crate::cli::Cache,
+    pub(crate) checks: crate::memory_checks::Cache,
 }
 
 impl Cache {

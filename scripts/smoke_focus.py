@@ -223,8 +223,17 @@ def exercise(page, folder, screenshots):
         return (start + timedelta(milliseconds=ms)).isoformat(timespec="milliseconds")
 
     def add_sources(route):
-        original = route.fetch()
+        # This fixture appends synthetic rows after the desktop computes
+        # revisions. Always fetch these arrays and never reuse their real
+        # stamps after removing the fixture. Other sections stay incremental.
+        request = route.request.post_data_json
+        changed = ("sessions", "extracted")
+        for name in changed:
+            request.get("sections", {}).pop(name, None)
+        original = route.fetch(post_data=request)
         snapshot = original.json()
+        for name in changed:
+            snapshot.get("sections", {}).pop(name, None)
         for i, agent in enumerate(["myagents", "claude-code"]):
             snapshot["sessions"].append(dict(
                 agent=agent, id=session, title="预算差异复核", shared_sdk=not i, workspace="D:/Budget",

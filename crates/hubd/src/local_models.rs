@@ -4,24 +4,15 @@ use crate::model_endpoint;
 use hub_core::ModelConfig;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{io::Read, path::Path};
+use std::path::Path;
+use trellis_local::{client_paths, storage};
 
 pub(super) struct Choice {
     pub view: Value,
     pub config: Option<ModelConfig>,
 }
 fn read(home: &Path, name: &str) -> Option<Value> {
-    let path = home.join(name);
-    let mut bytes = vec![];
-    trellis_local::storage::open_regular(&path)
-        .ok()?
-        .take(1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > 1024 * 1024 {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
+    storage::read_json(&home.join(name), 1024 * 1024).ok()
 }
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("").trim()
@@ -90,7 +81,9 @@ impl Scan {
 }
 fn scan(home: &Path) -> Vec<Choice> {
     let mut s = Scan::default();
-    dsh(home, &mut s);
+    if let Ok(root) = client_paths::dsh() {
+        dsh(&root, &mut s);
+    }
     if let Some(raw) = read(home, ".ecnuclaw/config.json") {
         let m = &raw["model"];
         let url = text(&m["base_url"]);
@@ -102,7 +95,10 @@ fn scan(home: &Path) -> Vec<Choice> {
             chat(url),
         );
     }
-    if let Some(raw) = read(home, ".workbuddy/models.json") {
+    if let Some(raw) = client_paths::workbuddy()
+        .ok()
+        .and_then(|root| read(&root, "models.json"))
+    {
         for v in raw
             .as_array()
             .map(Vec::as_slice)
@@ -118,7 +114,10 @@ fn scan(home: &Path) -> Vec<Choice> {
             );
         }
     }
-    if let Some(raw) = read(home, ".myagents/config.json") {
+    if let Some(raw) = client_paths::myagents()
+        .ok()
+        .and_then(|root| read(&root, "config.json"))
+    {
         let list = &raw["availableProvidersJson"];
         let parsed = if list.is_string() {
             serde_json::from_str(text(list)).unwrap_or(Value::Null)
@@ -173,7 +172,10 @@ fn scan(home: &Path) -> Vec<Choice> {
             }
         }
     }
-    if let Some(cfg) = read(home, ".config/opencode/opencode.json") {
+    if let Some(cfg) = client_paths::opencode_config()
+        .ok()
+        .and_then(|root| read(&root, "opencode.json"))
+    {
         for p in cfg["provider"]
             .as_object()
             .into_iter()
@@ -202,19 +204,13 @@ fn scan(home: &Path) -> Vec<Choice> {
 // DSH's generated patch has a fixed indentation. Only read explicit
 // provider -> apiKeyEnv mappings from llm-pi-ai. No expansion of process
 // environment, aliases, shell commands, OAuth records or device grants.
-fn dsh(home: &Path, out: &mut Scan) {
-    let root = home.join(".dsh");
-    if !trellis_local::storage::directory(&root).unwrap_or(false) {
+fn dsh(root: &Path, out: &mut Scan) {
+    if !storage::directory(root).unwrap_or(false) {
         return;
     }
     let read_settings = |name: &str| -> Option<String> {
-        let mut buf = String::new();
-        trellis_local::storage::open_regular(&root.join(name))
-            .ok()?
-            .take(262145)
-            .read_to_string(&mut buf)
-            .ok()?;
-        (buf.len() <= 262144 && !buf.contains('\t')).then_some(buf)
+        let buf = storage::read_text(&root.join(name), 262144).ok()?;
+        (!buf.contains('\t')).then_some(buf)
     };
     let Some(keys) = read_settings(".credentials.yaml") else {
         return;

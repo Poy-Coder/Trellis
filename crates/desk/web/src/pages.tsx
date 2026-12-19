@@ -1,12 +1,15 @@
+import { PagedList } from './pagedList'
+import { groupBy } from './identity'
 import { WorkPulse } from './workPulse'
 import { bytes } from './fileSize'
-import { mac } from './platform'
 import { DesktopOptions } from './desktopOptions'
-import { NextUp, Returns, SignalRow } from './focus'
+import type { AgentActivity } from './activity'
+import { NextCard, useNextChoice, Returns, SignalRow } from './focus'
 import { needsDecision, scopedSignals } from './attention'
 import { clients, customMcp, supportsMcp } from './clients'
 import { useEffect, useState } from 'react'
 import { UpkeepAction, UpkeepOverview } from './upkeep'
+import { HandoffButton } from './taskActions'
 import { TaskStatus } from './taskStatus'
 import { useBoardDrag } from './boardDrag'
 import {
@@ -32,7 +35,6 @@ import {
   stateNames,
   type Task,
   type Session,
-  type Agent,
   request,
   type Page,
   jobMode,
@@ -43,7 +45,7 @@ import {
   DocRow,
   AlertRow,
   MirrorLink,
-  TaskRow,
+  EvidenceHints,
   Progress,
   Empty,
   Logo,
@@ -51,6 +53,7 @@ import {
   Section,
   Filter,
   AgentSelect,
+  AgentNav,
   Sessions,
   Tabs,
   State,
@@ -62,10 +65,12 @@ function Trend({ items, agent, days }: { items: Session[]; agent: string; days: 
     { length: days },
     (_, i) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - days + 1 + i),
   )
-  const bins = ticks.map(
-    (day) =>
-      items.filter((s) => new Date(s.updated_at).toDateString() === day.toDateString()).length,
-  )
+  const updates = new Map<string, number>()
+  for (const s of items) {
+    const day = new Date(s.updated_at).toDateString()
+    updates.set(day, (updates.get(day) || 0) + 1)
+  }
+  const bins = ticks.map((day) => updates.get(day.toDateString()) || 0)
   const max = Math.max(...bins, 1),
     step = 116 / (days - 1),
     ys = bins.map((v) => 39 - (34 * v) / max)
@@ -106,19 +111,13 @@ function Trend({ items, agent, days }: { items: Session[]; agent: string; days: 
     </svg>
   )
 }
-function AgentCard({ a, days }: { a: Agent; days: number }) {
-  const { sessions, docs, recent, go, inAgent, data } = useDesk()
-  const items = sessions.filter((s) => s.agent === a.id),
-    err = data.errors.find((e) => e.id === a.id)
-  const running = items.filter((s) => s.state === 'active').length
+function AgentCard({ source, days }: { source: AgentActivity; days: number }) {
+  const { go } = useDesk()
+  const { agent: a, items, running, open, documents, issues } = source
   const counts: [Page, string, number][] = [
     ['sessions', '会话', items.length],
-    [
-      'tasks',
-      '未完成任务',
-      recent.filter((t) => inAgent(t, a.id) && t.status !== 'done' && t.status !== 'unsure').length,
-    ],
-    ['memory', '记忆', docs.filter((d) => d.source_id === a.id).length],
+    ['tasks', '未完成任务', open],
+    ['memory', '记忆', documents],
   ]
   return (
     <article className={'agentCard box ac-' + a.id}>
@@ -141,7 +140,11 @@ function AgentCard({ a, days }: { a: Agent; days: number }) {
             </button>
           </div>
           <div className="sub ellipsis">
-            {err ? '索引异常' : items.length ? age(items[0].updated_at) + '更新' : '暂无会话'}
+            {issues.length
+              ? '索引异常'
+              : items.length
+                ? age(items[0].updated_at) + '更新'
+                : '暂无会话'}
           </div>
         </div>
         <Trend agent={a.id} days={days} items={items} />
@@ -160,7 +163,7 @@ function AgentCard({ a, days }: { a: Agent; days: number }) {
 
 export function Overview() {
   const { plan, go, data } = useDesk()
-  const [days, setDays] = useState(7)
+  const selection = useNextChoice()
   const [expanded, setExpanded] = useState(0)
   const focusing = plan.current?.timer.at
   const quiet = focusing && expanded !== focusing
@@ -182,16 +185,6 @@ export function Overview() {
             {quiet ? '展开全部动态' : '收起其他动态'}
           </button>
         )}
-        {!quiet && (
-          <label className="trendFilter">
-            会话更新趋势
-            <select aria-label="趋势范围" value={days} onChange={(e) => setDays(+e.target.value)}>
-              <option value="7">近 7 天</option>
-              <option value="14">近 14 天</option>
-              <option value="30">近 30 天</option>
-            </select>
-          </label>
-        )}
       </Title>
       {!quiet && <DesktopOptions prompt />}
       {data.errors.length > 0 && (
@@ -201,52 +194,26 @@ export function Overview() {
           <ChevronRight size={15} />
         </button>
       )}
-      <NextUp />
-      {!quiet && <WorkPulse />}
-      {quiet ? <Returns query="" /> : <OverviewDetails days={days} />}
+      <NextCard selection={selection} />
+      {quiet ? <Returns query="" /> : <OverviewDetails selected={selection.choice?.signal?.id} />}
     </>
   )
 }
 
-function OverviewDetails({ days }: { days: number }) {
-  const {
-    agents,
-    plan,
-    overview: recent,
-    sessions,
-    pinned,
-    go,
-    docs,
-    data,
-    sessionTasks,
-  } = useDesk()
+function OverviewDetails({ selected }: { selected?: string }) {
+  const { sources, plan, sessions, pinned, secondary, go, open, sessionTasks } = useDesk()
   const [tab, setTab] = useState('all')
-  const alerts = plan.waiting.map((g) => g.primary)
-  const activeAgents = agents.filter(
-    (a) =>
-      !clients.has(a.id) ||
-      a.last_seen ||
-      sessions.some((s) => s.agent === a.id) ||
-      docs.some((d) => d.source_id === a.id) ||
-      recent.some((t) => t.driver_agent === a.id) ||
-      data.jobs.some((job) => job.agent === a.id) ||
-      data.errors.some((e) => e.id === a.id),
-  )
-  const items = sessions.filter(
-    (s) =>
-      tab === 'all' ||
-      (tab === 'star' ? pinned(s) : tab === 'links' ? sessionTasks(s).length > 0 : s.state === tab),
-  )
-  const watching = recent
-    .filter((t) => t.status !== 'done' && t.status !== 'unsure')
-    .sort((a, b) => Number(b.status === 'doing') - Number(a.status === 'doing'))
+  const [days, setDays] = useState(7)
+  const alerts = plan.waiting.filter((g) => g.id !== selected)
+  const activeAgents = sources.filter((a) => a.visible)
+  const items = sessions.filter((s) => {
+    if (tab === 'all') return !secondary(s)
+    if (tab === 'star') return pinned(s)
+    if (tab === 'links') return sessionTasks(s).length > 0
+    return s.state === tab
+  })
   return (
     <>
-      <div className="agentGrid">
-        {(activeAgents.length ? activeAgents : agents).map((a) => (
-          <AgentCard key={a.id} a={a} days={days} />
-        ))}
-      </div>
       <div className="columns">
         <section className="box sessionBox">
           <Section title="会话动态">
@@ -257,7 +224,7 @@ function OverviewDetails({ days }: { days: number }) {
             />
           </Section>
           <div className="rows">
-            <Sessions items={items.slice(0, 9)} />
+            <Sessions items={items.slice(0, 5)} />
           </div>
           {!items.length && (
             <Empty
@@ -268,9 +235,7 @@ function OverviewDetails({ days }: { days: number }) {
                     ? '暂无会话报告执行中'
                     : '暂无会话'
               }
-            >
-              {tab === 'star' ? '点击会话旁的星标即可关注' : null}
-            </Empty>
+            />
           )}
           <button className="more" onClick={() => go('sessions')}>
             查看全部会话
@@ -278,61 +243,60 @@ function OverviewDetails({ days }: { days: number }) {
           </button>
         </section>
         <aside className="rail">
-          <section className="box attention">
-            <Section title="待处理" count={alerts.length} action={() => go('attention')} />
-            {alerts.slice(0, 3).map((a) => (
-              <AlertRow compact a={a} key={a.key} />
-            ))}
-            {!alerts.length && (
-              <Empty success title="当前没有待处理事项">
-                阻塞、待回复和验收请求会出现在这里
-              </Empty>
-            )}
-          </section>
+          {alerts.length > 0 && (
+            <section className="box attention">
+              <Section
+                title={alerts.length === plan.waiting.length ? '待处理' : '其他待处理'}
+                count={alerts.length}
+                action={() => go('attention')}
+              />
+              {alerts.slice(0, 5).map(({ primary }) => (
+                <AlertRow compact a={primary} key={primary.key} />
+              ))}
+            </section>
+          )}
           <UpkeepOverview />
-          <section className="box">
-            <Section title="任务进度" count={watching.length} action={() => go('tasks')} />
-            {recent.some((t) => t.found) && (
-              <button className="detectedTotals" onClick={() => go('tasks')}>
-                自动识别 {recent.filter((t) => t.found && t.status !== 'unsure').length} 项
-                <span>待确认 {recent.filter((t) => t.status === 'unsure').length} 条</span>
-                <ChevronRight size={14} />
-              </button>
-            )}
-            {watching.slice(0, 4).map((t) => (
-              <TaskRow key={t.id} t={t} />
-            ))}
-            {!watching.length && <Empty title="没有未完成任务" />}
-          </section>
-          <section className="box">
-            <Section title="最近记忆" action={() => go('memory')} />
-            {docs.slice(0, 3).map((d) => (
-              <DocRow key={d.id} d={d} compact />
-            ))}
-            {!docs.length && <Empty title="暂无记忆" />}
-          </section>
         </aside>
       </div>
+      <WorkPulse />
+      {activeAgents.length ? (
+        <>
+          <div className="trendFilter">
+            <h2>Agent 动态</h2>
+            <select
+              aria-label="趋势范围"
+              title="会话更新趋势"
+              value={days}
+              onChange={(e) => setDays(+e.target.value)}
+            >
+              {[7, 14, 30].map((n) => (
+                <option key={n} value={n}>
+                  近 {n} 天
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="agentGrid">
+            {activeAgents.map((a) => (
+              <AgentCard key={a.agent.id} source={a} days={days} />
+            ))}
+          </div>
+        </>
+      ) : (
+        <button className="btn" onClick={() => open({ type: 'connect' })}>
+          <Plus size={16} />
+          接入 Agent
+        </button>
+      )}
     </>
   )
 }
 
-function AgentNav() {
-  const { scope, go, page } = useDesk()
-  if (!scope) return null
-  return (
-    <div className="agentNav">
-      {(['sessions', 'tasks', 'memory', 'upkeep'] as const).map((k, i) => (
-        <button key={k} className={page === k ? 'active' : ''} onClick={() => go(k, scope)}>
-          {['会话', '任务', '记忆', '长期维护'][i]}
-        </button>
-      ))}
-    </div>
-  )
-}
 export function AllSessions() {
-  const { scope, sessions, pinned, sessionMatch, agentName, initialSessionState } = useDesk()
+  const { scope, sessions, pinned, secondary, sessionMatch, agentName, initialSessionState } =
+    useDesk()
   const [q, setQ] = useState(''),
+    [showChildren, setShowChildren] = useState(false),
     [state, setState] = useState<string>(initialSessionState ?? 'all'),
     [tab, setTab] = useState('all')
   const items = sessions.filter(
@@ -342,16 +306,32 @@ export function AllSessions() {
       (tab === 'all' || pinned(s)) &&
       sessionMatch(s, q),
   )
+  // Explicit text, status and pin filters always include every matching session.
+  const children =
+    !q.trim() && tab === 'all' && state === 'all'
+      ? new Set(items.filter(secondary))
+      : new Set<Session>()
+  const collapsed = children.size < items.length && !showChildren
+  const rows = collapsed ? items.filter((s) => !children.has(s)) : items
   return (
     <>
-      <Title title={scope ? agentName(scope) : '全部会话'}>
+      <Title title={scope ? agentName(scope) : undefined}>
         <AgentSelect />
       </Title>
       <AgentNav />
       <section className="box mainBox">
         <div className="filters">
-          <Tabs active={tab} set={setTab} items={{ all: '全部会话', pinned: '已关注' }} />
-          <small>{items.length} 个会话</small>
+          <Tabs active={tab} set={setTab} items={{ all: '全部', pinned: '已关注' }} />
+          <small>{rows.length} 个会话</small>
+          {children.size > 0 && children.size < items.length && (
+            <button
+              className="textBtn childSwitch"
+              aria-expanded={!collapsed}
+              onClick={() => setShowChildren(collapsed)}
+            >
+              {collapsed ? '展开' : '收起'}子会话 {children.size}
+            </button>
+          )}
           <div className="spacer" />
           <Filter placeholder="搜索标题、工作区或任务" q={q} set={setQ} />
           <select aria-label="会话状态" value={state} onChange={(e) => setState(e.target.value)}>
@@ -363,7 +343,7 @@ export function AllSessions() {
             ))}
           </select>
         </div>
-        <Sessions key={q + tab + state + scope} items={items} />
+        <Sessions key={q + tab + state + scope + collapsed} items={rows} />
         {!items.length && (
           <Empty
             title={
@@ -401,7 +381,7 @@ export function Attention() {
   const showFeedback = tab === 'feedback'
   return (
     <>
-      <Title title="待处理">
+      <Title>
         <AgentSelect />
       </Title>
       <section className="box mainBox attentionList">
@@ -429,31 +409,24 @@ export function Attention() {
         </div>
         {showFeedback ? (
           <>
-            {feedback.length ? (
-              <p className="feedbackNote">正在等其他人或客户端反馈。这里的记录不计入待处理提醒。</p>
-            ) : (
-              <Empty title="没有等待外部反馈的记录" />
-            )}
+            {!feedback.length && <Empty title="没有等待外部反馈的记录" />}
             {feedback.map((a) => (
               <AlertRow key={a.key} a={a} />
             ))}
           </>
         ) : items.length ? (
           items.map((g) => <SignalRow key={g.id} group={g} tab={tab} />)
-        ) : tab === 'decision' ? (
-          <Empty success title="没有明确等你回复或决定的事项">
-            {waiting.length
-              ? '还有 ' + waiting.length + ' 项其他提醒，可在「全部」查看。'
-              : '新问题会显示在这里。'}
-          </Empty>
         ) : (
-          <Empty success title={tab === 'later' ? '没有推迟的提醒' : '当前没有待处理事项'}>
-            {tab === 'later'
-              ? '到时间或问题发生变化时，提醒会自动恢复。'
-              : deferred.length
-                ? '有 ' + deferred.length + ' 项已推迟，可在「稍后」恢复。'
-                : '新问题、失败的执行、阻塞和需要验收的任务会自动汇总。'}
-          </Empty>
+          <Empty
+            success
+            title={
+              tab === 'later'
+                ? '没有推迟的提醒'
+                : tab === 'decision'
+                  ? '没有等你决定的事项'
+                  : '当前没有待处理事项'
+            }
+          />
         )}
       </section>
     </>
@@ -545,14 +518,7 @@ function Card({ t, drag }: { t: Task; drag: ReturnType<typeof useBoardDrag> }) {
             <ArrowUpRight size={14} />
           </button>
         )}
-        <button
-          className="textBtn"
-          title="生成交接工单"
-          onClick={() => open({ type: 'handoff', id: t.id })}
-        >
-          <Clipboard size={13} />
-          工单
-        </button>
+        <HandoffButton mode="link" t={t} />
         <button className="textBtn" onClick={detail}>
           详情
         </button>
@@ -607,15 +573,14 @@ export function Board() {
   )
   const choices = matched.filter((t) => t.status === 'unsure')
   const drag = useBoardDrag(items)
+  const lanes = groupBy(items, (t) => t.status)
+  const selection = JSON.stringify([scope, view, project, q])
   const muted = hidden.filter((t) => inAgent(t, scope) && taskMatch(t, q))
   const hasTasks =
     recent.some((t) => t.found) || hidden.length > 0 || native.length > 0 || view !== 'all'
   return (
     <>
-      <Title
-        title={scope ? agentName(scope) : '任务看板'}
-        sub={items.some((t) => tasks[t.status]) && '拖动卡片到目标列即可更改状态，按 Esc 取消。'}
-      >
+      <Title title={scope ? agentName(scope) : undefined}>
         <button className="btn" onClick={() => open({ type: 'project' })}>
           <FolderPlus size={16} />
           新建项目
@@ -623,6 +588,7 @@ export function Board() {
         <AgentSelect />
       </Title>
       <AgentNav />
+      {(!scope || scope === 'codex') && !project && <EvidenceHints query={q} />}
       {hasTasks && (
         <div className="taskViews">
           <Tabs
@@ -661,40 +627,34 @@ export function Board() {
           </select>
         )}
         {project && <UpkeepAction link={{ kind: 'project', id: project, agent: '' }} />}
-        {hasTasks && view === 'all' && !project && choices.length > 0 && (
-          <button className="textBtn" onClick={() => setView('unsure')}>
-            {choices.length} 条请求暂无进度依据，查看记录 <ArrowRight size={14} />
-          </button>
-        )}
       </div>
       {drag.targets}
       {view === 'hidden' ? (
         <section className="box mainBox">
-          {muted.map((t) => (
-            <div className="option" key={t.id}>
-              <Logo id={t.driver_agent} size={22} />
-              <span className="grow ellipsis">{t.title}</span>
-              <button
-                className="btn"
-                disabled={busy}
-                onClick={() => mark(t, '', () => setView('all'))}
-              >
-                恢复
-              </button>
-            </div>
-          ))}
+          <PagedList items={muted} scope={selection} step={20}>
+            {(t) => (
+              <div className="option" key={t.id}>
+                <Logo id={t.driver_agent} size={22} />
+                <span className="grow ellipsis">{t.title}</span>
+                <button
+                  className="btn"
+                  disabled={busy}
+                  onClick={() => mark(t, '', () => setView('all'))}
+                >
+                  恢复
+                </button>
+              </div>
+            )}
+          </PagedList>
           {!muted.length && <Empty title="没有隐藏的任务" />}
         </section>
       ) : view === 'unsure' ? (
         <>
-          <p className="extractHint">
-            拖动卡片到顶部状态区，或点状态标签归类。隐藏的事项可在「已隐藏」中恢复。
-          </p>
           {items.length ? (
             <div className="board suggestions">
-              {items.map((t) => (
-                <Card t={t} key={t.id} drag={drag} />
-              ))}
+              <PagedList items={items} scope={selection} step={16} initial={12}>
+                {(t) => <Card t={t} key={t.id} drag={drag} />}
+              </PagedList>
             </div>
           ) : (
             <Empty title="没有需要确认的请求" />
@@ -709,16 +669,16 @@ export function Board() {
           view !== 'all') && (
           <div className="board">
             {Object.entries(tasks).map(([k, v]) => {
-              const list = items.filter((t) => t.status === k)
+              const list = lanes.get(k) || []
               return (
                 <section key={k} className={'lane ' + k} {...drag.zone(k)}>
                   <div className="laneTitle">
                     <State state={k} label={v} />
                     <small>{list.length}</small>
                   </div>
-                  {list.map((t) => (
-                    <Card key={t.id} t={t} drag={drag} />
-                  ))}
+                  <PagedList items={list} scope={selection} step={12} initial={6} label={v}>
+                    {(t) => <Card key={t.id} t={t} drag={drag} />}
+                  </PagedList>
                   {list.length === 0 && (
                     <div className="noTasks">{drag.source ? '拖到此处' : '暂无任务'}</div>
                   )}
@@ -733,31 +693,33 @@ export function Board() {
           <Section title="客户端任务" count={plans.length}>
             <small>只读同步</small>
           </Section>
-          {plans.map((j) => (
-            <button className="docRow" key={j.id} onClick={() => open({ type: 'job', id: j.id })}>
-              <Logo id={j.agent} size={30} />
-              <div className="grow">
-                <strong className="ellipsis">{j.name}</strong>
-                <div className="sub ellipsis">
-                  {agentName(j.agent)} · {jobMode(j)} · 累计执行 {j.count ?? 0} 次
-                  {j.last?.at
-                    ? ' · 上次' + (j.last.ok ? '成功' : '失败') + ' ' + age(j.last.at)
-                    : ''}
+          <PagedList items={plans} scope={selection} step={12} initial={6}>
+            {(j) => (
+              <button className="docRow" key={j.id} onClick={() => open({ type: 'job', id: j.id })}>
+                <Logo id={j.agent} size={30} />
+                <div className="grow">
+                  <strong className="ellipsis">{j.name}</strong>
+                  <div className="sub ellipsis">
+                    {agentName(j.agent)} · {jobMode(j)} · 累计执行 {j.count ?? 0} 次
+                    {j.last?.at
+                      ? ' · 上次' + (j.last.ok ? '成功' : '失败') + ' ' + age(j.last.at)
+                      : ''}
+                  </div>
                 </div>
-              </div>
-              <State
-                state={
-                  j.status === 'blocked' || j.last?.ok === false
-                    ? 'failed'
-                    : j.status === 'done'
-                      ? 'done'
-                      : 'idle'
-                }
-                label={jobStatus(j)}
-              />
-              <ChevronRight size={15} />
-            </button>
-          ))}
+                <State
+                  state={
+                    j.status === 'blocked' || j.last?.ok === false
+                      ? 'failed'
+                      : j.status === 'done'
+                        ? 'done'
+                        : 'idle'
+                  }
+                  label={jobStatus(j)}
+                />
+                <ChevronRight size={15} />
+              </button>
+            )}
+          </PagedList>
           {!plans.length && <Empty title="没有符合条件的客户端任务" />}
         </section>
       )}
@@ -938,20 +900,25 @@ function SnapshotPolicy() {
 }
 
 export function Library() {
-  const { scope, docs: memories, data, agentName, docMatch, open, h, busy, save } = useDesk()
-  const docs = [...(data.rule_docs ?? []), ...memories]
+  const { scope, library: docs, data, agentName, docMatch, open, h, busy, save } = useDesk()
   const [q, setQ] = useState(''),
-    [tab, setTab] = useState('all'),
-    [n, setN] = useState(30)
+    [tab, setTab] = useState('all')
   const items = docs.filter(
     (d) =>
       (!scope || scope === d.source_id) &&
-      (tab === 'all' || (tab === 'note' ? d.kind === 'note' : tab === 'review' ? !!d.flags?.length : tab === 'rules' ? d.layer === '全局指令' : d.kind !== 'note')) &&
+      (tab === 'all' ||
+        (tab === 'note'
+          ? d.kind === 'note'
+          : tab === 'review'
+            ? !!d.flags?.length
+            : tab === 'rules'
+              ? d.layer === '全局指令'
+              : d.kind !== 'note')) &&
       docMatch(d, q),
   )
   return (
     <>
-      <Title title={scope ? agentName(scope) : '记忆库'}>
+      <Title title={scope ? agentName(scope) : undefined}>
         <AgentSelect />
         {!h.server.demo && (
           <button className="btn" disabled={busy} onClick={() => save('scan', {})}>
@@ -967,36 +934,47 @@ export function Library() {
       <AgentNav />
       <section className="box mainBox">
         {!h.server.demo && <SnapshotPolicy />}
-        <p className="sub" style={{margin:'16px 22px 0'}}>本机只读核对同来源、同工作区的相反指令、不同设置和明示期限。标记仅供复核，原文始终保留。{data.checks_partial && '本轮达到检查上限，部分内容未核对。'}</p>
+        {data.checks_partial && (
+          <p role="status" className="warning">
+            本轮达到检查上限，部分内容未核对。
+          </p>
+        )}
         <div className="filters">
           <Tabs
             active={tab}
             set={setTab}
-            items={{ all: '全部记忆', source: '来源记录', note: '手写记忆', rules:'规则文件',review:'待核对' }}
+            items={{
+              all: '全部记忆',
+              source: '来源记录',
+              note: '手写记忆',
+              rules: '规则文件',
+              review: '待核对',
+            }}
           />
           <small>{items.length} 条</small>
           <div className="spacer" />
           <Filter placeholder="搜索记忆标题、正文或路径" q={q} set={setQ} />
         </div>
-        {items.slice(0, n).map((d) => (
-          <DocRow d={d} key={d.id} />
-        ))}
+        <PagedList
+          items={items}
+          scope={JSON.stringify([scope, tab, q])}
+          step={30}
+          unit="条"
+          label="记忆"
+        >
+          {(d) => <DocRow d={d} key={d.id} />}
+        </PagedList>
         {items.length === 0 && <Empty title="没有符合条件的记忆" />}
-        {items.length > n && (
-          <button className="more" onClick={() => setN(n + 30)}>
-            显示更多
-          </button>
-        )}
       </section>
     </>
   )
 }
 export function Settings() {
-  const { agents, h, data, toast, open, sessions, docs, save, busy } = useDesk()
+  const { sources, h, data, toast, open, save, busy } = useDesk()
   const [remove, setRemove] = useState('')
   return (
     <>
-      <Title title="接入设置">
+      <Title>
         <button className="btn" onClick={() => open({ type: 'discover' })}>
           接入助手
         </button>
@@ -1007,35 +985,43 @@ export function Settings() {
       </Title>
       <DesktopOptions />
       <section className="box config">
-        <Section title="本地来源" />
-        {agents.map((a) => {
-          const error = data.errors.find((e) => e.id === a.id)
+        <Section title="本地来源">
+          <button
+            className="textBtn localEndpoint"
+            title="复制 MCP 地址"
+            aria-label="复制 MCP 地址"
+            onClick={() => copy(h.server.endpoint, toast)}
+          >
+            <code>{h.server.endpoint}</code>
+            <Clipboard size={15} />
+          </button>
+        </Section>
+        {sources.map(({ agent: a, issues, items, documents: memories, present }) => {
+          const error = issues[0]
           const native = clients.get(a.id)
-          const threads = sessions.filter((s) => s.agent === a.id).length
-          const memories = docs.filter((d) => d.source_id === a.id).length
+          const threads = items.length
           const custom = customMcp(a.id)
-          const empty = (native || custom) && !threads && !memories && !a.last_seen
+          const empty = (native || custom) && !present
+          const hint =
+            error?.error ||
+            (a.kind === 'mapped'
+              ? '自定义只读映射'
+              : a.kind === 'feed'
+                ? '本地 JSON 文件'
+                : !h.server.demo && a.last_seen && supportsMcp(a.id)
+                  ? '最近 MCP 连接 · ' + time(a.last_seen)
+                  : custom
+                    ? '自定义 MCP'
+                    : '')
           return (
             <div className="configRow" key={a.id}>
               <Logo id={a.id} size={34} />
               <div className="grow">
-                <strong>{a.name}</strong>
-                <p>
-                  {error?.error ||
-                    (a.kind === 'mapped'
-                      ? '自定义只读映射'
-                      : a.kind === 'feed'
-                        ? '本地 JSON 文件'
-                        : h.server.demo
-                          ? '演示数据'
-                          : custom
-                            ? '自定义 MCP · ' +
-                              (a.last_seen ? '上次连接 ' + time(a.last_seen) : '尚未收到连接记录')
-                            : native?.summary || '本地来源')}
-                </p>
+                <strong title={native?.summary}>{a.name}</strong>
+                {hint && <p className={error ? 'dangerText' : ''}>{hint}</p>}
               </div>
-              <span>{threads} 个会话</span>
-              <span>{memories} 条记忆</span>
+              <span>{threads ? threads + ' 个会话' : ''}</span>
+              <span>{memories ? memories + ' 条记忆' : ''}</span>
               <State
                 state={error ? 'failed' : empty ? 'unknown' : 'done'}
                 label={
@@ -1074,7 +1060,7 @@ export function Settings() {
           )
         })}
         {data.errors
-          .filter((e) => !agents.some((a) => a.id === e.id))
+          .filter((e) => !sources.some(({ agent }) => agent.id === e.id))
           .map((e) => (
             <p className="dangerText" key={e.id}>
               {e.error}
@@ -1126,42 +1112,6 @@ export function Settings() {
           ))}
         </section>
       )}
-      <section className="box config info">
-        <Section title="任务与记忆同步" />
-        <p>
-          {mac
-            ? '关闭窗口后工作台会继续运行。点击程序坞中的 Trellis 可重新打开窗口，按 ⌘ Q 退出。'
-            : '点窗口关闭按钮可收起到系统托盘。双击桌面快捷方式或托盘图标可唤回工作台，右键托盘图标可退出。'}
-        </p>
-        <p>
-          工作台每 15 秒刷新一次。{!mac && '窗口在后台时，新增待处理事项会通过任务栏提醒。'}
-          会话状态来自本地索引和最新执行事件。“本轮结束”只表示一次执行已经结束，任务进度以 Hub
-          收到的上报和手动操作为准。
-        </p>
-        <p>
-          已配置 Trellis MCP 的 Agent 可通过 claim_task 和 report_progress 传入
-          session_ref，把会话与任务关联。任务在交接时授权，认领后才能上报进度。 Hub
-          默认只在手动采集时保存经过过滤的记忆。可在记忆库调整采集和清理设置。
-        </p>
-        <div className="codeLine">
-          <code>{h.server.endpoint}</code>
-          <button
-            className="ico"
-            title="复制 MCP 地址"
-            onClick={() => copy(h.server.endpoint, toast)}
-          >
-            <Clipboard size={16} />
-          </button>
-        </div>
-        {h.agents
-          .filter((a) => supportsMcp(a.id))
-          .map((a) => (
-            <div className="line" key={a.id}>
-              <span>{a.name}</span>
-              <span>最近 MCP 连接　{time(a.last_seen)}</span>
-            </div>
-          ))}
-      </section>
     </>
   )
 }

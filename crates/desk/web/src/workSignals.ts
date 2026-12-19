@@ -43,6 +43,25 @@ export type Round = {
   simple: boolean
   probe: number[]
 }
+function beginRound(session: Session, e: WorkSignal): Round {
+  return {
+    session,
+    start: e.at,
+    last: e.at,
+    turn: e.turn,
+    requests: [],
+    status: 'open',
+    check: new Set(),
+    carried: [],
+    hold: false,
+    limited: false,
+    gate: false,
+    simple: e.kind === 'user',
+    probe: [],
+    activity: e.kind === 'activity' ? e : undefined,
+  }
+}
+
 function split(session: Session, events: WorkSignal[], now: number) {
   const rows: Round[] = []
   let row: Round | undefined
@@ -55,41 +74,12 @@ function split(session: Session, events: WorkSignal[], now: number) {
     const has = (k: string) => e.flags.includes(k)
     if (!row && e.kind === 'activity' && e.turn) {
       // Background jobs can be interrupted without ever receiving a human prompt.
-      row = {
-        session,
-        start: e.at,
-        last: e.at,
-        turn: e.turn,
-        requests: [],
-        status: 'open',
-        check: new Set(),
-        carried: [],
-        hold: false,
-        limited: false,
-        gate: false,
-        simple: false,
-        probe: [],
-        activity: e,
-      }
+      row = beginRound(session, e)
       rows.push(row)
     } else if (e.kind === 'user') {
       if (!row || has('switch')) {
         if (row) row.status = 'superseded'
-        row = {
-          session,
-          start: e.at,
-          last: e.at,
-          turn: e.turn,
-          requests: [],
-          status: 'open',
-          check: new Set(),
-          carried: [],
-          hold: false,
-          limited: false,
-          gate: false,
-          simple: true,
-          probe: [],
-        }
+        row = beginRound(session, e)
         rows.push(row)
       }
       row.last = e.at

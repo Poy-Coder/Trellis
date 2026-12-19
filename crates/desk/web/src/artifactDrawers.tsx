@@ -1,3 +1,5 @@
+import { PagedList } from './pagedList'
+import { sourceKey, sessionKey } from './identity'
 import { useMemo, useState, type ReactNode } from 'react'
 import { ChevronDown, Clipboard, Send, ShieldCheck, HardDrive } from 'lucide-react'
 import { bytes } from './fileSize'
@@ -8,9 +10,8 @@ import { activeOrder, useDelivery } from './orderDelivery'
 import { progress } from './capabilityModel'
 import { WorkQueue } from './workOrders'
 
-const sessionKey = (a: string, s: string) => JSON.stringify([a, s])
 export function artifactGroups(rows: Artifact[], sessions: Session[]) {
-  const indexed = new Map(sessions.map((s) => [sessionKey(s.agent, s.id), s]))
+  const indexed = new Map(sessions.map((s) => [sessionKey(s), s]))
   const byThread = new Map(sessions.filter((s) => s.desk_thread).map((s) => [s.desk_thread, s]))
   const seen = new Set<string>()
   const groups = new Map<
@@ -30,7 +31,7 @@ export function artifactGroups(rows: Artifact[], sessions: Session[]) {
     const keys = new Set(
       f.sources
         .filter((s) => s.session || s.kind === 'session')
-        .map((s) => sessionKey(s.agent, s.session || s.id)),
+        .map((s) => sourceKey(s.agent, s.session || s.id)),
     )
     const src = f.sources[0]
     const agents = new Set(f.sources.map((s) => s.agent))
@@ -162,8 +163,7 @@ type Props = {
 export function ArtifactDrawer({ group: g, data, initial, sizeOf, render }: Props) {
   const d = useDesk(),
     { send, running, pending } = useDelivery()
-  const [open, toggle] = useState(initial),
-    [show, more] = useState(32)
+  const [open, toggle] = useState(initial)
   const [selection, select] = useState<Set<string>>(),
     [history, toggleHistory] = useState(false)
   const [draft, setDraft] = useState('')
@@ -316,35 +316,33 @@ export function ArtifactDrawer({ group: g, data, initial, sizeOf, render }: Prop
           )}
           {history && <WorkQueue kind="artifacts" snapshot={data} ids={ids} expanded />}
         </div>
-        {(open || items.length <= 32) &&
-          items.slice(0, show).map((f) => {
-            const key = f.stamp || f.id,
-              checked = selectedKeys.has(key),
-              order = inFlight.get(f.id)
-            return (
-              <div className={'afPick' + (checked ? ' picked' : '')} key={f.id}>
-                <label title={order ? '工单' + progress[order.status] : '选择文件'}>
-                  <input
-                    type="checkbox"
-                    aria-label={'选择 ' + f.name}
-                    checked={checked}
-                    disabled={!!order || (!checked && selected.length >= 16)}
-                    onChange={() => {
-                      const v = new Set(selectedKeys)
-                      if (checked) v.delete(key)
-                      else v.add(key)
-                      select(v)
-                    }}
-                  />
-                </label>
-                {render(f)}
-              </div>
-            )
-          })}
-        {items.length > show && (
-          <button className="more" onClick={() => more(show + 32)}>
-            再展开 {Math.min(items.length - show, 32)} 份文件
-          </button>
+        {(open || items.length <= 32) && (
+          <PagedList items={items} step={32} unit="份">
+            {(f) => {
+              const key = f.stamp || f.id,
+                checked = selectedKeys.has(key),
+                order = inFlight.get(f.id)
+              return (
+                <div className={'afPick' + (checked ? ' picked' : '')} key={f.id}>
+                  <label title={order ? '工单' + progress[order.status] : '选择文件'}>
+                    <input
+                      type="checkbox"
+                      aria-label={'选择 ' + f.name}
+                      checked={checked}
+                      disabled={!!order || (!checked && selected.length >= 16)}
+                      onChange={() => {
+                        const v = new Set(selectedKeys)
+                        if (checked) v.delete(key)
+                        else v.add(key)
+                        select(v)
+                      }}
+                    />
+                  </label>
+                  {render(f)}
+                </div>
+              )
+            }}
+          </PagedList>
         )}
       </div>
     </section>

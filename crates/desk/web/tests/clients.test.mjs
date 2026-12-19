@@ -19,6 +19,8 @@ const { clients, logoFor, resumeCommand, supportsMcp, manualLookup } = await for
 test('brand icons are local, including mapped sources with a recognized display name', () => {
   assert.equal(clients.size, 8)
   for (const [id, client] of clients) {
+    assert.ok(client.summary && client.location, id)
+    assert.equal(!!client.setup, supportsMcp(id), id)
     assert.match(logoFor(id), /^\/agents\/[a-z-]+\.(svg|png)$/)
     assert.equal(logoFor('mapped-42', client.name), logoFor(id))
   }

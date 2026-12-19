@@ -1,6 +1,7 @@
+import { PagedList } from './pagedList'
 import { useMemo, useState } from 'react'
 import { copy, time, useDesk, type Desk } from './store'
-import { supportsMcp } from './clients'
+import { mcpAgents } from './clients'
 import { record, safe, sensitive, internal } from './recall'
 import type { Recipe, Run } from './workMethods'
 
@@ -67,13 +68,12 @@ export function ReviewForm({
 }) {
   const d = useDesk()
   const [query, setQuery] = useState('')
-  const [limit, setLimit] = useState(12)
   const [excerpts, setExcerpts] = useState<string[]>([''])
   const options = useMemo(() => leads(d), [d])
   const matches = options.filter((x) =>
     x.excerpt.toLowerCase().includes(query.trim().toLowerCase()),
   )
-  const agents = d.h.agents.filter((a) => supportsMcp(a.id) && a.id === a.kind)
+  const agents = mcpAgents(d.h.agents)
   const entries = excerpts.map((s) => s.trim())
   const unsafe = entries.some(
     (s) => sensitive.test(s) || internal.test(s) || /[\\/@<>\r\n]|\d{7}/.test(s),
@@ -116,30 +116,28 @@ export function ReviewForm({
           value={query}
           onChange={(e) => {
             setQuery(e.target.value)
-            setLimit(12)
           }}
           placeholder="搜索标题或已有摘要"
         />
       </label>
       <div className="wmLeads">
-        {matches.slice(0, limit).map((x) => (
-          <button
-            type="button"
-            key={x.id}
-            disabled={
-              busy || entries.includes(x.excerpt) || (entries.length >= 4 && !entries.includes(''))
-            }
-            onClick={() => add(x.excerpt)}
-          >
-            <span>{x.title}</span>
-            <small>{x.flags.join(' · ') || '任务记录'}　＋</small>
-          </button>
-        ))}
-        {matches.length > limit && (
-          <button type="button" onClick={() => setLimit(limit + 12)}>
-            显示更多任务（还剩 {matches.length - limit} 项）
-          </button>
-        )}
+        <PagedList items={matches} scope={query} step={12} label="任务">
+          {(x) => (
+            <button
+              type="button"
+              key={x.id}
+              disabled={
+                busy ||
+                entries.includes(x.excerpt) ||
+                (entries.length >= 4 && !entries.includes(''))
+              }
+              onClick={() => add(x.excerpt)}
+            >
+              <span>{x.title}</span>
+              <small>{x.flags.join(' · ') || '任务记录'}　＋</small>
+            </button>
+          )}
+        </PagedList>
         {!matches.length && <p>未找到可用记录，可直接填写下方摘录。</p>}
       </div>
       <div className="capFlex">
@@ -246,7 +244,7 @@ export function ReviewRecord({
   const d = useDesk()
   const [confirm, setConfirm] = useState(false)
   const reply = r.response
-  const task = d.h.tasks.find((t) => t.id === r.source_task)
+  const task = r.source_task && d.hubTasks.get(r.source_task)
   const instruction =
     '请通过 Trellis 的 review_work_method 读取复盘工单 ' +
     r.id +
@@ -266,7 +264,7 @@ export function ReviewRecord({
                   : '依据不足'}
         </span>
         <p>
-          {d.h.projects.find((p) => p.id === r.project)?.name} · {d.agentName(r.reviewer)} ·{' '}
+          {d.projectName(r.project)} · {d.agentName(r.reviewer)} ·{' '}
           {time(new Date(r.created * 1000).toISOString())}
         </p>
       </div>

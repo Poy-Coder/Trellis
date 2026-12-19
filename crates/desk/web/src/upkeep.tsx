@@ -20,7 +20,7 @@ import {
   ShieldCheck,
   Wrench,
 } from 'lucide-react'
-import { AgentSelect, Empty, Filter, Logo, Section, Tabs, Title } from './common'
+import { AgentNav, AgentSelect, Empty, Filter, Logo, Section, Tabs, Title } from './common'
 import { TaskStatus } from './taskStatus'
 import { age, matches, request, time, type Panel, useDesk } from './store'
 import {
@@ -274,10 +274,7 @@ export function UpkeepPage() {
               : saved
   return (
     <div className="upRoot">
-      <Title
-        title="长期维护"
-        sub="按维护对象归集项目、会话、任务、计划和记忆。这里显示记录与复核提醒，不探测实时运行状态。"
-      >
+      <Title>
         <AgentSelect />
         <button
           className="btn primary"
@@ -290,6 +287,7 @@ export function UpkeepPage() {
           新增维护项
         </button>
       </Title>
+      <AgentNav />
       <div className="upFilters">
         <Tabs
           items={{
@@ -333,9 +331,7 @@ export function UpkeepPage() {
       {!list.length && (
         <section className="box upEmpty">
           <Empty title={tab === 'flag' ? '当前没有需要关注的维护项' : '暂无匹配的维护项'}>
-            {tab === 'open' && !q && !kind ? (
-              '可从任务和会话详情纳入长期维护，或点击上方新增维护项。'
-            ) : (
+            {(tab !== 'open' || q || kind) && (
               <button className="textBtn" onClick={reset}>
                 回到概览
               </button>
@@ -379,7 +375,7 @@ function LinkRow({ e }: { e: Evidence }) {
         ))}
       </details>
     )
-  const linked = e.panel?.type === 'task' && d.recent.find((t) => t.id === e.ref.id)
+  const linked = e.panel?.type === 'task' && d.taskBy(e.ref.id)
   const link = (
     <button
       className="upLink"
@@ -506,13 +502,13 @@ export function UpkeepDetail({ p }: { p: Panel }) {
       {u.inferred && (
         <div className="upInfo">
           <ShieldCheck size={16} />
-          根据本人要求自动纳入。固定后可设置复核周期，也可以撤销本次判断。
+          按你的要求自动纳入，可撤销。
         </div>
       )}
       {suggested && (
         <div className="upInfo">
           <ShieldCheck size={16} />
-          这是从本机记录中识别的建议。请核对负责人和关联记录，保存后才会开启跟进。
+          核对负责人和关联记录后保存。
         </div>
       )}
       {checking ? (
@@ -653,7 +649,7 @@ export function UpkeepDetail({ p }: { p: Panel }) {
           )}
         </div>
       )}
-      <p className="upFootnote">仅在 Trellis 本机记录。不会访问服务器、启停进程或修改原计划。</p>
+      <p className="upFootnote">仅在本机记录，不操作服务或计划。</p>
       {active && u.refs.length > 0 && <UpkeepFiles u={u} />}
       <div className="group">
         <Section title="关联记录" count={u.refs.length} />
@@ -663,7 +659,6 @@ export function UpkeepDetail({ p }: { p: Panel }) {
         {!!u.automatic?.length && (
           <>
             <Section title="自动关联" count={u.automatic.length} />
-            <p className="upFootnote">随本机记录更新，按项目、会话和任务的来源匹配。</p>
             {info.links
               .slice(u.refs.length)
               .sort((a, b) => (b.at || '').localeCompare(a.at || ''))
@@ -672,7 +667,6 @@ export function UpkeepDetail({ p }: { p: Panel }) {
               ))}
           </>
         )}
-        {!info.links.length && <p>编辑维护项可关联项目、任务、计划、会话和记忆。</p>}
       </div>
       {u.history.length > 0 && (
         <div className="group">

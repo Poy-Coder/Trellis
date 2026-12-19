@@ -150,11 +150,7 @@ fn registered(c: &Connection) -> Result<BTreeMap<String, PathBuf>> {
 }
 fn profiles(roots: &BTreeMap<String, PathBuf>) -> Result<Vec<Profile>> {
     let home = env::home_dir().context("主目录不可用")?;
-    let custom = |k: &str, p: &str| {
-        env::var_os(k)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(p))
-    };
+    use trellis_local::client_paths;
     let mut all = vec![
         Profile {
             agent: "codex".into(),
@@ -164,19 +160,19 @@ fn profiles(roots: &BTreeMap<String, PathBuf>) -> Result<Vec<Profile>> {
         },
         Profile {
             agent: "claude-code".into(),
-            home: custom("CLAUDE_CONFIG_DIR", ".claude"),
+            home: client_paths::claude()?,
             shared: None,
             scope: String::new(),
         },
         Profile {
             agent: "myagents".into(),
-            home: custom("MYAGENTS_HOME", ".myagents"),
+            home: client_paths::myagents()?,
             shared: None,
             scope: String::new(),
         },
         Profile {
             agent: "workbuddy".into(),
-            home: custom("TRELLIS_WORKBUDDY_HOME", ".workbuddy"),
+            home: client_paths::workbuddy()?,
             shared: None,
             scope: String::new(),
         },

@@ -68,6 +68,8 @@ npm.cmd --version
 - **只改 Rust** 时，重新执行 `.\scripts\build-desk.ps1`。缺少前端产物时脚本会自动构建。
 - **改动前端** 后，执行 `.\scripts\build-desk.ps1 -RebuildWeb`。依赖未变时也可以在 `crates/desk/web` 中先执行 `npm.cmd run build`，再回到仓库根目录运行打包脚本。Rust 编译时会嵌入 `dist` 文件，单独刷新页面无法更新已编译的程序。
 
+内置客户端编号、名称、别名、图标和 MCP 支持情况由 `crates/local/clients.json` 统一维护，修改后同步构建前端、桌面端和 Hub。客户端主目录解析放在 `crates/local/src/client_paths.rs`。独立使用的上报脚本通过 `scripts/test_trellis_feed.py` 核对保留编号。
+
 默认的桌面演示模式使用端口 `17874`，正式模式使用 `17873`。在仓库内启动，演示模式使用 `data/demo.db`、`data/desk-demo.db` 和 `data/demo-feeds/`。正式模式使用独立的数据库和上报目录。切换模式前先从系统托盘退出工作台，否则新启动只会唤回已有窗口。托盘退出后，Hub 可以继续运行。
 
 ### 在浏览器里检查界面
@@ -94,11 +96,12 @@ $preview = Start-Process -FilePath .\Trellis\Trellis.exe -WindowStyle Hidden -Pa
 ```powershell
 cargo test --locked
 node --test "crates/desk/web/tests/*.test.mjs"
-python -X utf8 scripts/smoke_mcp.py --bin-dir Trellis
+python -X utf8 -m unittest discover -s scripts -p "test_*.py"
+python -X utf8 scripts/smoke_mcp.py --bin-dir Trellis --all-clients
 python -X utf8 scripts/smoke_upgrade.py --bin-dir Trellis
 ```
 
-MCP 测试只启动临时演示 Hub，验证授权、认领、进度、提议、记忆和交接，不接受外部服务地址。升级测试核对身份不匹配时拒绝连接，配套服务可正常复用。共享库 `trellis-local` 的测试包含本机通信、数据库迁移、只读访问和内容过滤。
+MCP 测试只启动临时演示 Hub，不接受外部服务地址。`--all-clients` 按内置名单逐个验证接入配置、协议协商、授权、认领、进度、提议、记忆和交接，并确认纯本地客户端无法签发 MCP 配置。省略时只测 Codex。升级测试核对身份不匹配时拒绝连接，配套服务可正常复用。共享库 `trellis-local` 的测试包含本机通信、数据库迁移、只读访问和内容过滤。
 
 如需运行界面测试，可在已安装 Microsoft Edge 的环境中执行以下命令。测试使用无头 Edge、自建的临时演示目录和本机服务，无需真实 Agent 或模型密钥。
 

@@ -7,7 +7,6 @@ The temporary profile has its own Codex database, rollouts and loopback Hub.
 import argparse
 import hashlib
 import json
-import os
 import re
 import shutil
 import sqlite3
@@ -24,7 +23,7 @@ from threading import Thread
 from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
-from smoke_desk import BIN, HOST, port
+from smoke_desk import BIN, HOST, client_environment, port
 
 
 ACTIVE = "核对季度采购清单"
@@ -63,7 +62,8 @@ def user(text, *extra):
 
 
 def append(path, start, turn, *events):
-    with path.open("a", encoding="utf-8") as f:
+    # Exercise Windows exports with a single BOM and ordinary appended rows.
+    with path.open("a", encoding="utf-8-sig" if not path.exists() else "utf-8") as f:
         for i, payload in enumerate(events):
             stamp = (start + timedelta(seconds=i)).isoformat(timespec="milliseconds")
             record = dict(timestamp=stamp, type="event_msg", payload=dict(turn_id=turn, **payload))
@@ -107,6 +107,8 @@ def fixture(home):
                 title = f"整理内部审阅材料 {source} {nickname or '匿名'}"
                 append(thread(title, source, nickname), start, "worker",
                        dict(type="task_started"), user(title))
+        append(thread("背景任务", "subagent", "后台复核"), start, "closed",
+               dict(type="task_started"), dict(type="task_complete"))
         db.commit()
     return parent, start
 
@@ -162,6 +164,21 @@ def exercise(page, url, home, parent, start, original):
     expect(page.locator(".resumeEntry").filter(has_text=second).locator(".resumeState")).to_have_text("进行中")
     expect(pending.locator(".resumeTitle").filter(has_text=ACTIVE)).to_have_count(1)
     page.locator(".sidebar").get_by_title("全部会话", exact=True).click()
+    child = page.locator(".sessionRow").filter(has_text="后台复核")
+    switch = page.locator(".childSwitch")
+    expect(switch).to_have_text("展开子会话 1")
+    expect(child).to_have_count(0)
+    expect(page.locator(".sessionRow").filter(has_text="子 Agent")).to_have_count(4)
+    switch.click()
+    expect(child).to_have_count(1)
+    switch.click()
+    search = page.get_by_placeholder("搜索标题、工作区或任务")
+    search.fill("后台复核")
+    expect(child).to_have_count(1)
+    expect(switch).to_have_count(0)
+    search.clear()
+    expect(child).to_have_count(0)
+    print("PASS background children folded, active workers retained and all titles searchable")
     row = page.locator(".sessionRow").filter(has_text="采购讨论")
 
     def check_subject(subject, count):
@@ -223,8 +240,7 @@ def main():
         stack.callback(stub.shutdown)
         ui = port()
         url = f"http://{HOST}:{ui}"
-        env = dict(os.environ, USERPROFILE=tmp, HOME=tmp, APPDATA=tmp, LOCALAPPDATA=tmp,
-                   MYAGENTS_HOME=str(root / ".myagents"), CODEX_HOME=str(home))
+        env = client_environment(root, CODEX_HOME=home)
         proc = subprocess.Popen(
             [exe, "--data-dir", root / "data", "--port", str(stub.server_port), "--preview", ui],
             cwd=root, env=env, creationflags=subprocess.CREATE_NO_WINDOW,

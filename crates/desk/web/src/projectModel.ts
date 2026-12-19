@@ -1,3 +1,4 @@
+import { sourceKey, sessionKey } from './identity'
 import type { Alert, Doc, Task } from './store'
 import { projectConstraints } from './execution'
 import { localDay } from './upkeepModel'
@@ -188,14 +189,14 @@ export function buildProjects(input: Inputs, alerts: Alert[], now = Date.now()) 
   const items: FollowUp[] = [],
     groups = new Map<string, FollowUp[]>()
   const active = new Set<string>()
-  const available = new Set(input.sessions.map((s) => JSON.stringify([s.agent, s.id])))
+  const available = new Set(input.sessions.map((s) => sessionKey(s)))
   const original = new Set(
     alerts.filter((a) => ['task', 'pause'].includes(a.panel.type)).map((a) => a.panel.id),
   )
   const client = new Set(
     alerts
       .filter((a) => a.panel.type === 'session' && a.rank !== 4)
-      .map((a) => JSON.stringify([a.panel.agent, a.panel.sid])),
+      .map((a) => sourceKey(a.panel.agent, a.panel.sid)),
   )
   const errors = new Set((data.errors || []).map((e) => e.id))
   for (const row of drafts) {
@@ -203,7 +204,7 @@ export function buildProjects(input: Inputs, alerts: Alert[], now = Date.now()) 
     const previous = prior.get(id),
       rule = rules.get(id) || defaultRule(id)
     const owner = taskAgent(t)
-    const source = JSON.stringify([t.driver_agent, t.session_ref])
+    const source = sourceKey(t.driver_agent, t.session_ref)
     const open = !!note || current(t)
     if (!open && !previous && !rules.has(id)) continue
     const tracking = open && rule.state === 'auto'
@@ -371,7 +372,7 @@ export function projectSignals(projects: Projects, waiting: Signal[]) {
     const p = g.primary.panel
     if (g.primary.rank === 4) continue
     const links =
-      p.type === 'session' ? projects.bySession.get(JSON.stringify([p.agent, p.sid])) : undefined
+      p.type === 'session' ? projects.bySession.get(sourceKey(p.agent, p.sid)) : undefined
     const thread = g.task
       ? projects.byTask.get(g.task.id)
       : links?.length === 1

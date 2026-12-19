@@ -83,7 +83,7 @@ fn legacy(d: &Value, scopes: &[Value]) -> Vec<Value> {
             s if follow::checklist(a, s) => "session_task",
             _ => continue,
         };
-        let local = format!("auto:{}", json!([a, id, key]));
+        let local = crate::identity::auto_id(t);
         let skip = t["missing"] == true
             || t["status"] == "hidden"
             || !t["continuation"].is_null()
@@ -166,7 +166,7 @@ pub(super) fn excluded_sessions(d: &Value) -> HashSet<(&str, &str)> {
     items(&d["extracted"])
         .iter()
         .filter(|t| {
-            let local = format!("auto:{}", json!([t["agent"], t["session"], t["key"]]));
+            let local = crate::identity::auto_id(t);
             t["missing"] == true
                 || t["status"] == "hidden"
                 || !t["continuation"].is_null()

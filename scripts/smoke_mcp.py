@@ -10,12 +10,14 @@ per-agent token from the setup API, and walks through the core MCP tools.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 from pathlib import Path
 import re
 import shutil
 import sys
 import tempfile
+import tomllib
 from smoke_bridge import DemoHub
 
 
@@ -24,17 +26,150 @@ def main() -> int:
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin-dir", type=Path, default=BIN, help="Folder containing hubd.exe")
-    parser.add_argument("--agent", default="codex")
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--agent", default="codex")
+    choice.add_argument("--all-clients", action="store_true", help="Check every built-in with an isolated demo Hub")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="trellis-mcp-") as tmp:
-        folder = Path(tmp)
-        shutil.copyfile(args.bin_dir / "hubd.exe", folder / "hubd.exe")
-        number = port()
-        with service(folder, "hubd.exe", number, "--port", number, admin=True) as base:
-            return exercise(base, args.agent, maintenance=True)
+    clients = {args.agent: True}
+    if args.all_clients:
+        registry = Path(__file__).resolve().parents[1] / "crates/local/clients.json"
+        clients = {c["id"]: c["mcp"] for c in json.loads(registry.read_text(encoding="utf-8"))}
+    for agent, enabled in clients.items():
+        with tempfile.TemporaryDirectory(prefix="trellis-mcp-") as tmp:
+            folder = Path(tmp)
+            shutil.copyfile(args.bin_dir / "hubd.exe", folder / "hubd.exe")
+            number = port()
+            with service(folder, "hubd.exe", number, "--port", number, admin=True) as base:
+                if enabled:
+                    status = exercise(base, agent, maintenance=True)
+                    if status:
+                        return status
+                else:
+                    status, data = base.request("POST", f"/api/agents/{agent}/setup", {"action": "issue"})
+                    assert 400 <= status < 500 and "snippet" not in data
+                print("PASS", agent, "MCP" if enabled else "local only")
+    return 0
 
 
-def demo_session(base: str, agent: str):
+def check_transport(request, headers):
+    current = "2026-07-28"
+    version = "io.modelcontextprotocol/protocolVersion"
+    caps = "io.modelcontextprotocol/clientCapabilities"
+    identity = "io.modelcontextprotocol/serverInfo"
+
+    def post(method, params=None, *, protocol=current, patch=None, omit=None, path="/mcp"):
+        meta = {version: protocol, caps: {}}
+        fields = {**headers, "Mcp-Method": method, "MCP-Protocol-Version": protocol}
+        if method == "tools/call":
+            fields["Mcp-Name"] = params["name"]
+        fields.update(patch or {})
+        if omit:
+            fields.pop(omit, None)
+        body = dict(jsonrpc="2.0", id="probe", method=method, params={"_meta": meta, **(params or {})})
+        status, msg = request("POST", path, body, fields)
+        assert msg["id"] == "probe" and msg["jsonrpc"] == "2.0"
+        if status == 200:
+            assert msg["result"]["resultType"] == "complete"
+            assert msg["result"]["_meta"][identity]["name"] == "trellis-hub"
+        return status, msg
+
+    # Clients can discover capabilities or invoke an RPC directly without an
+    # initialization round trip. The trailing slash has identical auth.
+    status, reply = post("server/discover", path="/mcp/")
+    assert status == 200
+    result = reply["result"]
+    supported = result["supportedVersions"]
+    assert current in supported and result["capabilities"]["tools"] == {}
+    assert result["cacheScope"] == "private" and result["ttlMs"] == 0
+    assert request("POST", "/mcp/", {"jsonrpc":"2.0","id":1,"method":"tools/list"})[0] == 401
+    for method in ("tools/list", "resources/list", "resources/templates/list", "prompts/list"):
+        status, listed = post(method)
+        assert status == 200 and listed["result"]["cacheScope"] == "private"
+        if method == "tools/list":
+            schemas = [t["inputSchema"] for t in listed["result"]["tools"]]
+            assert all(s["type"] == "object" and not (s.keys() & {"oneOf", "anyOf", "allOf"}) for s in schemas)
+    name = "get_context"
+    encoded = "=?base64?" + base64.b64encode(name.encode()).decode() + "?="
+    for value in (name, encoded):
+        status, report = post("tools/call", dict(name=name), patch={"Mcp-Name": value})
+        result = report["result"]
+        assert status == 200 and not result["isError"]
+        assert result["structuredContent"] == json.loads(result["content"][0]["text"])
+    for patch in [{"Mcp-Name":"memory_read"}, {"Mcp-Method":"tools/list"},
+                  {"MCP-Protocol-Version":"2025-11-25"}, {"Mcp-Name":"=?base64?invalid!?="}]:
+        status, msg = post("tools/call", dict(name=name), patch=patch)
+        assert status == 400 and msg["error"]["code"] == -32020
+    for key in ("Mcp-Name", "Mcp-Method", "MCP-Protocol-Version"):
+        status, msg = post("tools/call", dict(name=name), omit=key)
+        assert status == 400 and msg["error"]["code"] == -32020
+    status, msg = post("tools/list", {"_meta": {version: current}})
+    assert status == 400 and msg["error"]["code"] == -32602
+    status, msg = post("unknown")
+    assert status == 404 and msg["error"]["code"] == -32601
+    status, msg = post("tools/list", protocol="2099-01-01")
+    assert status == 400 and msg["error"]["code"] == -32022
+    assert msg["error"]["data"]["supported"] == supported
+    batch = [dict(jsonrpc="2.0", method="notifications/initialized"), dict(jsonrpc="2.0", method="ping", id=3)]
+    status, msg = request("POST", "/mcp", batch, headers)
+    assert status == 200 and len(msg) == 1 and msg[0]["id"] == 3
+    status, _ = request("POST", "/mcp", batch, {**headers, "MCP-Protocol-Version": current})
+    assert status == 400
+    call = dict(jsonrpc="2.0", method="tools/call", params=dict(name=name))
+    assert request("POST", "/mcp", call, headers)[0] == 202
+    assert request("POST", "/mcp", [call, call], headers)[0] == 202
+    for invalid in (None, False, {}, []):
+        status, msg = request("POST", "/mcp", {**call, "id": invalid}, headers)
+        assert status == 400 and msg["error"]["code"] == -32600
+    for bad_args in (None, [], "{}", False):
+        status, msg = post("tools/call", dict(name=name, arguments=bad_args))
+        assert status == 400 and msg["error"]["code"] == -32602
+    status, msg = request("POST", "/mcp", {**call, "id": 1, "params": dict(name=name, arguments=None)}, headers)
+    assert status == 200 and not msg["result"]["isError"]
+    status, msg = request("POST", "/mcp", dict(jsonrpc="2.0", id=0, method="not-a-method"), headers)
+    assert status == 200 and msg["error"]["code"] == -32601
+    for revision in ("2025-03-26", "2025-06-18", "2025-11-25", "unknown"):
+        hello = dict(jsonrpc="2.0", id=0, method="initialize", params=dict(protocolVersion=revision))
+        status, msg = request("POST", "/mcp", hello, headers)
+        expected = revision if revision != "unknown" else "2025-11-25"
+        assert status == 200 and msg["result"]["protocolVersion"] == expected
+        status, msg = request("POST", "/mcp", dict(jsonrpc="2.0", id=1, method="tools/call",
+                              params=dict(name=name)), {**headers, "MCP-Protocol-Version": expected})
+        assert status == 200 and "resultType" not in msg["result"]
+        assert ("structuredContent" in msg["result"]) == (expected != "2025-03-26")
+    print("PASS stateless and legacy MCP, mirrored headers, discovery, reconnect and scope")
+
+
+def setup_headers(base, agent, setup):
+    """Validate the actual client shape. Never dial an address supplied by a snippet."""
+    snippet = setup["snippet"]
+    expected = base + "/mcp"
+    if agent == "codex":
+        server = tomllib.loads(snippet)["mcp_servers"]["trellis"]
+        assert server["enabled"] and server["url"] == expected
+        headers = server["http_headers"]
+    elif agent == "dsh":
+        # DSH receives a patch plus a package manifest. Inspect the fixed
+        # scalar fields without interpreting YAML tags or loading a plugin.
+        patch, manifest = snippet.split("\n{", 1)
+        assert json.loads("{" + manifest)["dsh"]["bundle"]["patch"] == "./cordis.patch.yml"
+        assert "transport: streamable-http" in patch and f"url: {expected}\n" in patch
+        auth = re.search(r"Authorization: '(Bearer th_[0-9a-f]+)'", patch)
+        assert auth
+        headers = {"Authorization": auth.group(1)}
+    else:
+        config = json.loads(snippet)
+        if agent == "myagents":
+            server = config
+            assert server["id"] == "trellis"
+        else:
+            server = config["mcp" if agent == "opencode" else "mcpServers"]["trellis"]
+        assert server["httpUrl" if agent == "gemini-cli" else "url"] == expected
+        headers = server["headers"]
+    assert re.fullmatch(r"Bearer th_[0-9a-f]+", headers["Authorization"])
+    return {"Authorization": headers["Authorization"]}
+
+
+def demo_session(base: str, agent: str, *, transport=False):
     """Connect only to a demo server used by a local smoke test."""
     if not isinstance(base, DemoHub) or not re.fullmatch(r"[a-z-]+", agent):
         raise ValueError("A disposable demo service and a client ID are required")
@@ -47,11 +182,9 @@ def demo_session(base: str, agent: str):
     status, setup = request("POST", f"/api/agents/{agent}/setup", {"action": "issue"})
     if status != 200:
         raise RuntimeError(f"demo setup failed ({status})")
-    match = re.search(r"th_[0-9a-f]+", setup["snippet"])
-    if not match:
-        raise RuntimeError("demo setup unavailable")
-    token = match.group(0)
-    headers = {"Authorization": "Bearer " + token}
+    headers = setup_headers(base, agent, setup)
+    if transport:
+        check_transport(request, headers)
 
     def rpc(method: str, params=None, request_id=1):
         payload = {"jsonrpc": "2.0", "id": request_id, "method": method}
@@ -95,7 +228,7 @@ def demo_session(base: str, agent: str):
 
 
 def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
-    request, rpc, call = demo_session(base, agent)
+    request, rpc, call = demo_session(base, agent, transport=maintenance)
     status, listed = rpc("tools/list", request_id=3)
     tools = [tool["name"] for tool in listed["result"]["tools"]]
     assert len(tools) == 12 and {"report_session", "search_tasks", "request_handoff"} <= set(tools), tools

@@ -1,17 +1,12 @@
 //! Derive the destination from local records immediately before handoff.
 //! The UI sends opaque row identifiers. No user-supplied paths or client IDs.
+pub(crate) use crate::records::{field, rows};
 use crate::App;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-pub(crate) fn field<'a>(row: &'a Value, key: &str) -> &'a str {
-    row[key].as_str().unwrap_or_default()
-}
-pub(crate) fn rows(v: &Value) -> &[Value] {
-    v.as_array().map_or(&[], Vec::as_slice)
-}
 pub(crate) fn hash(value: Value) -> String {
     format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
@@ -62,12 +57,11 @@ pub(crate) fn annotate(state: &mut Value) {
             let id = if name == "hub" {
                 field(row, "id").to_string()
             } else {
-                let sid = if name == "review" {
-                    ""
+                if name == "review" {
+                    crate::identity::review_id(row)
                 } else {
-                    field(row, "session")
-                };
-                format!("auto:{}", json!([agent, sid, row["key"]]))
+                    crate::identity::auto_id(row)
+                }
             };
             if !id.is_empty() {
                 row["desk_ref"] = json!(hash(json!(["followup", id])))

@@ -17,11 +17,6 @@ export function SourceSettings({ agent }: { agent: string }) {
     <div className="capSettings">
       <section className="box">
         <Section title="读取范围" />
-        <p>
-          工作台运行时随复盘增量检查。每端每轮优先检查最近 96 个会话，再轮换补查 24
-          个较早会话，最多覆盖索引中的 512
-          个。大文件仅抽取首尾片段，未覆盖的调用保持未知。盘点不执行技能或连接外部服务。
-        </p>
         {list.map((s) => (
           <div className="capSource" key={JSON.stringify([s.kind, s.scope, s.agent])}>
             <span className="capFlex">
@@ -65,6 +60,13 @@ export function SourceSettings({ agent }: { agent: string }) {
           </div>
         ))}
         <details>
+          <summary>读取规则</summary>
+          <p>
+            每端检查最近 96 个会话，轮换补查 24 个，最多覆盖 512
+            个。大文件只抽取首尾，未覆盖的调用保持未知。盘点不执行技能或连接外部服务。
+          </p>
+        </details>
+        <details>
           <summary>其他使用记录如何接入</summary>
           <p>
             在本机数据目录的 capability-events 中按客户端保存 JSON
@@ -74,10 +76,7 @@ export function SourceSettings({ agent }: { agent: string }) {
       </section>
       <section className="box">
         <Section title="项目目录" count={Object.keys(roots).length} />
-        <p>
-          仅核对手动关联目录中的 Codex 和 Claude Code
-          技能、指令和设置。不会根据会话中的路径自动扫描项目。
-        </p>
+        <p>仅检查所选目录中的 Codex 和 Claude Code 技能、指令和设置。</p>
         {Object.entries(roots).map(([id, where]) => (
           <div className="capHistory" key={id}>
             <div className="capFlex">

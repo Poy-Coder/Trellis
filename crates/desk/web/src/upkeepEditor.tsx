@@ -1,3 +1,5 @@
+import { PagedList } from './pagedList'
+import { AgentOptions } from './common'
 import { useMemo, useState, type FormEvent } from 'react'
 import {
   BookOpen,
@@ -93,7 +95,6 @@ function Links({
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('')
   const [open, setOpen] = useState(false)
-  const [limit, setLimit] = useState(30)
   const selected = new Set(refs.map(keyOf))
   const term = query.trim().toLowerCase()
   const items = options.rows.filter(
@@ -157,7 +158,6 @@ function Links({
           aria-label="关联类型"
           onChange={(e) => {
             setFilter(e.target.value)
-            setLimit(30)
             setOpen(true)
           }}
         >
@@ -187,7 +187,6 @@ function Links({
             }}
             onChange={(e) => {
               setQuery(e.target.value)
-              setLimit(30)
               setOpen(true)
             }}
           />
@@ -198,7 +197,6 @@ function Links({
               aria-label="清空搜索"
               onClick={() => {
                 setQuery('')
-                setLimit(30)
                 setOpen(true)
               }}
             >
@@ -218,34 +216,36 @@ function Links({
       </div>
       {open && (
         <div className="ueOptions" key={query + '|' + filter}>
-          {items.slice(0, limit).map(({ ref, title, source }) => {
-            const key = keyOf(ref)
-            const { icon: Icon, name } = refKinds[ref.kind]
-            const on = selected.has(key)
-            return (
-              <button
-                type="button"
-                key={key}
-                title={title}
-                className="ueOption"
-                aria-pressed={on}
-                disabled={!on && refs.length >= MAX_REFS}
-                onClick={() => toggle(ref)}
-              >
-                <Icon size={15} />
-                <span className="ellipsis">{title}</span>
-                <small className="ellipsis">
-                  {source} · {name}
-                </small>
-                <span className="ueCheck">{on && <Check size={13} />}</span>
-              </button>
-            )
-          })}
-          {items.length > limit && (
-            <button type="button" className="textBtn" onClick={() => setLimit(limit + 30)}>
-              显示更多
-            </button>
-          )}
+          <PagedList
+            items={items}
+            scope={JSON.stringify([filter, query])}
+            step={30}
+            className="textBtn"
+          >
+            {({ ref, title, source }) => {
+              const key = keyOf(ref)
+              const { icon: Icon, name } = refKinds[ref.kind]
+              const on = selected.has(key)
+              return (
+                <button
+                  type="button"
+                  key={key}
+                  title={title}
+                  className="ueOption"
+                  aria-pressed={on}
+                  disabled={!on && refs.length >= MAX_REFS}
+                  onClick={() => toggle(ref)}
+                >
+                  <Icon size={15} />
+                  <span className="ellipsis">{title}</span>
+                  <small className="ellipsis">
+                    {source} · {name}
+                  </small>
+                  <span className="ueCheck">{on && <Check size={13} />}</span>
+                </button>
+              )
+            }}
+          </PagedList>
           {!items.length && <div className="ueNone">没有匹配的记录</div>}
         </div>
       )}
@@ -378,15 +378,7 @@ export function UpkeepEditor({ p }: { p: Panel }) {
         <label>
           来源 Agent
           <select name="agent" value={agent} onChange={(e) => setAgent(e.target.value)}>
-            <option value="">未指定</option>
-            {agent && !d.agents.some((a) => a.id === agent) && (
-              <option value={agent}>{agent} · 来源暂不可用</option>
-            )}
-            {d.agents.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
-              </option>
-            ))}
+            <AgentOptions all="未指定" missing={agent} />
           </select>
         </label>
         <label>
