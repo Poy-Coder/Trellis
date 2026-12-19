@@ -1006,8 +1006,6 @@ pub fn extend(app: &App, state: &mut Value) -> Result<()> {
     let mut known = HashSet::new();
     let mut mappings = vec![];
     let mut seen_files = HashSet::new();
-    let mut suggestions = vec![];
-    let mut has_task = HashSet::new();
     for p in profiles {
         let agent = p.agent();
         if agents.insert(agent.clone()) {
@@ -1027,33 +1025,8 @@ pub fn extend(app: &App, state: &mut Value) -> Result<()> {
                 let sessions = state["sessions"].as_array_mut().unwrap();
                 for s in batch.sessions {
                     if known.insert((agent.clone(), s.id.clone())) {
-                        if p.mode == "sessions" {
-                            for (n, title) in crate::extract::request_titles(&s.title)
-                                .into_iter()
-                                .enumerate()
-                            {
-                                suggestions.push(Extracted {
-                                    agent: agent.clone(),
-                                    session: s.id.clone(),
-                                    key: if n == 0 {
-                                        "session-title".into()
-                                    } else {
-                                        format!("session-title:{n}")
-                                    },
-                                    title,
-                                    source: "会话标题".into(),
-                                    topic_order: 0,
-                                    updated_at: s.updated_at.clone(),
-                                    status: String::new(),
-                                    blocked: false,
-                                });
-                            }
-                        }
                         sessions.push(json!(s))
                     }
-                }
-                for t in &batch.tasks {
-                    has_task.insert((agent.clone(), t.session.clone()));
                 }
                 state["extracted"].as_array_mut().unwrap().extend(
                     batch
@@ -1079,12 +1052,6 @@ pub fn extend(app: &App, state: &mut Value) -> Result<()> {
         }
         mappings.push(record)
     }
-    state["extracted"].as_array_mut().unwrap().extend(
-        suggestions
-            .into_iter()
-            .filter(|t| !has_task.contains(&(t.agent.clone(), t.session.clone())))
-            .map(|t| json!(t)),
-    );
     state["mappings"] = json!(mappings);
     Ok(())
 }

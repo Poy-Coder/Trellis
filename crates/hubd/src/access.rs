@@ -180,12 +180,56 @@ impl Store {
         Ok(result)
     }
 
+    /// Remove an unused registration, never cascade into a user's work.
+    pub fn remove_registration(&self, id: &str) -> Result<Value> {
+        ensure!(
+            !self.demo && trellis_local::custom_mcp(id),
+            "仅可删除自定义 MCP 注册"
+        );
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let used: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE driver_agent=?1)
+              OR EXISTS(SELECT 1 FROM inbox WHERE agent_id=?1)
+              OR EXISTS(SELECT 1 FROM memory_docs WHERE source_id=?1)
+              OR EXISTS(SELECT 1 FROM capability_orders WHERE agent=?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        let has_method = tx.table_exists(None, "work_methods_v1")?
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_methods_v1 WHERE owner=?1)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )?;
+        let has_review = tx.table_exists(None, "method_reviews_v1")?
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM method_reviews_v1 WHERE reviewer=?1)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )?;
+        ensure!(
+            !used && !has_method && !has_review,
+            "此身份已有任务、记忆、工单或复盘记录。请改用「撤销接入」保留历史。"
+        );
+        activity::clear(&tx, id)?;
+        tx.execute("DELETE FROM mcp_task_access WHERE agent_id=?1", [id])?;
+        tx.execute("DELETE FROM memory_sources WHERE id=?1", [id])?;
+        ensure!(
+            tx.execute("DELETE FROM agents WHERE id=?1 AND kind=id", [id])? == 1,
+            "注册已变化，请刷新列表"
+        );
+        tx.commit()?;
+        Ok(json!({"removed":true}))
+    }
+
     pub fn revoke_agent(&self, id: &str) -> Result<Value> {
         let mut guard = self.lock();
         let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ensure!(tx.execute("UPDATE agents SET token=?1,status='pending',last_seen=NULL WHERE id=?2 AND kind!='doubao'",params![disabled(),id])?==1,"不支持该客户端");
         activity::clear(&tx, id)?;
         tx.execute("DELETE FROM mcp_task_access WHERE agent_id=?1", [id])?;
+        work_methods::revoke_reviews(&tx, id)?;
         tx.commit()?;
         Ok(json!({"revoked":true}))
     }

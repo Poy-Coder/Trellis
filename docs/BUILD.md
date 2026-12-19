@@ -2,6 +2,8 @@
 
 当前源码配套构建桌面端 `trellis` 和本机服务 `hubd`，二者共用 `trellis-local`。升级时请一起替换。仓库里的 `crates/hub-ui` 是早期界面，不在默认构建和发行包内，无法连接采用新认证方式的 Hub。
 
+Windows 也可以单独构建 [Rust 原生预览版](RUST_MIGRATION.md)。下文的正式版流程继续保留。
+
 ## 在 macOS 上构建
 
 面向 macOS 14 及以上版本。在 Apple 芯片或 Intel Mac 上使用对应架构的稳定版 Rust、Node.js 24、Python 3.11 及以上、Xcode Command Line Tools 和系统的 WKWebView。切换架构时请使用对应的原生终端和 Rust 工具链。

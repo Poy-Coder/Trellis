@@ -1,3 +1,4 @@
+import { WorkPulse } from './workPulse'
 import { bytes } from './fileSize'
 import { mac } from './platform'
 import { DesktopOptions } from './desktopOptions'
@@ -201,6 +202,7 @@ export function Overview() {
         </button>
       )}
       <NextUp />
+      {!quiet && <WorkPulse />}
       {quiet ? <Returns query="" /> : <OverviewDetails days={days} />}
     </>
   )
@@ -936,14 +938,15 @@ function SnapshotPolicy() {
 }
 
 export function Library() {
-  const { scope, docs, agentName, docMatch, open, h, busy, save } = useDesk()
+  const { scope, docs: memories, data, agentName, docMatch, open, h, busy, save } = useDesk()
+  const docs = [...(data.rule_docs ?? []), ...memories]
   const [q, setQ] = useState(''),
     [tab, setTab] = useState('all'),
     [n, setN] = useState(30)
   const items = docs.filter(
     (d) =>
       (!scope || scope === d.source_id) &&
-      (tab === 'all' || (tab === 'note' ? d.kind === 'note' : d.kind !== 'note')) &&
+      (tab === 'all' || (tab === 'note' ? d.kind === 'note' : tab === 'review' ? !!d.flags?.length : tab === 'rules' ? d.layer === '全局指令' : d.kind !== 'note')) &&
       docMatch(d, q),
   )
   return (
@@ -964,11 +967,12 @@ export function Library() {
       <AgentNav />
       <section className="box mainBox">
         {!h.server.demo && <SnapshotPolicy />}
+        <p className="sub" style={{margin:'16px 22px 0'}}>本机只读核对同来源、同工作区的相反指令、不同设置和明示期限。标记仅供复核，原文始终保留。{data.checks_partial && '本轮达到检查上限，部分内容未核对。'}</p>
         <div className="filters">
           <Tabs
             active={tab}
             set={setTab}
-            items={{ all: '全部记忆', source: '来源记录', note: '手写记忆' }}
+            items={{ all: '全部记忆', source: '来源记录', note: '手写记忆', rules:'规则文件',review:'待核对' }}
           />
           <small>{items.length} 条</small>
           <div className="spacer" />
@@ -988,7 +992,8 @@ export function Library() {
   )
 }
 export function Settings() {
-  const { agents, h, data, toast, open, sessions, docs } = useDesk()
+  const { agents, h, data, toast, open, sessions, docs, save, busy } = useDesk()
+  const [remove, setRemove] = useState('')
   return (
     <>
       <Title title="接入设置">
@@ -1024,7 +1029,8 @@ export function Settings() {
                         : h.server.demo
                           ? '演示数据'
                           : custom
-                            ? '自定义 MCP · ' + a.id
+                            ? '自定义 MCP · ' +
+                              (a.last_seen ? '上次连接 ' + time(a.last_seen) : '尚未收到连接记录')
                             : native?.summary || '本地来源')}
                 </p>
               </div>
@@ -1032,16 +1038,37 @@ export function Settings() {
               <span>{memories} 条记忆</span>
               <State
                 state={error ? 'failed' : empty ? 'unknown' : 'done'}
-                label={error ? '读取异常' : empty ? '暂无记录' : '可读取'}
+                label={
+                  error
+                    ? '读取异常'
+                    : custom
+                      ? a.last_seen
+                        ? '曾连接'
+                        : '等待连接'
+                      : empty
+                        ? '暂无记录'
+                        : '可读取'
+                }
               />
               {(native || custom) && (
-                <button
-                  className="btn"
-                  aria-label={a.name + ' 接入说明'}
-                  onClick={() => open({ type: 'connect', agent: a.id })}
-                >
-                  接入说明
-                </button>
+                <div className="connectTools">
+                  <button
+                    className="btn"
+                    aria-label={a.name + ' 接入说明'}
+                    onClick={() => open({ type: 'connect', agent: a.id })}
+                  >
+                    接入说明
+                  </button>
+                  {custom && !h.server.demo && (
+                    <button
+                      className="textBtn dangerText"
+                      aria-label={'删除 ' + a.name}
+                      onClick={() => open({ type: 'connect', agent: a.id, decision: true })}
+                    >
+                      删除
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )
@@ -1072,6 +1099,29 @@ export function Settings() {
               <button className="btn" onClick={() => open({ type: 'discover', id: m.id })}>
                 管理映射
               </button>
+              {m.error &&
+                (remove === m.id ? (
+                  <div className="connectTools">
+                    <button
+                      className="textBtn dangerText"
+                      disabled={busy}
+                      onClick={() =>
+                        save('source-remove', { id: m.id }, '已移除映射，原文件未改动', () =>
+                          setRemove(''),
+                        )
+                      }
+                    >
+                      确认仅移除映射
+                    </button>
+                    <button className="textBtn" disabled={busy} onClick={() => setRemove('')}>
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button className="textBtn dangerText" onClick={() => setRemove(m.id)}>
+                    移除映射
+                  </button>
+                ))}
             </div>
           ))}
         </section>

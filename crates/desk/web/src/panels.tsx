@@ -1,3 +1,8 @@
+import { WorkHistory } from './workPulse'
+import { watchRun } from './followThrough'
+import { DispatchButton } from './common'
+import './connect.css'
+import { guidance } from './workSignals'
 import { OrderReview, WorkAction } from './workOrders'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Handoff } from './handoff'
@@ -219,7 +224,7 @@ export function PanelView({ p, canBack }: { p: Panel; canBack: boolean }) {
           ) : p.type === 'search' ? (
             <GlobalSearch />
           ) : p.type === 'connect' ? (
-            <Connect initial={p.agent} />
+            <Connect initial={p.agent} removing={p.decision} />
           ) : (
             <EditTask p={p} />
           )}
@@ -426,7 +431,7 @@ function JobDetail({ p }: { p: Panel }) {
   )
 }
 function SessionDetail({ p }: { p: Panel }) {
-  const { sessionJobs, go, toggleSeen } = useDesk()
+  const { sessionJobs, go, toggleSeen, work } = useDesk()
   const { sessions, agentName, pinned, seen, save, open, docs, sessionTasks, explicit, busy } =
     useDesk()
   const s = sessions.find((s) => s.agent === p.agent && s.id === p.sid)
@@ -443,6 +448,7 @@ function SessionDetail({ p }: { p: Panel }) {
         <strong>{agentName(s.agent)}</strong>
         <State state={s.state} />
         <span className="spacer" />
+        <DispatchButton s={s} linked={list} />
         <button
           className={'btn ' + (pin ? 'marked' : '')}
           disabled={busy}
@@ -455,6 +461,7 @@ function SessionDetail({ p }: { p: Panel }) {
         </button>
       </div>
       <h3>{itemTitle(s)}</h3>
+      <WorkHistory session={s} />
       <SessionProjects session={s} />
       <div className="statusActions">
         <UpkeepAction link={{ kind: 'session', id: s.id, agent: s.agent }} />
@@ -493,7 +500,10 @@ function SessionDetail({ p }: { p: Panel }) {
       {s.state === 'unknown' && (
         <p className="hint">来源未提供可确认的执行状态，保留最后更新时间。</p>
       )}
-      {(s.state === 'waiting' || s.state === 'failed' || (pin && s.state === 'done')) && (
+      {(s.state === 'waiting' ||
+        s.state === 'failed' ||
+        (pin && s.state === 'done') ||
+        (s.agent === 'codex' && watchRun(s, work.latest.get(s.id)))) && (
         <button
           className="btn primary"
           disabled={busy}
@@ -529,6 +539,9 @@ function SessionDetail({ p }: { p: Panel }) {
         {list.map((t) => (
           <div key={t.id} className="linked">
             <TaskRow t={t} latest={s.topicTask === t.id} />
+            <button className="dispatchBtn" onClick={() => open({ type: 'handoff', id: t.id })}>
+              派单
+            </button>
             {!explicit(s, t) && (
               <button
                 className="ico"
@@ -629,6 +642,12 @@ function RecognizedDetail({ t }: { t: Task }) {
         {t.localState && <small>本地标记</small>}
       </div>
       <h3>{t.title}</h3>
+      {t.work &&
+        guidance(t.work).map((line) => (
+          <p className="waitInput" key={line}>
+            {line}
+          </p>
+        ))}
       <TaskProject task={t} />
       <TaskCapabilities t={t} />
       <div className="group">
@@ -1249,7 +1268,8 @@ function Note({ p }: { p: Panel }) {
   )
 }
 function Memory({ p }: { p: Panel }) {
-  const { docs, recent, agentName, sessions, toast, save, open, busy, back } = useDesk()
+  const { docs: memories,data, recent, agentName, sessions, toast, save, open, busy, back } = useDesk()
+  const docs = [...(data.rule_docs??[]),...memories]
   const [history, setHistory] = useState<Doc[]>([]),
     [v, setV] = useState(0),
     [del, setDel] = useState(false)
@@ -1328,7 +1348,7 @@ function Memory({ p }: { p: Panel }) {
         </div>
       )}
       <h3>{d.title || d.rel_path}</h3>
-      <UpkeepAction link={memoryRef(d)} />
+      {d.layer !== '全局指令' && <UpkeepAction link={memoryRef(d)} />}
       <p>
         {d.kind === 'note'
           ? '手写记忆'
@@ -1364,6 +1384,10 @@ function Memory({ p }: { p: Panel }) {
             <ArrowRight size={14} />
           </button>
         ))}
+      {!!d.flags?.length && <div className="box wmBlock">
+        <strong>待核对 · 只读提示</strong>
+        {d.flags.map(({line,reason},i)=><div key={i}><b>第 {line} 行 · {reason}</b><p style={{overflowWrap:'anywhere'}}>{d.content.split('\n')[line-1]}</p></div>)}
+      </div>}
       <div className="bodyText prose">
         <Markdown
           remarkPlugins={[gfm]}
@@ -1452,10 +1476,10 @@ function InboxDetail({ p }: { p: Panel }) {
     </>
   )
 }
-function Connect({ initial }: { initial?: string }) {
-  const { h, data, toast, open, sync } = useDesk()
+function Connect({ initial, removing }: { initial?: string; removing?: boolean }) {
+  const { h, data, toast, open, sync, sessions, scope, go } = useDesk()
   const registered = h.agents.filter((a) => customMcp(a.id))
-  const [id, setId] = useState(initial || 'claude-code')
+  const [id, setId] = useState(initial || 'codex')
   const [copying, setCopying] = useState(false)
   const [name, setName] = useState('')
   const [error, setError] = useState('')
@@ -1487,9 +1511,12 @@ function Connect({ initial }: { initial?: string }) {
     }
   }
   const hasSetup = !!client.setup && !h.server.demo && h.agents.some((a) => a.id === id)
-  const [confirmSetup, setConfirmSetup] = useState<'rotate' | 'revoke'>()
-  const copySetup = async (action: 'issue' | 'rotate' | 'revoke') => {
-    if (!hasSetup || copying) return
+  const [confirmSetup, setConfirmSetup] = useState<
+    'rotate' | 'revoke' | 'remove_registration' | undefined
+  >(removing ? 'remove_registration' : undefined)
+  const copySetup = async (action: 'issue' | 'rotate' | 'revoke' | 'remove_registration') => {
+    if (!hasSetup || copying || (action === 'remove_registration' && !custom)) return
+    setError('')
     setCopying(true)
     let issued = false
     try {
@@ -1497,12 +1524,20 @@ function Connect({ initial }: { initial?: string }) {
         snippet?: string
         requires_rotation?: boolean
         revoked?: boolean
+        removed?: boolean
       }>('agent-setup', { id, action })
       if (cfg.requires_rotation) {
         setConfirmSetup('rotate')
         return
       }
       setConfirmSetup(undefined)
+      if (cfg.removed) {
+        setId('codex')
+        await sync()
+        if (scope === id) go('settings')
+        toast('已删除自定义 Agent，可重新使用该名称')
+        return
+      }
       if (cfg.revoked) {
         await sync()
         toast('已撤销 ' + client.name + ' 的接入和待交接授权')
@@ -1512,11 +1547,12 @@ function Connect({ initial }: { initial?: string }) {
       issued = true
       await navigator.clipboard.writeText(cfg.snippet)
       toast('已复制 ' + client.name + ' 的私密配置，请勿分享')
-    } catch {
-      toast(
+    } catch (err) {
+      setConfirmSetup(undefined)
+      setError(
         issued
           ? '新凭据已生效，剪贴板写入失败。请检查权限后重新生成。'
-          : '操作失败，请在桌面应用内检查 Hub 版本和接入状态',
+          : (err as Error).message || '请在桌面应用内检查 Hub 版本和接入状态',
       )
     } finally {
       setCopying(false)
@@ -1526,139 +1562,121 @@ function Connect({ initial }: { initial?: string }) {
     'python scripts/trellis_feed.py ' +
     (h.server.demo ? '--demo ' : '') +
     '--agent writer --name "写作助手" --session s-1 --title "整理产品周报" --state waiting --detail "请确认是否附上原始数据"'
+  const select = (value: string) => {
+    setId(value)
+    setError('')
+    setConfirmSetup(undefined)
+  }
+  const total = sessions.filter((s) => s.agent === id).length
+  const problem = data.errors.find((e) => e.id === id)
+  const last = h.agents.find((a) => a.id === id)?.last_seen
   return (
-    <>
-      <div className="clientPicker">
-        {[...clients].map(([key, entry]) => (
-          <button
-            key={key}
-            aria-pressed={id === key}
-            disabled={copying}
-            onClick={() => {
-              setConfirmSetup(undefined)
-              setId(key)
-            }}
-          >
-            <Logo id={key} size={24} />
-            {entry.name}
-          </button>
-        ))}
-      </div>
-      {!h.server.demo && (
-        <div className="clientSetup">
-          <strong>自定义 MCP 客户端</strong>
-          <p>适用于支持本机 Streamable HTTP 和自定义请求头的 Agent。注册后默认没有任务权限。</p>
-          {!!registered.length && (
-            <select
-              aria-label="已注册的 Agent"
-              value={custom?.id || ''}
+    <div className="connectGrid">
+      <nav aria-label="选择客户端">
+        <div className="connectLabel">本机客户端</div>
+        <div className="connectClients">
+          {[...clients, ...registered.map((a) => [a.id, a] as const)].map(([key, entry]) => (
+            <button
+              key={key}
               disabled={copying}
-              onChange={(e) => {
-                setConfirmSetup(undefined)
-                setId(e.target.value)
-              }}
+              aria-pressed={id === key}
+              onClick={() => select(key)}
             >
-              <option value="" disabled>
-                选择已注册的 Agent
-              </option>
-              {registered.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.name}
-                </option>
-              ))}
-            </select>
-          )}
-          <form
-            className="line"
-            onSubmit={(e) => {
-              e.preventDefault()
-              void register()
-            }}
-          >
-            <input
-              aria-label="新 Agent 名称"
-              placeholder="输入新 Agent 名称"
-              value={name}
-              maxLength={48}
-              onChange={(e) => {
-                setName(e.target.value)
-                setError('')
-              }}
-              disabled={copying}
-            />
-            <button className="btn" disabled={copying || !name.trim()}>
-              <Plus size={15} />
-              注册 Agent
+              <Logo id={key} size={22} />
+              <span className="ellipsis">{entry.name}</span>
+              {key === id && <Check size={15} />}
             </button>
-          </form>
-          {error && (
-            <p role="alert" className="dangerText">
-              {error}
-            </p>
-          )}
+          ))}
         </div>
-      )}
-      <div className="clientSetup">
-        {customMcp(id) ? (
-          <>
-            <strong>{client.name} · 自定义 MCP</strong>
-            <code>{id}</code>
-            <p>
-              在任务的「生成交接工单」中选择这个身份，单独授权查看或认领。需要汇总本机历史时可另用接入助手。
-            </p>
-          </>
-        ) : (
-          <>
+        <button className="textBtn" onClick={() => open({ type: 'discover' })}>
+          <Search size={14} />
+          识别其他本机来源
+        </button>
+      </nav>
+      <div className="connectMain">
+        <div className="connectHead">
+          <Logo id={id} size={40} />
+          <div className="grow">
+            <strong>{client.name}</strong>
+            <p>{custom ? '自定义 MCP 客户端' : client.summary}</p>
+          </div>
+          <span className={problem ? 'warn' : (custom ? last : total) ? 'ok' : ''}>
+            {problem
+              ? '读取异常'
+              : custom
+                ? last
+                  ? '曾连接'
+                  : '等待连接'
+                : total
+                  ? total + ' 个会话'
+                  : '暂无会话'}
+          </span>
+        </div>
+        {problem && <p className="dangerText">{problem.error}</p>}
+        {error && (
+          <p role="alert" className="dangerText">
+            {error}
+          </p>
+        )}
+        {!customMcp(id) && (
+          <div className="clientSetup">
             <strong>本地自动识别</strong>
-            <p>
-              {client.summary}。在客户端开始会话后，回到 Trellis 点同步即可。无需配置模型或 MCP。
-            </p>
+            <p>开始一次会话后回到 Trellis 同步。只读本机记录，无需配置模型。</p>
             <code>{client.location}</code>
             {client.alternateLocation && <code>{client.alternateLocation}</code>}
             {client.scanHint && <p>{client.scanHint}</p>}
             {client.locate?.guide && <p>{client.locate.guide}</p>}
-            {client.resume && <p>在会话详情点「打开原会话」，可复制对应的终端恢复命令。</p>}
-          </>
+            {client.resume && <p>在会话详情点「打开原会话」可复制恢复命令。</p>}
+          </div>
         )}
         {client.setup ? (
-          <>
-            <strong>接入 MCP · {client.name}</strong>
-            <p>
-              长任务可每 5 分钟调用 report_session，传入同一 session_ref 和 active 状态。15
-              分钟无新信号后保活失效。
-            </p>
-            <p>如需 Agent 主动上报进度或提交记忆，可单独启用 MCP。{client.setup}</p>
+          <div className="clientSetup connectMcp">
+            <strong>接入 MCP {custom ? '' : '· 可选'}</strong>
+            <p>{client.setup}</p>
+            {last && <small>上次连接 · {time(last)}</small>}
+            {custom && <code>{id}</code>}
             {hasSetup ? (
               <>
-                <p>
-                  凭据只在生成时提供一次。只合并 Trellis
-                  条目，请勿上传或粘贴到聊天。接入后可读本客户端的记忆，任务权限在交接时单独设置。
-                </p>
+                <p>凭据仅显示一次，请勿分享。接入后可读本客户端记忆，任务权限在派单时单独授予。</p>
                 {confirmSetup ? (
-                  <>
+                  <div className="connectConfirm">
                     <p role="alert">
                       {confirmSetup === 'rotate'
-                        ? '已有接入凭据。重新生成会立即停用旧凭据，请同步更新客户端配置。'
-                        : '撤销后此客户端将无法接入，未认领的授权也将取消。已认领的任务可在看板释放。'}
+                        ? '重新生成会立即停用旧凭据，请同步更新客户端配置。'
+                        : confirmSetup === 'revoke'
+                          ? '撤销后将停用凭据和待交接授权，保留注册与历史。'
+                          : '确定删除「' +
+                            client.name +
+                            '」的注册？凭据和未认领授权将失效，原客户端文件不受影响。已有工作记录的身份会保留。'}
                     </p>
+                    <div className="line">
+                      <button
+                        className="btn primary"
+                        disabled={copying}
+                        onClick={() => copySetup(confirmSetup)}
+                      >
+                        {confirmSetup === 'rotate'
+                          ? '重新生成并复制'
+                          : confirmSetup === 'revoke'
+                            ? '确认撤销接入'
+                            : '确认删除'}
+                      </button>
+                      <button
+                        className="btn"
+                        disabled={copying}
+                        onClick={() => setConfirmSetup(undefined)}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="line">
                     <button
                       className="btn primary"
                       disabled={copying}
-                      onClick={() => copySetup(confirmSetup)}
+                      onClick={() => copySetup('issue')}
                     >
-                      {confirmSetup === 'rotate' ? '重新生成并复制' : '确认撤销接入'}
-                    </button>
-                    <button
-                      className="btn"
-                      disabled={copying}
-                      onClick={() => setConfirmSetup(undefined)}
-                    >
-                      取消
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button className="btn" disabled={copying} onClick={() => copySetup('issue')}>
                       <Copy size={15} />
                       复制私密 MCP 配置
                     </button>
@@ -1669,43 +1687,82 @@ function Connect({ initial }: { initial?: string }) {
                     >
                       撤销接入
                     </button>
-                  </>
+                    {custom && (
+                      <button
+                        className="textBtn dangerText"
+                        disabled={copying}
+                        onClick={() => setConfirmSetup('remove_registration')}
+                      >
+                        <Trash2 size={14} />
+                        删除注册
+                      </button>
+                    )}
+                  </div>
                 )}
               </>
             ) : (
-              <p>
-                {h.server.demo
-                  ? '演示模式不读取真实配置。'
-                  : '重启新版 Hub 后可复制此客户端的专用配置。'}
-              </p>
+              <p>{h.server.demo ? '演示模式不读取真实配置。' : '重启新版 Hub 后可复制配置。'}</p>
             )}
-          </>
+            <details>
+              <summary>长任务如何保持在线</summary>
+              <p>
+                每 5 分钟调用 report_session，传入同一 session_ref 和 active 状态。15
+                分钟无新信号后保活失效。
+              </p>
+            </details>
+          </div>
         ) : (
-          <p>当前提供本地只读接入。需要交接时，可在任务中生成通用文本工单。</p>
+          <p className="hint">支持只读接入。移交时可通过派单生成通用文本。</p>
         )}
+        {!h.server.demo && (
+          <form
+            className="connectNew"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void register()
+            }}
+          >
+            <strong>添加自定义 Agent</strong>
+            <p>适用于支持 Streamable HTTP 和自定义请求头的客户端。</p>
+            <div className="line">
+              <input
+                aria-label="新 Agent 名称"
+                placeholder="输入新 Agent 名称"
+                value={name}
+                maxLength={48}
+                disabled={copying}
+                onChange={(e) => {
+                  setName(e.target.value)
+                  setError('')
+                }}
+              />
+              <button className="btn" disabled={copying || !name.trim()}>
+                <Plus size={15} />
+                注册 Agent
+              </button>
+            </div>
+          </form>
+        )}
+        <details className="connectMore">
+          <summary>高级接入 · 本地 JSON 与回调</summary>
+          <p>每 15 秒读取一次。示例见 docs/SESSION_FEED.md。不要传入凭据或完整对话。</p>
+          <Code text={data.directory} />
+          <button
+            className="btn"
+            onClick={() => request('open-feeds').catch((e) => toast(e.message))}
+          >
+            <FolderOpen size={15} />
+            打开目录
+          </button>
+          <p>在项目根目录运行示例，保持 Agent 和会话 ID 一致。</p>
+          <Code text={cmd} />
+          <p>
+            支持 active、waiting、failed、done、idle、unknown。也可用 --memory-id、--memory-title 和
+            --memory 提交会话记忆。
+          </p>
+        </details>
       </div>
-      <h2>接入其他 Agent</h2>
-      <button className="btn primary" onClick={() => open({ type: 'discover' })}>
-        <Search size={15} />
-        让助手识别本机 Agent
-      </button>
-      <p>
-        在项目根目录运行示例，或者把这条命令加进 Agent 的执行回调。再次上报时保持 Agent 和会话 ID
-        相同，修改状态与说明即可。
-      </p>
-      <Code text={cmd} />
-      <p>
-        支持 active、waiting、failed、done、idle、unknown。也可用 --memory-id、--memory-title 和
-        --memory 一起提交会话记忆。请勿传入凭据或完整对话。
-      </p>
-      <h2>本地接入目录</h2>
-      <Code text={data.directory} />
-      <p>工作台每 15 秒读取一次 JSON。完整示例见项目文档 docs/SESSION_FEED.md。</p>
-      <button className="btn" onClick={() => request('open-feeds').catch((e) => toast(e.message))}>
-        <FolderOpen size={16} />
-        打开目录
-      </button>
-    </>
+    </div>
   )
 }
 function GlobalSearch() {

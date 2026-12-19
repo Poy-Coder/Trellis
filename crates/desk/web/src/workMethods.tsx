@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, CheckCircle2, FlaskConical, Plus, RefreshCw, ShieldCheck } from 'lucide-react'
 import { request, time, useDesk } from './store'
-import { clients, supportsMcp } from './clients'
+import { supportsMcp } from './clients'
+import { ReviewForm, ReviewRecord, type Review } from './methodReviews'
 import './workMethods.css'
 
-type Recipe = {
+export type Recipe = {
+  transfer?: {when:string;principle:string;boundary:string}
   title: string
   keyword: string
   metric: 'seconds' | 'rework'
@@ -35,12 +37,17 @@ type Card = {
   wins: number
   ready: boolean
 }
+type Model = {id:string; revision:string; name:string; model:string; available:boolean; base_url:string;reason?:string}
 type State = {
+  choices?: Model[]
+  learning?: {enabled:boolean;profile?:Model;preflight?:boolean;counts?:Record<string,number>;checks?:Record<string,number>}
   enabled: boolean
+  automatic?: boolean
   items: Card[]
+  reviews?: Review[]
   policy: { days: number; required: number; seconds: number; percent: number }
 }
-type Run = (args: Record<string, unknown>, success?: string) => Promise<boolean>
+export type Run = (args: Record<string, unknown>, success?: string) => Promise<boolean>
 
 const example: Recipe = {
   title: '先分币种核小计，再核汇率',
@@ -63,8 +70,9 @@ function RecipeDetails({ recipe: r }: { recipe: Recipe }) {
     <dl className="wmDetails">
       <dt>匹配</dt>
       <dd>
-        任务标题含「{r.keyword}」或带同名标签 · 对比{metricName(r)}
+        {r.transfer?'任务摘要':'任务标题'}含「{r.keyword}」或带同名标签 · 对比{metricName(r)}
       </dd>
+      {r.transfer && <><dt>适用条件</dt><dd>{r.transfer.when}</dd><dt>检查原则</dt><dd>{r.transfer.principle}</dd><dt>适用边界</dt><dd>{r.transfer.boundary}</dd></>}
       {fields.slice(2).map(([name, label]) => (
         <div key={name}>
           <dt>{label}</dt>
@@ -77,17 +85,22 @@ function RecipeDetails({ recipe: r }: { recipe: Recipe }) {
 
 function TrialForm({
   seed,
+  review,
+  source,
   cancel,
   run,
   busy,
 }: {
   seed: boolean
-  cancel: () => void
+  review?: Review
+  source?: Card
+  cancel?: () => void
   run: Run
   busy: boolean
 }) {
   const d = useDesk()
-  const agents = d.h.agents.filter((a) => clients.has(a.id) && supportsMcp(a.id) && a.id === a.kind)
+  const agents = d.h.agents.filter((a) => supportsMcp(a.id) && a.id === a.kind)
+  const initial = source?.recipe ?? review?.response?.proposal ?? (seed ? example : undefined)
   return (
     <form
       className="box wmBlock wmForm"
@@ -101,14 +114,30 @@ function TrialForm({
         ])
         if (
           await run(
-            { action: 'create', project: read('project'), owner: read('owner'), recipe },
+            review
+              ? {
+                  action: 'adopt',
+                  id: review.id,
+                  version: review.version,
+                  owner: read('owner'),
+                  recipe,
+                }
+              : { action: 'create', project: read('project'), owner: read('owner'), recipe },
             '已保存，仅试用端可见',
           )
         )
-          cancel()
+          cancel?.()
       }}
     >
-      <h3>添加试用方法</h3>
+      <h3>{source ? '在其他项目试用' : review ? '核对并编辑候选方法' : '添加试用方法'}</h3>
+      {source && (
+        <p>
+          只复制下面的做法，不复制原项目的摘录、试用结果或共享状态。请按新场景调整任务词和核验条件。
+        </p>
+      )}
+      {review && (
+        <p>只有下方的方法会提供给试用端。原始摘录和提炼理由留在本机，试用成绩从零开始。</p>
+      )}
       <p>只写通用做法。请去掉姓名、客户资料、路径、链接和执行指令。保存后不会更改授权。</p>
       <div className="wmGrid">
         <label>
@@ -116,16 +145,19 @@ function TrialForm({
           <select
             required
             name="project"
-            defaultValue={d.h.projects.length === 1 ? d.h.projects[0].id : ''}
+            disabled={!!review}
+            defaultValue={review?.project ?? (d.h.projects.length === 1 ? d.h.projects[0].id : '')}
           >
             <option value="" disabled>
               请选择项目
             </option>
-            {d.h.projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
+            {d.h.projects
+              .filter((p) => p.id !== source?.project)
+              .map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
           </select>
         </label>
         <label>
@@ -133,7 +165,7 @@ function TrialForm({
           <select
             required
             name="owner"
-            defaultValue={agents.some((a) => a.id === d.scope) ? d.scope : ''}
+            defaultValue={review?.reviewer ?? (agents.some((a) => a.id === d.scope) ? d.scope : '')}
           >
             <option value="" disabled>
               选择能通过 MCP 接入的客户端
@@ -152,14 +184,14 @@ function TrialForm({
               required
               name={key}
               maxLength={n}
-              defaultValue={seed ? example[key] : ''}
+              defaultValue={initial?.[key] ?? ''}
               placeholder={example[key]}
             />
           </label>
         ))}
         <label>
           对比指标
-          <select name="metric" defaultValue={example.metric}>
+          <select name="metric" defaultValue={initial?.metric ?? example.metric}>
             <option value="rework">返工次数</option>
             <option value="seconds">耗时（秒）</option>
           </select>
@@ -169,9 +201,11 @@ function TrialForm({
         <button className="btn primary" disabled={busy}>
           保存试用
         </button>
-        <button type="button" className="btn" disabled={busy} onClick={cancel}>
-          取消
-        </button>
+        {cancel && (
+          <button type="button" className="btn" disabled={busy} onClick={cancel}>
+            取消
+          </button>
+        )}
       </div>
     </form>
   )
@@ -236,17 +270,20 @@ const status = (c: Card) =>
 
 function Method({
   card: c,
+  review,
   required,
   run,
   busy,
 }: {
   card: Card
+  review?: Review
   required: number
   run: Run
   busy: boolean
 }) {
   const d = useDesk()
   const [confirm, setConfirm] = useState<'share' | 'remove' | 'retry' | null>(null)
+  const [copying, setCopying] = useState(false)
   const confirmArea = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (confirm) confirmArea.current?.scrollIntoView({ block: 'nearest' })
@@ -274,6 +311,18 @@ function Method({
       </div>
       <h3>{c.recipe.title}</h3>
       <RecipeDetails recipe={c.recipe} />
+      {review && (
+        <details>
+          <summary>查看提炼出处和原始候选</summary>
+          <ReviewRecord review={review} />
+          {review.response?.proposal && (
+            <>
+              <b>{review.response.proposal.title}</b>
+              <RecipeDetails recipe={review.response.proposal} />
+            </>
+          )}
+        </details>
+      )}
       {c.samples.length > 0 && (
         <details className="wmEvidence" open={confirm === 'share' || undefined}>
           <summary>
@@ -298,7 +347,9 @@ function Method({
         ) : (
           <p>同项目的其他 Agent 在获准读取匹配任务后，也能看到这条方法。</p>
         ))}
-      {confirm ? (
+      {copying ? (
+        <TrialForm seed={false} source={c} run={run} busy={busy} cancel={() => setCopying(false)} />
+      ) : confirm ? (
         <div ref={confirmArea} className="wmConfirm" role="group" aria-label="确认操作">
           {confirm === 'share' ? (
             <>
@@ -316,7 +367,9 @@ function Method({
             </>
           ) : confirm === 'remove' ? (
             <>
-              <p>移除这条方法及全部轮次的对照记录？原任务会保留，移除后无法撤销。</p>
+              <p>
+                移除这条方法、关联的复盘摘录及全部轮次的对照记录？原任务会保留，移除后无法撤销。
+              </p>
               <button
                 className="btn red"
                 disabled={busy}
@@ -358,6 +411,11 @@ function Method({
               暂停推荐
             </button>
           )}
+          {!retry && d.h.projects.length > 1 && (
+            <button className="btn" disabled={busy} onClick={() => setCopying(true)}>
+              在其他项目试用
+            </button>
+          )}
           <button className="textBtn" disabled={busy} onClick={() => setConfirm('remove')}>
             移除
           </button>
@@ -367,15 +425,48 @@ function Method({
   )
 }
 
+function CheckTools({state,run,busy}:{state:State;run:Run;busy:boolean}){
+  const [selection,select]=useState('')
+  const [preflight,setPreflight]=useState(true)
+  const {profile,enabled,counts={},checks={},preflight:checking}=state.learning??{}
+  const choices=state.choices??[]
+  const model=choices.find(m=>m.id===selection && m.available)
+  const failed=(counts.failed||0)+(checks.failed||0)
+  const paused=enabled&&(!profile||counts.unavailable||checks.unavailable)
+  return <section className="box wmBlock wmChecks">
+    <div className="capFlex"><ShieldCheck size={18}/><h3>交付前检查</h3>
+      <small>{paused?'调用已暂停':enabled?checking?'已启用':'仅复盘':'未启用'}</small>
+      <span className="spacer" />
+      {enabled&&<button className="btn" disabled={busy} onClick={()=>run({action:'learning',enabled:false},'已停用，队列已清空')}>停用并清空队列</button>}</div>
+    <p>Trellis 从同一项目、同一执行端的已验收任务中找出反复出现的要求。内置助手只判断是否适用，缺少证据时由原执行端补查一次。</p>
+    {enabled&&<><b>{profile?.name} {profile?.model}</b>
+      <div className="capFlex">近七天 · 待补查 {checks.asked||0} · 补查后有回报 {checks.supplied||0} · 仍无依据 {checks.unconfirmed||0} · 已提炼 {counts.trial||0} · 调用失败 {failed}</div></>}
+    {!!paused && <p role="alert">请核对原客户端的模型配置，再重新选择。失败的调用不会自动重发。</p>}
+    <details><summary>{enabled?'调整检查范围和模型':'配置工作经验助手'}</summary>
+      {!choices.length?<p>演示模式不调用真实模型。正式模式下可从本机配置选择，或先在管理助手中添加可用模型。</p>:<>
+      <select aria-label="检查模型" value={selection} onChange={e=>select(e.target.value)}>
+        <option value="">选择本机模型</option>
+        {choices.map(m=><option key={m.id} value={m.id} disabled={!m.available}>{m.name} · {m.model} · {m.base_url} {m.available?'':m.reason}</option>)}
+      </select>
+      <label><input type="checkbox" checked={preflight} onChange={e=>setPreflight(e.target.checked)} /> 查找重复要求并在交付前核对证据</label>
+      <p>仅发送启用后新派的任务摘要、方法原则，以及验收后的执行回报、核验短句和适用方法。{preflight?'查重会附上最近最多 24 条同项目本端已验收任务的过滤摘要。':''}内容可能含业务细节并产生费用。每 24 小时最多 12 次，切换会清空原队列。</p>
+      {model&&<p><b>{model.model}</b> · {model.base_url}</p>}
+      <button className="btn primary" disabled={!model||busy} onClick={async()=>{if(model&&await run({action:'learning',enabled:true,id:model.id,revision:model.revision,transfer:true,preflight},'已启用工作经验助手'))select('')}}>确认范围并启用</button>
+      </>}
+    </details>
+  </section>
+}
+
 export function WorkMethods() {
   const d = useDesk()
+  const [query, setQuery] = useState('')
   const [state, setState] = useState<State>()
-  const [form, setForm] = useState<'blank' | 'example' | null>(null)
+  const [form, setForm] = useState<'blank' | 'example' | 'review' | null>(null)
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState('')
   useEffect(() => {
     let active = true
-    request<State>('work-methods', { action: 'view' })
+    request<State>('work-methods', { action: 'view',list_models:true })
       .then((data) => {
         if (active) setState(data)
       })
@@ -389,14 +480,49 @@ export function WorkMethods() {
       active = false
     }
   }, [])
+  // Keep the visible page current without interrupting an edit or racing a write.
+  const revision = useRef(0)
+  useEffect(() => {
+    if (!state?.enabled || busy || form) return
+    let active = true
+    let loading = false
+    async function sync() {
+      if (loading || document.hidden) return
+      loading = true
+      const before = revision.current
+      try {
+        const data = await request<State>('work-methods', { action: 'view',list_models:true })
+        if (active && before === revision.current) setState(data)
+      } catch {
+        // Transient connection errors can retry on the next tick.
+      } finally {
+        loading = false
+      }
+    }
+    const timer = window.setInterval(sync, 5000)
+    document.addEventListener('visibilitychange', sync)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', sync)
+    }
+  }, [state?.enabled, busy, form])
   const run: Run = async (args, success) => {
     if (busy) return false
+    revision.current++
     setBusy(true)
     setError('')
     try {
-      const data = await request<State>('work-methods', args)
+      const data = await request<State>('work-methods', {...args,list_models:true})
       setState(data)
       if (!data.enabled) setForm(null)
+      if (
+        !data.enabled ||
+        args.action === 'adopt' ||
+        args.action === 'create' ||
+        args.action === 'remove'
+      )
+        setQuery('')
       if (success) d.toast(success)
       return true
     } catch (e) {
@@ -427,18 +553,20 @@ export function WorkMethods() {
         )}
       </div>
     )
-  const { policy: p, enabled: on, items } = state
-  const compact = !!(on && (items.length || form))
+  const { policy: p, enabled: on, automatic, items, reviews = [] } = state
+  const pending = reviews.filter((r) => !r.method && !r.automatic)
+  const following = reviews.filter((r) => !r.method && r.automatic)
+  const compact = !!(on && (automatic || items.length || form || pending.length))
   const rules = (
     <>
       <p>
-        同一项目里，新 Agent 接到同类任务时，最多看到一条你确认过的方法。不会带上其他 Agent
+        同一项目里，Agent 接到同类任务时，接续包最多附一条适用的方法。不会带上其他 Agent
         的聊天、记忆或对照记录。
       </p>
       <div className="wmSteps">
         <div>
           <b>1　先在一个客户端试用</b>
-          <p>由你添加，或由 Agent 随任务交付提议。任务词须匹配标题或标签。</p>
+          <p>随任务积累时，Agent 提交的自检经验在任务验收后进入试用。手动模式可逐条核对候选。</p>
         </div>
         <div>
           <b>2　比较两种做法</b>
@@ -454,9 +582,14 @@ export function WorkMethods() {
       </div>
     </>
   )
-  const sorted = [...items].sort(
-    (a, b) => Number(b.mode === 'trial' && b.ready) - Number(a.mode === 'trial' && a.ready),
-  )
+  const sorted = items
+    .filter((c) =>
+      [
+        d.h.projects.find((p) => p.id === c.project)?.name ?? '',
+        ...fields.map(([key]) => c.recipe[key]),
+      ].some((v) => v.toLowerCase().includes(query.trim().toLowerCase())),
+    )
+    .sort((a, b) => Number(b.mode === 'trial' && b.ready) - Number(a.mode === 'trial' && a.ready))
   return (
     <div className="wmPage" aria-busy={busy}>
       <section className="box wmBlock wmIntro">
@@ -468,7 +601,7 @@ export function WorkMethods() {
           <span className={'wmBadge ' + (on ? 'ready' : '')}>{on ? '实验已开启' : '默认关闭'}</span>
           <span className="spacer" />
           <button
-            className={on ? 'btn' : 'btn primary'}
+            className="btn"
             disabled={busy}
             onClick={() =>
               run(
@@ -477,13 +610,18 @@ export function WorkMethods() {
               )
             }
           >
-            {on ? '关闭实验' : '开启实验'}
+            {on ? '关闭实验' : '开启手动模式'}
           </button>
           {on && (
             <>
               {refresh}
+              {!form && state.reviews && (
+                <button className="btn" disabled={busy} onClick={() => setForm('review')}>
+                  请 Agent 复盘
+                </button>
+              )}
               {!form && (
-                <button className="btn primary" disabled={busy} onClick={() => setForm('blank')}>
+                <button className="btn" disabled={busy} onClick={() => setForm('blank')}>
                   <Plus size={16} />
                   添加方法
                 </button>
@@ -491,6 +629,30 @@ export function WorkMethods() {
             </>
           )}
         </div>
+        {automatic !== undefined && !state.learning?.enabled && (
+          <div className="wmAutomatic">
+            <div>
+              <b>{automatic ? '正在随任务积累' : '照常验收，下次接手就能用'}</b>
+              <p>
+                Agent
+                随交付留下有依据的做法。你验收任务后，原客户端在同项目自动试用。无需整理旧聊天，跨客户端共享仍由你确认。
+              </p>
+              {automatic && <p>停止后，待验收的候选改为手动核对，已有方法继续可用。</p>}
+            </div>
+            <button
+              className={automatic ? 'btn' : 'btn primary'}
+              disabled={busy}
+              onClick={() =>
+                run(
+                  { action: 'toggle', enabled: true, automatic: !automatic },
+                  automatic ? '已切换为手动模式' : '已开启，适用于之后的新交付',
+                )
+              }
+            >
+              {automatic ? '停止随任务积累' : '开启随任务积累'}
+            </button>
+          </div>
+        )}
         {!compact && rules}
         <details className="wmGuide">
           <summary>
@@ -503,35 +665,70 @@ export function WorkMethods() {
           </p>
           <p>
             Agent 有同口径实测时，随 report_progress 提交
-            work_method。没有对照就跳过，无需追问。Trellis
+            work_method。没有对照可提交带核验依据的候选，无需补造数据。Trellis
             不会自动计时或从旧聊天里提取做法。每项任务只计一次，每轮展示近 {p.days} 天最近 32 条。
           </p>
           <p>
-            关闭后停止推荐和回报，保留记录，重开后仍有效的共享会恢复。可先暂停或移除单条方法。已经送达
+            关闭后暂停工单、推荐和回报，保留记录，重开后未撤销的工单和仍有效的共享会恢复。可先撤销工单或暂停方法。已经送达
             Agent 的内容无法收回。
           </p>
         </details>
       </section>
+      <CheckTools state={state} run={run} busy={busy}/>
       {error && (
         <div className="capFlex wmError" role="alert">
           {error}
           {!on && refresh}
         </div>
       )}
-      {on && form && (
+      {on && form === 'review' && (
+        <ReviewForm busy={busy} run={run} cancel={() => setForm(null)} automatic={!!automatic} />
+      )}
+      {on && following.length > 0 && (
+        <details className="box wmBlock wmReview">
+          <summary>{following.length} 条经验随原任务验收，无需单独处理</summary>
+          {following.map((r) => (
+            <ReviewRecord key={r.id} review={r} busy={busy} run={run} />
+          ))}
+        </details>
+      )}
+      {on && form && form !== 'review' && (
         <TrialForm seed={form === 'example'} busy={busy} run={run} cancel={() => setForm(null)} />
       )}
+      {on &&
+        pending.map((r) => (
+          <article key={r.id + r.version} className="box wmBlock wmReview">
+            <ReviewRecord review={r} busy={busy} run={run} />
+            {r.response?.proposal && (
+              <details>
+                <summary>核对并试用 · {r.response.proposal.title}</summary>
+                <TrialForm review={r} seed={false} busy={busy} run={run} />
+              </details>
+            )}
+          </article>
+        ))}
+      {on && items.length > 0 && (
+        <input
+          type="search"
+          aria-label="查找本机方法"
+          placeholder="按项目、任务词、做法或适用条件查找方法"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+      )}
+      {on && !!items.length && !sorted.length && <p>没有匹配的方法，请换个关键词。</p>}
       {on &&
         sorted.map((card) => (
           <Method
             key={card.id + card.version}
             card={card}
+            review={reviews.find((r) => r.method === card.id)}
             required={p.required}
             busy={busy}
             run={run}
           />
         ))}
-      {!items.length && !form && (
+      {!items.length && !pending.length && !form && (
         <section className="box wmBlock wmExample">
           <div className="capFlex">
             <span className="wmBadge">示例 · 不计入结果</span>

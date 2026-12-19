@@ -29,7 +29,7 @@ pub(crate) fn manager_completion(
     let mut response = request
         .send_json(&body)
         .map_err(|_| anyhow::anyhow!("模型连接失败"))?;
-    ensure!(response.status().is_success(), "模型返回非成功状态");
+    ensure!(response.status().is_success(), "模型返回 HTTP {}",response.status().as_u16());
     let bytes = response
         .body_mut()
         .with_config()

@@ -130,36 +130,6 @@ export function connectProjects(input: Inputs, rules: Map<string, Rule>) {
   }
   // Establish labels independently of the order in which agents report tasks.
   for (const t of recent) if (t.continuation?.review || t.continuation?.memory) named(t)
-  // A client sometimes has only a session title, before a checklist exists.
-  // Require one complete leading project label, delimited like a heading.
-  const headings = [...names].filter(
-    ([name, ids]) =>
-      ids.size === 1 && (/[\u3400-\u9fff]/.test(name) ? name.length >= 4 : name.length >= 6),
-  )
-  const byTitle = new Map<string, Link>()
-  for (const s of sessions) {
-    if (s.multipleTopics || !safe(s.title)) continue
-    const name = normalize(s.title).replace(/^[【「《\[]/, '')
-    const matches = headings.filter(([prefix]) => {
-      if (
-        name.startsWith(prefix) &&
-        /^(?:$|[\s:：·|｜\-—/】」》\]])/.test(name.slice(prefix.length))
-      )
-        return true
-      // Chinese titles often join a full project name directly to a verb.
-      // Require a long, distinctive prefix for this unseparated form.
-      const compact = prefix.replace(/[\s·—\-]/g, '')
-      return (
-        compact.length >= 9 &&
-        /[\u3400-\u9fff]/.test(compact) &&
-        name.replace(/[\s·—\-]/g, '').startsWith(compact)
-      )
-    })
-    if (matches.length === 1) {
-      const link = catalog.get([...matches[0][1]][0])!
-      byTitle.set(key(s.agent, s.id), { ...link, basis: '会话标题中的完整项目名' })
-    }
-  }
   for (const t of recent) {
     const refs = taskSessions(t)
     const dirs = refs.map((s) => dedicated(s.workspace))
@@ -182,15 +152,6 @@ export function connectProjects(input: Inputs, rules: Map<string, Rule>) {
       else link = saved.get(unique(direct || []) || '') || named(t)
     }
     if (!link && via.size > 1) ambiguous.add(t.id)
-    if (
-      !link &&
-      !via.size &&
-      !ambiguous.has(t.id) &&
-      refs.length === 1 &&
-      sessionTasks(refs[0]).length === 1 &&
-      !t.project_id
-    )
-      link = byTitle.get(key(refs[0].agent, refs[0].id))
     if (!link && !ambiguous.has(t.id)) {
       const candidate = via.size ? via : suggested.get(t.id)
       // Weak matches from the maintenance index require corroboration. They
@@ -282,9 +243,7 @@ export function connectProjects(input: Inputs, rules: Map<string, Rule>) {
     const attached = new Set(sessionTasks(s).map((t) => byTask.get(t.id)!))
     if (!attached.size && !s.multipleTopics) {
       const specific = explicitSessions.get(sid)
-      const link = specific
-        ? saved.get(unique(specific) || '')
-        : byTitle.get(sid) || dirs.get(dedicated(s.workspace))
+      const link = specific ? saved.get(unique(specific) || '') : dirs.get(dedicated(s.workspace))
       if (link && threads.has(link.id)) attached.add(ensure(link))
       else if (link) {
         const pending = unattached.get(link.id) || { link, rows: [] }

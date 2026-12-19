@@ -13,7 +13,13 @@ from smoke_desk import BIN
 def schema(sample):
     status, response = sample.rpc("tools/list")
     tools = response["result"]["tools"]
-    assert status == 200 and len(tools) == 10
+    assert status == 200
+    names = {t["name"] for t in tools}
+    enabled = sample.manage()["enabled"]
+    assert {"search_tasks", "request_handoff"} <= names
+    assert len(names) == (14 if enabled else 12)
+    for name in ("review_work_method", "find_work_methods"):
+        assert (name in names) == enabled
     return next(t for t in tools if t["name"] == "report_progress")["inputSchema"][
         "properties"
     ]
@@ -57,7 +63,7 @@ def exercise(page, sample, url, shots):
     expect(panel).to_contain_text("默认关闭")
     responsive()
     capture("off")
-    click("开启实验")
+    click("开启手动模式")
     expect(panel).to_contain_text("实验已开启")
     assert "work_method" in schema(sample)
     assert "work_methods" in sample.first("get_context")["workflow"]
@@ -134,7 +140,7 @@ def exercise(page, sample, url, shots):
     expect(row).to_have_count(0)
     assert "work_method" not in schema(sample)
     assert "work_method" not in sample.packet(next_task)
-    click("开启实验")
+    click("开启手动模式")
     expect(row).to_contain_text("已共享")
     assert sample.second("claim_task", {"task_id": next_task})["work_method"] == shared
     failure = sample.second(
@@ -164,6 +170,109 @@ def exercise(page, sample, url, shots):
     click("确认移除")
     expect(row).to_have_count(0)
     assert sample.manage()["items"] == []
+    click("请 Agent 复盘")
+    edit = page.locator(".wmReview.wmForm")
+    edit.get_by_label("查找任务").fill("核对预算")
+    edit.locator(".wmLeads button").first.click()
+    excerpt = "逐组复查时发现同一笔金额被录入两次"
+    edit.locator("textarea").fill(excerpt)
+    edit.get_by_label("候选归属项目").select_option(sample.project)
+    edit.get_by_label("复盘客户端").select_option("codex")
+    responsive()
+    capture("review-order")
+    click("授权并生成复盘工单")
+    review = page.locator("article.wmReview")
+    expect(review).to_contain_text("等待复盘")
+    order = sample.manage()["reviews"][0]
+    assert order["excerpts"] == [excerpt]
+    request = {"review_id": order["id"]}
+    assert sample.first("review_work_method", request)["excerpts"] == [excerpt]
+    assert order["id"] not in json.dumps(sample.first("get_context"))
+    assert sample.first("review_work_method", {
+        **request, "response": {"proposal": RECIPE, "reason": "分组可定位重复", "sources": [1]}
+    })["candidate"]
+    assert not sample.manage()["items"]
+    click("刷新记录")
+    expect(review).to_contain_text("候选待核对")
+    review.locator("summary").first.click()
+    review.get_by_label("试用客户端").select_option("workbuddy")
+    review.get_by_label("方法名称").fill("按币种复查重复项")
+    responsive()
+    capture("candidate")
+    click("保存试用")
+    expect(row).to_contain_text("按币种复查重复项")
+    assert card()["wins"] == 0
+    match = sample.task("再核对", "workbuddy")
+    result = sample.second("find_work_methods", {"task_id": match, "query": "重复项"})
+    assert result["methods"] == [sample.packet(match)["work_method"]]
+    assert excerpt not in json.dumps(result, ensure_ascii=False)
+    assert "分组可定位重复" not in json.dumps(result, ensure_ascii=False)
+    assert sample.second("find_work_methods", {"task_id": alt, "query": "重复项"})["methods"] == []
+    print("PASS scoped retrospective, editable approval and method search without private evidence")
+    search = page.get_by_label("查找本机方法")
+    search.fill("不相符的关键词")
+    expect(row).to_have_count(0)
+    search.fill("汇率")
+    expect(row).to_have_count(1)
+    click("在其他项目试用")
+    row.get_by_label("中枢项目").select_option("p-trellis")
+    row.get_by_label("试用客户端").select_option("workbuddy")
+    click("保存试用")
+    expect(row).to_have_count(2)
+    scope = sample.manage()
+    assert len(scope["reviews"]) == 1 and card()["project"] == "p-trellis"
+    assert card()["samples"] == [] and card()["mode"] == "trial"
+    assert card()["id"] != scope["reviews"][0]["method"]
+    assert sample.packet(alt)["work_method"]["id"] == card()["id"]
+    print("PASS local search and explicit fresh trial in another project")
+    click("关闭实验")
+    click("开启随任务积累")
+    expect(panel).to_contain_text("正在随任务积累")
+    source = sample.task("随交付积累")
+    assert "method_capture" in sample.first("claim_task", {"task_id": source})
+    capture_record = {
+        "proposal": RECIPE, "evidence": "分币种核对发现重复项，修正后小计一致", "checked": True
+    }
+    response = sample.first("report_progress", {
+        "task_id": source, "status": "done", "summary": "演示交付",
+        "work_method": capture_record,
+    })
+    assert response["work_method"]["candidate"]
+    expect(panel).to_contain_text("无需单独处理", timeout=10000)
+    expect(row).to_have_count(2)
+    sample.accept(source)
+    followup = sample.task("自动接续")
+    packet = sample.first("claim_task", {"task_id": followup})
+    assert packet["work_method"]["stage"] == "trial"
+    assert "method_capture" not in packet
+    assert capture_record["evidence"] not in json.dumps(packet["work_method"], ensure_ascii=False)
+    assert packet["work_method"]["id"] != sample.packet(match)["work_method"]["id"]
+    expect(row).to_have_count(3, timeout=10000)
+    assert card()["wins"] == 0 and card()["samples"] == []
+    responsive()
+    page.locator(".wmIntro").scroll_into_view_if_needed()
+    capture("automatic")
+    print("PASS ordinary acceptance to private reuse with no review clicks or manual refresh")
+    click("请 Agent 复盘")
+    edit.locator("textarea").fill(excerpt)
+    edit.get_by_label("候选归属项目").select_option(sample.project)
+    edit.get_by_label("复盘客户端").select_option("codex")
+    expect(edit.get_by_role("checkbox")).to_be_checked()
+    click("授权并生成复盘工单")
+    expect(review).to_contain_text("已排队")
+    context = sample.first("get_context")
+    ident = context["method_review"]["review_id"]
+    assert excerpt not in json.dumps(context["method_review"], ensure_ascii=False)
+    assert ident not in json.dumps(sample.second("get_context"))
+    assert sample.first("review_work_method", {"review_id": ident})["excerpts"] == [excerpt]
+    sample.first("review_work_method", {
+        "review_id": ident, "response": {"reason": "缺少对照", "sources": [1]}
+    })
+    assert "method_review" not in sample.first("get_context")
+    expect(review).to_contain_text("依据不足", timeout=10000)
+    click("停止随任务积累")
+    expect(panel).to_contain_text("开启随任务积累")
+    print("PASS scoped order pickup, automatic refresh and opt-out")
     assert not errors, errors
     print(
         "PASS disable and re-enable, early failure, pause, fresh trial, removal and responsive UI"

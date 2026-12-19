@@ -33,22 +33,34 @@ Trellis runs on Windows and macOS. Its interface is in Simplified Chinese.
 
 **Help people get better results with agents while spending less mental energy.**
 
+**Reduce both manual steps and the need to keep track of them.** You set the direction, make trade-offs and review results. Trellis and the agents you authorize should find the evidence and reuse past lessons even if you never maintain a knowledge base.
+
 Whether you take a month off or switch between several AI tools, you should be able to pick up where you left off, see why a decision was made and know what comes next.
 
 **A new agent should benefit from what worked on earlier tasks.** For example, check subtotals by currency before investigating exchange rates and rounding. Pass on a method only once repeated trials show it saves substantial time or reduces rework. Private memories stay separate.
 
 Trellis is still growing. Today it can surface tools used in the past and tell agents to check existing decisions before asking. Automatically discovering, testing and teaching effective methods is still a goal. Missing local records and mistaken matches between similar tasks remain limitations.
 
+## Change AI tools and keep what you learned
+
+When you deliver a budget, the spreadsheet is only part of what you gained. You caught errors, made trade-offs and worked out how to check the figures. You should be able to use those lessons next month, whichever agent builds the next spreadsheet.
+
+**Our goal as a neutral platform is to keep you in control.** You should be able to trace a decision to its source, correct it, choose what to share with each agent and take your records with you. They should remain useful even if you stop using Trellis.
+
+**Without this record, what would you or your agent have to do again, or risk getting wrong?** That's our starting point for [deciding what to keep and when to reuse it (in Chinese)](docs/REUSE.md).
+
+**Development build, opt-in experiment.** Under 技能与插件 → 工作方法 · 实验, choose [开启随任务积累](docs/AGENT_CAPABILITIES.md#随任务积累). Your MCP agent can submit a method it checked as part of delivery. Accept the task as usual and the same client can try that method on matching tasks in the same project. Sharing across clients still requires your approval. Trellis needs no model configuration.
+
 ## Download and try the demo
 
-[Trellis v0.16.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.16.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/SHA256SUMS.txt).
+[Trellis v0.17.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.17.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/SHA256SUMS.txt).
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 installer, recommended | [Trellis-v0.16.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/Trellis-v0.16.0-windows-x64-setup.exe) |
-| Windows x64 portable | [Trellis-v0.16.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/Trellis-v0.16.0-windows-x64.zip) |
-| Apple Silicon, macOS 14 or later | [Trellis-v0.16.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/Trellis-v0.16.0-macos-arm64.zip) |
-| Intel, macOS 14 or later | [Trellis-v0.16.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/Trellis-v0.16.0-macos-x86_64.zip) |
+| Windows x64 installer, recommended | [Trellis-v0.17.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-windows-x64-setup.exe) |
+| Windows x64 portable | [Trellis-v0.17.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-windows-x64.zip) |
+| Apple Silicon, macOS 14 or later | [Trellis-v0.17.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-macos-arm64.zip) |
+| Intel, macOS 14 or later | [Trellis-v0.17.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-macos-x86_64.zip) |
 
 **Try a handoff.** Run `.\Trellis.exe --demo` in the application folder on Windows or `open -a Trellis --args --demo` on macOS. Open 任务看板, choose a task and select 生成交接工单. Demo mode skips real client data.
 

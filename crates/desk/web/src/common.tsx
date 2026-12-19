@@ -3,6 +3,7 @@ import { logoFor } from './clients'
 import { TaskStatus } from './taskStatus'
 import {
   Bot,
+  Send,
   Star,
   Search,
   ChevronRight,
@@ -171,6 +172,12 @@ export function State({ state, label }: { state: string; label?: string }) {
     </span>
   )
 }
+export function DispatchButton({s,linked}:{s:Session;linked:Task[]}) {
+  const {open}=useDesk()
+  return <button className="dispatchBtn" title="派单或移交任务" onClick={()=>
+    open(linked.length===1?{type:'handoff',id:linked[0].id}:{type:'handoff',agent:s.agent,sid:s.id})
+  }><Send size={14}/>派单</button>
+}
 export function SessionRow({ s }: { s: Session }) {
   const { open, pinned, save, agentName, sessionTasks } = useDesk()
   const pin = pinned(s),
@@ -250,6 +257,7 @@ export function SessionRow({ s }: { s: Session }) {
         )}
         <time title={time(s.updated_at)}>{age(s.updated_at)}</time>
       </button>
+      {!!linked.length&&<DispatchButton s={s} linked={linked}/>}
       <button
         className={'ico pin ' + (pin ? 'marked' : '')}
         onClick={() =>
@@ -354,7 +362,7 @@ export function DocRow({ d, compact = false }: { d: Doc; compact?: boolean }) {
       <span className={'square ' + (d.kind || '')}>{icon}</span>
       <div className="grow">
         <strong className="ellipsis" title={d.title}>
-          {d.title || d.rel_path}
+          {d.flags?.length ? '待核对 · ' : ''}{d.layer === '全局指令' ? '规则 · ' : ''}{d.title || d.rel_path}
         </strong>
         {!compact && <div className="excerpt ellipsis">{single(d.content.slice(0, 300))}</div>}
         <div className="sub ellipsis">

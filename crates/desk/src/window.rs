@@ -33,6 +33,33 @@ use wry::WebViewBuilder;
 #[cfg(windows)]
 use wry::WebViewBuilderExtWindows;
 
+#[cfg(windows)]
+static OWNER: std::sync::OnceLock<std::sync::Weak<Window>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub(crate) fn owner() -> Option<windows::Win32::Foundation::HWND> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let win = OWNER.get()?.upgrade()?;
+    let RawWindowHandle::Win32(raw) = win.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    Some(windows::Win32::Foundation::HWND(raw.hwnd.get() as _))
+}
+
+#[cfg(target_os = "macos")]
+static WAKE_UI: std::sync::OnceLock<EventLoopProxy<Action>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+pub(crate) fn wake_dialog(message: &str, question: bool) -> bool {
+    let Some(ui) = WAKE_UI.get() else {
+        return false;
+    };
+    let (answer, read) = std::sync::mpsc::channel();
+    ui.send_event(Action::Wake(message.to_owned(), question, answer))
+        .is_ok()
+        && read.recv().unwrap_or(false)
+}
+
 struct Shell {
     // Drop the tray subclass and WebView before their native parent.
     #[cfg(windows)]
@@ -73,6 +100,8 @@ impl Shell {
         #[cfg(target_os = "macos")]
         lifecycle::install_menus()?;
         let win = Arc::new(events.create_window(attrs)?);
+        #[cfg(windows)]
+        let _ = OWNER.set(Arc::downgrade(&win));
         if let Some(mon) = win.current_monitor() {
             let bounds = mon.size().to_logical::<f64>(win.scale_factor());
             if bounds.width < 1480. || bounds.height < 1000. {
@@ -93,6 +122,15 @@ impl Shell {
                 diagnostics::event("tray_unavailable");
             }
         }
+        #[cfg(target_os = "macos")]
+        if self.demo && std::env::var_os("TRELLIS_MAC_VIEW_SMOKE").is_some() {
+            // Exercise the same AppKit resign-key path as switching apps.
+            // The existing package test subsequently restores this instance.
+            let _ = win.request_inner_size(LogicalSize::new(960., 680.));
+            win.set_visible(false);
+            win.set_visible(true);
+            win.focus_window();
+        }
         self.window = Some(win);
         diagnostics::event("window_ready");
         Ok(())
@@ -108,7 +146,7 @@ impl Shell {
             "--disable-background-timer-throttling --disable-renderer-backgrounding \
              --disable-backgrounding-occluded-windows --disable-features=msWebOOUI,msPdfOOUI",
         );
-        let view = builder
+        let builder = builder
             .with_url(&self.url)
             .with_incognito(true)
             .with_devtools(false)
@@ -130,8 +168,16 @@ impl Shell {
                 }
             })
             .with_navigation_handler(move |target| target == url)
-            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-            .build(win.as_ref())?;
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny);
+        // winit 0.30's delegate casts NSWindow.contentView to WinitView
+        // during resignKeyWindow. Wry's top-level build replaces that view.
+        // A child keeps it alive, but must be sized by the host.
+        #[cfg(target_os = "macos")]
+        let view = builder
+            .with_bounds(view_bounds(win.inner_size()))
+            .build_as_child(win.as_ref())?;
+        #[cfg(windows)]
+        let view = builder.build(win.as_ref())?;
         #[cfg(windows)]
         {
             use wry::WebViewExtWindows;
@@ -238,6 +284,17 @@ impl ApplicationHandler<Action> for Shell {
                 self.hidden = true;
                 events.hide_application();
             }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let (Some(win), Some(view)) = (&self.window, &self.view) {
+                    let size = win.inner_size();
+                    if size.width > 0
+                        && size.height > 0
+                        && view.set_bounds(view_bounds(size)).is_err()
+                    {
+                        diagnostics::event("webview_resize_failed");
+                    }
+                }
+            }
             WindowEvent::Occluded(hidden) => self.hidden = hidden,
             WindowEvent::Focused(true) => self.hidden = false,
             _ => {}
@@ -262,6 +319,10 @@ impl ApplicationHandler<Action> for Shell {
         #[cfg(target_os = "macos")]
         let _ = events;
         match event {
+            #[cfg(target_os = "macos")]
+            Action::Wake(text, question, answer) => {
+                let _ = answer.send(!self.demo && lifecycle::wake_dialog(&text, question));
+            }
             #[cfg(windows)]
             Action::WebViewFailed(kind) => self.webview_failed(kind, events),
             #[cfg(windows)]
@@ -351,8 +412,18 @@ impl ApplicationHandler<Action> for Shell {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn view_bounds(size: winit::dpi::PhysicalSize<u32>) -> wry::Rect {
+    wry::Rect {
+        position: wry::dpi::PhysicalPosition::new(0, 0).into(),
+        size: wry::dpi::PhysicalSize::new(size.width, size.height).into(),
+    }
+}
+
 pub fn open(url: String, demo: bool, instance: Instance) -> Result<()> {
     let events = EventLoop::<Action>::with_user_event().build()?;
+    #[cfg(target_os = "macos")]
+    let _ = WAKE_UI.set(events.create_proxy());
     let mut shell = Shell {
         #[cfg(windows)]
         tray: None,

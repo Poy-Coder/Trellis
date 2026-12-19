@@ -343,6 +343,23 @@ fn verified_root(id: &str) -> Option<PathBuf> {
         .then_some(root)
 }
 
+#[cfg(all(feature = "native", not(feature = "web")))]
+pub(crate) fn lesson_messages(id: &str) -> Vec<(bool, String)> {
+    let Some(root) = verified_root(id) else {
+        return vec![];
+    };
+    let Some(path) = transcripts(&root).remove(id) else {
+        return vec![];
+    };
+    let Ok((data, gap)) = crate::claude::sample(&path, 2 * MIB) else {
+        return vec![];
+    };
+    let mut rows = vec![];
+    messages(id, &data[gap.unwrap_or(0)..], None, |user, text, _, _| {
+        rows.push((user, visible_text(user, text).unwrap_or_default()));
+    });
+    rows
+}
 pub fn snippets(id: &str) -> Vec<(bool, String)> {
     let Some(root) = verified_root(id) else {
         return vec![];

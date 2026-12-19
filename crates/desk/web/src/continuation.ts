@@ -257,18 +257,11 @@ export function sessionWork(s: Session): Continuation | undefined {
       .map(clean)
       .filter(Boolean)
       .at(-1) || ''
-  const subject = clean(s.title || '')
-  const next =
-    inline.exec(last)?.[1] ||
-    (waiting.test(last) && last.length > 7 ? last : '') ||
-    (!closed.test(text) && s.state !== 'done' && waiting.test(subject) && subject.length >= 6
-      ? subject
-      : '')
+  const next = inline.exec(last)?.[1] || (waiting.test(last) && last.length > 7 ? last : '')
   if (
     !next ||
     next.length < 3 ||
-    !s.title ||
-    !safe(next + s.title) ||
+    !safe(next) ||
     closed.test(next) ||
     /^(?:无|暂无)|[?？]$/.test(next)
   )
@@ -276,7 +269,7 @@ export function sessionWork(s: Session): Continuation | undefined {
   return {
     agent: s.agent,
     session: s.id,
-    title: s.title,
+    title: next.slice(0, 100),
     key: 'resume-' + stable(next),
     source: '会话接续',
     next: next.slice(0, 135),

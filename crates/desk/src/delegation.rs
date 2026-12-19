@@ -228,19 +228,17 @@ pub(crate) fn navigate(app: &App, order: &Value) -> Result<Value> {
     let t = &order["order"]["target"];
     let agent = field(t, "agent");
     let key = field(t, "thread");
-    if !key.is_empty() {
+    let sid = if !key.is_empty() {
         let state = app.state(&json!({}))?;
-        if let Some(s) = rows(&state["sessions"])
+        rows(&state["sessions"])
             .iter()
             .find(|s| s["agent"] == agent && s["desk_thread"] == key)
-        {
-            if let Ok(result) = crate::navigate::jump(&json!({"agent":agent,"session":s["id"]})) {
-                return Ok(json!({"mode":result["mode"],"message":result["message"]}));
-            }
-        }
-    }
-    let mode = crate::navigate::open_order(agent, field(order, "prompt")).unwrap_or("manual");
-    Ok(json!({"mode":mode}))
+            .and_then(|s| s["id"].as_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    Ok(crate::wake::order(app, order, sid.as_deref()))
 }
 
 #[cfg(test)]

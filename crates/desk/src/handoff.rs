@@ -59,8 +59,25 @@ struct Snippets(Vec<(Speaker, String)>);
 
 trait PublicText {
     fn add(&mut self, who: Speaker, text: &str);
+    fn identified(&mut self, _id: &str, who: Speaker, text: &str) {
+        self.add(who, text)
+    }
+    fn outline(&mut self, prompt: Option<&str>, response: Option<&str>) {
+        if let Some(s) = prompt {
+            self.add(User, s);
+        }
+        if let Some(s) = response {
+            self.add(Assistant, s);
+        }
+    }
     fn timestamp(&mut self, _at: Option<&str>) {}
 }
+#[cfg(all(feature = "native", not(feature = "web")))]
+#[path = "handoff_experience.rs"]
+mod experience;
+#[cfg(all(feature = "native", not(feature = "web")))]
+#[path = "handoff_lessons.rs"]
+pub(crate) mod lessons;
 
 impl PublicText for Snippets {
     fn add(&mut self, who: Speaker, text: &str) {
@@ -383,12 +400,14 @@ fn dsh_outline(data: &[u8], out: &mut impl PublicText) -> Option<()> {
         return None;
     }
     for turn in rows.turn_outline.val?.turns {
-        if let Some(s) = turn.prompt.filter(|s| s.encode_utf16().count() <= 50) {
-            out.add(User, &s);
-        }
-        if let Some(s) = turn.response.filter(|s| s.encode_utf16().count() <= 200) {
-            out.add(Assistant, &s);
-        }
+        out.outline(
+            turn.prompt
+                .as_deref()
+                .filter(|s| s.encode_utf16().count() <= 50),
+            turn.response
+                .as_deref()
+                .filter(|s| s.encode_utf16().count() <= 200),
+        );
     }
     Some(())
 }
@@ -604,7 +623,7 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
             continue;
         }
         if let Some(&who) = messages.get(p.message) {
-            out.add(who, &p.text);
+            out.identified(p.message, who, &p.text);
         }
     }
 }

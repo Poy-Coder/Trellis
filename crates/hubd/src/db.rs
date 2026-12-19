@@ -185,6 +185,8 @@ pub struct Store {
 
 #[path = "access.rs"]
 mod access;
+#[path="discovery.rs"]
+mod discovery;
 #[path = "activity.rs"]
 mod activity;
 #[path = "memory_policy.rs"]
@@ -388,6 +390,7 @@ impl Store {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
@@ -397,6 +400,9 @@ impl Store {
         capability_orders::maintain(&conn)?;
         ensure_agents(&conn)?;
         activity::init(&conn)?;
+        discovery::init(&conn)?;
+        work_methods::protect_brief(&conn)?;
+        work_methods::learning::init(&conn)?;
         crate::memory::ensure_sources(&conn)?;
         if !demo {
             ensure_live_workspace(&conn)?;
@@ -1919,6 +1925,17 @@ impl Store {
             .or_else(|| arg_str(args, "evidence"));
         let evidence = collect_strings(args.get("evidence"));
 
+        if !self.demo && status==TaskStatus::Review && current.status!=TaskStatus::Review {
+            // One optional evidence check. A tool failure must not lose a delivery.
+            let mut deferred=None;
+            if let Ok(sp)=conn.savepoint(){
+                if let Ok(out)=work_methods::learning::preflight::before_delivery(&sp,&current,agent,&evidence,args){
+                    sp.commit()?;
+                    deferred=out;
+                }
+            }
+            if deferred.is_some(){conn.commit()?;return Ok((current,deferred));}
+        }
         let lane_order = if status != current.status {
             Self::next_lane_order(&conn, &current.project_id, status)?
         } else {
@@ -1969,7 +1986,14 @@ impl Store {
         // part on bad data, so ordinary progress never needs resubmission.
         let outcome = if let Some(sample) = args.get("work_method") {
             let sp = conn.savepoint()?;
-            Some(match work_methods::record(&sp, &task, agent, sample) {
+            let mut sample=sample.clone();
+            if sample["id"].is_string() && sample["checked"]==true && sample.get("evidence").is_none()
+                && sample.get("baseline").is_none() && sample.get("actual").is_none() {
+                if let Some(receipt)=evidence.iter().find(|s|trellis_local::experience::check_receipt(s)) {
+                    sample["evidence"]=serde_json::json!(receipt);
+                }
+            }
+            Some(match work_methods::record(&sp, &task, agent, &sample) {
                 Ok(v) => {
                     sp.commit()?;
                     v
@@ -1979,6 +2003,12 @@ impl Store {
         } else {
             None
         };
+        if !self.demo && task.status==TaskStatus::Review && current.status!=TaskStatus::Review && args.get("work_method").is_none() {
+            // A failed optional enqueue cannot roll back delivery.
+            if let Ok(sp)=conn.savepoint(){
+                if work_methods::learning::queue(&sp,&task,agent,summary.as_deref(),&evidence).is_ok(){let _=sp.commit();}
+            }
+        }
         conn.commit()?;
         Ok((task, outcome))
     }
@@ -2823,6 +2853,41 @@ mod tests {
     }
 
     #[test]
+    fn failed_registration_is_removable_without_losing_work() -> Result<()> {
+        let db = Store::open(Path::new(":memory:"), false)?;
+        assert!(db.remove_registration("codex").is_err());
+        let name = "连接测试";
+        let reg = db.register_agent(name)?;
+        let id = reg["id"].as_str().unwrap();
+        let t = db.create_task(&CreateTaskRequest {
+            title: "交接测试".into(),
+            ..Default::default()
+        })?;
+        grant(&db, &t.id, id, "read");
+        let cfg = db
+            .issue_setup(id, "http://127.0.0.1:1/mcp", false)?
+            .unwrap();
+        let snippet: Value = serde_json::from_str(&cfg.snippet)?;
+        let token = snippet["mcpServers"]["trellis"]["headers"]["Authorization"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("Bearer ");
+        db.remove_registration(id)?;
+        assert!(db.authenticate(token).is_err());
+        assert!(db.remove_registration(id).is_err());
+        let next = db.register_agent(name)?;
+        assert_ne!(reg["id"], next["id"]);
+        let c = db.lock();
+        for sql in [
+            "SELECT count(*) FROM mcp_task_access WHERE agent_id=?1",
+            "SELECT count(*) FROM memory_sources WHERE id=?1",
+        ] {
+            assert_eq!(c.query_row(sql, [id], |r| r.get::<_, i64>(0))?, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn custom_agent_registration_grants_and_activity_are_isolated() -> Result<()> {
         let db = Store::open(Path::new(":memory:"), false)?;
         for bad in ["", "codex", "DSH", "x\ny"] {
@@ -2857,16 +2922,35 @@ mod tests {
         assert!(db.claim_task(&a, &task.id, None).is_err());
         grant(&db, &task.id, &a.id, "claim");
         db.claim_task(&a, &task.id, Some("same".into()))?;
+        assert!(db.remove_registration(&a.id).is_err());
+        assert!(db.authenticate(&token).is_ok());
         assert_eq!(db.session_activity()?[0]["task"], task.id);
         let args = json!({"task_id":task.id,"status":"doing","progress":36});
         assert!(db.report_progress(&b, &args).is_err());
         db.report_progress(&a, &args)?;
+        let current = db.agent_state(&test_server(), &a)?;
+        let now = chrono::Utc::now().timestamp();
+        assert!(crate::mcp::follow_up(&current, &a, now).is_empty());
+        assert!(crate::mcp::follow_up(&current, &b, now + 700).is_empty());
+        assert_eq!(
+            crate::mcp::follow_up(&current, &a, now + 700)[0]["kind"],
+            "progress"
+        );
         let item = db.submit_memory(&a, &json!({"summary":"验收信息","task_id":task.id}))?;
         db.resolve_inbox(&item.id, true, None)?;
         assert_eq!(db.agent_state(&test_server(), &a)?.memory_docs.len(), 1);
         assert!(db.agent_state(&test_server(), &b)?.memory_docs.is_empty());
         let (review, _) = db.report_progress(&a, &json!({"task_id":task.id,"status":"done"}))?;
         assert_eq!(review.status, TaskStatus::Review);
+        assert_eq!(
+            crate::mcp::follow_up(&db.agent_state(&test_server(), &a)?, &a, now)[0]["kind"],
+            "evidence"
+        );
+        db.report_progress(
+            &a,
+            &json!({"task_id":task.id,"status":"review","evidence":["核对报告"]}),
+        )?;
+        assert!(crate::mcp::follow_up(&db.agent_state(&test_server(), &a)?, &a, now).is_empty());
         assert!(db.session_activity()?.is_empty());
         let pulse = json!({"session_ref":"same","state":"active"});
         assert!(db

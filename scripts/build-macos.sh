@@ -73,7 +73,7 @@ codesign --force --sign - --identifier io.github.poy-coder.trellis.hubd "$bin/hu
 codesign --force --sign - "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 if [[ "${1:-}" == --test ]]; then
-  python3 scripts/smoke_macos.py "$app"
+  TRELLIS_MAC_VIEW_SMOKE=1 python3 scripts/smoke_macos.py "$app"
 fi
 archive="Trellis-v${version}-macos-${arch}.zip"
 ditto -c -k --keepParent "$app" "$stage/$archive"

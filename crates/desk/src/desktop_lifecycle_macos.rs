@@ -16,13 +16,37 @@ use std::{
 
 pub enum Action {
     Attention,
+    Wake(String, bool, std::sync::mpsc::Sender<bool>),
+}
+
+pub fn wake_dialog(text: &str, question: bool) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    // Run on the AppKit event loop. The first (default) button never launches.
+    unsafe {
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(ns_string!("Trellis · 派单"));
+        alert.setInformativeText(&NSString::from_str(text));
+        if question {
+            let _: *mut objc2::runtime::AnyObject =
+                objc2::msg_send![&*alert,addButtonWithTitle: ns_string!("否")];
+            let _: *mut objc2::runtime::AnyObject =
+                objc2::msg_send![&*alert,addButtonWithTitle: ns_string!("是，唤醒")];
+        }
+        alert.runModal() == 1001 && question
+    }
 }
 
 pub struct Instance(File);
 
 pub fn claim() -> Result<Option<Instance>> {
     let home = std::env::home_dir().context("无法找到 macOS 主目录")?;
-    let dir = home.join("Library/Application Support/Trellis");
+    let dir = home.join(if cfg!(feature = "web") {
+        "Library/Application Support/Trellis"
+    } else {
+        "Library/Application Support/TrellisNative"
+    });
     DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     claim_at(&dir.join("desktop.lock"))
 }

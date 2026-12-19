@@ -168,9 +168,7 @@ export function recall(
         const rule =
           m.kind === 'feed' &&
           !s.multipleTopics &&
-          s.title.trim() &&
-          m.title.startsWith(s.title) &&
-          /^(?:通用)?(?:工作)?(?:要求|规则|约定)$/.test(m.title.slice(s.title.length).trim())
+          /^(?:本会话|本会话的|会话)?(?:通用)?(?:工作)?(?:要求|规则|约定)$/.test(m.title.trim())
         if (shared && !rule) continue
         reason = rule ? '会话要求' : '同一会话'
         rank = 2

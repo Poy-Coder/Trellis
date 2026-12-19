@@ -77,31 +77,12 @@ fn draft_url(prompt: &str) -> Result<String> {
     Ok(url)
 }
 
-pub(crate) fn open_order(agent: &str, prompt: &str) -> Result<&'static str> {
-    if agent == "codex" {
-        shell_open(&draft_url(prompt)?)?;
-        return Ok("draft");
-    }
-    #[cfg(windows)]
-    {
-        let app = match agent {
-            "workbuddy" => registered_app(w!("workbuddy\\shell\\open\\command"), "WorkBuddy.exe")?,
-            "myagents" => registered_app(w!("myagents\\shell\\open\\command"), "myagents.exe")?,
-            _ => return Ok("manual"),
-        };
-        std::process::Command::new(app).spawn()?;
-        Ok("activated")
-    }
-    #[cfg(target_os = "macos")]
-    Ok(match agent {
-        "workbuddy" => activate_mac("WorkBuddy"),
-        "myagents" => activate_mac("MyAgents"),
-        _ => "manual",
-    })
+pub(crate) fn open_codex_draft(prompt: &str) -> Result<()> {
+    shell_open(&draft_url(prompt)?)
 }
 
 #[cfg(target_os = "macos")]
-fn shell_open(url: &str) -> Result<()> {
+pub(crate) fn shell_open(url: &str) -> Result<()> {
     // Only codex_url() and the encoded maintenance draft can supply a URL.
     let status = std::process::Command::new("/usr/bin/open")
         .args(["-a", "Codex", url])
@@ -119,7 +100,7 @@ fn activate_client(dsh: bool) -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
-fn activate_mac(name: &str) -> &'static str {
+pub(crate) fn activate_mac(name: &str) -> &'static str {
     if std::process::Command::new("/usr/bin/open")
         .args(["-a", name])
         .status()
@@ -132,7 +113,7 @@ fn activate_mac(name: &str) -> &'static str {
 }
 
 #[cfg(windows)]
-fn shell_open(url: &str) -> Result<()> {
+pub(crate) fn shell_open(url: &str) -> Result<()> {
     let target = HSTRING::from(url);
     let r = unsafe {
         ShellExecuteW(
@@ -149,7 +130,7 @@ fn shell_open(url: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn registered_app(key: PCWSTR, executable: &str) -> Result<PathBuf> {
+pub(crate) fn registered_app(key: PCWSTR, executable: &str) -> Result<PathBuf> {
     let mut buf = [0u16; 2048];
     let mut len = (buf.len() * 2) as u32;
     unsafe {

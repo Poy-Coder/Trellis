@@ -12,6 +12,15 @@ mod extract;
 mod file_cache;
 pub use extract::{request_title, Extracted};
 mod bridge;
+#[cfg(any(
+    test,
+    all(
+        any(windows, target_os = "macos"),
+        feature = "native",
+        not(feature = "web")
+    )
+))]
+mod follow;
 mod gemini;
 mod handoff;
 mod history;
@@ -19,6 +28,7 @@ mod identity;
 mod jobs;
 mod local;
 mod manager;
+mod memory_checks;
 mod myagents;
 #[cfg(any(windows, target_os = "macos"))]
 mod navigate;
@@ -29,10 +39,25 @@ mod review;
 mod shortcuts;
 mod sources;
 #[cfg(any(windows, target_os = "macos"))]
+mod wake;
+#[cfg(all(feature = "web", any(windows, target_os = "macos")))]
 mod window;
+#[cfg(all(
+    any(windows, target_os = "macos"),
+    feature = "native",
+    not(feature = "web")
+))]
+#[path = "native.rs"]
+mod window;
+#[cfg(all(
+    not(feature = "web"),
+    not(all(any(windows, target_os = "macos"), feature = "native"))
+))]
+compile_error!("The first native desktop target requires Windows or macOS and --features native.");
 mod workbuddy;
 
 use anyhow::{bail, ensure, Context, Result};
+#[cfg(feature = "web")]
 use axum::{
     extract::{Path as RoutePath, State},
     http::{header, HeaderMap, StatusCode},
@@ -49,6 +74,7 @@ use std::{
     time::Duration,
 };
 use trellis_diagnostics as diagnostics;
+#[cfg(feature = "web")]
 use uuid::Uuid;
 
 struct App {
@@ -59,7 +85,9 @@ struct App {
     cache: Mutex<extract::Cache>,
     turns: Mutex<std::collections::HashMap<String, manager::Turn>>,
     demo: bool,
+    #[cfg(feature = "web")]
     host: String,
+    #[cfg(feature = "web")]
     key: String,
     preview: bool,
     review: Mutex<review::View>,
@@ -98,9 +126,6 @@ impl App {
             std::hash::Hash::hash(&item["task_ids"].to_string(), &mut hash);
         }
         let rev = std::hash::Hasher::finish(&hash).to_string();
-        if p["rev"] == rev {
-            hub["memory_docs"] = Value::Null;
-        }
         // A client may append user messages before updating its session
         // index. Only explicit refresh bypasses the normal scan cache.
         if p["rescan"] == true {
@@ -132,6 +157,24 @@ impl App {
             }
         }
         delegation::annotate(&mut out);
+        #[cfg(all(feature = "native", not(feature = "web")))]
+        if !self.preview {
+            out["discovery"] =
+                window::search_scope(self, &out).unwrap_or_else(|_| json!({"unavailable":true}));
+        }
+        if !self.demo && !self.preview {
+            out["rule_docs"]=json!(memory_checks::global_rules());
+        }
+        memory_checks::inspect(&mut out,chrono::Local::now().date_naive());
+        // Invalidate cached badges at midnight and when another file changes.
+        let mut hash=std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&rev,&mut hash);
+        for doc in out["hub"]["memory_docs"].as_array().into_iter().flatten(){
+            std::hash::Hash::hash(&doc["flags"].to_string(),&mut hash);
+        }
+        let revision=std::hash::Hasher::finish(&hash).to_string();
+        out["rev"]=json!(revision);
+        if p["rev"]==revision{out["hub"]["memory_docs"]=Value::Null}
         Ok(out)
     }
 
@@ -213,12 +256,21 @@ impl App {
                 Ok(t)
             }
             "new-project" => self.hub_request("projects", Some(&p)),
+            #[cfg(all(feature = "native", not(feature = "web")))]
+            "discovery" if !self.preview => self.hub_request("discovery", Some(&p)),
             "work-methods" if !self.preview || self.demo => {
                 self.hub_request("work-methods", Some(&p))
             }
             "edit-task" if valid_id => self.hub_request(&format!("tasks/{id}"), Some(&p)),
             "mcp-access" if valid_id && (!self.preview || self.demo) => {
-                self.hub_request(&format!("tasks/{id}/access"), Some(&p))
+                let route = format!("tasks/{id}/access");
+                let access = self.hub_request(&route, Some(&p))?;
+                #[cfg(any(windows, target_os = "macos"))]
+                if !self.demo && !self.preview && p["action"] == "claim" {
+                    // Access was committed. A cancelled launch never undoes it.
+                    wake::after_grant(self, &route, &access);
+                }
+                Ok(access)
             }
             "move" | "release" if valid_id => {
                 self.hub_request(&format!("tasks/{id}/{op}"), Some(&p))
@@ -259,6 +311,7 @@ impl App {
     }
 }
 
+#[cfg(feature = "web")]
 async fn api(
     State(app): State<Arc<App>>,
     RoutePath(op): RoutePath<String>,
@@ -285,6 +338,7 @@ async fn api(
     }
 }
 
+#[cfg(feature = "web")]
 async fn page(State(app): State<Arc<App>>, uri: axum::http::Uri, h: HeaderMap) -> Response {
     if h.get(header::HOST).and_then(|s| s.to_str().ok()) != Some(&app.host) {
         return StatusCode::FORBIDDEN.into_response();
@@ -317,6 +371,7 @@ async fn page(State(app): State<Arc<App>>, uri: axum::http::Uri, h: HeaderMap) -
 
 fn root() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
+    #[cfg(feature = "web")]
     if let Some(root) = exe
         .ancestors()
         .find(|a| a.join("crates/desk/Cargo.toml").is_file())
@@ -329,9 +384,13 @@ fn root() -> Result<PathBuf> {
 fn data_dir(root: &Path) -> Result<PathBuf> {
     if cfg!(target_os = "macos") {
         // The signed app bundle can be read-only and may move on upgrades.
-        return Ok(std::env::home_dir()
-            .context("无法定位用户主目录")?
-            .join("Library/Application Support/Trellis/data"));
+        return Ok(std::env::home_dir().context("无法定位用户主目录")?.join(
+            if cfg!(feature = "web") {
+                "Library/Application Support/Trellis/data"
+            } else {
+                "Library/Application Support/TrellisNative/data"
+            },
+        ));
     }
     Ok(root.join("data"))
 }
@@ -423,7 +482,16 @@ async fn run() -> Result<()> {
             _ => bail!("未知参数 {arg}"),
         }
     }
-    let port = port.unwrap_or(if demo { 17874 } else { 17873 });
+    #[cfg(all(
+        any(windows, target_os = "macos"),
+        feature = "native",
+        not(feature = "web")
+    ))]
+    ensure!(preview.is_none(), "原生版不提供网页预览");
+    // The preview ships beside the installed desktop. Never attach its
+    // private database to the user's configured Hub by accident.
+    let base_port = if cfg!(feature = "web") { 17873 } else { 17875 };
+    let port = port.unwrap_or(base_port + u16::from(demo));
     ensure!(
         !review_once || (!demo && preview.is_none()),
         "复盘不能在演示或预览中运行"
@@ -442,6 +510,7 @@ async fn run() -> Result<()> {
         diagnostics::event("opening_workspace");
     }
     fs::create_dir_all(dir.join(if demo { "demo-feeds" } else { "feeds" }))?;
+    #[cfg(feature = "web")]
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", preview.unwrap_or(0))).await?;
     let app = Arc::new(App {
         runtime: tokio::runtime::Handle::current(),
@@ -451,7 +520,9 @@ async fn run() -> Result<()> {
         turns: Mutex::default(),
         dir,
         demo,
+        #[cfg(feature = "web")]
         host: listener.local_addr()?.to_string(),
+        #[cfg(feature = "web")]
         key: Uuid::new_v4().to_string(),
         preview: preview.is_some(),
         review: Mutex::new(review::View::default()),
@@ -475,30 +546,39 @@ async fn run() -> Result<()> {
             app.turns.lock().unwrap().retain(|_, v| v.active());
         }
     });
-    let router = Router::new()
-        .route("/desk/{op}", post(api))
-        .fallback(get(page))
-        .with_state(app.clone());
-    if preview.is_some() {
-        axum::serve(listener, router).await?;
-        return Ok(());
-    }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(all(
+        any(windows, target_os = "macos"),
+        feature = "native",
+        not(feature = "web")
+    ))]
+    window::open(app, demo, instance.expect("desktop instance"))?;
+    #[cfg(feature = "web")]
     {
-        tokio::spawn(async move {
-            if axum::serve(listener, router).await.is_err() {
-                diagnostics::event("desktop_server_failed");
-            }
-        });
-        diagnostics::event("opening_window");
-        window::open(
-            format!("http://{}/{}", app.host, app.key),
-            demo,
-            instance.expect("desktop instance"),
-        )?;
+        let router = Router::new()
+            .route("/desk/{op}", post(api))
+            .fallback(get(page))
+            .with_state(app.clone());
+        if preview.is_some() {
+            axum::serve(listener, router).await?;
+            return Ok(());
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            tokio::spawn(async move {
+                if axum::serve(listener, router).await.is_err() {
+                    diagnostics::event("desktop_server_failed");
+                }
+            });
+            diagnostics::event("opening_window");
+            window::open(
+                format!("http://{}/{}", app.host, app.key),
+                demo,
+                instance.expect("desktop instance"),
+            )?;
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        bail!("当前平台请指定 --preview 端口");
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    bail!("当前平台请指定 --preview 端口");
     Ok(())
 }
 

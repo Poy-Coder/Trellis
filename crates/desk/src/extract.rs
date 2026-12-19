@@ -483,6 +483,7 @@ use std::{
 
 #[derive(Default)]
 pub struct Cache {
+    pub(crate) work_signals: crate::codex::WorkSignals,
     boards: HashMap<String, (u64, Instant, Vec<Extracted>)>,
     pub(crate) cli: crate::cli::Cache,
 }
@@ -495,11 +496,7 @@ impl Cache {
         mut found: Vec<Extracted>,
     ) -> Vec<Extracted> {
         if !demo {
-            let scanners: [(&str, fn(&[Session]) -> Vec<Extracted>); 2] = [
-                ("myagents", crate::myagents::tasks),
-                ("codex", crate::codex::tasks),
-            ];
-            for (agent, scan) in scanners {
+            for agent in ["myagents", "codex"] {
                 let group: Vec<_> = sessions
                     .iter()
                     .filter(|s| s.agent == agent)
@@ -507,7 +504,7 @@ impl Cache {
                     .collect();
                 let mut hash = std::hash::DefaultHasher::new();
                 for s in &group {
-                    (&s.id, &s.updated_at, &s.title, &s.state).hash(&mut hash)
+                    (&s.id, &s.updated_at, s.hints.child, &s.state).hash(&mut hash)
                 }
                 let rev = hash.finish();
                 if let Some((prev, at, items)) = self.boards.get(agent) {
@@ -516,7 +513,12 @@ impl Cache {
                         continue;
                     }
                 }
-                let rows = scan(&group);
+                let rows = if agent == "codex" {
+                    self.work_signals.clear();
+                    crate::codex::tasks(&group, &mut self.work_signals)
+                } else {
+                    crate::myagents::tasks(&group)
+                };
                 found.extend(rows.iter().cloned());
                 self.boards
                     .insert(agent.into(), (rev, Instant::now(), rows));
@@ -577,39 +579,6 @@ fn normalize(sessions: &[Session], mut found: Vec<Extracted>) -> Vec<Extracted> 
         let topic = (t.agent.clone(), t.session.clone(), canonical(&t.title));
         if let Some(order) = topics.remove(&topic) {
             t.topic_order = order;
-        }
-    }
-    let covered: HashSet<_> = found
-        .iter()
-        .map(|t| (t.agent.clone(), t.session.clone()))
-        .collect();
-    for s in sessions {
-        if covered.contains(&(s.agent.clone(), s.id.clone()))
-            || s.messages == Some(0)
-            || s.detail.contains("自动维护记忆")
-            || s.detail.contains("自动执行")
-            || s.detail.contains("自动化会话")
-            || s.detail.contains("子 Agent")
-            || s.title.starts_with("子 Agent · ")
-        {
-            continue;
-        }
-        for (n, title) in request_titles(&s.title).into_iter().enumerate() {
-            found.push(Extracted {
-                agent: s.agent.clone(),
-                session: s.id.clone(),
-                key: if n == 0 {
-                    "session-title".into()
-                } else {
-                    format!("session-title:{n}")
-                },
-                title,
-                status: String::new(),
-                blocked: false,
-                source: "会话标题".into(),
-                updated_at: s.updated_at.clone(),
-                topic_order: 0,
-            });
         }
     }
     found
@@ -673,7 +642,20 @@ mod tests {
             ..session.clone()
         };
         let sessions = [session, other];
-        let mut rows = normalize(&sessions, vec![]);
+        let mut rows: Vec<_> = sessions
+            .iter()
+            .map(|s| Extracted {
+                agent: s.agent.clone(),
+                session: s.id.clone(),
+                title: "起草春季文章".into(),
+                key: "request".into(),
+                source: "用户请求".into(),
+                status: String::new(),
+                updated_at: s.updated_at.clone(),
+                blocked: false,
+                topic_order: 0,
+            })
+            .collect();
         rows[0].key = "stable".into();
         rows[0].status = "done".into();
         rows[0].topic_order = 1;
@@ -802,11 +784,18 @@ mod tests {
             hints: Default::default(),
         };
         let mut v = normalize(std::slice::from_ref(&s), vec![]);
-        assert_eq!(v[0].status, "");
-        let mut exact = v[0].clone();
-        exact.status = "doing".into();
-        exact.key = "structured".into();
-        v.push(exact);
+        assert!(v.is_empty(), "a display title cannot supply a request");
+        v.push(Extracted {
+            agent: s.agent.clone(),
+            session: s.id.clone(),
+            key: "structured".into(),
+            title: "编制季度报表".into(),
+            status: "doing".into(),
+            blocked: false,
+            source: "执行计划".into(),
+            updated_at: s.updated_at.clone(),
+            topic_order: 0,
+        });
         let v = normalize(&[s], v);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].status, "doing");

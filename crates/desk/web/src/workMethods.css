@@ -1,3 +1,94 @@
+.wmChecks { overflow-wrap:anywhere; min-width:0; }
+.wmChecks h3, .wmChecks p { margin:0; }
+.wmChecks details { min-width:0; }
+.wmChecks summary { cursor:pointer; font-weight:600; }
+.wmPage .wmChecks details select { display:block; width:100%; max-width:540px; margin:14px 0; }
+.wmChecks details p { margin:12px 0; }
+.wmChecks label input { width:auto; vertical-align:middle; }
+.wmAutomatic {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 16px;
+  background: var(--tint);
+  border-radius: 10px;
+}
+.wmAutomatic > div {
+  flex: 1 1 300px;
+}
+.wmAutomatic p {
+  margin: 5px 0 0;
+}
+.wmForm label.wmDispatch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wmForm label.wmDispatch input {
+  width: auto;
+  min-height: auto;
+}
+.wmReviewBody,
+.wmLeads {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+}
+.wmReviewBody,
+.wmReview,
+.wmReview summary {
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.wmReviewBody,
+.wmReview .wmForm {
+  margin-top: 10px;
+}
+.wmReviewBody {
+  font-size: 13px;
+  line-height: 1.7;
+}
+.wmLeads {
+  max-height: 245px;
+  overflow: auto;
+}
+.wmExcerpt {
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+}
+.wmExcerpt label {
+  width: 100%;
+}
+.wmLeads button {
+  background: var(--hover);
+  display: flex;
+  text-align: left;
+  align-items: center;
+  gap: 10px;
+  border-radius: 7px;
+  padding: 9px 12px;
+  overflow-wrap: anywhere;
+}
+.wmLeads button:hover:not(:disabled) {
+  background: var(--tint);
+}
+.wmLeads small {
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--accent);
+  max-width: 45%;
+}
+.wmExcerpt textarea {
+  resize: vertical;
+  line-height: 1.6;
+  width: 100%;
+  min-width: 0;
+}
+.wmInstruction {
+  user-select: text;
+}
 .capViews .tabs {
   flex-wrap: wrap;
   min-width: 0;

@@ -157,6 +157,7 @@ def snapshot(names):
 def screen(name, data):
     path = Path(name)
     check(path.parts[0] in (".github", "crates", "scripts", "docs") or
+          re.fullmatch(r"xtask/(?:Cargo\.toml|src/[\w-]+\.rs)", name) or
           (len(path.parts) == 1 and name in (".gitattributes", ".gitignore", "Cargo.toml", "Cargo.lock",
                                            "LICENSE", "run.ps1", "release.cmd", "试用新版.cmd", "README.md", "README.en.md",
                                            "AGENTS.md", "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md")),

@@ -131,6 +131,7 @@ async fn run() -> Result<()> {
         diagnostics::event("opening_store");
     }
     let store = Arc::new(Store::open(&db_file, options.demo)?);
+    if !options.demo { store.start_learning_agent(); }
     let endpoint = format!("http://127.0.0.1:{}/mcp", options.port);
     let server = ServerInfo {
         name: "Trellis Hub".into(),

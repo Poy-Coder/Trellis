@@ -306,7 +306,9 @@ def exercise(page, folder, screenshots=False):
     feed(folder, "checker", "active", "--task-id", "audit",
          "--task-title", first, "--task-status", "doing")
     feed(folder, "checker", "active", "--task-id", "files",
-         "--task-title", second, "--task-status", "todo", "--task-blocked")
+         "--task-title", second, "--task-status", "todo", "--task-blocked",
+         "--memory-id", "shared", "--memory-title", "本会话通用要求",
+         "--memory", "审稿员的工作要求 · 各项交付都要注明依据")
     page.locator(".sync").click()
     go("任务看板")
     expect(row(".lane.doing .card.fromSession", first)).to_be_visible()
@@ -340,6 +342,13 @@ def exercise(page, folder, screenshots=False):
     expect(dialog).to_contain_text(b)
     expect(row(".sheet .taskRow", first)).to_be_visible()
     expect(row(".sheet .taskRow", second)).to_be_visible()
+    row(".sheet .linked", second).locator(".dispatchBtn").click()
+    expect(dialog).to_have_accessible_name("交接工单")
+    assert second in dialog.get_by_label("工单内容", exact=True).input_value()
+    dialog.get_by_title("返回", exact=True).click()
+    dialog.locator(".line .dispatchBtn").first.click()
+    row(".dispatchSelect .option", first).click()
+    assert first in dialog.get_by_label("工单内容", exact=True).input_value()
     close()
     print("PASS reported task to source session in isolated demo")
 
@@ -441,11 +450,14 @@ def exercise(page, folder, screenshots=False):
 
     # Chat round completion alone is never proof that a requested task was completed.
     candidate = "复核用印材料"
-    feed(folder, "editor", "done", "--name", "文档员", "--title", "帮我" + candidate)
+    decoy = "整理未提交的报表"
+    feed(folder, "editor", "done", "--name", "文档员", "--title", "帮我" + decoy,
+         "--task-id", "seal", "--task-title", candidate)
     page.locator(".sync").click()
     expect(page.locator(".sources")).to_contain_text("文档员")
     page.locator(".quickLinks").get_by_text("核对会话").click()
     expect(page.locator(".managerReply").last).to_contain_text(candidate)
+    expect(page.locator(".managerReply").last).not_to_contain_text(decoy)
     go("继续工作")
     request = row(".resumeEntry", candidate)
     filters = page.locator(".resumeFilter")
@@ -595,6 +607,7 @@ def exercise(page, folder, screenshots=False):
     expect(dialog.get_by_text("MCP 短指令", exact=True)).to_have_count(0)
     compact = ticket.input_value()
     assert "高优先级" in compact and "待验收" in compact and "审稿员的工作要求" in compact
+    assert "各项交付都要注明依据" in compact and b + "要求" not in compact
     assert "撰稿员的工作要求" not in compact
     click("关联记忆")
     assert "审稿员的工作要求" not in ticket.input_value()

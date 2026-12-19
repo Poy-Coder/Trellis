@@ -3426,11 +3426,12 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trellis"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "eframe",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -3475,6 +3476,7 @@ dependencies = [
  "http",
  "libc",
  "rusqlite",
+ "serde",
  "sha2 0.10.9",
  "uuid",
  "windows-sys 0.61.2",
@@ -4458,6 +4460,16 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "xtask"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+]
 
 [[package]]
 name = "yoke"

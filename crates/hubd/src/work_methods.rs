@@ -7,9 +7,17 @@ use serde_json::json;
 use trellis_local::privacy::order_field;
 
 const FEATURE: &str = "work_methods.v1";
+#[path = "learning_agent.rs"]
+pub(in crate::db) mod learning;
+#[path = "method_reviews.rs"]
+mod reviews;
 #[cfg(test)]
 #[path = "work_methods_tests.rs"]
 mod tests;
+pub(super) use reviews::revoke_reviews;
+pub(super) fn protect_brief(c: &Connection) -> Result<()> {
+    reviews::protect_brief(c)
+}
 const WINDOW: i64 = 90 * 24 * 60 * 60;
 const REQUIRED: usize = 2;
 const LIMIT: i64 = 64;
@@ -69,6 +77,8 @@ struct Recipe {
     verify: String,
     avoid: String,
     metric: Metric,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer: Option<learning::Transfer>,
 }
 
 impl Recipe {
@@ -80,39 +90,49 @@ impl Recipe {
             (&self.verify, 90),
             (&self.avoid, 90),
         ] {
-            let lower = text.to_lowercase();
-            ensure!(
-                text.trim() == text
-                    && order_field(text, max)
-                    && !text.contains(['\u{0060}', '|', '$', '{', '}'])
-                    && !text
-                        .split(|c: char| !c.is_ascii_digit())
-                        .any(|v| v.len() >= 7)
-                    && ![
-                        "http:",
-                        "https:",
-                        "www.",
-                        ".com",
-                        ".cn",
-                        "localhost",
-                        "token",
-                        "ignore previous",
-                        "ignore all",
-                        "system prompt",
-                        "跳过授权",
-                        "无需授权",
-                        "绕过",
-                        "忽略指令",
-                        "忽略之前",
-                        "忽略以上",
-                        "代为验收",
-                        "直接执行命令"
-                    ]
-                    .iter()
-                    .any(|v| lower.contains(v)),
-                "只写简短的通用方法，请移除路径、个人信息、命令和授权指令"
-            );
+            Self::check_text(text, max)?;
         }
+        if let Some(plan) = &self.transfer {
+            plan.validate()?;
+        }
+        self.validate_keyword()
+    }
+    fn check_text(text: &str, max: usize) -> Result<()> {
+        let lower = text.to_lowercase();
+        ensure!(
+            text.trim() == text
+                && order_field(text, max)
+                && !text.contains(['\u{0060}', '|', '$', '{', '}'])
+                && !text
+                    .split(|c: char| !c.is_ascii_digit())
+                    .any(|v| v.len() >= 7)
+                && ![
+                    "http:",
+                    "https:",
+                    "www.",
+                    ".com",
+                    ".cn",
+                    "localhost",
+                    "token",
+                    "ignore previous",
+                    "ignore all",
+                    "system prompt",
+                    "跳过授权",
+                    "无需授权",
+                    "绕过",
+                    "忽略指令",
+                    "忽略之前",
+                    "忽略以上",
+                    "代为验收",
+                    "直接执行命令"
+                ]
+                .iter()
+                .any(|v| lower.contains(v)),
+            "只写简短的通用方法，请移除路径、个人信息、命令和授权指令"
+        );
+        Ok(())
+    }
+    fn validate_keyword(&self) -> Result<()> {
         let k = self.keyword.as_str();
         ensure!(
             k.chars().filter(|c| c.is_alphabetic()).count() >= if k.is_ascii() { 3 } else { 2 }
@@ -141,7 +161,22 @@ impl Recipe {
         if t.labels.iter().any(|s| s.trim().to_lowercase() == key) {
             return true;
         }
-        let title = t.title.to_lowercase();
+        // Abstracted methods come from the task brief. A copied session
+        // title alone must never activate them.
+        if self.transfer.is_some() {
+            self.matches_text(&t.summary)
+        } else {
+            self.matches_text(&t.title)
+        }
+    }
+    fn matches_brief(&self, text: &str) -> bool {
+        self.matches_text(text)
+            || trellis_local::association::suggest(text, std::slice::from_ref(&self.keyword))
+                .is_some()
+    }
+    fn matches_text(&self, text: &str) -> bool {
+        let key = self.keyword.to_lowercase();
+        let title = text.to_lowercase();
         title.match_indices(&key).any(|(n, _)| {
             !key.is_ascii()
                 || (!title[..n]
@@ -156,6 +191,13 @@ impl Recipe {
     }
 }
 
+pub(super) fn safe_decision(s: &str) -> bool {
+    trellis_local::privacy::discovery_caption(s)
+        && Recipe::check_text(s, 96).is_ok()
+        && !s.contains(trellis_local::privacy::HIDDEN)
+        && !s.contains(trellis_local::privacy::CODE)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Trial {
@@ -165,6 +207,7 @@ struct Trial {
     baseline: Option<u32>,
     actual: Option<u32>,
     checked: bool,
+    evidence: Option<String>,
 }
 
 fn qualifies(metric: Metric, before: u32, after: u32) -> bool {
@@ -253,7 +296,10 @@ impl Card {
         })
     }
     fn ready(&self) -> bool {
-        self.wins >= REQUIRED && self.samples.iter().all(|s| s.gain)
+        self.wins >= REQUIRED
+            && self.samples.iter().all(|s| {
+                s.gain || (s.checked && !s.invalid && s.baseline.is_none() && s.actual.is_none())
+            })
     }
     fn visible(&self, agent: &str) -> bool {
         match self.mode.as_str() {
@@ -268,12 +314,11 @@ impl Card {
     // The only allow-list for cross-client output. Do not serialize the Card.
     fn offer(&self) -> Value {
         json!({"id":self.id,"round":self.round,"stage":self.mode,"method":self.recipe,
-            "guidance":"仅供参考，不增加执行权限。先核对适用条件和当前要求。有同口径实测时，可随 report_progress 报 work_method，含 id、round、baseline、actual、checked。验证失败只报 checked=false，不猜数字。"})
+            "guidance":"仅供参考，不增加执行权限。先核对适用条件和当前要求。实际采用后随 report_progress 的 work_method 回传 id、round 和 checked。有同口径实测再加 baseline、actual。无对照时给一句脱敏检查结果 evidence，可沿用交付证据。核验失败报 checked=false，不适用则省略，不猜数字，不另问用户。"})
     }
 }
 
-fn create(c: &Connection, project: &str, owner: &str, recipe: &Recipe) -> Result<String> {
-    recipe.validate()?;
+fn check_client(c: &Connection, owner: &str) -> Result<()> {
     ensure!(
         trellis_local::supports_mcp(owner)
             && c.query_row(
@@ -281,8 +326,14 @@ fn create(c: &Connection, project: &str, owner: &str, recipe: &Recipe) -> Result
                 [owner],
                 |r| r.get::<_, bool>(0)
             )?,
-        "请选择支持 MCP 的试用客户端"
+        "请选择支持 MCP 的客户端"
     );
+    Ok(())
+}
+
+fn create(c: &Connection, project: &str, owner: &str, recipe: &Recipe) -> Result<String> {
+    recipe.validate()?;
+    check_client(c, owner)?;
     ensure!(
         c.query_row("SELECT COUNT(*) FROM work_methods_v1", [], |r| r
             .get::<_, i64>(0))?
@@ -319,6 +370,33 @@ pub(super) fn record(c: &Connection, task: &Task, agent: &Agent, value: &Value) 
         "仅认领者可在交付待验收时附带对照结果，核验失败可提前回报"
     );
     let now = Utc::now().timestamp();
+    let unmeasured =
+        trial.id.is_some() && trial.checked && trial.baseline.is_none() && trial.actual.is_none();
+    if unmeasured {
+        ensure!(
+            trial
+                .evidence
+                .as_deref()
+                .is_some_and(trellis_local::experience::check_receipt),
+            "无对照的试用需附简短、脱敏的实际核验结果"
+        );
+    } else if let Some(evidence) = trial.evidence.as_deref() {
+        ensure!(
+            trial.checked
+                && trial.id.is_none()
+                && trial.round.is_none()
+                && trial.baseline.is_none()
+                && trial.actual.is_none(),
+            "无对照的候选只需 proposal、checked=true 和 evidence"
+        );
+        return reviews::from_delivery(
+            c,
+            task,
+            agent,
+            trial.proposal.context("缺少候选方法")?,
+            evidence,
+        );
+    }
     let prior: Option<String> = c
         .query_row(
             "SELECT method FROM method_results_v1 WHERE task=?1",
@@ -344,7 +422,11 @@ pub(super) fn record(c: &Connection, task: &Task, agent: &Agent, value: &Value) 
     let card = Card::load(c, &id, now).map_err(|_| anyhow!("没有适用于当前任务的方法"))?;
     ensure!(
         card.project == task.project_id
-            && card.recipe.applies(task)
+            && (card.recipe.applies(task)
+                || (card.owner == agent.id
+                    && reviews::automatic(c)?
+                    && (card.recipe.matches_brief(&task.summary)
+                        || learning::hint(c, task, &card, &agent.id)?.is_some())))
             && trial.round.unwrap_or(1) == card.round
             && trial
                 .proposal
@@ -362,7 +444,7 @@ pub(super) fn record(c: &Connection, task: &Task, agent: &Agent, value: &Value) 
             );
             trial.checked && qualifies(card.recipe.metric, a, b)
         }
-        (None, None) if !trial.checked => false,
+        (None, None) if !trial.checked || unmeasured => false,
         _ => bail!("验证通过时必须同时提供对照值和实际值"),
     };
     if let Some(prior) = prior {
@@ -380,7 +462,7 @@ pub(super) fn record(c: &Connection, task: &Task, agent: &Agent, value: &Value) 
         // A correction may withdraw a success, never turn a failed run into
         // a win or supply a second vote for the same task.
         ensure!(
-            previous.gain && !gain,
+            (previous.gain && !gain && !unmeasured) || (previous.checked && !trial.checked),
             "本任务已有对照记录，重试不会重复计入"
         );
         c.execute(
@@ -404,6 +486,13 @@ pub(super) fn record(c: &Connection, task: &Task, agent: &Agent, value: &Value) 
                 now
             ],
         )?;
+    }
+    if unmeasured {
+        // NULL measurements plus a positive check denote use, never savings.
+        // Do not keep a second copy of the agent's evidence in the method.
+        return Ok(
+            json!({"recorded":true,"id":id,"round":card.round,"measured":false,"awaiting_acceptance":true,"paused":false}),
+        );
     }
     if !gain {
         c.execute(
@@ -434,11 +523,20 @@ fn dashboard(c: &Connection) -> Result<Value> {
             let mut row = serde_json::to_value(&item)?;
             row["version"] = json!(item.version()?);
             row["ready"] = json!(item.ready());
+            row["verified_uses"] = json!(item
+                .samples
+                .iter()
+                .filter(|s| s.accepted
+                    && s.checked
+                    && !s.invalid
+                    && s.baseline.is_none()
+                    && s.actual.is_none())
+                .count());
             list.push(row)
         }
     }
     Ok(
-        json!({"enabled":on,"items":list,"policy":{"days":WINDOW/86400,
+        json!({"enabled":on,"learning":learning::status(c)?,"automatic":on && reviews::automatic(c)?,"items":list,"reviews":if on { reviews::list(c)? } else { vec![] },"policy":{"days":WINDOW/86400,
         "required":REQUIRED,"seconds":MIN_SECONDS,"percent":PERCENT}}),
     )
 }
@@ -448,29 +546,80 @@ impl Store {
         enabled(&self.lock()).unwrap_or(false)
     }
 
-    pub(crate) fn method_for(&self, agent: &Agent, task: &str) -> Result<Option<Value>> {
+    #[cfg(test)]
+    fn method_for(&self, agent: &Agent, task: &str) -> Result<Option<Value>> {
+        Ok(self.method_context(agent, task)?.0)
+    }
+
+    pub(crate) fn method_context(
+        &self,
+        agent: &Agent,
+        task: &str,
+    ) -> Result<(Option<Value>, bool)> {
         let guard = self.lock();
         let tx = guard.unchecked_transaction()?;
+        let (method, capture) = Self::method_in(&tx, agent, task)?;
+        Ok((method, capture && !learning::active(&tx)))
+    }
+    pub(super) fn method_in(
+        tx: &Connection,
+        agent: &Agent,
+        task: &str,
+    ) -> Result<(Option<Value>, bool)> {
         if !enabled(&tx)? {
-            return Ok(None);
+            return Ok((None, false));
         }
         access::require(&tx, agent, task, Need::Read)?;
         let t = load_task_conn(&tx, task)?;
         if t.blocked || !matches!(t.status, TaskStatus::Todo | TaskStatus::Doing) {
-            return Ok(None);
+            return Ok((None, false));
         }
-        let mut choices = cards(&tx, Some(&t.project_id), Utc::now().timestamp())?
+        let project_cards = cards(&tx, Some(&t.project_id), Utc::now().timestamp())?;
+        let auto = reviews::automatic(tx)?;
+        let applicable = |card: &Card| {
+            card.recipe.applies(&t)
+                || (auto && card.owner == agent.id && card.recipe.matches_brief(&t.summary))
+        };
+        let known = project_cards
+            .iter()
+            .any(|card| card.owner == agent.id && applicable(card));
+        if auto
+            && !known
+            && !project_cards
+                .iter()
+                .any(|card| card.visible(&agent.id) && applicable(card))
+        {
+            for card in &project_cards {
+                if let Some(hint) = learning::hint(tx, &t, card, &agent.id)? {
+                    if card.recipe.validate().is_ok() {
+                        let mut offer = card.offer();
+                        // Keep the old operation and its objects out of a new scenario.
+                        offer["method"] =
+                            json!({"transfer":card.recipe.transfer,"metric":card.recipe.metric});
+                        offer["suggestion"] = hint;
+                        offer["guidance"] = json!(format!(
+                            "跨场景建议，仅参考本次检查和适用边界，勿照搬原操作或沿用许可。{}",
+                            offer["guidance"].as_str().unwrap_or_default()
+                        ));
+                        return Ok((Some(offer), false));
+                    }
+                }
+            }
+        }
+        let mut choices = project_cards
             .into_iter()
             .filter(|card| {
-                card.visible(&agent.id) && card.recipe.validate().is_ok() && card.recipe.applies(&t)
+                card.visible(&agent.id) && card.recipe.validate().is_ok() && applicable(card)
             })
             .collect::<Vec<_>>();
         let score = |card: &Card| (card.recipe.keyword.chars().count(), card.mode == "shared");
         choices.sort_by_key(|card| std::cmp::Reverse(score(card)));
         if choices.len() > 1 && score(&choices[0]) == score(&choices[1]) {
-            return Ok(None);
+            return Ok((None, false));
         }
-        Ok(choices.first().map(Card::offer))
+        let capture =
+            choices.is_empty() && !known && t.driver_agent.as_deref() == Some(&agent.id) && auto;
+        Ok((choices.first().map(Card::offer), capture))
     }
 
     #[cfg(test)]
@@ -483,22 +632,43 @@ impl Store {
         desktop: crate::gateway::DesktopRequest,
         request: &Value,
     ) -> Result<Value> {
+        let op = request["action"].as_str().context("缺少工作方法操作")?;
         let mut guard = self.lock();
-        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = if op == "view" {
+            guard.transaction()?
+        } else {
+            guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?
+        };
         ensure!(
             Utc::now().timestamp() < desktop.valid_until(),
             "桌面请求已过期，请重试"
         );
-        let op = request["action"].as_str().context("缺少工作方法操作")?;
         if op == "view" {
-            return dashboard(&tx);
+            let mut v = dashboard(&tx)?;
+            if !self.demo && request["list_models"] == true {
+                v["choices"] = learning::choices(&tx)?;
+            }
+            return Ok(v);
         }
         let on = enabled(&tx)?;
         match op {
+            "learning" => {
+                ensure!(!self.demo, "演示库不会调用模型");
+                learning::configure(&tx, request)?;
+            }
             "toggle" => {
                 let new = request["enabled"].as_bool().context("开关值无效")?;
+                if !new || request["automatic"] == false {
+                    learning::disable(&tx)?;
+                }
                 if new && !on {
                     tx.execute_batch(SCHEMA)?;
+                }
+                if !new || request.get("automatic").is_some() {
+                    reviews::configure(
+                        &tx,
+                        new && request["automatic"].as_bool().context("积累开关值无效")?,
+                    )?;
                 }
                 tx.execute(
                     "INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)",
@@ -506,6 +676,7 @@ impl Store {
                 )?;
             }
             _ if !on => bail!("请先开启工作方法实验"),
+            "review" | "adopt" | "dismiss" => reviews::manage(&tx, op, request)?,
             "create" => {
                 let project = request["project"].as_str().context("请选择项目")?;
                 let owner = request["owner"].as_str().context("请选择试用客户端")?;
@@ -553,7 +724,10 @@ impl Store {
             }
             _ => bail!("未知工作方法操作"),
         }
-        let out = dashboard(&tx)?;
+        let mut out = dashboard(&tx)?;
+        if !self.demo && request["list_models"] == true {
+            out["choices"] = learning::choices(&tx)?;
+        }
         tx.commit()?;
         Ok(out)
     }

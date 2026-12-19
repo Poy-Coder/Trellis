@@ -27,6 +27,7 @@ pub fn router(ctx: AppCtx) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/state", get(get_state))
+        .route("/api/discovery",post(discovery).layer(axum::extract::DefaultBodyLimit::max(128*1024)))
         .route("/api/capability-orders", post(capability_order))
         .route(
             "/api/work-methods",
@@ -124,6 +125,14 @@ async fn get_state(
         capability_orders,
         work_orders,
     }))
+}
+
+async fn discovery(
+    State(ctx):State<AppCtx>,
+    axum::Extension(desktop):axum::Extension<crate::gateway::DesktopRequest>,
+    Json(request):Json<Value>,
+)->ApiResult<Value>{
+    ctx.store.manage_discovery(desktop,&request).map(Json).map_err(api_error)
 }
 
 async fn work_methods(
@@ -365,6 +374,13 @@ async fn agent_setup(
     Json(body): Json<Value>,
 ) -> ApiResult<Value> {
     let action = body["action"].as_str().unwrap_or("");
+    if action == "remove_registration" {
+        return ctx
+            .store
+            .remove_registration(&id)
+            .map(Json)
+            .map_err(api_error);
+    }
     if action == "revoke" {
         return ctx.store.revoke_agent(&id).map(Json).map_err(api_error);
     }

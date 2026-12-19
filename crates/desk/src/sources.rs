@@ -24,6 +24,8 @@ pub struct Session {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionHints {
+    #[serde(skip)]
+    pub child: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,10 +220,18 @@ pub fn scan(
             }
         }
     }
-    let extracted = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .collect(&sessions, demo, reported);
+    let (extracted, work_signals) = {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = cache.collect(&sessions, demo, reported);
+        (
+            rows,
+            if demo {
+                json!({})
+            } else {
+                json!(cache.work_signals)
+            },
+        )
+    };
     // Preserve explicit MCP references even when the native client has no public index.
     let mut known: HashSet<_> = sessions
         .iter()
@@ -259,7 +269,48 @@ pub fn scan(
     if !demo {
         merge_activity(&mut sessions, hub, chrono::Utc::now().timestamp_millis());
     }
-    json!({"sessions":sessions,"extracted":extracted,"jobs":jobs,"feed_docs":extras,"feeds":feeds,"errors":errors,"directory":path})
+    json!({"sessions":sessions,"work_signals":work_signals,"extracted":extracted,"jobs":jobs,"feed_docs":extras,"feeds":feeds,"errors":errors,"directory":path})
+}
+
+// Opt-in diagnostic. Only export ordinal references, native states and times.
+#[test]
+#[ignore = "reads installed clients' local work records"]
+fn replay_native_checklists() {
+    let input = scan(Path::new("."), &json!({}), false, &Default::default());
+    let tasks = input["extracted"].as_array().unwrap();
+    for (i, s) in input["sessions"].as_array().unwrap().iter().enumerate() {
+        let rows: Vec<_> = tasks
+            .iter()
+            .filter(|t| t["agent"] == s["agent"] && t["session"] == s["id"])
+            .map(|t| {
+                json!([
+                    t["source"],
+                    t["status"],
+                    t["blocked"],
+                    t["updated_at"],
+                    t["topic_order"]
+                ])
+            })
+            .collect();
+        if matches!(
+            s["agent"].as_str(),
+            Some(
+                "myagents"
+                    | "dsh"
+                    | "codex"
+                    | "opencode"
+                    | "claude-code"
+                    | "workbuddy"
+                    | "gemini"
+                    | "doubao"
+            )
+        ) {
+            println!(
+                "CHECK {}",
+                json!([i, s["agent"], s["state"], s["updated_at"], rows])
+            );
+        }
+    }
 }
 
 impl Session {

@@ -21,20 +21,37 @@ use windows::{
                 GetCursorPos, GetWindowThreadProcessId, LoadIconW, PostMessageW,
                 RegisterWindowMessageW, SendMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
                 HMENU, ICON_SMALL, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, TPM_NONOTIFY,
-                TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_GETICON, WM_LBUTTONDBLCLK, WM_NCDESTROY,
-                WM_ENDSESSION, WM_NULL, WM_RBUTTONUP,
+                TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_ENDSESSION, WM_GETICON,
+                WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
             },
         },
     },
 };
-use winit::{
-    event_loop::EventLoopProxy,
-    raw_window_handle::{HasWindowHandle, RawWindowHandle},
-    window::Window,
-};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+#[cfg(feature = "web")]
+type Sink = winit::event_loop::EventLoopProxy<Action>;
+#[cfg(not(feature = "web"))]
+#[derive(Clone)]
+pub struct Sink(
+    pub std::sync::mpsc::Sender<Action>,
+    pub eframe::egui::Context,
+);
+#[cfg(not(feature = "web"))]
+impl Sink {
+    fn send_event(&self, action: Action) {
+        let _ = self.0.send(action);
+        self.1.request_repaint();
+    }
+}
 
+#[cfg(feature = "web")]
 pub const CLASS: &str = "Trellis.Workbench.9e9e9d69";
+#[cfg(not(feature = "web"))]
+pub const CLASS: &str = "Trellis.NativePreview.9e9e9d69";
+#[cfg(feature = "web")]
 const EVENT: &str = r"Local\Trellis.Workbench.Restore.9e9e9d69";
+#[cfg(not(feature = "web"))]
+const EVENT: &str = r"Local\Trellis.NativePreview.Restore.9e9e9d69";
 
 pub struct Instance(HANDLE);
 
@@ -104,7 +121,7 @@ pub enum Action {
 // The subclass is called on the window's own thread. Keep Rust state outside
 // of the Win32 callback and never store pointers to a moving Shell in HWND.
 thread_local! {
-    static SENDER: RefCell<Option<EventLoopProxy<Action>>> = const { RefCell::new(None) };
+    static SENDER: RefCell<Option<Sink>> = const { RefCell::new(None) };
 }
 
 fn notification(msg: u32, id: usize, detail: u32, taskbar: u32) -> Option<Action> {
@@ -161,7 +178,7 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn attach(win: &Window, proxy: &EventLoopProxy<Action>, demo: bool) -> Option<Self> {
+    pub fn attach(win: &impl HasWindowHandle, proxy: &Sink, demo: bool) -> Option<Self> {
         let RawWindowHandle::Win32(handle) = win.window_handle().ok()?.as_raw() else {
             return None;
         };

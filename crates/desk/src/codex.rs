@@ -17,7 +17,7 @@ const EVENT_BYTES: u64 = 64 * 1024;
 
 #[path = "codex_tasks.rs"]
 mod extract;
-pub use extract::tasks;
+pub(crate) use extract::{tasks, WorkSignals};
 
 pub(crate) fn codex_home() -> Result<PathBuf> {
     env::var_os("CODEX_HOME")
@@ -153,7 +153,8 @@ pub(crate) fn indexed_sessions(conn: &Connection, limit: i64) -> Result<Vec<(Ses
                     NULLIF(substr({name}, 1, 80), ''), substr(id, -6))
                 ELSE COALESCE(NULLIF(substr({name}, 1, 120), ''),
                 CASE WHEN length(title) <= 80 AND instr(title, char(10)) = 0 THEN title END, '') END,
-                cwd, {stamp}, {rollout} FROM threads
+                cwd, {stamp}, {rollout}, COALESCE({origin} IN ('subagent','guardian_review')
+                OR {source} LIKE '{{\"subagent\":%' OR NULLIF({nick}, '') IS NOT NULL,0) FROM threads
          WHERE archived = 0 ORDER BY updated_at DESC, id LIMIT ?1"
     ))?;
     let mut rows = query.query([limit])?;
@@ -173,10 +174,9 @@ pub(crate) fn indexed_sessions(conn: &Connection, limit: i64) -> Result<Vec<(Ses
         }
         let title = row.get::<_, String>(1).unwrap_or_default();
         let cwd = row.get::<_, String>(2).unwrap_or_default();
-        sessions.push((
-            session(id, &title, &cwd, updated),
-            row.get(4).unwrap_or_default(),
-        ));
+        let mut current = session(id, &title, &cwd, updated);
+        current.hints.child = row.get(5).unwrap_or(true);
+        sessions.push((current, row.get(4).unwrap_or_default()));
     }
     Ok(sessions)
 }

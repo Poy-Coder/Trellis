@@ -1,6 +1,9 @@
 import { createContext, useContext } from 'react'
 import { buildCapabilities, type Inventory, type Order } from './capabilityModel'
 import { buildPlan, type Timer } from './attention'
+import { watchRun } from './followThrough'
+import { roundLabel } from './workSignals'
+import { attachWork, type WorkSignal, type Round } from './workSignals'
 import { questionStamp, waitingOnUser } from './waiting'
 import { findMirrors } from './mirrors'
 import { requestTime } from './evidence'
@@ -47,6 +50,7 @@ export type Session = {
   shared_sdk?: boolean
 }
 export type Task = {
+  work?: Round
   desk_ref?: string
   retired?: { event: Observation; reason: string }
   proof?: Observation
@@ -96,6 +100,7 @@ export type Extracted = {
   topic_order?: number
 }
 export type Doc = {
+  flags?: {line:number;reason:string}[]
   task?: string
   task_ids?: string[]
   excerpt?: string
@@ -154,6 +159,9 @@ export type Item = {
   evidence: string[]
 }
 export type Data = {
+  rule_docs?: Doc[]
+  checks_partial?: boolean
+  work_signals?: Record<string, WorkSignal[]>
   windows?: { offer: boolean; recording: boolean; previous?: { pid: number; utc: string } | null }
   capabilities?: Inventory | null
   activity?: Activity | null
@@ -468,7 +476,7 @@ export function index(data: Data) {
       session_ref: x.session,
       project_id: '',
       branch_id: '',
-      summary: s.title,
+      summary: '',
       priority: l.meta?.[id]?.priority || 'medium',
       progress: status === 'done' ? 100 : 0,
       status,
@@ -833,7 +841,29 @@ export function index(data: Data) {
       })
     }
   }
+  const work = attachWork(data, sessions, [...recent, ...hidden])
   for (const s of sessions) {
+    const r = s.agent === 'codex' ? work.latest.get(s.id) : undefined
+    const watch = watchRun(s, r)
+    if (
+      watch?.attention &&
+      r &&
+      !seen(s) &&
+      !work.muted.has(r) &&
+      !sessionTasks(s).some((t) => t.work === r && t.blocked)
+    ) {
+      alerts.push({
+        key: 'watch' + sessionKey(s),
+        kind: watch.kind,
+        reasonKey: watch.kind + ':' + r.turn + ':' + watch.at,
+        what: roundLabel(r),
+        why: watch.why,
+        date: new Date(watch.at).toISOString(),
+        agent: s.agent,
+        panel: sessionPanel(s),
+        rank: 1,
+      })
+    }
     const finished = pinned(s) && s.state === 'done'
     if ((s.state === 'waiting' || s.state === 'failed' || finished) && !seen(s))
       alerts.push({
@@ -926,6 +956,7 @@ export function index(data: Data) {
   const capabilities = buildCapabilities(inputs, projects, alerts)
   const plan = buildPlan({ ...inputs, alerts })
   return {
+    work,
     capabilities,
     projects: { ...projects, ...projectSignals(projects, plan.waiting) },
     plan,

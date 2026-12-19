@@ -80,6 +80,33 @@ fn prepare_turn(
 
 struct SystemVault;
 
+pub(super) fn learning_profile(db: &Connection, id: &str, revision: &str) -> Result<Value> {
+    let p = Profile::current(db, id, revision)?;
+    ensure!(
+        !p.key_slot.is_empty() && p.trusted(db)?,
+        "请在管理助手中授权已配置的模型"
+    );
+    p.public(db)
+}
+
+pub(super) fn learning_config(
+    db: &Connection,
+    id: &str,
+    revision: &str,
+) -> Result<hub_core::ModelConfig> {
+    let p = Profile::current(db, id, revision)?;
+    ensure!(!p.key_slot.is_empty() && p.trusted(db)?, "模型授权已改变");
+    Ok(hub_core::ModelConfig {
+        protocol: "openai".into(),
+        base_url: model_endpoint::base_url(&p.base_url)?,
+        model: model_endpoint::model(&p.model)?,
+        api_key: SystemVault
+            .get(&p.slot())?
+            .filter(|s| !s.is_empty())
+            .context("模型密钥不可用")?,
+    })
+}
+
 impl Vault for SystemVault {
     fn get(&self, slot: &str) -> Result<Option<String>> {
         credentials::load(&format!("manager-profile-{slot}"))

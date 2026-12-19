@@ -651,6 +651,37 @@ pub(crate) fn review(id: &str) -> (Vec<(bool, String)>, Vec<String>) {
         .unwrap_or_default()
 }
 
+#[cfg(all(feature = "native", not(feature = "web")))]
+pub(crate) fn lesson_messages(id: &str) -> Vec<(bool, String)> {
+    let Some(record) = find(id) else {
+        return vec![];
+    };
+    let mut rows = vec![];
+    for (_, folder) in record.systems.iter().take(3) {
+        let path = folder.join("trajectory.jsonl");
+        if !regular_path(&path, false) {
+            continue;
+        }
+        let Ok(mut f) = trellis_local::storage::open_regular(&path) else {
+            continue;
+        };
+        let Ok(bytes) = crate::codex::tail(&mut f, 2 * MIB) else {
+            continue;
+        };
+        rows.push((true, String::new()));
+        for line in bytes.split(|b| *b == b'\n').take(32768) {
+            let Ok(row) = serde_json::from_slice::<Row>(line) else {
+                rows.push((true, String::new()));
+                continue;
+            };
+            let user = row.role == "user";
+            if user || (row.role == "assistant" && row.tool_calls.is_none_or(|c| c.get() == "[]")) {
+                rows.push((user, row.content.and_then(plain).unwrap_or_default()));
+            }
+        }
+    }
+    rows
+}
 pub fn snippets(id: &str) -> Vec<(bool, String)> {
     review(id).0
 }

@@ -14,6 +14,7 @@ import { useDesk, type Task, type Panel, age, time, lanes, matches, sessionPanel
 import { AgentSelect, Title, Logo, Tabs, Empty, Filter, MirrorLink } from './common'
 import { TaskStatus } from './taskStatus'
 import { groupRequests } from './attention'
+import { canFold, guidance } from './workSignals'
 import { Returns } from './focus'
 import './resume.css'
 
@@ -202,7 +203,10 @@ function Entry({ t, related }: { t: Task; related?: Task[] }) {
         </div>
         <TaskStatus t={t} />
       </div>
-      {t.hold && <small className="waitInput">发布已暂停</small>}
+      {t.hold && <small className="waitInput">{t.hold}</small>}
+      {t.work && !t.hold && guidance(t.work).length > 0 && (
+        <small className="waitInput">{guidance(t.work).join(' · ')}</small>
+      )}
       {t.conflict && <small className="waitInput">回执冲突 · 查看依据</small>}
       <MirrorLink t={t} />
       {d.plan.awaiting.has(t.id) && <small className="waitInput">下一步需等待反馈</small>}
@@ -365,7 +369,12 @@ export function Resume() {
   const older = tab === 'all' && !q.trim() ? open.filter((t) => d.plan.older.has(t.id)) : []
   const visible = (t: Task) => !older.length || showOlder || !d.plan.older.has(t.id)
   const list = (primary[tab] || []).filter(visible)
-  const requests = pending.filter(visible)
+  const checked = new Set(
+    tab === 'all' && !q.trim()
+      ? pending.filter((t) => visible(t) && canFold(t, d.data) && !d.plan.byTask.has(t.id))
+      : [],
+  )
+  const requests = pending.filter((t) => visible(t) && !checked.has(t))
   const grouped = groupRequests(
     requests,
     tab === 'all' && !q.trim() ? d.plan.requestThreads : undefined,
@@ -537,6 +546,13 @@ export function Resume() {
           )}
         </>
       )}
+      {checked.size > 0 && (
+        <details className="reviewReceipts">
+          <summary>已有对应交付和核验记录 · {checked.size} 条</summary>
+          <p>同一轮的执行端报告了结果和核验。原任务状态保留，仍可查看或纠正。</p>
+          <Entries items={[...checked]} />
+        </details>
+      )}
       {showPending && (
         <section className="resumePending" aria-labelledby="resumePendingTitle">
           <div className="resumePendingHead">
@@ -548,7 +564,7 @@ export function Resume() {
           <Entries items={grouped.heads} related={grouped.related} />
         </section>
       )}
-      {!list.length && !showPending && !showReview && !older.length && (
+      {!list.length && !showPending && !showReview && !older.length && !checked.size && (
         <section className="box">
           <Empty title="这里暂时没有匹配的事项">
             从任务详情暂存进度，或先查看待确认的会话请求。

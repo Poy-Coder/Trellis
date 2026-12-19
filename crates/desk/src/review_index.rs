@@ -334,13 +334,12 @@ impl Batch<'_> {
             .filter(|s| {
                 s["agent"] == "codex"
                     && !field(s, "detail").starts_with("来自 MCP 任务引用")
-                    && !field(s, "title").starts_with("子 Agent · ")
             })
             .map(|s| field(s, "id"))
             .collect();
         for (s, path) in records {
             if uuid::Uuid::parse_str(&s.id).is_err()
-                || s.title.starts_with("子 Agent · ")
+                || s.hints.child
                 || s.title.contains("Trellis 增量复盘")
                 || path.is_empty()
             {
@@ -453,7 +452,7 @@ impl Batch<'_> {
                     }
                 }
             }
-            let context = text(&s.title).unwrap_or_default();
+            let context = String::new();
             let mut body = Vec::new();
             let linked = evidence
                 .paths

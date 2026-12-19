@@ -116,6 +116,35 @@ pub fn order_field(s: &str, limit: usize) -> bool {
         })
 }
 
+/// Only short, plain work labels may enter the optional discovery index.
+pub fn discovery_caption(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    order_field(s, 96)
+        && s.chars().filter(|c| c.is_numeric()).count() < 7
+        && ![
+            "token",
+            "cookie",
+            "authorization",
+            "身份证",
+            "银行卡",
+            "手机号",
+            "住址",
+            "秘钥",
+            "私钥",
+            "不要记录",
+            "不记录",
+            "不要保存",
+            "不保存",
+            "保密",
+            "私密",
+            "别存",
+            "不外发",
+            "不上传",
+        ]
+        .iter()
+        .any(|w| lower.contains(w))
+}
+
 pub fn scrub(text: &str) -> String {
     let mut fence: Option<&str> = None;
     let mut block = false;

@@ -197,7 +197,7 @@ function match(t: Task, e: Observation) {
   const [project, ...parts] = t.title.split(' · ')
   const step = normalize(parts.join(' '))
   const question = normalize(e.request || '')
-  const context = compact(e.context || '')
+  const context = e.session ? '' : compact(e.context || '')
   if (!title) return 0
   const shortAnswer =
     sameThread &&
@@ -282,7 +282,7 @@ function authoritative(t: Task, e: Observation) {
     project.length >= 3 &&
     step.length >= 3 &&
     line.includes(step) &&
-    (line.includes(project) || compact(e.context || '') === project)
+    (line.includes(project) || (!e.session && compact(e.context || '') === project))
   )
 }
 
@@ -381,7 +381,10 @@ export function newActions(data: Data, docs: Doc[], hints: Continuation[], known
       continue
     if (checked && (!previous || actions.has(key))) continue
     const context =
-      e.context && !/^\d{4}-\d{2}-\d{2}/.test(e.context) && !e.context.includes(e.text)
+      !e.session &&
+      e.context &&
+      !/^\d{4}-\d{2}-\d{2}/.test(e.context) &&
+      !e.context.includes(e.text)
         ? e.context.slice(0, 34)
         : ''
     const item: ReviewItem = {

@@ -181,7 +181,7 @@ test('independent review labels prevent spreading a common folder or shared memo
   assert.equal(d.projects.byTask.get('third').solo, true)
   assert.equal(d.projects.active.size, 3)
 })
-test('structured project labels bridge distinct roots, exact headings can attach sessions without tasks', () => {
+test('structured project labels bridge roots but even exact session headings cannot attach work', () => {
   const data = fixture(
     [],
     [
@@ -195,7 +195,7 @@ test('structured project labels bridge distinct roots, exact headings can attach
   }
   const p = build(data).projects
   assert.equal(p.threads.size, 1)
-  assert.equal(p.items[0].project.sessions.length, 3)
+  assert.equal(p.items[0].project.sessions.length, 2)
   data.sessions[2].title = '提及星河交付 · 第二轮复核'
   assert.equal(build(data).projects.items[0].project.sessions.length, 2)
   data.sessions[2].title = '星河交付新客户端'

@@ -14,6 +14,10 @@ const MIB: u64 = 1024 * 1024;
 const EXTRA_BYTES: u64 = 44 * MIB;
 const REQUEST_LIMIT: usize = 48;
 
+#[path = "work_signals.rs"]
+mod signals;
+pub(crate) type WorkSignals = std::collections::BTreeMap<String, Vec<signals::Signal>>;
+
 fn task_tail(
     file: &mut std::fs::File,
     rank: usize,
@@ -35,18 +39,22 @@ fn task_tail(
     tail(file, limit).ok()
 }
 
-pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
+// A turn_complete is already a stable boundary. Waiting another 15 minutes
+// hid earlier checks immediately after delivery on large threads.
+fn history_ready(s: &Session, now: i64) -> bool {
+    !s.hints.child
+        && !matches!(s.state.as_str(), "waiting" | "active")
+        && (s.state == "done"
+            || DateTime::parse_from_rfc3339(&s.updated_at).is_ok_and(|t| now - t.timestamp() > 900))
+}
+
+pub(crate) fn tasks(sessions: &[Session], signals: &mut WorkSignals) -> Vec<Extracted> {
     let mut selected: Vec<_> = sessions.iter().filter(|s| s.agent == "codex").collect();
     if selected.is_empty() {
         return vec![];
     }
     // The caller can pass sessions from several sources in arbitrary order.
-    selected.sort_by_key(|s| {
-        (
-            s.title.starts_with("子 Agent · "),
-            std::cmp::Reverse(&s.updated_at),
-        )
-    });
+    selected.sort_by_key(|s| (s.hints.child, std::cmp::Reverse(&s.updated_at)));
     let Ok(home) = codex_home() else {
         return vec![];
     };
@@ -57,6 +65,10 @@ pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
     let root = home.join("sessions");
     let mut out = Vec::new();
     let mut extra = EXTRA_BYTES;
+    // A long finished run may have megabytes of build output after the last
+    // human instruction. Reuse the stamped cache, and never reread this larger
+    // window on every heartbeat of an active client.
+    let mut history_budget = 256 * MIB;
     let Ok(mut query) =
         index.prepare("SELECT rollout_path FROM threads WHERE id=?1 AND archived=0")
     else {
@@ -67,13 +79,24 @@ pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
             continue;
         };
         let mut batch = Batch::default();
-        let child = s.title.starts_with("子 Agent · ");
+        let child = s.hints.child;
         if i < EVENT_LIMIT {
             if let Some(file) = super::rollout_path(&root, &path, &s.id) {
+                let history_limit = if history_ready(s, Utc::now().timestamp()) {
+                    let take = file
+                        .metadata()
+                        .map_or(0, |m| m.len())
+                        .min(80 * MIB)
+                        .min(history_budget);
+                    history_budget -= take;
+                    take
+                } else {
+                    0
+                };
                 if let Some(result) = crate::file_cache::timed(
                     file,
                     "codex-tasks",
-                    (&s.id, &s.title, &s.state, &s.updated_at, i, child, extra),
+                    (&s.id, &s.state, &s.updated_at, i, child, extra),
                     || {
                         let mut remaining = extra;
                         let mut f = trellis_local::storage::open_regular(file).ok()?;
@@ -83,6 +106,24 @@ pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
                     |_| crate::file_cache::session_lifetime(s),
                 ) {
                     (batch, extra) = result;
+                }
+                // Extended history supplies checks only. Never manufacture a
+                // second inbox of old requests when expanding the read window.
+                if history_limit > MIB {
+                    if let Some(older) = crate::file_cache::read(
+                        file,
+                        "codex-history",
+                        (&s.id, history_limit),
+                        || {
+                            let mut f = trellis_local::storage::open_regular(file).ok()?;
+                            let bytes = tail(&mut f, history_limit).ok()?;
+                            Some(events(s, &bytes).signals)
+                        },
+                    ) {
+                        if older.len() > batch.signals.len() {
+                            batch.signals = older;
+                        }
+                    }
                 }
             }
         }
@@ -94,6 +135,9 @@ pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
             batch.add_first(first_requests(&index, s).unwrap_or_default());
             batch.mark_unfinished(s);
             batch.merge_topics();
+            if !batch.signals.is_empty() {
+                signals.insert(s.id.clone(), batch.signals);
+            }
             out.extend(batch.requests);
         }
         out.extend(batch.goal);
@@ -181,6 +225,7 @@ fn first_requests(db: &Connection, s: &Session) -> Option<Vec<Extracted>> {
 
 #[derive(Default, Clone, serde::Serialize)]
 struct Batch {
+    signals: Vec<signals::Signal>,
     steps: Vec<Extracted>,
     goal: Option<Extracted>,
     requests: Vec<Extracted>,
@@ -296,12 +341,10 @@ impl Batch {
         }
         // The prompt can be a short follow-up or outside the bounded tail.
         // Keep a single resumable thread instead of promoting old requests.
-        let title = if crate::extract::ordinary_request(&s.title) {
-            s.title.as_str()
-        } else {
-            "未结束的 Codex 会话"
-        };
-        if self.requests.iter().any(|r| r.title == title) {
+        let title = "未结束的 Codex 会话";
+        if (!self.requests.is_empty() && p.status == "doing" && !p.blocked)
+            || self.requests.iter().any(|r| r.title == title)
+        {
             return;
         }
         if let Some(mut row) = task(s, "turn", title, p.status, p.at) {
@@ -418,7 +461,7 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
     let mut terminal_seen = false;
     let mut resume = false;
     let mut previous_end = false;
-    let user_thread = !s.title.starts_with("子 Agent · ");
+    let user_thread = !s.hints.child;
     // Traversing backwards, take just the newest snapshot between distinct
     // user requests. Never resurrect dropped steps from earlier revisions.
     let mut last_plan_at = None;
@@ -429,6 +472,7 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
     // item_completed. Only another actual turn starts a new occurrence.
     let mut occurrences = std::collections::HashMap::<String, (usize, Option<&str>, usize)>::new();
     let mut boundary = 0usize;
+    let mut sampled_step = false;
     for line in bytes.rsplit(|&b| b == b'\n') {
         // Large tool output dominates rollout files. Skip it before decoding.
         // An image attachment may precede the UserMessage type field.
@@ -461,6 +505,17 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
             continue;
         }
         let at = record.timestamp;
+        if user_thread && record.kind == "event_msg" && batch.signals.len() < 192 {
+            if let Some(signal) = signals::read(
+                &h,
+                raw,
+                at.timestamp_millis(),
+                is_request,
+                &mut sampled_step,
+            ) {
+                batch.signals.push(signal);
+            }
+        }
         // Do not inspect role=user response items. They also carry environment
         // context, injected instructions, and messages from other agents.
         match (record.kind, h.kind) {
@@ -604,6 +659,7 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
             _ => {}
         }
     }
+    batch.signals.reverse();
     batch
 }
 
@@ -643,6 +699,77 @@ mod tests {
 
     fn demo() -> Session {
         super::super::session("abc".into(), "Demo", "", Utc::now())
+    }
+
+    #[test]
+    fn completed_turn_can_reuse_history_immediately() {
+        let mut s = demo();
+        let now = DateTime::parse_from_rfc3339(&s.updated_at)
+            .unwrap()
+            .timestamp();
+        assert!(!history_ready(&s, now));
+        assert!(history_ready(&s, now + 901));
+        for state in ["active", "waiting"] {
+            s.state = state.into();
+            assert!(!history_ready(&s, now + 1000));
+        }
+        s.state = "done".into();
+        assert!(history_ready(&s, now));
+        s.hints.child = true;
+        assert!(!history_ready(&s, now));
+    }
+
+    #[test]
+    fn signal_isolation() {
+        let mut s = demo();
+        s.title = "发布版本".into();
+        let lines = [
+            json!({"type":"user_message","turn_id":"x","message":"把本机升级一下，先备份"}),
+            json!({"type":"user_message","thread_id":"other","message":"发个新版本"}),
+            json!({"type":"item_completed","turn_id":"x","item":{"type":"AgentMessage",
+                "phase":"final_answer","content":[{"type":"Text","text":"本机已升级，备份验证通过"}]}}),
+        ];
+        let raw = serde_json::to_string(&follow(&s, &lines).signals).unwrap();
+        assert!(
+            raw.contains("upgrade")
+                && raw.contains("verified")
+                && !raw.contains("release")
+                && !raw.contains("本机")
+        );
+        s.hints.child = true;
+        assert!(follow(&s, &lines).signals.is_empty());
+    }
+
+    // Explicit, local diagnostic for comparing bounded scans with archived evidence.
+    // Input is a comma-separated list of thread UUIDs. Output omits text and paths.
+    #[test]
+    #[ignore = "requires explicit selection of local Codex threads"]
+    fn replay_work_signals() {
+        let ids = std::env::var("TRELLIS_REPLAY_THREADS").unwrap();
+        let home = codex_home().unwrap();
+        let conn = database(&home, "state_").unwrap().unwrap();
+        let records = super::super::indexed_sessions(&conn, 4096).unwrap();
+        let active = super::super::scan().unwrap();
+        let mut live = WorkSignals::new();
+        let tasks = tasks(&active, &mut live);
+        for (i, id) in ids.split(',').take(32).enumerate() {
+            let (s, path) = records.iter().find(|(s, _)| s.id == id).unwrap();
+            assert!(!s.hints.child);
+            let bytes =
+                super::super::rollout_tail(&home.join("sessions"), path, id, 96 * MIB).unwrap();
+            let batch = events(s, &bytes);
+            let compact = |t: &Extracted| json!([t.topic_order, t.status, t.source]);
+            let local: Vec<_> = tasks
+                .iter()
+                .filter(|t| t.session == id)
+                .map(compact)
+                .collect();
+            println!(
+                "REPLAY {}",
+                json!({"index":i,"state":active.iter().find(|r|r.id==id).map(|r|&r.state),"all":batch.signals,"live":live.get(id),
+                "requests":batch.requests.iter().map(compact).collect::<Vec<_>>(),"local":local})
+            );
+        }
     }
 
     fn row(ty: &str, payload: Value) -> String {
@@ -731,7 +858,7 @@ mod tests {
         let b = follow(&s, &lines);
         assert_eq!(b.requests.len(), 2);
         assert!(b.requests[0].status.is_empty());
-        assert_eq!(b.requests[1].title, s.title);
+        assert_eq!(b.requests[1].title, "未结束的 Codex 会话");
         assert_eq!(b.requests[1].source, "本轮中断");
         assert_eq!(b.requests[1].key, "session-title");
         s.title = "password=private".into();

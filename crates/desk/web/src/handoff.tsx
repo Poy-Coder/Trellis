@@ -1,3 +1,5 @@
+import { WorkAction } from './workOrders'
+import { guidance } from './workSignals'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
@@ -200,12 +202,12 @@ export function prepareHandoff(d: Desk, p: Panel) {
   // In a reused conversation the first title and latest excerpt can both
   // concern a different task. Keep explicit task notes and opt-in history.
   const shared = !!task && !!session && sharedThread(d, session)
-  const sessionTitle = shared ? '' : safe(session?.title, 80)
   return {
     ...base,
     taskId: task?.id,
     restrictions: [
       ...(task?.constraints || []),
+      ...(task?.work ? guidance(task.work) : []),
       ...(task?.conflict ? ['回执有冲突，核对完成与返工依据后再推进'] : []),
     ],
     session,
@@ -213,7 +215,7 @@ export function prepareHandoff(d: Desk, p: Panel) {
     siblings,
     folder,
     agent: base.who ? safe(d.agentName(base.who), 40) : '',
-    sessionTitle: sessionTitle !== session?.id && sessionTitle !== base.title ? sessionTitle : '',
+    sessionTitle: '',
     sessionDetail: shared ? '' : safe(session?.detail, 130),
     shared,
     demo: d.h.server.demo,
@@ -394,6 +396,39 @@ export function Handoff({ p }: { p: Panel }) {
   const d = useDesk()
   // Keep the preview stable across background refreshes while a user is editing.
   const [source] = useState(() => prepareHandoff(d, p))
+  if (p.sid) {
+    const s = d.sessions.find((v) => v.agent === p.agent && v.id === p.sid)
+    if (!s) return <p>会话已变化，请重新选择。</p>
+    const tasks = d.sessionTasks(s)
+    return (
+      <div className="dispatchSelect">
+        <strong>选择要移交的任务</strong>
+        <p>逐项核对范围和接手方。打开预览不会发送工单。</p>
+        {!tasks.length && <p>还没有关联任务。可先关联已有任务或新建任务。</p>}
+        {tasks.map((t) => (
+          <button
+            className="option"
+            key={t.id}
+            onClick={() => d.open({ type: 'handoff', id: t.id })}
+          >
+            <span className="grow">
+              {t.title}
+              <small>{t.blocked ? '阻塞' : lanes[t.status]}</small>
+            </span>
+            <b>派单 →</b>
+          </button>
+        ))}
+        <div className="line">
+          <button className="btn" onClick={() => d.open({ ...p, type: 'link' })}>
+            关联已有任务
+          </button>
+          <button className="btn" onClick={() => d.open({ ...p, type: 'new' })}>
+            新建任务
+          </button>
+        </div>
+      </div>
+    )
+  }
   return source ? (
     <Composer source={source} initial={p.capability} />
   ) : (
@@ -711,6 +746,12 @@ function Composer({ source: f, initial }: { source: Facts; initial?: string }) {
           </div>
         )}
       </div>
+      {task && (
+        <div className="dispatchMethods">
+          <span>移交给其他 Agent 可在下方选择接手方并预览工单。</span>
+          <WorkAction t={task} />
+        </div>
+      )}
       <fieldset disabled={locked}>
         <div className="hoControls">
           <span>目标 Agent</span>

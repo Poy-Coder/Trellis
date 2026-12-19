@@ -97,7 +97,7 @@ test('a named profile and dated releases in the dedicated workspace form one rev
     journal('2028-01-12', '打包安装包 v1.0.0'),
     journal('2028-02-03', '打包安装包 v1.1.0'),
   ]
-  const sessions = [thread('s', '修复启动器', recent)]
+  const sessions = [{ ...thread('s', '无关标题', recent), topic: '修复启动器' }]
   const hints = collectUpkeep([], docs, [], [], sessions)
   assert.equal(hints.length, 1)
   const [hint] = hints
@@ -138,8 +138,8 @@ test('one-off files, duplicate snapshots, repeated copies and same-day releases 
 
 test('same dedicated root can suggest maintenance across clients without re-enabling a saved decision', () => {
   const rows = [
-    thread('a', '导出 demo.prg 和 demo.iq', old),
-    { ...thread('b', '修复字体遮挡', recent), agent: 'beta' },
+    { ...thread('a', '无关标题', old), topic: '导出 demo.prg 和 demo.iq' },
+    { ...thread('b', '无关标题', recent), topic: '修复字体遮挡', agent: 'beta' },
   ]
   const suggest = (sessions, saved = [], activity) =>
     collectUpkeep(saved, [], [], [], sessions, [], undefined, activity)
@@ -147,7 +147,8 @@ test('same dedicated root can suggest maintenance across clients without re-enab
   assert.equal(candidate?.refs.length, 2)
   assert.equal(candidate.suggested, true)
   assert.equal(suggest([rows[0], { ...rows[1], workspace: 'D:/other/巡检台' }]).length, 0)
-  assert.equal(suggest([...rows, thread('stop', '现决定停止维护这个项目', recent)]).length, 0)
+  assert.equal(suggest([...rows, thread('stop', '现决定停止维护这个项目', recent)]).length, 1)
+  assert.equal(suggest(rows.map((r) => ({ ...r, title: r.topic, topic: undefined }))).length, 0)
   const stop = { ...candidate, state: 'ignored', suggested: false }
   assert.deepEqual(suggest(rows, [stop]), [stop])
   const directive = {
@@ -241,7 +242,7 @@ test('a shared workspace does not turn multiple projects into one umbrella sugge
 
 test('adopted project keeps manual fields and tracks new work without using up saved slots', () => {
   const docs = [journal('2028-02-10', '打包安装包'), journal('2028-02-12', '修复后端')]
-  const s = thread('old', '部署后端', old)
+  const s = { ...thread('old', '无关标题', old), topic: '部署后端' }
   const [candidate] = collectUpkeep([], docs, [], [], [s])
   const saved = {
     ...candidate,
@@ -255,8 +256,11 @@ test('adopted project keeps manual fields and tracks new work without using up s
     s,
     thread('new', '核对页面', recent),
     { ...thread('system', '系统任务', recent), detail: '自动维护记忆' },
-    thread('garden', 'Memory Gardener', recent),
-    thread('garden-task', 'Use the myagents-memory-gardener skill to maintain notes', recent),
+    { ...thread('garden', '无关标题', recent), topic: 'Memory Gardener' },
+    {
+      ...thread('garden-task', '无关标题', recent),
+      topic: 'Use the myagents-memory-gardener skill to maintain notes',
+    },
     { ...thread('molt', '自动整理', recent), topic: 'Use the myagents-memory-molt skill' },
     thread('other', '同步', recent, 'E:/docs/其他'),
     { ...thread('new', '核对页面', recent), agent: 'beta' },

@@ -6,6 +6,7 @@
 /.cargo/config
 /.cargo/config.toml
 /.codex/
+/.codex-attachments/
 /.agents/
 .env
 .env.*

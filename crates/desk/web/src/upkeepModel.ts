@@ -185,9 +185,7 @@ function projectName(value: string) {
 const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) || ''
 const housekeeping = (s: Session) =>
   s.detail === '自动维护记忆' ||
-  /Memory[-_ ](?:Gardener|Molt)\b|记忆园丁|自动维护记忆|自动整理记忆/i.test(
-    s.title + ' ' + (s.topic || ''),
-  )
+  /Memory[-_ ](?:Gardener|Molt)\b|记忆园丁|自动维护记忆|自动整理记忆/i.test(s.topic || '')
 const rootPath = (path: string) => {
   const key = path.replaceAll('\\', '/').replace(/\/+$/, '')
   return key.startsWith('/') ? key : key.toLowerCase()
@@ -402,26 +400,18 @@ function projectRecords(
       )
         record(key, name, ref, '', hint.at, false, 'maintain')
     }
-    // A title can suppress an old *suggestion*, never change a saved choice.
-    if (
-      !direct.length &&
-      /^(?:现决定|已决定|现在|决定)?(?:停止维护|不再维护)(?:这个项目|本项目|该项目)?[。！! ]*$/.test(
-        s.title,
-      )
-    )
-      record(key, name, ref, '', s.updated_at, false, 'stop')
     const artifact = activity?.products?.find(
       (file) =>
         root &&
         rootPath(file.path).startsWith(root + '/') &&
-        s.title.toLowerCase().includes(folderName(file.path).toLowerCase()),
+        titles.some((title) => title.toLowerCase().includes(folderName(file.path).toLowerCase())),
     )
     if (artifact) record(key, name, ref, '安装包', artifact.at)
     record(
       scope(s.agent, s.workspace),
       name,
       { kind: 'session', agent: s.agent, id: s.id },
-      [s.title, s.topic, ...titles].join('\n'),
+      [s.topic, ...titles].join('\n'),
       s.updated_at,
     )
   }
@@ -702,7 +692,7 @@ export function collectUpkeep(
       if (housekeeping(s)) continue
       if (
         (s.workspace && roots.has(unit(s.agent, rootPath(s.workspace)))) ||
-        named(s.agent, s.title)
+        (!!s.topic && named(s.agent, s.topic))
       )
         attachSession(s)
     }

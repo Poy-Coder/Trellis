@@ -258,6 +258,11 @@ fn parse_with_review(
     let now = Utc::now();
     let split = gap.unwrap_or_default();
     for bytes in [&data[..split], &data[split..]] {
+        if gap.is_some() {
+            if let Some(rows) = review.as_mut() {
+                rows.push((true, String::new()));
+            }
+        }
         let mut records = vec![];
         for line in bytes.split(|b| *b == b'\n') {
             let Ok(r) = serde_json::from_slice::<Record>(line) else {

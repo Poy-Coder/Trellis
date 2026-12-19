@@ -37,22 +37,34 @@ Trellis 是一个本地优先的人机协作工作台。**人做人的工作，A
 
 **让人用更少的精力，和 Agent 一起把事情做得更好。**
 
+**尽量少操作，也尽量少操心。** 你定方向、做取舍、验收成果。找回依据、接上进度、记住上次踩过的坑，应该由 Trellis 和你授权的 Agent 在工作过程中完成。即使你从不整理知识库，也应该能用上自己的积累。
+
 一件事可以隔一个月再做，也可以换好几个 AI 来做。只要记录还在，你就能找到上次停在哪里、为什么这么做、下一步该做什么。
 
 **新来的 Agent，也应该少踩一次同样的坑。** 比如核对预算时，先按币种核对小计，再查汇率和舍入差异。这样的做法，只有反复验证能明显省时或减少返工，才值得传给做同类工作的 Agent。各自的私人记忆仍然分开。
 
 Trellis 还在成长。它能找回用过的工具，也能让 Agent 按共同的协作规则先查再问。它还不能自动判断哪套做法更有效，再把它教给新 Agent。本机记录不全时，也可能漏掉进展或关联错任务。
 
+## AI 可以更换，你的积累始终属于你
+
+一份预算表交付了，你花时间纠正过的错误、取舍的理由、最后用来验收的几个步骤，也值得留下。下个月换一个 AI 做表，你应该能用上这些经验，省去再教一遍的工夫。
+
+**作为中立平台，Trellis 的目标是让你自己掌握这些积累。** 你应该能核对出处、纠正和带走记录，决定哪些只留给自己，哪些可以交给指定的 Agent。即使以后不用 Trellis，也能读懂并继续使用它们。
+
+**如果下次少了这条记录，你或你的 Agent 会重复哪一步，或做错哪个决定？** 我们从这个问题出发，判断[哪些经验值得留下，什么时候用得上](docs/REUSE.md)。
+
+**开发版实验**　在「技能与插件 → 工作方法 · 实验」点[开启随任务积累](docs/AGENT_CAPABILITIES.md#随任务积累)。接入 MCP 的 Agent 可以随交付留下核验过的做法。你照常验收，下次原客户端接手同项目的匹配任务就能试用。跨客户端共享仍由你确认。默认关闭，无需给 Trellis 配置模型。
+
 ## 下载与试用
 
-[Trellis v0.16.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.16.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/SHA256SUMS.txt) 核对文件。
+[Trellis v0.17.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.17.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/SHA256SUMS.txt) 核对文件。
 
 | 电脑 | 下载文件 |
 | --- | --- |
-| Windows x64 安装与升级，推荐 | [Trellis-v0.16.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/Trellis-v0.16.0-windows-x64-setup.exe) |
-| Windows x64 便携版 | [Trellis-v0.16.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/Trellis-v0.16.0-windows-x64.zip) |
-| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.16.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/Trellis-v0.16.0-macos-arm64.zip) |
-| Intel Mac，macOS 14 或更新 | [Trellis-v0.16.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/Trellis-v0.16.0-macos-x86_64.zip) |
+| Windows x64 安装与升级，推荐 | [Trellis-v0.17.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-windows-x64-setup.exe) |
+| Windows x64 便携版 | [Trellis-v0.17.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-windows-x64.zip) |
+| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.17.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-macos-arm64.zip) |
+| Intel Mac，macOS 14 或更新 | [Trellis-v0.17.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.17.0/Trellis-v0.17.0-macos-x86_64.zip) |
 
 **先试试交接。** Windows 在程序目录运行 `.\Trellis.exe --demo`，macOS 运行 `open -a Trellis --args --demo`。打开「任务看板」，点一条任务，选择「生成交接工单」。演示模式跳过真实客户端扫描。
 
