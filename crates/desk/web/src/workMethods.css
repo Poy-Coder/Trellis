@@ -235,7 +235,7 @@
 }
 .wmResult {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto 100px;
+  grid-template-columns: minmax(0, 1fr) auto 9.5em;
   gap: 20px;
   align-items: center;
   border-top: 1px solid var(--border);

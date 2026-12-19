@@ -211,12 +211,19 @@ function TrialForm({
   )
 }
 
-function sampleLabel(s: Sample) {
+const hasComparison = (s: Sample) => s.baseline !== null && s.actual !== null
+
+function pauseReason(s: Sample) {
   if (s.invalid) return '任务已变更'
   if (!s.checked) return '核验未通过'
-  if (!s.gain) return '改善未达标'
+  if (hasComparison(s) && !s.gain) return '改善未达标'
+}
+
+function sampleLabel(s: Sample) {
+  const reason = pauseReason(s)
+  if (reason) return reason
   if (!s.accepted) return '等待验收'
-  return '验收通过'
+  return hasComparison(s) ? '验收通过' : '已核验，未提供对照'
 }
 
 function Results({ card }: { card: Card }) {
@@ -242,7 +249,7 @@ function Results({ card }: { card: Card }) {
               </small>
             </div>
             <span>
-              {s.baseline !== null && s.actual !== null ? (
+              {hasComparison(s) ? (
                 <>
                   {s.baseline} {unit} <ArrowRight size={13} /> {s.actual} {unit}
                 </>
@@ -293,8 +300,8 @@ function Method({
   const retry = c.mode === 'paused' || (c.mode === 'shared' && !c.ready)
   const act = (action: string, message: string) =>
     run({ id: c.id, version: c.version, action }, message)
-  const pending = c.samples.filter((s) => s.gain && !s.accepted).length
-  const reason = c.samples.find((s) => !s.gain)
+  const pending = c.samples.filter((s) => !s.accepted && !pauseReason(s)).length
+  const reason = c.samples.map(pauseReason).find(Boolean)
   return (
     <article className="box wmBlock wmCard">
       <div className="capFlex">
@@ -334,7 +341,7 @@ function Method({
       {!confirm &&
         (retry ? (
           <p>
-            {reason ? sampleLabel(reason) + '，已停止推荐。' : '当前已停止推荐。'}{' '}
+            {reason ? reason + '，已停止推荐。' : '当前已停止推荐。'}{' '}
             重新试用后需收集新的对照。
           </p>
         ) : canShare ? (

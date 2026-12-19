@@ -161,8 +161,42 @@ def exercise(page, sample, url, shots):
     click("开始新一轮")
     expect(row).to_contain_text("第 2 轮")
     assert card()["wins"] == 0 and not card()["samples"]
+
+    def report_use(label, **values):
+        item = sample.task(label)
+        method = sample.first("claim_task", {"task_id": item})["work_method"]
+        result = sample.first("report_progress", {
+            "task_id": item, "status": "done", "summary": "核对完成",
+            "work_method": {
+                "id": method["id"], "round": method["round"], "checked": True, **values,
+            },
+        })
+        return item, result["work_method"]
+
+    unmeasured, report = report_use("仅核验", evidence="按币种复查，小计与原稿一致")
+    assert report["measured"] is False and report["awaiting_acceptance"]
+    click("刷新记录")
+    expect(row).to_contain_text("1 项待验收")
+    row.locator(".wmEvidence summary").click()
+    expect(row.locator(".wmResult")).to_contain_text("等待验收")
+    sample.accept(unmeasured)
+    click("刷新记录")
+    expect(row).not_to_contain_text("1 项待验收")
+    expect(row.locator(".wmResult")).to_contain_text("已核验，未提供对照")
+    assert card()["verified_uses"] == 1 and card()["wins"] == 0
     click("暂停推荐")
     expect(row).to_contain_text("已暂停")
+    expect(row).not_to_contain_text("改善未达标")
+    expect(row).to_contain_text("当前已停止推荐")
+    capture("unmeasured-pause")
+    click("重新试用")
+    click("开始新一轮")
+    expect(row).to_contain_text("第 3 轮")
+    _, flat = report_use("返工无变化", baseline=2, actual=2)
+    assert flat["paused"]
+    click("刷新记录")
+    expect(row).to_contain_text("改善未达标，已停止推荐")
+    print("PASS unmeasured use, pending acceptance, manual pause and actual shortfall")
     click("移除")
     click("取消")
     expect(row).to_have_count(1)
