@@ -234,13 +234,16 @@ def exercise(page, url, home, turn):
     sidebar.get_by_title("接入设置", exact=True).click()
     page.get_by_role("button", name="Claude Code 接入说明").click()
     dialog = page.get_by_role("dialog")
+    expect(dialog.get_by_label("新 Agent 名称", exact=True)).to_be_visible()
+    expect(dialog.get_by_role("button", name="注册 Agent", exact=True)).to_be_disabled()
+    local_setup = dialog.locator(".clientSetup").filter(has_text="本地自动识别")
     for name, location in [("Claude Code", ".claude/projects"), ("Gemini CLI", ".gemini/tmp"),
                            ("OpenCode", "opencode.db"), ("WorkBuddy", "workbuddy.db"),
                            ("豆包工作", "DoubaoWork")]:
         button = dialog.get_by_role("button", name=name, exact=True)
         button.click()
         expect(button).to_have_attribute("aria-pressed", "true")
-        expect(dialog.locator(".clientSetup")).to_contain_text(location)
+        expect(local_setup).to_contain_text(location)
         expect(dialog.get_by_text("复制私密 MCP 配置", exact=True)).to_have_count(0)
     page.keyboard.press("Escape")
     expect(dialog).to_have_count(0)
