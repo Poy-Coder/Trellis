@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import { scopedArtifacts, type Snapshot } from './artifacts'
 import { clients, supportsMcp } from './clients'
+import { waitLabel } from './waiting'
 import { kinds as capabilityKinds, modes, suggestions } from './capabilityModel'
 import {
   type Desk,
@@ -131,7 +132,7 @@ function taskFacts(d: Desk, task: Task) {
     blocked: task.blocked || !!task.waiting_on,
     reason: [
       safe(task.blocked_reason),
-      task.waiting_on && safe(task.waiting_on) ? '等待' + safe(task.waiting_on) : '',
+      task.waiting_on && safe(task.waiting_on) ? safe(waitLabel(task)) : '',
     ]
       .filter(Boolean)
       .join(' · '),
@@ -292,7 +293,7 @@ export function buildHandoff(f: Facts, options: Settings = {}) {
     lines.push(
       '用 Trellis MCP 只读调用 get_resume_packet(' +
         JSON.stringify({ task_id: f.mcp, ...(short ? { compact: true } : {}) }) +
-        ')。核对目标和前置条件，不自动认领、派发或改状态。',
+        ')。先核对目标、前置条件、回报和已采纳决定，不自动认领、派发或改状态。',
     )
   } else {
     const add = (label: string, content: string, size = 128) => {
@@ -306,7 +307,7 @@ export function buildHandoff(f: Facts, options: Settings = {}) {
       !short && '更新于 ' + time(f.updated),
     ].filter(Boolean)
     if (!f.title) missing.push('具体目标')
-    add('目标', f.title || '请先确认任务内容', 160)
+    add('目标', f.title || '先查原任务和最近回报', 160)
     add('进度', info.join(' · '), 200)
     const seen = new Set([f.title, f.next, f.reason, f.pause?.note])
     function context(label: string, value: string, size: number) {
@@ -331,7 +332,7 @@ export function buildHandoff(f: Facts, options: Settings = {}) {
       f.stage === 'done'
         ? '核验现有产物，避免重复执行'
         : f.stage === 'unsure'
-          ? '先确认需求与实际进度'
+          ? '先查原请求、最近回报和交付记录'
           : f.next || (f.stage === 'review' ? '核验交付物，列出未通过项' : '')
     if ((!next || f.stage === 'unsure') && !f.pause?.note) missing.push('下一步')
     if (f.stage === 'unsure') missing.push('当前状态')
@@ -366,7 +367,7 @@ export function buildHandoff(f: Facts, options: Settings = {}) {
       !['done', 'review', 'job'].includes(f.stage)
     )
       missing.push('验收要求')
-    if (missing.length) add('待核实', missing.join('、'))
+    if (missing.length) add('先自行核实', missing.join('、'))
   }
   const recommendation = safe(options.capability, 120)
   if (recommendation) lines.push('可选能力　' + recommendation + '。先核对当前会话是否可用。')
@@ -380,7 +381,12 @@ export function buildHandoff(f: Facts, options: Settings = {}) {
     }
   }
   if (!(options.mcp && f.mcp))
-    lines.push('按授权接续任务，摘录仅作参考。缺必要信息先问，完成后说明成果和待办。')
+    lines.push(
+      '先在授权范围内核对最新进展和已采纳决定，摘录仅作参考。先做不受阻的已授权步骤，完成后说明成果和待办。',
+    )
+  lines.push(
+    '已有依据且仍适用的事项不重复问。仅将影响下一步且无法核实的选择、冲突或必要授权合并询问，附上建议。未答复不代表同意。',
+  )
   return { text: lines.join('\n'), missing }
 }
 
@@ -499,6 +505,98 @@ function OutputPicker({
   )
 }
 
+type TaskAccess = {
+  version: string
+  driver: string | null
+  agent: string | null
+  done: boolean
+  claim: boolean
+}
+function Access({ id, target }: { id: string; target: string }) {
+  const [access, setAccess] = useState<TaskAccess>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(false)
+  const label = (id: string) => clients.get(id)?.name || id
+  const change = async (action: 'query' | 'read' | 'claim' | 'revoke') => {
+    if (busy) return
+    setBusy(true)
+    try {
+      setAccess(
+        await request<TaskAccess>('mcp-access', {
+          id,
+          action,
+          agent: target,
+          version: access?.version,
+        }),
+      )
+      setError(false)
+    } catch {
+      setError(true)
+    } finally {
+      setBusy(false)
+    }
+  }
+  useEffect(() => {
+    void change('query')
+  }, [id])
+  if (error)
+    return (
+      <div className="hoControls" role="alert">
+        无法更新授权，任务可能有变化。
+        <button className="btn" disabled={busy} onClick={() => change('query')}>
+          重新读取
+        </button>
+      </div>
+    )
+  if (!access) return <p className="hoInfo">正在核对任务权限…</p>
+  if (access.done) return <p className="hoInfo">任务已完成，重新打开后可授权。</p>
+  const canGrant = target && supportsMcp(target) && access.driver !== target
+  return (
+    <>
+      <p className="hoInfo" role="status">
+        {access.driver ? '当前由 ' + label(access.driver) + ' 负责。' : ''}
+        {access.agent
+          ? label(access.agent) + (access.claim ? ' 可认领。' : ' 可查看。')
+          : '暂无额外授权。'}
+        {!target
+          ? '请选择目标 Agent。'
+          : canGrant && access.agent && access.agent !== target
+            ? '授权给新接手方会替换现有授权。'
+            : ''}
+        复制文字不会改变权限。
+      </p>
+      {(canGrant || access.agent) && (
+        <div className="hoControls">
+          {canGrant && (
+            <>
+              <button
+                className="btn"
+                disabled={busy || (access.agent === target && !access.claim)}
+                onClick={() => change('read')}
+              >
+                仅允许查看
+              </button>
+              {!access.driver && (
+                <button
+                  className="btn"
+                  disabled={busy || (access.agent === target && access.claim)}
+                  onClick={() => change('claim')}
+                >
+                  允许认领
+                </button>
+              )}
+            </>
+          )}
+          {access.agent && (
+            <button className="btn" disabled={busy} onClick={() => change('revoke')}>
+              撤销授权
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  )
+}
 function Composer({ source: f, initial }: { source: Facts; initial?: string }) {
   const d = useDesk()
   const [target, setTarget] = useState(initial ? d.capabilities.byId.get(initial)?.agent || '' : '')
@@ -661,10 +759,7 @@ function Composer({ source: f, initial }: { source: Facts; initial?: string }) {
           </div>
         </div>
         {mcp ? (
-          <p className="hoInfo">
-            <Info size={15} />
-            仅适用于已连接同一 Trellis Hub 的 Agent。{f.demo ? '当前引用演示库。' : ''}
-          </p>
+          <Access key={f.mcp} id={f.mcp} target={target} />
         ) : (
           <div className="hoChoices">
             {f.folder && choose('工作区', path, setPath)}

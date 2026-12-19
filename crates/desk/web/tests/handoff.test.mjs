@@ -227,6 +227,9 @@ test('local pause and handover notes survive either format', () => {
     assert.match(text, /2027-01-04/)
     assert.match(text, /恢复前请勿推进/)
     assert.match(text, /先向财务核实差额/)
+    assert.match(text, /已采纳决定/)
+    assert.match(text, /不重复问.*合并询问.*未答复不代表同意/)
+    assert.doesNotMatch(text, /缺必要信息先问/)
   }
 })
 
@@ -239,6 +242,7 @@ test('unknown progress stays unknown, with missing inputs and bounded ordinary s
     compact: false,
   })
   assert.match(ticket.text, /待确认/)
+  assert.match(ticket.text, /先自行核实.*下一步/)
   assert.match(ticket.text, /只处理附录/)
   assert.match(ticket.text, /所有表格需注明出处/)
   assert.doesNotMatch(ticket.text, /已完成|private|不得包含|按自然年汇总|高优先级/)

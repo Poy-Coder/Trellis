@@ -1,6 +1,6 @@
 //! Local incremental evidence. Never write to a client workspace, and never
 //! treat a turn ending or a file timestamp as a completion receipt.
-use crate::{artifacts, handoff, App};
+use crate::{artifacts, handoff, identity, App};
 use anyhow::{ensure, Result};
 use chrono::{DateTime, Local, Utc};
 use rusqlite::{Connection, OptionalExtension};
@@ -8,15 +8,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
+use trellis_local::storage;
 
 #[path = "review_index.rs"]
 mod archive;
+use archive::store;
+#[derive(Default)]
+pub(crate) struct View {
+    pub summary: Value,
+    roots: BTreeMap<String, String>,
+}
 #[path = "release_evidence.rs"]
 mod delivery;
 const PERIOD: u64 = 120;
@@ -92,6 +98,18 @@ struct Checkpoint {
     coverage: archive::Coverage,
     #[serde(default)]
     rotation: usize,
+    #[serde(default)]
+    revision: String,
+    #[serde(default)]
+    indexed_items: usize,
+    #[serde(default)]
+    missing_since: BTreeMap<String, String>,
+    #[serde(default)]
+    hub_inputs: String,
+    #[serde(default)]
+    hub_partial: usize,
+    #[serde(default)]
+    hub_retry: i64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -104,11 +122,6 @@ struct Cursor {
     partial: bool,
 }
 
-fn hash(s: impl Hash) -> u64 {
-    let mut h = DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
-}
 fn field<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
@@ -222,15 +235,10 @@ impl Evidence {
     }
     fn memory(content: &str) -> Self {
         let mut evidence = Self::default();
-        let mut code = false;
         let mut day = None;
         let mut ignored = 0;
-        for line in content.lines() {
-            if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
-                code = !code;
-                continue;
-            }
-            if !code && line.starts_with('#') {
+        for line in trellis_local::privacy::scrub(content).lines() {
+            if line.starts_with('#') {
                 let depth = line.chars().take_while(|c| *c == '#').count();
                 if ignored > 0 && depth > ignored {
                     continue;
@@ -261,7 +269,7 @@ impl Evidence {
                     day = date;
                 }
             }
-            if !code && ignored == 0 && !line.trim_start().starts_with('>') {
+            if ignored == 0 && !line.trim_start().starts_with('>') {
                 let before = evidence.parts.len();
                 evidence.line(line, "");
                 if let (Some(d), Some(part)) = (day, evidence.parts.get_mut(before)) {
@@ -451,6 +459,7 @@ struct Batch<'a> {
     touched: HashSet<String>,
     paths: HashSet<String>,
     index: archive::Updates,
+    roots: BTreeMap<String, String>,
 }
 
 impl Batch<'_> {
@@ -491,31 +500,33 @@ impl Batch<'_> {
         let mut references = vec![];
         let mut linked = Vec::new();
         for raw in evidence.paths.into_iter().take(64) {
-            if let Some(path) = artifacts::published_file(&raw) {
-                linked.push(path)
-            }
-            if let Some(path) = artifacts::published_file(&raw).filter(|p| reviewable(p)) {
-                if self.db.files.len() < 4096 || self.db.files.contains_key(&path) {
-                    self.paths.insert(path.clone());
-                    if references.len() < 8 {
-                        references.push(path);
-                    }
+            let Some(path) = artifacts::published_file(&raw) else {
+                continue;
+            };
+            if reviewable(&path)
+                && (self.db.files.len() < 4096 || self.db.files.contains_key(&path))
+            {
+                self.paths.insert(path.clone());
+                if references.len() < 8 {
+                    references.push(path.clone());
                 }
             }
+            linked.push(path);
         }
         if changed && !backfill {
             self.db.changed += 1;
             self.db.changes.insert(key.clone(), self.now.clone());
         }
-        let source = format!("{:016x}", hash(&key));
+        let source = identity::source(&key);
         origin["source"] = json!(&source);
         origin["files"] = json!(references);
         let mut snapshot = Vec::new();
         if !linked.is_empty() && origin["session"].is_string() {
             snapshot.push(json!({"kind":"reference","source":source,"session":origin["session"],"agent":origin["agent"],"context":origin["context"],"workspace":origin["workspace"],"files":linked}));
         }
-        for (position, part) in evidence.parts.into_iter().enumerate() {
-            let digest = hash(part.to_string());
+        let skip = evidence.parts.len().saturating_sub(store::PER_SOURCE);
+        for (position, part) in evidence.parts.into_iter().enumerate().skip(skip) {
+            let digest = identity::text(&part.to_string());
             let mut event = origin.clone();
             for (name, value) in part.as_object().unwrap() {
                 event[name] = value.clone();
@@ -527,8 +538,8 @@ impl Batch<'_> {
                 if !backfill && !previous.contains(&digest) {
                     self.db.events.push(event.clone());
                 }
+                snapshot.push(event);
             }
-            snapshot.push(event);
         }
         self.index.snapshots.insert(source, snapshot);
         self.db.sources.insert(
@@ -558,6 +569,7 @@ impl Batch<'_> {
                 }
                 let agent = field(d, "source_id");
                 let workspace = field(d, "workspace");
+                store::remember(&mut self.roots, workspace);
                 let key = json!([
                     "doc",
                     agent,
@@ -569,7 +581,7 @@ impl Batch<'_> {
                     }
                 ])
                 .to_string();
-                let stamp = hash(field(d, "content")).to_string();
+                let stamp = identity::text(field(d, "content")).to_string();
                 let context = text(field(d, "title")).unwrap_or_default();
                 self.observe(key,stamp,json!({"agent":agent,"workspace":workspace,"path":path,"context":context,"at":d["captured_at"],"session":field(d,"session")}),
                     ||Some(Evidence::memory(field(d,"content"))));
@@ -583,7 +595,27 @@ impl Batch<'_> {
         } else {
             None
         };
-        for s in rows(&state["sessions"]) {
+        let mut sessions = rows(&state["sessions"])
+            .iter()
+            .map(|s| {
+                let key = json!(["session", field(s, "agent"), field(s, "id")]).to_string();
+                (key, s)
+            })
+            .collect::<Vec<_>>();
+        // Explicit checks and previously indexed sources (including a
+        // summary whose local body was restored) precede initial backfill.
+        sessions.sort_by_key(|(key, _)| {
+            if self.requested.contains(key) {
+                0
+            } else if self.db.sources.get(key).is_some_and(|c| c.partial) {
+                1
+            } else if self.db.sources.contains_key(key) {
+                2
+            } else {
+                3
+            }
+        });
+        for (k, s) in sessions {
             let agent = field(s, "agent");
             let id = field(s, "id");
             let updated = field(s, "updated_at");
@@ -595,7 +627,7 @@ impl Batch<'_> {
             {
                 continue;
             }
-            let k = json!(["session", agent, id]).to_string();
+            store::remember(&mut self.roots, field(s, "workspace"));
             let access = if agent == "myagents" {
                 myagents
                     .as_ref()
@@ -604,7 +636,7 @@ impl Batch<'_> {
             } else {
                 handoff::Access::Unknown
             };
-            let mut stamp = hash((
+            let mut stamp = identity::stamp((
                 updated,
                 field(s, "state"),
                 field(s, "detail"),
@@ -648,18 +680,18 @@ impl Batch<'_> {
                 continue;
             }
             let historical = !recent && old.is_none_or(|c| !c.indexed);
-            let needs_body = historical
+            // Historical Codex records have a dedicated paged reader below.
+            // Do not also read their tails, or charge for empty rollout paths.
+            let paged = agent == "codex" && historical && !self.requested.contains(&k);
+            let needs_body = !paged
                 && !matches!(
                     access,
                     handoff::Access::Missing | handoff::Access::Restricted
                 );
-            if needs_body && self.index.budget == 0 {
+            if needs_body && !self.index.reserve(agent) {
                 self.touched.insert(k);
                 self.db.coverage.pending += 1;
                 continue;
-            }
-            if needs_body {
-                self.index.budget -= 1;
             }
             let context = text(field(s, "title")).unwrap_or_default();
             let unreadable = self.db.coverage.unreadable;
@@ -667,7 +699,7 @@ impl Batch<'_> {
                 k.clone(),
                 stamp,
                 json!({"agent":agent,"session":id,"workspace":s["workspace"],"at":updated,"context":context,"precision":"session","historical":historical}),
-                || Some(Evidence::session(s,myagents.as_ref())),
+                || Some(if paged {Evidence::from_lines(s,vec![],vec![])} else {Evidence::session(s,myagents.as_ref())}),
             );
             if self.db.coverage.unreadable > unreadable {
                 continue;
@@ -694,7 +726,7 @@ impl Batch<'_> {
                 let k = json!(["task", agent, session, key]).to_string();
                 self.observe(
                     k,
-                    hash(t.to_string()).to_string(),
+                    identity::text(&t.to_string()).to_string(),
                     json!({"agent":agent,"session":session,"at":t["updated_at"]}),
                     || {
                         let mut e = Evidence::default();
@@ -719,6 +751,64 @@ impl Batch<'_> {
                 }
             }
         }
+    }
+
+    fn retire_missing(&mut self, today: &str, disk_partial: bool, errors: &[Value]) {
+        // The short client list may rotate, so never treat a single absence
+        // as deletion. A good Codex inventory is authoritative for that client.
+        self.db
+            .missing_since
+            .retain(|k, _| !self.touched.contains(k));
+        self.db.sources.retain(|key, _| {
+            if self.touched.contains(key) {
+                return true;
+            }
+            let source = identity::source(key);
+            if key.starts_with("disk:") {
+                if disk_partial {
+                    return true;
+                }
+            } else if key.starts_with("[\"session\",\"codex\",") {
+                if self
+                    .index
+                    .active
+                    .as_ref()
+                    .is_none_or(|a| a.contains(&source))
+                {
+                    return true;
+                }
+            } else if key.starts_with("[\"doc\",") {
+                if disk_partial || self.db.hub_partial > 0 || !errors.is_empty() {
+                    return true;
+                }
+            } else {
+                let agent = serde_json::from_str::<Vec<String>>(key)
+                    .ok()
+                    .and_then(|a| a.get(1).cloned())
+                    .unwrap_or_default();
+                if errors.iter().any(|e| field(e, "id") == agent) {
+                    return true;
+                }
+                let since = self
+                    .db
+                    .missing_since
+                    .entry(key.clone())
+                    .or_insert_with(|| today.to_owned());
+                if since.parse::<chrono::NaiveDate>().is_ok_and(|t| {
+                    Local::now()
+                        .date_naive()
+                        .signed_duration_since(t)
+                        .num_days()
+                        < 7
+                }) {
+                    return true;
+                }
+            }
+            self.db.missing_since.remove(key);
+            self.db.changes.remove(key);
+            self.index.retire.insert(source);
+            false
+        });
     }
 
     fn check_files(&mut self) {
@@ -769,19 +859,28 @@ struct Root {
 fn project_files(
     dir: &Path,
     outputs: &mut HashSet<String>,
+    missed: &mut usize,
 ) -> Result<Vec<(String, PathBuf, String)>> {
     let config = dir.join("review-roots.json");
     if !config.try_exists()? {
         return Ok(vec![]);
     }
-    ensure!(
-        crate::myagents::regular_path(&config, false) && config.metadata()?.len() <= 64 * 1024,
-        "复盘目录配置无效"
-    );
-    let roots: Vec<Root> = serde_json::from_slice(&fs::read(config)?)?;
+    let entries: Vec<Value> = serde_json::from_slice(&storage::read_limited(&config, 64 * 1024)?)?;
+    let roots = entries
+        .into_iter()
+        .take(32)
+        .filter_map(|v| {
+            serde_json::from_value::<Root>(v)
+                .map_err(|_| {
+                    *missed += 1;
+                })
+                .ok()
+        })
+        .collect::<Vec<_>>();
     let mut result = vec![];
     for root in roots.into_iter().take(32) {
         if !crate::cli::directory(&root.path) {
+            *missed += 1;
             continue;
         }
         // Only metadata in explicitly configured immediate subdirectories.
@@ -794,10 +893,7 @@ fn project_files(
                 continue;
             }
             let folder = root.path.join(name);
-            if !crate::cli::directory(&folder) {
-                continue;
-            }
-            for entry in fs::read_dir(folder)?.take(1024).flatten() {
+            for entry in storage::entries(&folder, 1024, missed) {
                 let path = entry.path();
                 let ext = path
                     .extension()
@@ -833,10 +929,7 @@ fn project_files(
         let mut files = vec![root.path.join("MEMORY.md")];
         for name in ["memory", "memory/topics"] {
             let folder = root.path.join(name);
-            if !crate::cli::directory(&folder) {
-                continue;
-            }
-            for entry in fs::read_dir(&folder)?.take(1500).flatten() {
+            for entry in storage::entries(&folder, 1500, missed) {
                 let p = entry.path();
                 if p.extension().is_some_and(|e| e == "md") {
                     files.push(p);
@@ -844,17 +937,30 @@ fn project_files(
             }
         }
         for path in files {
-            if !crate::myagents::regular_path(&path, false) {
-                continue;
+            match storage::regular(&path, false) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => {
+                    *missed += 1;
+                    continue;
+                }
             }
-            let meta = path.metadata()?;
+            let Ok(meta) = path.metadata() else {
+                *missed += 1;
+                continue;
+            };
+            let Ok(modified) = meta.modified() else {
+                *missed += 1;
+                continue;
+            };
             if meta.len() > 2 * 1024 * 1024 {
+                *missed += 1;
                 continue;
             }
             result.push((
                 root.agent.clone(),
                 path,
-                DateTime::<Utc>::from(meta.modified()?)
+                DateTime::<Utc>::from(modified)
                     .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             ));
         }
@@ -875,10 +981,36 @@ impl Checkpoint {
             touched: HashSet::new(),
             paths: HashSet::new(),
             index: archive::Updates::default(),
+            roots: BTreeMap::new(),
         }
     }
     fn public(&self) -> Value {
-        json!({"last":self.last,"sweep":self.sweep,"changed":self.changed,"sources":self.sources.len(),"files":self.files.len(),"events":self.events,"coverage":self.coverage})
+        json!({"last":self.last,"sweep":self.sweep,"changed":self.changed,"sources":self.sources.len(),
+            "files":self.files.len(),"coverage":self.coverage,"revision":self.revision,"indexed":self.indexed_items})
+    }
+    fn bound_events(&mut self) {
+        let cutoff = Utc::now() - chrono::Duration::days(store::DAYS);
+        let mut bytes = 0;
+        let mut seen = HashSet::new();
+        self.events.reverse();
+        self.events.retain_mut(|e| {
+            if !e.is_object()
+                || !store::protect(e)
+                || field(e, "seen")
+                    .parse::<DateTime<Utc>>()
+                    .is_ok_and(|t| t < cutoff)
+                || !seen.insert(store::key(e))
+            {
+                return false;
+            }
+            let size = e.to_string().len();
+            if size > 24 * 1024 || bytes + size > 2 * 1024 * 1024 || seen.len() > 2048 {
+                return false;
+            }
+            bytes += size;
+            true
+        });
+        self.events.reverse();
     }
     fn load(c: &Connection) -> Result<Self> {
         c.execute_batch("CREATE TABLE IF NOT EXISTS review_checkpoint (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")?;
@@ -899,6 +1031,40 @@ impl Checkpoint {
         )?;
         Ok(())
     }
+}
+
+pub(crate) fn migrate(c: &Connection) -> Result<()> {
+    store::migrate(c)?;
+    let mut cache = Checkpoint::load(c)?;
+    if !cache.last.is_empty() {
+        cache.bound_events();
+        cache.indexed_items = store::count(c)?;
+        cache.revision = uuid::Uuid::new_v4().to_string();
+        cache.save(c)?;
+    }
+    Ok(())
+}
+
+// The poll and the headless worker only need coverage and a revision.
+// Clients request observations once when that revision changes. Path
+// references are queried separately by the artifact drawer.
+pub(crate) fn evidence(app: &App) -> Result<Value> {
+    let mut c = app.local.lock().unwrap();
+    let tx = c.transaction()?;
+    let mut cache = Checkpoint::load(&tx)?;
+    store::events(&tx, &mut cache.events)?;
+    tx.commit()?;
+    drop(c);
+    let view = app.review.lock().unwrap();
+    for e in &mut cache.events {
+        store::hydrate(e, &view.roots)
+    }
+    Ok(json!({"revision":cache.revision,"events":cache.events}))
+}
+
+pub(crate) fn links(app: &App) -> Result<Value> {
+    let c = app.local.lock().unwrap();
+    store::links(&c, &app.review.lock().unwrap().roots)
 }
 
 pub(crate) fn tick(app: &App) -> Result<()> {
@@ -930,16 +1096,36 @@ fn review(app: &App, requested: HashSet<String>) -> Result<()> {
     let today = Local::now().date_naive().to_string();
     let sweep = cache.sweep != today;
     let mut outputs = HashSet::new();
-    let files = project_files(&app.dir, &mut outputs)?;
-    let roots_changed = files.iter().any(|(_, path, stamp)| {
-        cache
-            .sources
-            .get(&format!("disk:{}", path.display()))
-            .is_none_or(|c| c.stamp != *stamp)
+    let mut missed = 0usize;
+    let files = project_files(&app.dir, &mut outputs, &mut missed).unwrap_or_else(|_| {
+        missed += 1;
+        vec![]
     });
-    if sweep || roots_changed {
-        app.hub_request("memory/scan", Some(&json!({})))?;
+    let disk_partial = missed > 0;
+    let mut inputs = files
+        .iter()
+        .map(|(_, p, s)| (p.to_string_lossy(), s))
+        .collect::<Vec<_>>();
+    inputs.sort_unstable();
+    let signature = identity::stamp(inputs).to_string();
+    // Keep the Hub sweep independent from client backfill. A failed client
+    // or source must not repeat a whole memory scan every two minutes.
+    let clock = Utc::now().timestamp();
+    if sweep || signature != cache.hub_inputs || (cache.hub_partial > 0 && clock >= cache.hub_retry)
+    {
+        cache.hub_retry = clock + 3600;
+        match app.hub_request("memory/scan", Some(&json!({"automatic":true}))) {
+            Ok(res) => {
+                cache.hub_inputs = signature;
+                cache.hub_partial = res["unreadable"].as_u64().unwrap_or(0) as usize;
+            }
+            Err(_) => {
+                cache.hub_partial = 1;
+                cache.hub_inputs = signature;
+            }
+        }
     }
+    missed += cache.hub_partial;
     let state = app.state(&json!({"capRev":"skip"}))?;
     let mut batch = cache.begin(now.clone(), sweep);
     batch.requested = requested;
@@ -948,8 +1134,11 @@ fn review(app: &App, requested: HashSet<String>) -> Result<()> {
     // A busy or incompatible historical index must not discard the latest
     // human messages and memory changes from the other sources.
     if batch.extend_codex(app, &state).is_err() {
+        missed += 1;
+    }
+    if missed > 0 {
         batch.db.coverage.total_unknown = true;
-        batch.db.coverage.unreadable += 1;
+        batch.db.coverage.unreadable += missed;
     }
     for (agent, path, stamp) in files {
         let parent = path.parent().unwrap_or(&path);
@@ -996,27 +1185,17 @@ fn review(app: &App, requested: HashSet<String>) -> Result<()> {
             key,
             stamp.clone(),
             json!({"agent":agent,"context":context,"workspace":workspace,"path":name,"at":stamp}),
-            || Some(Evidence::memory(&fs::read_to_string(&path).ok()?)),
+            || {
+                Some(Evidence::memory(
+                    &String::from_utf8(storage::read_limited(&path, 2 * 1024 * 1024).ok()?).ok()?,
+                ))
+            },
         );
     }
     batch.check_files();
-    if sweep && !batch.db.coverage.total_unknown && batch.db.coverage.unreadable == 0 {
-        // The session list is bounded. Historical Codex pages retire only
-        // when the unbounded client index also confirms their removal.
-        for key in batch
-            .db
-            .sources
-            .keys()
-            .filter(|k| !batch.touched.contains(*k))
-        {
-            if key.starts_with("[\"doc\",") || key.starts_with("disk:") {
-                batch
-                    .index
-                    .snapshots
-                    .insert(format!("{:016x}", hash(key)), vec![]);
-            }
-        }
-        batch.db.sources.retain(|k, _| batch.touched.contains(k));
+    batch.db.coverage.body_budget_mib = batch.index.used();
+    if sweep {
+        batch.retire_missing(&today, disk_partial, rows(&state["errors"]));
         batch.db.sweep = today;
         let keep = Utc::now() - chrono::Duration::days(45);
         batch
@@ -1024,11 +1203,13 @@ fn review(app: &App, requested: HashSet<String>) -> Result<()> {
             .changes
             .retain(|_, stamp| stamp.parse::<DateTime<Utc>>().is_ok_and(|t| t >= keep));
     }
+    let roots = std::mem::take(&mut batch.roots);
     let index = std::mem::take(&mut batch.index);
     let last = std::mem::replace(&mut cache.last, now);
-    if cache.events.len() > 2048 {
-        cache.events.drain(..cache.events.len() - 2048);
-    }
+    cache
+        .events
+        .retain(|e| !index.retire.contains(field(e, "source")));
+    cache.bound_events();
     {
         // A headless catch-up can overlap the timer. The slower pass must
         // never overwrite the newer cursor or duplicate its receipts.
@@ -1036,7 +1217,10 @@ fn review(app: &App, requested: HashSet<String>) -> Result<()> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let stored = Checkpoint::load(&tx)?;
         if stored.last == last {
-            index.commit(&tx)?;
+            if index.commit(&tx)? || cache.revision.is_empty() || cache.events != stored.events {
+                cache.revision = uuid::Uuid::new_v4().to_string();
+                cache.indexed_items = store::count(&tx)?;
+            }
             cache.save(&tx)?;
         } else {
             cache = stored;
@@ -1069,11 +1253,13 @@ fn review(app: &App, requested: HashSet<String>) -> Result<()> {
         Ok(v) => view["deliveries"] = v,
         Err(_) => {
             view["delivery_error"] = json!("本机发布回执未能核实，暂时保留上次结果");
-            view["deliveries"] = app.review.lock().unwrap()["deliveries"].clone();
+            view["deliveries"] = app.review.lock().unwrap().summary["deliveries"].clone();
         }
     }
-    archive::attach(&app.local.lock().unwrap(), &mut view)?;
-    *app.review.lock().unwrap() = view;
+    *app.review.lock().unwrap() = View {
+        summary: view,
+        roots,
+    };
     Ok(())
 }
 
@@ -1084,9 +1270,10 @@ pub(crate) fn start(app: &Arc<App>) {
             let Some(app) = app.upgrade() else { break };
             if tick(&app).is_err() {
                 crate::diagnostics::event("review_failed");
-                let mut state = app.review.lock().unwrap();
+                let mut view = app.review.lock().unwrap();
+                let state = &mut view.summary;
                 if state.is_null() {
-                    *state = json!({"events":[]});
+                    *state = json!({});
                 }
                 state["error"] = json!("本轮复盘未完成，稍后自动重试");
             }
@@ -1098,7 +1285,69 @@ pub(crate) fn start(app: &Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bad_root_does_not_mask_other_projects() -> Result<()> {
+        use std::fs;
+        let temp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(temp.join("valid"))?;
+        #[cfg(unix)]
+        let temp = temp.canonicalize()?;
+        let config = temp.join("review-roots.json");
+        let mut outputs = HashSet::new();
+        let mut missed = 0;
+        fs::write(&config, "invalid")?;
+        assert!(project_files(&temp, &mut outputs, &mut missed).is_err());
+        fs::write(temp.join("valid/MEMORY.md"), "测试")?;
+        fs::write(temp.join("valid/memory"), "不可读取为目录")?;
+        fs::write(
+            &config,
+            serde_json::to_vec(&json!([
+                {"missing":true},{"agent":"codex","path":temp.join("valid")},
+                {"agent":"codex","path":temp.join("missing")}
+            ]))?,
+        )?;
+        let files = project_files(&temp, &mut outputs, &mut missed)?;
+        assert_eq!(files.len(), 1);
+        assert!(missed >= 3);
+        fs::remove_dir_all(temp)?;
+        Ok(())
+    }
     const TIME: &str = "2026-12-18T04:00:00.000Z";
+    #[test]
+    fn retirement_respects_partial_sources_and_grace_periods() {
+        let mut cache = Checkpoint::default();
+        let lost = json!(["session", "myagents", "missing"]).to_string();
+        let busy = json!(["session", "workbuddy", "offline"]).to_string();
+        let recent = json!(["session", "dsh", "absent"]).to_string();
+        let codex = json!(["session", "codex", "archived"]).to_string();
+        for key in [&lost, &busy, &recent, &codex] {
+            cache.sources.insert(key.clone(), Cursor::default());
+        }
+        cache.sources.insert("disk:test".into(), Cursor::default());
+        cache
+            .missing_since
+            .insert(lost.clone(), "2000-01-01".into());
+        cache
+            .missing_since
+            .insert(busy.clone(), "2000-01-01".into());
+        let today = Local::now().date_naive().to_string();
+        let mut batch = cache.begin(TIME.into(), true);
+        batch.retire_missing(&today, true, &[json!({"id":"workbuddy"})]);
+        assert!(!batch.db.sources.contains_key(&lost));
+        assert!(batch.index.retire.contains(&identity::source(&lost)));
+        for k in [busy.as_str(), recent.as_str(), codex.as_str(), "disk:test"] {
+            assert!(batch.db.sources.contains_key(k))
+        }
+        batch.touched.insert(busy.clone());
+        batch.index.active = Some(HashSet::new());
+        batch.retire_missing(&today, false, &[]);
+        assert!(!batch.db.sources.contains_key(&codex));
+        assert!(!batch.db.sources.contains_key("disk:test"));
+        assert!(batch.db.sources.contains_key(&busy));
+        assert!(!batch.db.missing_since.contains_key(&busy));
+    }
+
     #[test]
     fn a_summary_alone_cannot_close_a_stage() {
         let summary = json!({"detail":"已完成：核对预算报表"});
@@ -1159,6 +1408,19 @@ mod tests {
             .iter()
             .all(|v| v["role"] == "user" && v["at"] == TIME));
         assert_eq!(e.parts[1]["text"], "生成星河预算报表");
+    }
+    #[test]
+    fn same_name_and_timestamp_do_not_merge_outputs_from_distinct_folders() {
+        let mut cache = Checkpoint::default();
+        for folder in ["甲", "乙", "甲"] {
+            cache
+                .events
+                .push(json!({"kind":"file","text":"说明.md","at":TIME,
+                "files":[format!("/project/{folder}/说明.md")]}));
+        }
+        cache.bound_events();
+        assert_eq!(cache.events.len(), 2);
+        assert_ne!(cache.events[0]["files"], cache.events[1]["files"]);
     }
     #[test]
     fn ignore_runtime_files_even_when_previously_indexed() {

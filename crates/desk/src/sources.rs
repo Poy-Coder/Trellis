@@ -18,6 +18,16 @@ pub struct Session {
     #[serde(default)]
     pub detail: String,
     pub messages: Option<u64>,
+    #[serde(flatten)]
+    pub hints: SessionHints,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionHints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_sdk: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +90,17 @@ fn decode_feed(id: &str, bytes: &[u8]) -> Result<External> {
             "未识别的会话状态"
         );
         DateTime::parse_from_rfc3339(&s.updated_at)?;
+        // Only a native adapter can attest to a shared SDK session.
+        s.hints.shared_sdk = None;
+        if let Some(key) = &s.hints.question_id {
+            ensure!(
+                (1..=128).contains(&key.len())
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
+                "问题标识无效"
+            );
+        }
         s.agent = id.to_owned();
     }
     let mut mem_ids = HashSet::new();
@@ -222,6 +243,7 @@ pub fn scan(
             updated_at: t["updated_at"].as_str().unwrap_or_default().into(),
             workspace: String::new(),
             messages: None,
+            hints: Default::default(),
             state: "unknown".into(),
             detail: if demo {
                 "演示会话 · 来自示例任务"
@@ -242,6 +264,25 @@ fn not_installed(e: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn feed_accepts_question_identity_but_never_attests_to_sdk_links() {
+        let input = |question: &str| {
+            serde_json::to_vec(&json!({
+                "name":"Example", "sessions":[{
+                    "id":"s", "title":"demo", "state":"waiting", "shared_sdk":true,
+                    "question_id":question, "updated_at":"2026-10-17T10:00:00Z"
+                }]
+            }))
+            .unwrap()
+        };
+        let feed = decode_feed("new-agent", &input("turn_1.r:2")).unwrap();
+        let hints = &feed.sessions[0].hints;
+        assert_eq!(hints.question_id.as_deref(), Some("turn_1.r:2"));
+        assert!(hints.shared_sdk.is_none());
+        assert!(decode_feed("new-agent", &input("a\nb")).is_err());
+        assert!(decode_feed("new-agent", &input(&"x".repeat(129))).is_err());
+    }
+
     #[test]
     fn external_keys_are_isolated() {
         let data=br#"{"name":"Example","sessions":[{"id":"s","agent":"dsh","title":"demo","state":"waiting","updated_at":"2026-10-17T10:00:00Z"}]}"#;

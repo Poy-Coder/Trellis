@@ -17,6 +17,7 @@ import Markdown from 'react-markdown'
 import gfm from 'remark-gfm'
 import { useDesk, request, copy, age } from './store'
 import { Title, Logo } from './common'
+import { scopedSignals } from './attention'
 import { NextUp } from './focus'
 import { type Source } from './brief'
 import { assess, kinds, upkeepRefs } from './upkeepModel'
@@ -424,9 +425,10 @@ export function Manager() {
   }
   const match = (id?: string) => !scope || id === scope
   const totals = [
-    d.plan.waiting.filter((g) => match(g.primary.agent)).length,
+    scopedSignals(d.plan.waiting, scope).length,
     d.recent.filter((t) => t.status !== 'unsure' && match(d.taskAgent(t))).length,
-    d.recent.filter((t) => t.status === 'unsure' && match(d.taskAgent(t))).length,
+    (scope ? d.recent : d.overview).filter((t) => t.status === 'unsure' && match(d.taskAgent(t)))
+      .length,
     d.docs.filter((m) => match(m.source_id)).length,
   ]
   return (

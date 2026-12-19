@@ -83,7 +83,12 @@ pub(super) fn handle(app: &App, op: &str, p: &Value) -> Result<Value> {
         "capability-copy" | "capability-open" => json!({"op":"get","id":id}),
         "capability-restore" => json!({"op":"restore","id":id}),
         "capability-resolve" => {
-            json!({"op":"resolve","id":id,"decision":p["decision"],"revision":p["revision"],"reason":val(p,"reason")})
+            let reason = val(p, "reason");
+            ensure!(
+                reason.is_empty() || trellis_local::privacy::order_field(reason, 180),
+                "请使用 180 字以内的单行依据，不含路径、私密信息、@ 或尖括号"
+            );
+            json!({"op":"resolve","id":id,"decision":p["decision"],"revision":p["revision"],"reason":reason})
         }
         _ => bail!("不支持的工单操作"),
     };

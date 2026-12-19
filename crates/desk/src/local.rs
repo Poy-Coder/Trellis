@@ -13,12 +13,21 @@ pub fn open(dir: &Path, demo: bool) -> Result<Connection> {
 }
 
 fn init(c: &Connection) -> Result<()> {
+    use trellis_local::storage;
+    let steps: &[storage::Migration] = &[
+        |db| {
+            // Consent moved to the Hub. No legacy approval grants network access.
+            db.execute_batch("CREATE INDEX IF NOT EXISTS links_task ON links(task)")?;
+            Ok(())
+        },
+        crate::review::migrate,
+    ];
+    storage::compatible(c, steps)?;
     c.execute_batch(
         "
         PRAGMA foreign_keys = ON;
         CREATE TABLE IF NOT EXISTS desktop_preferences(name TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS classification(id TEXT PRIMARY KEY, state TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS model_consent(profile TEXT PRIMARY KEY, identity TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS mapped_sources(id TEXT PRIMARY KEY, config TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS pauses(id TEXT PRIMARY KEY, record TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS reminders(
@@ -41,7 +50,8 @@ fn init(c: &Connection) -> Result<()> {
             note TEXT PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE, task TEXT NOT NULL);",
     )?;
     crate::projects::init(c)?;
-    crate::capabilities::init(c)
+    crate::capabilities::init(c)?;
+    storage::migrate(c, steps)
 }
 
 pub fn read(c: &Connection) -> Result<Value> {

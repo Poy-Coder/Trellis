@@ -9,10 +9,13 @@ mod discovery;
 mod doubao;
 mod dsh;
 mod extract;
+mod file_cache;
 pub use extract::{request_title, Extracted};
+mod bridge;
 mod gemini;
 mod handoff;
 mod history;
+mod identity;
 mod jobs;
 mod local;
 mod manager;
@@ -49,8 +52,8 @@ use trellis_diagnostics as diagnostics;
 use uuid::Uuid;
 
 struct App {
-    client: ureq::Agent,
-    hub: String,
+    runtime: tokio::runtime::Handle,
+    port: u16,
     dir: PathBuf,
     local: Mutex<rusqlite::Connection>,
     cache: Mutex<extract::Cache>,
@@ -59,44 +62,11 @@ struct App {
     host: String,
     key: String,
     preview: bool,
-    review: Mutex<Value>,
+    review: Mutex<review::View>,
     capabilities: Mutex<()>,
 }
 
 impl App {
-    fn hub_request(&self, route: &str, body: Option<&Value>) -> Result<Value> {
-        let url = format!("{}/api/{}", self.hub, route);
-        let mut response = if let Some(p) = body {
-            self.client
-                .post(&url)
-                .config()
-                .timeout_global(Some(Duration::from_secs(if route == "manager/turn" {
-                    100
-                } else {
-                    20
-                })))
-                .build()
-                .send_json(p)?
-        } else {
-            self.client.get(&url).call()?
-        };
-        if route == "manager/turn" && body.is_none() && response.status() == StatusCode::NOT_FOUND {
-            return Ok(json!({"legacy":true}));
-        }
-        let ok = response.status().is_success();
-        let data: Value = response
-            .body_mut()
-            .with_config()
-            .limit(96 * 1024 * 1024)
-            .read_json()?;
-        ensure!(
-            ok,
-            "{}",
-            data["error"].as_str().unwrap_or("Hub 未能完成请求")
-        );
-        Ok(data)
-    }
-
     fn state(&self, p: &Value) -> Result<Value> {
         let route = if (!self.preview || self.demo) && p["capRev"] != "skip" {
             "state?capability_orders=true"
@@ -134,6 +104,7 @@ impl App {
         // A client may append user messages before updating its session
         // index. Only explicit refresh bypasses the normal scan cache.
         if p["rescan"] == true {
+            file_cache::reset();
             *self.cache.lock().unwrap() = extract::Cache::default();
         }
         let mut out = sources::scan(&self.dir, &hub, self.demo, &self.cache);
@@ -150,19 +121,7 @@ impl App {
                 capabilities::read(&self.local.lock().unwrap(), self.demo, &p["capRev"])?;
         }
         if !self.demo {
-            let review = self.review.lock().unwrap();
-            out["activity"] = review
-                .as_object()
-                .map(|data| {
-                    Value::Object(
-                        data.iter()
-                            .filter(|(k, _)| k.as_str() != "file_links")
-                            .map(|(key, v)| (key.clone(), v.clone()))
-                            .collect(),
-                    )
-                })
-                .unwrap_or(Value::Null);
-            drop(review);
+            out["activity"] = self.review.lock().unwrap().summary.clone();
             match history::load(&self.dir) {
                 Ok(review) => out["review"] = review,
                 Err(e) => {
@@ -201,6 +160,7 @@ impl App {
             "pause" => local::pause(&self.local.lock().unwrap(), &p),
             "attention" => local::attention(&mut self.local.lock().unwrap(), &p),
             "review-rescan" => review::rescan(self, &p),
+            "review-evidence" if !self.demo && !self.preview => review::evidence(self),
             "project-sync" => projects::update(&mut self.local.lock().unwrap(), &p),
             "upkeep" => local::upkeep(&self.local.lock().unwrap(), &p),
             "source-search" | "source-inspect" | "source-preview" | "source-save"
@@ -212,7 +172,7 @@ impl App {
             | "manager-trust"
             | "manager-profile-save"
             | "manager-profile-remove" => self.manager(op, &p),
-            "manager-change" if valid_id => self.manager_request("change", &p),
+            "manager-change" if valid_id => self.hub_request("manager/change", Some(&p)),
             "manager-change" if id.starts_with("auto:") => {
                 let state = self.state(&json!({}))?;
                 let source = state["extracted"]
@@ -229,22 +189,11 @@ impl App {
             "state" => self.state(&p),
             // Setup includes the per-client MCP credential. Only a deliberate
             // copy action in the native UI may request it, never a state poll.
-            "agent-setup"
-                if !self.demo
-                    && !self.preview
-                    && matches!(
-                        id,
-                        "claude-code"
-                            | "gemini-cli"
-                            | "opencode"
-                            | "codex"
-                            | "dsh"
-                            | "myagents"
-                            | "workbuddy"
-                    ) =>
-            {
-                self.hub_request(&format!("agents/{id}/setup"), None)
-            }
+            "agent-setup" if !self.demo && !self.preview && trellis_local::supports_mcp(id) => self
+                .hub_request(
+                    &format!("agents/{id}/setup"),
+                    Some(&json!({"action":p["action"]})),
+                ),
             "pin" | "seen" | "link" | "unlink" | "note" | "remove-note" => {
                 local::update(&self.local.lock().unwrap(), op, &p)
             }
@@ -261,12 +210,20 @@ impl App {
             }
             "new-project" => self.hub_request("projects", Some(&p)),
             "edit-task" if valid_id => self.hub_request(&format!("tasks/{id}"), Some(&p)),
+            "mcp-access" if valid_id && (!self.preview || self.demo) => {
+                self.hub_request(&format!("tasks/{id}/access"), Some(&p))
+            }
             "move" | "release" if valid_id => {
                 self.hub_request(&format!("tasks/{id}/{op}"), Some(&p))
             }
             "resolve" if valid_id => self.hub_request(&format!("inbox/{id}/resolve"), Some(&p)),
             "history" if valid_id => self.hub_request(&format!("memory/docs/{id}/history"), None),
-            "scan" if !self.demo => self.hub_request("memory/scan", Some(&json!({}))),
+            "scan" if !self.demo && !self.preview => {
+                self.hub_request("memory/scan", Some(&json!({"automatic":false})))
+            }
+            "memory-policy" if !self.demo && !self.preview => {
+                self.hub_request("memory/policy", Some(&p))
+            }
             #[cfg(any(windows, target_os = "macos"))]
             "open-feeds" if !self.preview => {
                 let path = self
@@ -302,6 +259,9 @@ async fn api(
     Json(p): Json<Value>,
 ) -> Response {
     if h.get(header::HOST).and_then(|s| s.to_str().ok()) != Some(&app.host)
+        || h.get(header::ORIGIN)
+            .is_some_and(|v| v.as_bytes() != format!("http://{}", app.host).as_bytes())
+        || h.get("sec-fetch-site").is_some_and(|v| v != "same-origin")
         || h.get("x-trellis").and_then(|s| s.to_str().ok()) != Some(&app.key)
     {
         return StatusCode::FORBIDDEN.into_response();
@@ -374,17 +334,24 @@ fn hub_executable() -> Result<PathBuf> {
 }
 
 fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
-    let check = || -> Result<bool> {
-        let Ok(info) = app.hub_request("health", None) else {
-            return Ok(false);
-        };
-        ensure!(
-            info["name"] == "Trellis Hub" && info["demo"] == app.demo,
-            "端口 {port} 已被其他服务或不同模式的 Hub 占用"
-        );
-        Ok(info["ok"] == true)
-    };
-    if check()? {
+    let check = || app.hub_request("health", None);
+    if std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(1),
+    )
+    .is_ok()
+    {
+        // The listener can be bound just before its boot proof is published.
+        for _ in 0..3 {
+            if check().is_ok() {
+                diagnostics::event("existing_hub");
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        check().with_context(|| {
+            format!("端口 {port} 上的 Hub 无法通过验证，请确认工作台和 Hub 已一起升级")
+        })?;
         diagnostics::event("existing_hub");
         return Ok(());
     }
@@ -409,7 +376,7 @@ fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
         .with_context(|| format!("未能启动 {}", exe.display()))?;
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(150));
-        if check()? {
+        if check().is_ok() {
             if !app.demo && !app.preview {
                 diagnostics::event("hub_ready");
                 // Observe only the child we launched. Do not kill a shared Hub
@@ -470,14 +437,8 @@ async fn run() -> Result<()> {
     fs::create_dir_all(dir.join(if demo { "demo-feeds" } else { "feeds" }))?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", preview.unwrap_or(0))).await?;
     let app = Arc::new(App {
-        client: ureq::Agent::config_builder()
-            .proxy(None)
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(20)))
-            .build()
-            .into(),
-        hub: format!("http://127.0.0.1:{port}"),
+        runtime: tokio::runtime::Handle::current(),
+        port,
         local: Mutex::new(local::open(&dir, demo)?),
         cache: Mutex::default(),
         turns: Mutex::default(),
@@ -486,7 +447,7 @@ async fn run() -> Result<()> {
         host: listener.local_addr()?.to_string(),
         key: Uuid::new_v4().to_string(),
         preview: preview.is_some(),
-        review: Mutex::new(Value::Null),
+        review: Mutex::new(review::View::default()),
         capabilities: Mutex::default(),
     });
     diagnostics::event("connecting_hub");
@@ -540,7 +501,7 @@ fn main() {
     if let Err(e) = result {
         eprintln!("{e:#}");
         #[cfg(any(windows, target_os = "macos"))]
-        if !std::env::args().any(|a| a == "--review-once") {
+        if !std::env::args().any(|a| matches!(a.as_str(), "--review-once" | "--preview")) {
             window::error(&format!("{e:#}"));
         }
         std::process::exit(1)

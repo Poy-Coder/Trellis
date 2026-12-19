@@ -458,49 +458,6 @@ fn read_myagents(id: &str, out: &mut impl PublicText) -> Option<()> {
 }
 
 #[derive(Deserialize)]
-struct Entry<'a> {
-    #[serde(borrow)]
-    batch: Batch<'a>,
-}
-#[derive(Deserialize)]
-struct Batch<'a> {
-    #[serde(borrow)]
-    operations: Vec<Op<'a>>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Op<'a> {
-    kind: &'a str,
-    subagent_tool_id: Option<&'a RawValue>,
-    message: Option<&'a RawValue>,
-    message_id: Option<&'a str>,
-    message_ids: Option<Vec<&'a str>>,
-    block: Option<&'a RawValue>,
-    block_id: Option<&'a str>,
-    block_ids: Option<Vec<&'a str>>,
-    field: Option<&'a str>,
-    offset: Option<usize>,
-    text: Option<&'a RawValue>,
-    content: Option<&'a RawValue>,
-    target: Option<&'a str>,
-    details: Option<&'a RawValue>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Message<'a> {
-    id: &'a str,
-    role: &'a str,
-    content: Option<&'a RawValue>,
-    metadata: Option<Source<'a>>,
-    message_kind: Option<&'a RawValue>,
-    async_question_reply: Option<&'a RawValue>,
-}
-#[derive(Deserialize)]
-struct Source<'a> {
-    source: &'a str,
-}
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Block<'a> {
     id: &'a str,
@@ -530,13 +487,7 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
     let mut pieces: Vec<Piece> = Vec::new();
     let mut active = HashMap::new();
     for line in data.split(|&b| b == b'\n') {
-        let Ok(entry) = serde_json::from_slice::<Entry>(line) else {
-            continue;
-        };
-        for op in entry.batch.operations {
-            if op.subagent_tool_id.is_some() {
-                continue;
-            }
+        for op in myagents::events::operations(line) {
             if let Some(ids) = op.message_ids {
                 for id in ids {
                     messages.remove(id);
@@ -550,18 +501,9 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
                 continue;
             }
             if op.kind == "message-create" {
-                let Some(msg) = op
-                    .message
-                    .and_then(|m| serde_json::from_str::<Message>(m.get()).ok())
-                else {
+                let Some(msg) = op.created().filter(|msg| msg.ordinary()) else {
                     continue;
                 };
-                if msg.message_kind.is_some()
-                    || msg.async_question_reply.is_some()
-                    || msg.metadata.is_some_and(|m| m.source != "desktop")
-                {
-                    continue;
-                }
                 match msg.role {
                     "user" => {
                         let Some(text) = plain(msg.content) else {
@@ -770,7 +712,11 @@ pub(crate) fn review_lines(
             "workbuddy" | "doubao" | "claude-code" => {
                 let rows = match agent {
                     "workbuddy" => crate::workbuddy::snippets(id),
-                    "doubao" => crate::doubao::snippets(id),
+                    "doubao" => {
+                        let (messages, paths) = crate::doubao::review(id);
+                        out.files.extend(paths);
+                        messages
+                    }
                     _ => crate::claude::review_lines(id),
                 };
                 for (user, text) in rows {
@@ -778,8 +724,6 @@ pub(crate) fn review_lines(
                 }
                 if agent == "workbuddy" {
                     out.files.extend(crate::workbuddy::artifacts(id));
-                } else if agent == "doubao" {
-                    out.files.extend(crate::doubao::artifacts(id));
                 }
             }
             _ => {}

@@ -1,5 +1,5 @@
-//! Named Chat Completions profiles. The default model and its credential
-//! belong to the classic Hub and are never copied, changed or used here.
+//! One destination-bound credential and authorization policy for both the
+//! default Hub model and named profiles. No model keys are stored in SQLite.
 use super::Store;
 use crate::{api::manager::Turn, credentials, model_endpoint};
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -13,12 +13,69 @@ use uuid::Uuid;
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS manager_profiles(
     id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL,
     revision TEXT NOT NULL, key_slot TEXT NOT NULL
-)";
+); CREATE TABLE IF NOT EXISTS manager_grants(
+    profile TEXT PRIMARY KEY, identity TEXT NOT NULL
+);";
 const SELECT: &str = "SELECT id,name,base_url,model,revision,key_slot FROM manager_profiles";
 
 trait Vault {
     fn get(&self, slot: &str) -> Result<Option<String>>;
     fn set(&self, slot: &str, key: Option<&str>) -> Result<()>;
+}
+
+// The legacy credential was global and had no trustworthy destination.
+// Carry over display settings only. The user enrolls a bound key explicitly.
+pub(super) fn init(c: &Connection) -> Result<()> {
+    c.execute_batch(SCHEMA)?;
+    if !c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM manager_profiles WHERE id='hub')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        let base = super::get_setting(c, "model.base_url")?.unwrap_or_default();
+        let model = super::get_setting(c, "model.model")?.unwrap_or_default();
+        c.execute(
+            "INSERT OR IGNORE INTO manager_profiles(id,name,base_url,model,revision,key_slot)
+            VALUES('hub','Hub 共享配置',?1,?2,?3,'')",
+            [
+                model_endpoint::base_url(&base).unwrap_or_default(),
+                model_endpoint::model(&model).unwrap_or_default(),
+                Uuid::new_v4().to_string(),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn prepare_turn(
+    db: &Connection,
+    mut body: Value,
+    vault: &impl Vault,
+) -> Result<(Turn, hub_core::ModelConfig)> {
+    let fields = body.as_object_mut().context("模型请求无效")?;
+    let id = fields.remove("profile_id").context("缺少配置编号")?;
+    let revision = fields.remove("revision").context("缺少配置版本")?;
+    let p = Profile::current(
+        db,
+        id.as_str().context("配置编号无效")?,
+        revision.as_str().context("配置版本无效")?,
+    )?;
+    let request: Turn = serde_json::from_value(body).map_err(|_| anyhow!("模型请求格式无效"))?;
+    let mut config = request.checked_config(ModelSettings {
+        base_url: model_endpoint::base_url(&p.base_url)?,
+        model: model_endpoint::model(&p.model)?,
+        protocol: "openai".into(),
+        has_key: false,
+    })?;
+    ensure!(
+        !p.key_slot.is_empty() && p.trusted(db)?,
+        "请先在管理助手中确认授权此配置"
+    );
+    config.api_key = vault
+        .get(&p.slot())?
+        .filter(|k| !k.is_empty())
+        .context("请重新填写该配置的 API Key")?;
+    Ok((request, config))
 }
 
 struct SystemVault;
@@ -71,11 +128,34 @@ impl Profile {
         format!("{:x}", Sha256::digest(identity.as_bytes()))
     }
 
-    fn public(&self, vault: &impl Vault) -> Result<Value> {
-        let has_key = vault.get(&self.slot())?.is_some_and(|k| !k.is_empty());
+    fn identity(&self) -> String {
+        format!(
+            "{:x}",
+            Sha256::digest(
+                json!([
+                    self.id,
+                    self.base_url,
+                    "openai",
+                    self.model,
+                    self.revision,
+                    self.key_slot
+                ])
+                .to_string()
+            )
+        )
+    }
+    fn trusted(&self, db: &Connection) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM manager_grants WHERE profile=?1 AND identity=?2)",
+            [&self.id, &self.identity()],
+            |r| r.get(0),
+        )?)
+    }
+    fn public(&self, db: &Connection) -> Result<Value> {
+        let has_key = !self.key_slot.is_empty();
         Ok(
             json!({"id":self.id,"name":self.name,"model":self.model,"base_url":self.base_url,
-            "protocol":"openai","has_key":has_key,"revision":self.revision}),
+            "protocol":"openai","has_key":has_key,"revision":self.revision,"trusted":has_key && self.trusted(db)?}),
         )
     }
 }
@@ -97,7 +177,11 @@ struct Save {
 fn save(db: &mut Connection, body: Value, vault: &impl Vault) -> Result<()> {
     let req: Save = serde_json::from_value(body).map_err(|_| anyhow!("模型配置字段无效"))?;
     let key = model_endpoint::api_key(&req.api_key)?;
-    let name = model_endpoint::name(&req.name)?;
+    let name = if req.id == "hub" {
+        "Hub 共享配置".to_owned()
+    } else {
+        model_endpoint::name(&req.name)?
+    };
     let model = model_endpoint::model(&req.model)?;
     let base_url = model_endpoint::base_url(&req.base_url)?;
     ensure!(
@@ -120,7 +204,7 @@ fn save(db: &mut Connection, body: Value, vault: &impl Vault) -> Result<()> {
     let key_slot = if key.is_empty() {
         let old = previous.as_ref().context("请填写 API Key")?;
         ensure!(
-            old.base_url == base_url,
+            !old.key_slot.is_empty() && old.base_url == base_url,
             "更换模型服务地址后需要重新填写 API Key"
         );
         ensure!(
@@ -158,6 +242,7 @@ fn save(db: &mut Connection, body: Value, vault: &impl Vault) -> Result<()> {
             &next.key_slot,
         ],
     )?;
+    tx.execute("DELETE FROM manager_grants WHERE profile=?1", [&next.id])?;
     if key.is_empty() {
         tx.commit()?;
     } else {
@@ -167,7 +252,7 @@ fn save(db: &mut Connection, body: Value, vault: &impl Vault) -> Result<()> {
             let _ = vault.set(&next.slot(), None);
             return Err(e.into());
         }
-        if let Some(old) = previous {
+        if let Some(old) = previous.filter(|o| !o.key_slot.is_empty()) {
             vault
                 .set(&old.slot(), None)
                 .context("配置已保存，旧凭据清除失败")?;
@@ -176,7 +261,7 @@ fn save(db: &mut Connection, body: Value, vault: &impl Vault) -> Result<()> {
     Ok(())
 }
 
-fn run(db: &mut Connection, op: &str, mut body: Value, vault: &impl Vault) -> Result<Value> {
+fn run(db: &mut Connection, op: &str, body: Value, vault: &impl Vault) -> Result<Value> {
     match op {
         "profiles" => {
             if !db.table_exists(None, "manager_profiles")? {
@@ -184,47 +269,47 @@ fn run(db: &mut Connection, op: &str, mut body: Value, vault: &impl Vault) -> Re
             }
         }
         "profile-save" => save(db, body, vault)?,
+        "profile-trust" => {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let id = body["id"].as_str().context("缺少配置编号")?;
+            let p = Profile::current(&tx, id, body["revision"].as_str().context("缺少配置版本")?)?;
+            if body["trusted"].as_bool().context("缺少确认选项")? {
+                ensure!(!p.key_slot.is_empty(), "请先填写本服务的模型密钥");
+                model_endpoint::base_url(&p.base_url)?;
+                model_endpoint::model(&p.model)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO manager_grants(profile,identity) VALUES(?1,?2)",
+                    [id, &p.identity()],
+                )?;
+            } else {
+                tx.execute("DELETE FROM manager_grants WHERE profile=?1", [id])?;
+            }
+            tx.commit()?;
+        }
         "profile-remove" => {
+            ensure!(body["id"] != "hub", "不能删除默认配置");
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let profile = Profile::current(
                 &tx,
                 body["id"].as_str().context("缺少配置编号")?,
                 body["revision"].as_str().context("缺少配置版本")?,
             )?;
+            tx.execute("DELETE FROM manager_grants WHERE profile=?1", [&profile.id])?;
             tx.execute("DELETE FROM manager_profiles WHERE id=?1", [&profile.id])?;
             vault.set(&profile.slot(), None)?;
             tx.commit()?;
         }
+        #[cfg(test)]
         "profile-turn" => {
-            let fields = body.as_object_mut().context("模型请求无效")?;
-            let id = fields.remove("profile_id").context("缺少配置编号")?;
-            let revision = fields.remove("revision").context("缺少配置版本")?;
-            let p = Profile::current(
-                db,
-                id.as_str().context("配置编号无效")?,
-                revision.as_str().context("配置版本无效")?,
-            )?;
-            let request: Turn =
-                serde_json::from_value(body).map_err(|_| anyhow!("模型请求格式无效"))?;
-            let settings = ModelSettings {
-                base_url: model_endpoint::base_url(&p.base_url)?,
-                model: model_endpoint::model(&p.model)?,
-                protocol: "openai".into(),
-                has_key: false,
-            };
-            return request.profile_message(settings, || {
-                vault
-                    .get(&p.slot())?
-                    .filter(|k| !k.is_empty())
-                    .context("请重新填写该配置的 API Key")
-            });
+            let (request, config) = prepare_turn(db, body, vault)?;
+            return request.send(config);
         }
         _ => bail!("不支持的模型配置操作"),
     }
     let mut query = db.prepare(&format!("{SELECT} ORDER BY rowid"))?;
     let mut profiles = Vec::new();
     for profile in query.query_map([], Profile::row)? {
-        profiles.push(profile?.public(vault)?);
+        profiles.push(profile?.public(db)?);
     }
     Ok(json!({"profiles":profiles}))
 }
@@ -232,7 +317,13 @@ fn run(db: &mut Connection, op: &str, mut body: Value, vault: &impl Vault) -> Re
 impl Store {
     pub(crate) fn profile_request(&self, op: &str, body: Value) -> Result<Value> {
         ensure!(!self.demo, "演示模式不支持外部模型配置");
-        run(&mut self.lock(), op, body, &SystemVault)
+        if op == "profile-turn" {
+            // Never keep the SQLite mutex while waiting on the provider.
+            let (request, config) = prepare_turn(&self.lock(), body, &SystemVault)?;
+            request.send(config)
+        } else {
+            run(&mut self.lock(), op, body, &SystemVault)
+        }
     }
 }
 
@@ -274,10 +365,54 @@ mod tests {
         json!({"name":"测试配置", "base_url":"https://example.invalid/v1/", "model":"v1", "api_key":"demo-value-one"})
     }
 
+    fn trust(db: &mut Connection, p: &Value, trusted: bool, vault: &TestVault) -> Result<Value> {
+        run(
+            db,
+            "profile-trust",
+            json!({"id":p["id"],"revision":p["revision"],"trusted":trusted}),
+            vault,
+        )
+    }
+
     fn request(profile: &Value) -> Value {
         json!({"profile_id":profile["id"], "revision":profile["revision"],
             "base_url":profile["base_url"], "model":profile["model"], "protocol":"openai",
             "messages":[{"role":"user","content":"test"}], "tools":[]})
+    }
+
+    #[test]
+    fn shared_profile_requires_fresh_enrollment_and_revocable_grants() -> Result<()> {
+        let db = &mut Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
+            INSERT INTO settings VALUES('model.base_url','https://example.invalid/v1'),('model.model','v1');")?;
+        init(db)?;
+        let vault = &TestVault::default();
+        let initial = run(db, "profiles", Value::Null, vault)?;
+        let hub = &initial["profiles"][0];
+        assert_eq!(hub["id"], "hub");
+        assert_eq!(hub["has_key"], false);
+        assert!(trust(db, hub, true, vault).is_err());
+        assert!(prepare_turn(db, request(hub), vault).is_err());
+        assert_eq!(vault.reads.get(), 0);
+        let mut enroll = fresh();
+        enroll["id"] = json!("hub");
+        enroll["revision"] = hub["revision"].clone();
+        let saved = run(db, "profile-save", enroll.clone(), vault)?;
+        let p = &saved["profiles"][0];
+        assert!(prepare_turn(db, request(p), vault).is_err());
+        trust(db, p, true, vault)?;
+        init(db)?;
+        assert!(prepare_turn(db, request(p), vault).is_ok());
+        trust(db, p, false, vault)?;
+        assert!(prepare_turn(db, request(p), vault).is_err());
+        trust(db, p, true, vault)?;
+        enroll["revision"] = p["revision"].clone();
+        enroll["api_key"] = json!("new-demo-key");
+        let changed = run(db, "profile-save", enroll, vault)?;
+        assert_eq!(changed["profiles"][0]["trusted"], false);
+        assert!(prepare_turn(db, request(p), vault).is_err());
+        assert!(prepare_turn(db, request(&changed["profiles"][0]), vault).is_err());
+        Ok(())
     }
 
     #[test]
@@ -348,6 +483,9 @@ mod tests {
         edited["tools"] = json!([{"type":"function","function":{"name":"execute_task"}}]);
         assert!(run(db, "profile-turn", edited, vault).is_err());
         assert_eq!(vault.reads.get(), 0);
+        assert!(prepare_turn(db, turn.clone(), vault).is_err());
+        assert_eq!(vault.reads.get(), 0);
+        trust(db, &p["profiles"][0], true, vault)?;
         vault.keys.borrow_mut().clear();
         assert!(run(db, "profile-turn", turn, vault).is_err());
         assert_eq!(vault.reads.get(), 1);
@@ -379,6 +517,7 @@ mod tests {
             add["api_key"] = json!("demo-value-two");
             add["name"] = json!("另外一个");
             let p = run(db, "profile-save", add, vault)?;
+            trust(db, &p["profiles"][1], true, vault)?;
             let mut turn = request(&p["profiles"][1]);
             let response = run(db, "profile-turn", turn.clone(), vault)?;
             assert_eq!(response["message"]["content"], "ok");

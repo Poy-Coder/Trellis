@@ -1,6 +1,9 @@
 import { createContext, useContext } from 'react'
 import { buildCapabilities, type Inventory, type Order } from './capabilityModel'
 import { buildPlan, type Timer } from './attention'
+import { questionStamp, waitingOnUser } from './waiting'
+import { findMirrors } from './mirrors'
+import { requestTime } from './evidence'
 import { buildProjects, projectSignals, type Tracking } from './projectModel'
 import {
   combineMirrors,
@@ -40,6 +43,8 @@ export type Session = {
   workspace: string
   detail: string
   messages?: number
+  question_id?: string
+  shared_sdk?: boolean
 }
 export type Task = {
   desk_ref?: string
@@ -129,7 +134,13 @@ export function jobStatus(j: Job) {
 }
 export const jobMode = (j: Job) =>
   j.mode === 'recurring' ? '周期任务' : j.mode === 'scheduled' ? '定时任务' : '单次任务'
-export const jobStamp = (j: Job) => [j.updated_at, j.status, j.last?.at, j.last?.ok].join('|')
+const timedJob = (j: Job) => [j.updated_at, j.status, j.last?.at, j.last?.ok].join('|')
+const failedRun = (j: Job) =>
+  j.status !== 'blocked' && j.last?.ok === false && !!j.last.at && !!j.last.session
+export const jobStamp = (j: Job) =>
+  failedRun(j)
+    ? 'run:' + stable(JSON.stringify([j.status, j.last?.at, j.last?.session]))
+    : timedJob(j)
 export const jobRef = (j: Job) => ({ agent: j.agent + ':job', session: j.id })
 export type Item = {
   id: string
@@ -304,7 +315,9 @@ export const nameOf = (a: Agent[], id?: string) =>
 export const sessionKey = (s: Pick<Session, 'agent' | 'id'>) => JSON.stringify([s.agent, s.id])
 export const sessionPanel = (s: Session): Panel => ({ type: 'session', agent: s.agent, sid: s.id })
 export const refOf = (s: Session) => ({ agent: s.agent, session: s.id })
-export const stamp = (s: Session) => s.updated_at + '|' + s.state
+const timedStamp = (s: Session) => s.updated_at + '|' + s.state
+export const stamp = (s: Session) =>
+  s.state === 'waiting' ? 'question:' + questionStamp(s) : timedStamp(s)
 // Pinning a finished session should only watch for subsequent completions.
 export const follow = (s: Session, value: boolean) => ({
   ...refOf(s),
@@ -360,6 +373,7 @@ export const order = (a: string, b: string) => Date.parse(b) - Date.parse(a)
 export const originalTitle = (s: Session) => s.title.trim() || s.id
 export const itemTitle = (s: Session) => s.topic || originalTitle(s)
 export type Alert = {
+  incident?: string
   followUp?: string
   reasonKey?: string
   historical?: boolean
@@ -496,7 +510,7 @@ export function index(data: Data) {
       )?.some(
         (t) =>
           t.driver_agent === x.agent &&
-          !(x.topic_order && t.found?.topic_order && x.topic_order !== t.found.topic_order) &&
+          !(x.topic_order && t.found?.topic_order && requestTime(x) !== requestTime(t.found)) &&
           (!x.session || t.session_ref === x.session) &&
           (!t.continuation?.memory ||
             (t.continuation.memory.workspace === x.memory?.workspace &&
@@ -607,13 +621,10 @@ export function index(data: Data) {
         order(a.pause!.at, b.pause!.at),
     )
   const jobs = data.jobs.slice().sort((a, b) => order(a.updated_at, b.updated_at))
-  const jobSeen = (j: Job) =>
-    l.marks.some((m) => m.agent === jobRef(j).agent && m.session === j.id && m.seen === jobStamp(j))
   const sessionJobs = (s: Session) =>
     jobs.filter((j) => j.agent === s.agent && j.sessions.includes(s.id))
   const markOf = (s: Session) => l.marks.find((m) => m.agent === s.agent && m.session === s.id)
   const pinned = (s: Session) => !!markOf(s)?.pinned
-  const seen = (s: Session) => markOf(s)?.seen === stamp(s)
   const explicit = (s: Session, t: Task) => s.agent === t.driver_agent && s.id === t.session_ref
   const manual = new Map<string, Set<Session>>()
   for (const link of l.links) {
@@ -684,6 +695,52 @@ export function index(data: Data) {
       s.multipleTopics = orders ? new Set(orders.values()).size > 1 : true
     }
   }
+  const { duplicates, counterparts, incidents } = findMirrors(data, sessions, [
+    ...recent,
+    ...hidden,
+  ])
+  const overview = recent.filter((t) => !duplicates.has(t.id))
+  type Endpoint = Session | Job
+  const ref = (x: Endpoint) => ('mode' in x ? jobRef(x) : refOf(x))
+  const version = (x: Endpoint) => ('mode' in x ? jobStamp(x) : stamp(x))
+  const saved = (x: Endpoint) => {
+    const r = ref(x)
+    return l.marks.find((m) => m.agent === r.agent && m.session === r.session)?.seen
+  }
+  const runToken = (x: Endpoint) => stable(JSON.stringify([ref(x), version(x)]))
+  // One explicit read covers both exact endpoints even if one client is
+  // temporarily unavailable. Restoring from either side clears the owner.
+  const coveredRuns = new Map<string, ReturnType<typeof ref>>()
+  for (const m of l.marks) {
+    const token = m.seen?.match(/#(hint:[a-f0-9]{16})$/)?.[1]
+    if (token) coveredRuns.set(token, { agent: m.agent, session: m.session })
+  }
+  const readOwner = (x: Endpoint) => {
+    const value = saved(x)
+    if (value) {
+      if (value === version(x) || value.startsWith(version(x) + '#')) return ref(x)
+      if ('mode' in x) {
+        const [, status, at, ok, ...extra] = value.split('|')
+        if (
+          failedRun(x) &&
+          !extra.length &&
+          status === x.status &&
+          at === x.last?.at &&
+          ok === 'false'
+        )
+          return ref(x)
+      } else if (value === timedStamp(x)) return ref(x)
+    }
+    return coveredRuns.size ? coveredRuns.get(runToken(x)) : undefined
+  }
+  const seen = (s: Session) => !!readOwner(s)
+  const jobSeen = (j: Job) => !!readOwner(j)
+  const toggleSeen = (x: Endpoint) => {
+    const owner = readOwner(x)
+    if (owner) return { ...owner, stamp: '' }
+    const peer = incidents.get(x)?.peer
+    return { ...ref(x), stamp: version(x) + (peer ? '#' + runToken(peer) : '') }
+  }
   const taskAgent = (t: Task) => t.driver_agent || l.links.find((m) => m.task === t.id)?.agent
   const inAgent = (t: Task, id: string) =>
     !id ||
@@ -728,6 +785,8 @@ export function index(data: Data) {
     if ((j.status === 'blocked' || j.last?.ok === false) && !jobSeen(j)) {
       alerts.push({
         key: 'j' + JSON.stringify([j.agent, j.id]),
+        incident: incidents.get(j)?.key,
+        reasonKey: failedRun(j) ? jobStamp(j) : undefined,
         kind: jobStatus(j),
         rank: 0,
         what: j.name,
@@ -744,7 +803,11 @@ export function index(data: Data) {
       t.due &&
       /^\d{4}-\d\d-\d\d$/.test(t.due) &&
       +new Date(t.due + 'T23:59:59') < Date.now()
-    if (t.status !== 'done' && (t.conflict || t.blocked || t.status === 'review' || overdue)) {
+    const asksUser = !t.pause && waitingOnUser(t) && ['todo', 'doing'].includes(t.status)
+    if (
+      t.status !== 'done' &&
+      (t.conflict || t.blocked || t.status === 'review' || overdue || asksUser)
+    ) {
       alerts.push({
         key: 't' + t.id,
         kind: t.conflict
@@ -753,7 +816,9 @@ export function index(data: Data) {
             ? '已阻塞'
             : t.status === 'review'
               ? '待验收'
-              : '已逾期',
+              : overdue
+                ? '已逾期'
+                : '需要你确认',
         rank: t.blocked ? 0 : 2,
         historical: t.conflict?.every((e) => e.historical === true),
         reasonKey: t.conflict
@@ -772,7 +837,9 @@ export function index(data: Data) {
     if ((s.state === 'waiting' || s.state === 'failed' || finished) && !seen(s))
       alerts.push({
         key: 's' + sessionKey(s),
+        incident: incidents.get(s)?.key,
         kind: stateNames[s.state],
+        reasonKey: s.state === 'waiting' || s.state === 'failed' ? stamp(s) : undefined,
         what: itemTitle(s),
         why: s.detail,
         agent: s.agent,
@@ -869,6 +936,9 @@ export function index(data: Data) {
     hidden,
     jobs,
     jobSeen,
+    toggleSeen,
+    counterparts,
+    overview,
     sessionJobs,
     h,
     agents,

@@ -21,6 +21,7 @@ from threading import Thread
 from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
+from smoke_bridge import prepare_stub
 from smoke_codex import Hub, snapshot
 from smoke_desk import BIN, HOST, port
 
@@ -161,7 +162,7 @@ def exercise(page, url, home, turn):
         row = page.locator(".sessionRow").filter(has_text=name)
         expect(row.locator(".rowTitle strong")).to_have_text(old)
     assert snapshot(home) == original, "Reading the initial client profiles changed source files"
-    print("PASS eight offline client icons and automatic discovery with an older Hub")
+    print("PASS eight offline client icons and automatic discovery with a minimal paired Hub")
 
     turn(1)
     turn(2)
@@ -184,7 +185,41 @@ def exercise(page, url, home, turn):
         expect(sheet).to_have_count(0)
     print("PASS new topics, history, short follow-ups, original IDs and resume commands")
 
+    # This preview deliberately lacks native privileges. Serve only this
+    # disposable UI fixture to test policy choices, counts and confirmation.
+    info = dict(policy=dict(auto_dedup=True, auto_prune=False, auto_scan=False, days=90, revision="r1"),
+                stats=dict(deduplicated=3, shared=1, snapshots=5, bodies=4, stored_bytes=8192,
+                           saved_bytes=2048, reusable_bytes=3145728), eligible=2, selection="test", removed=0)
+    def policy(route):
+        body = route.request.post_data_json
+        if body["action"] == "save":
+            info["policy"].update({k:body[k] for k in info["policy"]})
+        elif body["action"] == "purge":
+            assert body["confirmed"] and body["selection"] == info["selection"]
+            info.update(removed=2, eligible=0)
+        else:
+            assert body["action"] == "query"
+        route.fulfill(json=info)
+    page.route("**/desk/memory-policy", policy)
     sidebar.get_by_title("记忆库", exact=True).click()
+    settings = page.locator(".snapshotSettings")
+    settings.locator("summary").click()
+    expect(settings).to_contain_text("5 份快照保存了 4 份正文")
+    expect(settings).to_contain_text("共占 8.0 KiB")
+    expect(settings).to_contain_text("节省了 2.0 KiB")
+    expect(settings).to_contain_text("3.0 MiB 可供新数据复用")
+    expect(settings.get_by_label("自动清理连续重复的快照")).to_be_checked()
+    expect(settings.get_by_label("自动清理过期的不同版本")).not_to_be_checked()
+    settings.get_by_label("历史保留期").select_option("180")
+    settings.get_by_text("保存设置", exact=True).click()
+    settings.get_by_text("清理旧快照（2）", exact=True).click()
+    settings.get_by_text("取消", exact=True).click()
+    assert info["eligible"] == 2 and info["policy"]["days"] == 180
+    settings.get_by_text("清理旧快照（2）", exact=True).click()
+    settings.get_by_text("确认删除", exact=True).click()
+    expect(settings.get_by_text("清理旧快照（0）", exact=True)).to_be_disabled()
+    settings.locator("summary").click()
+    print("PASS memory policy UI defaults, storage savings, cancellation and explicit cleanup")
     for name in CLIENTS:
         expect(page.locator(".docRow strong").filter(has_text=name + " 合成记忆")).to_have_count(1)
     assert snapshot(home) == updated, "Trellis modified source files or created SQLite sidecars"
@@ -229,6 +264,7 @@ def main():
         shutil.copy2(args.bin_dir / exe.name, exe)
         shutil.copy2(args.bin_dir / "WebView2Loader.dll", root)
         stub = stack.enter_context(ThreadingHTTPServer((HOST, 0), OldHub))
+        prepare_stub(stub, root / "data")
         Thread(target=stub.serve_forever, daemon=True).start()
         stack.callback(stub.shutdown)
         ui = port()

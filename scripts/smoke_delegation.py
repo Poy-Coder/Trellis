@@ -21,8 +21,8 @@ def main():
         for name in ('trellis.exe', 'WebView2Loader.dll', 'hubd.exe'):
             shutil.copyfile(args.bin_dir / name, root / name)
         hub = port()
-        base = stack.enter_context(service(root, 'hubd.exe', hub, '--port', hub))
-        files = [root / name for name in ('打包测试.tmp', '编译.log', '交付包.zip', '共用.log', '安装脚本.ps1')]
+        base = stack.enter_context(service(root, 'hubd.exe', hub, '--port', hub, admin=True))
+        files = [root / name for name in ('task-1.tmp', 'disk-usage.log', '交付包.zip', '共用.log', '安装脚本.ps1')]
         originals = {file: bytes([i]) * (1200 + 100 * i) for i, file in enumerate(files)}
         for file, content in originals.items():
             file.write_bytes(content)
@@ -52,7 +52,7 @@ def main():
         page.locator('.sidebar').get_by_title('产物与清理', exact=True).click()
         drawers = page.locator('.afDrawer')
         expect(drawers).to_have_count(3)
-        drawer = drawers.filter(has_text='打包测试.tmp')
+        drawer = drawers.filter(has_text='task-1.tmp')
         head = drawer.locator('.afDrawerHead')
         expect(head).to_contain_text('清理候选 2')
         expect(head).to_contain_text('保留 1')
@@ -71,7 +71,7 @@ def main():
             page.set_viewport_size({'width': 1360, 'height': 1020})
             page.add_style_tag(content='.afFile small{visibility:hidden}')
             page.screenshot(path=str(args.screenshot))
-        log = drawer.locator('.afEntry').filter(has_text='编译.log')
+        log = drawer.locator('.afEntry').filter(has_text='disk-usage.log')
         log.locator('.afMeta').click()
         log.get_by_role('button', name='保留此文件').click()
         expect(head).to_contain_text('清理候选 1')
@@ -134,12 +134,13 @@ def main():
 
         check = open_review()
         check.get_by_role('button', name='退回未核实项').click()
-        check.get_by_label('决定依据').fill('请确认另一份文件是否仍被使用')
+        check.get_by_label('决定依据').fill('请确认「另一份文件」是否仍被使用')
         check.get_by_role('button', name='确认退回补充').click()
         expect(check).to_contain_text('待接手')
         second = call('claim_task', claims)['task']
         assert first['claim_id'] != second['claim_id']
         assert keep['id'] not in second['instruction'] and retry['id'] in second['instruction']
+        assert r'\u300C另一份文件\u300D' in second['instruction'] and '「另一份文件」' not in second['instruction']
         follow = call('report_progress', {
             **claims, 'status':'done', 'claim_id':second['claim_id'], 'summary':'核对完成，均需保留',
             'outcomes':[{'id':retry['id'],'result':'kept'}],

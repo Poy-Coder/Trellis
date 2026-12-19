@@ -130,7 +130,6 @@ export type Order = {
   updated_at: string
   restores?: string
   attempt?: number
-  claim_id?: string
   reported_at?: string
   returned?: string
   decision?: string

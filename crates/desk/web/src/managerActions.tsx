@@ -47,7 +47,7 @@ function propose(d: Desk, scope: string, call: ToolCall): Result {
     .trim()
     .toLowerCase()
   const byId = d.agents.find((a) => a.id.toLowerCase() === agent && (!scope || a.id === scope))
-  const matches = d.recent.filter((t) => {
+  const matches = (scope || agent ? d.recent : d.overview).filter((t) => {
     const id = d.taskAgent(t)
     return (
       (!scope || id === scope) &&
@@ -177,33 +177,34 @@ export function localQuestion(d: Desk, scope: string, question: string, last?: P
     )
     .sort((a, b) => b.name.length - a.name.length)[0]
   const tracking =
-    /需要我(?:来)?(?:介入|确认|拍板|决定|验收|处理)|等我(?:确认|拍板|验收)|要我介入|哪些变化要看/.test(
+    /(?:(?:需要?|要|等(?:待)?|待|由|让)(?:我|本人)|我(?:还)?(?:需要?|要|得|该))(?:亲自|先|来)?(?:确认|拍板|决定|验收|回复|授权|批准|选|审批|签字)/.test(
       intent,
     )
-      ? 'intervene'
-      : /约定|承诺|没落实|未落实|还没做|之前定了|说好|在盯|盯着|跟进哪些/.test(intent) &&
-          !/记忆|如何回|为什么|之前的决定/.test(intent)
-        ? 'promises'
-        : /项目.*(?:跟进|进度|进展|概况|情况|会话|串|做到哪)|跨会话|不同会话|按项目|同一(?:个)?项目/.test(
-              intent,
-            ) ||
-            (project && !selected && /进度|进展|做到哪|会话|继续做什么/.test(intent))
-          ? 'projects'
-          : ''
+      ? 'decisions'
+      : /需要我(?:来)?(?:介入|处理)|要我介入|哪些变化要看/.test(intent)
+        ? 'intervene'
+        : /约定|承诺|没落实|未落实|还没做|之前定了|说好|在盯|盯着|跟进哪些/.test(intent) &&
+            !/记忆|如何回|为什么|之前的决定/.test(intent)
+          ? 'promises'
+          : /项目.*(?:跟进|进度|进展|概况|情况|会话|串|做到哪)|跨会话|不同会话|按项目|同一(?:个)?项目/.test(
+                intent,
+              ) ||
+              (project && !selected && /进度|进展|做到哪|会话|继续做什么/.test(intent))
+            ? 'projects'
+            : ''
   if (tracking) {
     const query = keyword || project?.name
     const result = tool('analyze_progress', { focus: tracking, query, period })
-    if (result.items.length && tracking !== 'intervene' && period === 'all')
+    if (result.items.length && ['projects', 'promises'].includes(tracking) && period === 'all')
       result.outline = projectOutline(d, scope, agent?.id, query)
     return result
   }
   if (/并行|同时(做|启动|进行|推进)|分头|并发|分开做/.test(intent))
     return tool('analyze_progress', { focus: 'parallel', query: quoted, period: 'all' })
-  if (
-    /等谁|在等什么|需要等|还要等|等别人|等对方|哪些依赖|哪些前置|卡在哪|卡在什么|还缺什么|受制于/.test(
-      intent,
-    )
-  )
+  const external = intent.match(/等待?(客户|供应商|同事|上游|甲方|乙方|财务|法务|合作方|第三方)/)
+  if (external || /等待?(?:别人|外部|对方|反馈)/.test(intent))
+    return tool('analyze_progress', { focus: 'feedback', query: quoted || external?.[1], period })
+  if (/等谁|在等什么|需要等|还要等|哪些依赖|哪些前置|卡在哪|卡在什么|还缺什么|受制于/.test(intent))
     return tool('analyze_progress', { focus: 'waiting', query: quoted, period: 'all' })
   const next =
     /先做|先看|先处理|该做什么|做哪[个项]|优先处理|排个序|安排一下|从哪开始|下一件|接下来做|接着做什么|工作顺序/.test(

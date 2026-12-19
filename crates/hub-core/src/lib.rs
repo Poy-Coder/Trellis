@@ -475,16 +475,12 @@ pub struct AssistantChatRequest {
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
     pub enable_tools: bool,
-    /// 是否允许助手直接创建/修改/移动任务（默认允许）；关闭后只能读取并用 propose_task 进收件箱。
-    #[serde(default = "default_true")]
+    /// 旧版请求的兼容字段。Hub 不再接受模型直接写入。
+    #[serde(default)]
     pub allow_writes: bool,
     /// 当前选中的工作区；仅用于新任务默认归属与系统提示中的「当前工作区」标记，不裁剪可见数据。
     #[serde(default)]
     pub project_id: Option<String>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

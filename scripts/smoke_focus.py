@@ -2,6 +2,7 @@
 
 import argparse
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
@@ -173,6 +174,111 @@ def exercise(page, folder, screenshots):
         if width == 860:
             capture("narrow")
     print("PASS scoped assistant follow-ups and responsive layout")
+    # External feedback stays accessible without a decision prompt. A heartbeat
+    # keeps the read mark, but an identical question in a later round returns.
+    go("待处理")
+    external = "等财务提供数据"
+    prompt = "请确认本期收款口径？"
+    extra = ("--name", "对账助理", "--title", "汇总回款明细", "--task-id", "receipts",
+             "--task-title", "汇总回款明细", "--task-status", "doing")
+
+    def update(state, text, blocked="false"):
+        feed(folder, "receipts", state, *extra, "--detail", text, "--task-blocked", blocked)
+        with page.expect_response("**/desk/state"):
+            page.locator(".sync").click()
+
+    update("waiting", external, "true")
+    expect(page.locator(".signalRow").filter(has_text=external)).to_have_count(0)
+    page.get_by_text("等待反馈 1", exact=True).click()
+    expect(page.locator(".alertRow").filter(has_text=external)).to_have_count(1)
+    capture("feedback")
+    go("管理助手")
+    page.get_by_label("助手范围").select_option("receipts")
+    expect(ask("我需要确认什么？")).to_contain_text("没有明确等你回复或决定")
+    expect(ask("哪些在等财务提供资料？")).to_contain_text(external)
+    go("待处理")
+    update("waiting", prompt)
+    page.locator(".filters").get_by_text(re.compile("^等我决定 ")).click()
+    replay = page.locator(".alertRow").filter(has_text=prompt)
+    expect(replay).to_have_count(1)
+    replay.click()
+    button("已看过，移出待处理").click()
+    dialog.get_by_title("关闭", exact=True).click()
+    expect(replay).to_have_count(0)
+    update("waiting", prompt)
+    expect(replay).to_have_count(0)
+    update("active", "继续查账")
+    update("waiting", prompt)
+    expect(replay).to_have_count(1)
+    update("idle", "等待新记录")
+    print("PASS feedback, decisions, acknowledged question heartbeat and a distinct later round")
+    # The demo adapter never reads actual SDK conversations. Exercise the view
+    # with the two adapter outputs for one run, using only invented labels.
+    start = datetime.now(timezone.utc) - timedelta(minutes=4)
+    session = "91a04745-1a69-41e6-92dd-30c71ca45509"
+    titles = ["合计预算金额", "对照预算明细", "汇总预算差额"]
+    finished = False
+
+    def at(ms):
+        return (start + timedelta(milliseconds=ms)).isoformat(timespec="milliseconds")
+
+    def add_sources(route):
+        original = route.fetch()
+        snapshot = original.json()
+        for i, agent in enumerate(["myagents", "claude-code"]):
+            snapshot["sessions"].append(dict(
+                agent=agent, id=session, title="预算差异复核", shared_sdk=not i, workspace="D:/Budget",
+                state="done" if finished else "failed", updated_at=at(60000 + i * 2537),
+                detail="本轮已结束" if finished else ["最近一轮出现错误", "本轮请求失败"][i],
+            ))
+            for n, title in enumerate(titles):
+                snapshot["extracted"].append(dict(
+                    agent=agent, session=session, key=f"request-{n}", title=title,
+                    topic_order=100 * i + n + 1, status="", source="用户请求", blocked=False,
+                    updated_at=at(10000 * n + 42 * i),
+                ))
+        route.fulfill(response=original, json=snapshot)
+
+    def refresh_sources():
+        with page.expect_response("**/desk/state"):
+            page.locator(".sync").click()
+
+    page.route("**/desk/state", add_sources)
+    page.set_viewport_size({"width": 860, "height": 740})
+    refresh_sources()
+    page.locator(".filters").get_by_text("全部", exact=True).click()
+    incident = page.locator(".signalRow").filter(has_text=titles[-1])
+    expect(incident).to_have_count(1)
+    expect(incident).to_contain_text("同一次执行")
+    choose = page.get_by_label("选择 Agent", exact=True)
+    for agent in ("myagents", "claude-code"):
+        choose.select_option(agent)
+        expect(incident).to_have_count(1)
+        expect(incident).not_to_contain_text("同一次执行")
+    choose.select_option("")
+    incident.locator(".alertRow").click()
+    button("已看过，移出待处理").click()
+    dialog.get_by_title("关闭", exact=True).click()
+    expect(incident).to_have_count(0)
+    finished = True
+    refresh_sources()
+    go("继续工作")
+    card_group = page.locator(".resumeEntry").filter(has_text=titles[-1])
+    expect(card_group).to_have_count(1)
+    expect(card_group).to_contain_text("同一请求")
+    group = card_group.locator(".relatedRequests")
+    group.locator("summary").click()
+    expect(group).to_contain_text("另有 2 条")
+    expect(group.get_by_text(titles[0], exact=True)).to_be_visible()
+    card_group.scroll_into_view_if_needed()
+    capture("linked")
+    page.locator(".resumeFilter .tabs").get_by_text(re.compile("^待确认 ")).click()
+    for title in titles:
+        expect(page.locator(".resumeTitle").filter(has_text=title)).to_have_count(1)
+    expect(page.locator(".relatedRequests")).to_have_count(0)
+    page.unroute("**/desk/state", add_sources)
+    refresh_sources()
+    print("PASS shared failure, source filters, read once, grouped preview and individual requests")
     # Advance the page clock without waiting for the desktop's 15-second
     # poll. A quiet period should expire even if a scan never returns.
     page.clock.install()

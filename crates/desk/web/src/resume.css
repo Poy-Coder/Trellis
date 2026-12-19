@@ -75,6 +75,27 @@
   color: #626d81;
   font-size: 13px;
 }
+.mirrorLink {
+  align-self: flex-start;
+  font-size: 12px;
+  margin-top: 8px;
+}
+.relatedRequests {
+  font-size: 13px;
+  margin: 0 0 12px;
+}
+.relatedRequests summary {
+  color: #5145cc;
+  cursor: pointer;
+}
+.relatedRequests .line {
+  margin-top: 10px;
+  align-items: flex-start;
+}
+.relatedRequests .line > button {
+  text-align: left;
+  overflow-wrap: anywhere;
+}
 .resumeMeta {
   overflow: hidden;
   color: var(--muted);

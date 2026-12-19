@@ -1,0 +1,19 @@
+[package]
+name = "trellis-local"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rusqlite = { version = "0.44", features = ["bundled"] }
+sha2.workspace = true
+hmac = "0.12"
+http = "1"
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security_Cryptography"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

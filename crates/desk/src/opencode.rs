@@ -6,13 +6,11 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection};
 use std::{
     collections::HashSet,
-    env, fs,
-    hash::{DefaultHasher, Hash, Hasher},
-    path::{Component, Path, PathBuf},
-    time::Duration,
+    env,
+    path::{Path, PathBuf},
 };
 
 type Work = (Vec<Session>, Vec<Extracted>);
@@ -34,91 +32,13 @@ pub fn scan() -> Result<Work> {
     })
 }
 
-fn regular(path: &Path, directory: bool) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-        Ok(meta) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                ensure!(meta.file_attributes() & 0x400 == 0, "不支持重解析点");
-            }
-            ensure!(
-                if directory {
-                    meta.is_dir()
-                } else {
-                    meta.is_file()
-                },
-                "不是常规路径"
-            );
-            Ok(true)
-        }
-    }
-}
+pub(crate) use trellis_local::storage::open_local;
 
 fn read_at(path: &Path) -> Result<Work> {
     match open_local(path)? {
         Some(db) => read(&db),
         None => Ok(Work::default()),
     }
-}
-
-/// Read an existing local SQLite snapshot without creating files in the client.
-pub(crate) fn open_local(path: &Path) -> Result<Option<Connection>> {
-    ensure!(
-        path.is_absolute() && !path.components().any(|p| p == Component::ParentDir),
-        "无效路径"
-    );
-    let file = path.to_str().context("无效路径")?;
-    #[cfg(windows)]
-    let file = file.replace('\\', "/");
-    ensure!(!file.starts_with("//"), "只支持本机路径");
-    for parent in path
-        .ancestors()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .filter(|p| p.is_absolute())
-    {
-        if !regular(parent, true)? {
-            return Ok(None);
-        }
-    }
-    if !regular(path, false)? {
-        return Ok(None);
-    }
-    let sidecar = |suffix: &str| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        regular(Path::new(&name), false)
-    };
-    let wal = sidecar("-wal")?;
-    let shm = sidecar("-shm")?;
-    sidecar("-journal")?;
-    // Follow committed WAL rows only when SQLite's files already exist.
-    // Without them immutable mode prevents a reader from creating sidecars.
-    let mode = if wal && shm {
-        "mode=ro"
-    } else {
-        "mode=ro&immutable=1"
-    };
-    let encoded = file
-        .replace('%', "%25")
-        .replace('?', "%3F")
-        .replace('#', "%23");
-    let db = Connection::open_with_flags(
-        format!("file:{encoded}?{mode}"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    db.busy_timeout(Duration::from_millis(200))?;
-    db.execute_batch(
-        "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; BEGIN;",
-    )?;
-    Ok(Some(db))
 }
 
 fn stamp(ms: i64) -> Option<String> {
@@ -202,6 +122,7 @@ fn read(db: &Connection) -> Result<Work> {
             workspace: row.get(2).unwrap_or_default(),
             updated_at,
             messages: None,
+            hints: Default::default(),
         };
         if sessions.len() < 50 {
             let revert = row.get::<_, Option<String>>(7)?;
@@ -249,12 +170,10 @@ impl Tasks<'_> {
             }
             return;
         }
-        let mut h = DefaultHasher::new();
-        title.hash(&mut h);
         self.rows.push(Extracted {
             agent: "opencode".into(),
             session: self.session.id.clone(),
-            key: format!("item-{:016x}", h.finish()),
+            key: format!("item-{:016x}", crate::identity::text(&title)),
             title,
             status: status.into(),
             blocked: false,
@@ -401,6 +320,7 @@ impl Tasks<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const V1: &str = r#"
         CREATE TABLE session(id TEXT, title TEXT, directory TEXT, time_updated INTEGER, parent_id TEXT, time_archived INTEGER);

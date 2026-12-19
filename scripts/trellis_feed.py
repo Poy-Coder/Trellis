@@ -5,6 +5,7 @@ import json
 import os
 import re
 import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -99,12 +100,19 @@ def update(data, args):
     if session is None:
         session = {"id": args.session}
         data["sessions"].append(session)
+    previous = session.get("state"), session.get("detail"), session.get("messages")
     if session.get("state") != args.state:
         session["detail"] = ""
     session.update(updated_at=now, state=args.state)
     for key in ("title", "workspace", "messages", "detail"):
         if getattr(args, key) is not None:
             session[key] = getattr(args, key)
+    if args.state != "waiting":
+        session.pop("question_id", None)
+    elif args.question_id:
+        session["question_id"] = args.question_id
+    elif not session.get("question_id") or previous != (args.state, session.get("detail"), session.get("messages")):
+        session["question_id"] = uuid.uuid4().hex
     if not isinstance(session.get("title"), str) or not session["title"].strip():
         raise ValueError("新增会话时必须提供非空 --title")
     if args.task_id is not None:
@@ -157,6 +165,7 @@ def main():
     parser.add_argument("--title", help="会话标题，新增时必填")
     parser.add_argument("--state", required=True, choices=STATES)
     parser.add_argument("--detail", help="简短说明本次进展或待确认事项")
+    parser.add_argument("--question-id", help="本轮等待的问题编号，同一问题重复上报时保持不变")
     parser.add_argument("--workspace", help="工作区名称或路径")
     parser.add_argument("--messages", type=int, help="消息总数")
     parser.add_argument("--task-id", action="append", help="会话内的任务 ID，每次更新一个任务")
@@ -177,6 +186,10 @@ def main():
         parser.error("会话 ID 须为 1 至 1024 字节，首尾不能有空白")
     if args.messages is not None and not 0 <= args.messages < 2**64:
         parser.error("消息总数应为非负 64 位整数")
+    if args.question_id is not None and (
+        args.state != "waiting" or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", args.question_id)
+    ):
+        parser.error("仅 waiting 可指定问题编号，长度 1 至 128，允许英文字母、数字和 _ . : -")
     for field in ("task_id", "task_title", "task_status", "task_blocked"):
         values = getattr(args, field)
         if values is not None:

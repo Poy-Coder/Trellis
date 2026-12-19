@@ -1,5 +1,7 @@
 # Personal data, local configuration and build tools
 /data/
+.hub-*.session
+.hub-*.tmp
 /.tools/
 /.cargo/config
 /.cargo/config.toml

@@ -19,7 +19,7 @@ import {
 } from 'lucide-react'
 import { age, time, useDesk, lanes, type Task, type Panel, type Desk } from './store'
 import { AlertRow, Empty, Logo } from './common'
-import { choices, describe, instruction, type Signal, type Timer } from './attention'
+import { choices, describe, instruction, scopedSignals, type Signal, type Timer } from './attention'
 import { checkpoint, questionClue, safe } from './recall'
 import { localDay, memoryRef } from './upkeepModel'
 
@@ -138,6 +138,7 @@ export function SignalRow({ group, tab }: { group: Signal; tab: string }) {
             {!group.later && <Acknowledge id={main.followUp} reason={main.reasonKey} />}
             {rest.map((a) => (
               <button key={a.key} onClick={() => d.open(a.panel)} title={a.why}>
+                {a.incident && '同一次执行 · ' + d.agentName(a.agent) + ' · '}
                 {a.kind}
                 {a.what !== main.what && ' · ' + a.what}
               </button>
@@ -173,7 +174,7 @@ export function NextUp({ scope = '', assistant = false }: { scope?: string; assi
         : undefined,
     [d, choice, scope, assistant],
   )
-  const later = d.plan.later.filter((g) => !scope || g.primary.agent === scope).length
+  const later = scopedSignals(d.plan.later, scope).length
   if (!choice)
     return (
       <section className="nextUp box clearNext">

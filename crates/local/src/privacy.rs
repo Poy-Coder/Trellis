@@ -1,0 +1,198 @@
+//! Conservative display and storage policy. Task candidates are rejected as
+//! units; for memory, retain independent safe lines and mark omissions.
+pub const HIDDEN: &str = "〔已隐藏敏感内容〕";
+pub const CODE: &str = "〔已省略代码块〕";
+
+fn token(word: &str) -> bool {
+    let s = word.trim_matches('/');
+    if s.len() < 8 {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if [
+        "sk-",
+        "sk_",
+        "ghp_",
+        "github_pat_",
+        "gho_",
+        "ghs_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "aiza",
+        "akia",
+        "asia",
+        "th_",
+        "hf_",
+        "eyj",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix) && (s.len() > 12 || *prefix == "sk-"))
+    {
+        return true;
+    }
+    if s.len() < 28 {
+        return false;
+    }
+    // Keep ordinary UUIDs and URLs/paths out of the opaque-token heuristic.
+    if s.len() == 36
+        && [8, 13, 18, 23].iter().all(|i| s.as_bytes()[*i] == b'-')
+        && uuid::Uuid::try_parse(s).is_ok()
+    {
+        return false;
+    }
+    let digits = s.bytes().any(|b| b.is_ascii_digit());
+    if s.len() >= 32 && digits && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    let mixed =
+        s.bytes().any(|b| b.is_ascii_uppercase()) && s.bytes().any(|b| b.is_ascii_lowercase());
+    mixed
+        && (digits || s.len() >= 40)
+        && s.bytes()
+            .filter(|b| matches!(b, b'/' | b'-' | b'_'))
+            .count()
+            <= 4
+}
+
+pub fn sensitive(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "api_key",
+        "api-key",
+        "api key",
+        "apikey",
+        "bearer ",
+        "password",
+        "secret",
+        "token=",
+        "token =",
+        "token:",
+        "token\":",
+        "token':",
+        "密钥",
+        "密码",
+        "口令",
+        "验证码",
+        "authorization:",
+        "authorization=",
+        "private key",
+        "private_key",
+        "access_token",
+        "access_key",
+        "-----begin",
+        "cookie:",
+        "set-cookie:",
+        "<environment_context>",
+        "<system",
+        "<instructions",
+        "<turn_",
+        "<developer",
+        "<user_",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '+' | '/'))
+            .any(token)
+}
+
+pub fn safe_text(text: &str) -> bool {
+    !sensitive(text) && !text.contains("\x60\x60\x60") && !text.contains("~~~")
+}
+
+/// Single-line fields copied from a client or supplied for an order. This
+/// decision must be identical where a file is selected and where it is queued.
+pub fn order_field(s: &str, limit: usize) -> bool {
+    !s.trim().is_empty()
+        && s.chars().count() <= limit
+        && safe_text(s)
+        && !s.contains(['\\', '/', '@', '<', '>'])
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(c,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' |
+            '\u{2066}'..='\u{2069}' | '\u{feff}')
+        })
+}
+
+pub fn scrub(text: &str) -> String {
+    let mut fence: Option<&str> = None;
+    let mut block = false;
+    let mut following = false;
+    let mut out = String::with_capacity(text.len());
+    for raw in text.split_inclusive('\n') {
+        let line = raw.trim();
+        if block {
+            if line.to_ascii_lowercase().contains("-----end ") {
+                block = false;
+            }
+            continue;
+        }
+        if let Some(end) = fence {
+            if line.starts_with(end) {
+                fence = None;
+            }
+            continue;
+        }
+        let start = ["\x60\x60\x60", "~~~"]
+            .into_iter()
+            .find(|f| line.starts_with(f));
+        let hidden = if let Some(marker) = start {
+            if !line[marker.len()..].contains(marker) {
+                fence = Some(marker);
+            }
+            CODE
+        } else if line.to_ascii_lowercase().contains("-----begin ") {
+            block = !line.to_ascii_lowercase().contains("-----end ");
+            HIDDEN
+        } else if following || !safe_text(line) {
+            following = (!line.is_empty() && line.ends_with([':', '：', '=']))
+                || (following && line.is_empty());
+            HIDDEN
+        } else {
+            out.push_str(raw);
+            continue;
+        };
+        out.push_str(hidden);
+        if raw.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn order_names_treat_prefixes_as_tokens_and_reject_control_fields() {
+        for name in ["disk-usage.log", "task-1.tmp", "成果「草案」.md"] {
+            assert!(order_field(name, 120));
+        }
+        for name in [
+            "sk-example",
+            "x@y",
+            "a/b",
+            "a\nb",
+            "a\u{202e}b",
+            "a\u{2028}b",
+        ] {
+            assert!(!order_field(name, 120));
+        }
+    }
+
+    #[test]
+    fn memory_redacts_only_affected_sections() {
+        let sample="安排评审\n密码：\n演示内容\n\x60\x60\x60rs\nlet x=0;\n\x60\x60\x60\n保留结论\n-----BEGIN PRIVATE KEY-----\nexample\n-----END PRIVATE KEY-----\n跟进";
+        let clean = scrub(sample);
+        assert_eq!(
+            clean,
+            format!("安排评审\n{HIDDEN}\n{HIDDEN}\n{CODE}\n保留结论\n{HIDDEN}\n跟进")
+        );
+        assert_eq!(scrub(&clean), clean);
+        assert!(!safe_text("下一步\nDemo1234Mixed5678Example9012Content"));
+        assert!(!safe_text("测试 ghp_onlyAnExample"));
+        assert!(safe_text("0198b9bc-89c6-4c1b-a536-a3664629e64e"));
+    }
+}

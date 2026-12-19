@@ -1,13 +1,16 @@
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
+#[path = "memory_io.rs"]
+pub(crate) mod transfer;
 use hub_core::{InboxItem, MemoryDoc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
+use trellis_local::{
+    privacy::{self, scrub},
+    storage,
+};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FILES_PER_SOURCE: usize = 1200;
@@ -15,6 +18,7 @@ const MAX_FILES_PER_SOURCE: usize = 1200;
 #[derive(Debug, Clone)]
 pub struct ScanSummary {
     pub new_docs: usize,
+    pub unreadable: usize,
     pub workspaces: usize,
     pub message: String,
 }
@@ -27,7 +31,7 @@ pub struct MemoryPack {
     pub documents: Vec<PackDocument>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PackDocument {
     pub source_id: String,
     pub workspace: String,
@@ -53,8 +57,6 @@ pub struct ImportSummary {
 #[derive(Debug, Clone)]
 pub struct RestoreSummary {
     pub written: usize,
-    pub backed_up: usize,
-    pub unchanged: usize,
     pub skipped: usize,
     pub files: Vec<String>,
     pub target: String,
@@ -87,33 +89,18 @@ pub fn pack_from_docs(docs: &[MemoryDoc]) -> MemoryPack {
     }
 }
 
-/// Import a pack into the vault as immutable snapshots. Unknown sources are
-/// skipped, every SHA-256 is verified, and unchanged content is not
-/// duplicated. The caller's existing source files are never touched.
-pub fn import_pack_file(conn: &mut Connection, path: &Path) -> Result<ImportSummary> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("无法读取记忆包：{}", path.display()))?;
-    let pack: MemoryPack = serde_json::from_str(&text)
-        .with_context(|| "记忆包不是有效的 Trellis JSON 文件")?;
-    if pack.format != "trellis-memory-pack" {
-        bail!("不是 Trellis 记忆包（format 不匹配）");
-    }
-    if pack.version != 1 {
-        bail!("不支持的记忆包版本：{}", pack.version);
-    }
+/// Only validated documents reach the write lock. One failed row rolls back the batch.
+pub fn import_pack(db: &mut Connection, pack: &MemoryPack) -> Result<ImportSummary> {
+    let tx = db.transaction()?;
+    let conn = &*tx;
     let known_sources: HashSet<String> = conn
         .prepare("SELECT id FROM memory_sources")?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<HashSet<_>>>()?;
     let mut new_docs = 0usize;
     for document in &pack.documents {
-        if !known_sources.contains(&document.source_id) || document.rel_path.trim().is_empty() {
-            continue;
-        }
-        let digest = Sha256::digest(document.content.as_bytes());
-        let actual_sha = format!("{digest:x}");
-        if !document.sha256.is_empty() && !document.sha256.eq_ignore_ascii_case(&actual_sha) {
-            bail!("记忆包校验失败：{}", document.title);
+        if !known_sources.contains(&document.source_id) {
+            bail!("记忆包包含未登记的来源");
         }
         let candidate = Candidate {
             workspace: if document.workspace.is_empty() {
@@ -137,7 +124,7 @@ pub fn import_pack_file(conn: &mut Connection, path: &Path) -> Result<ImportSumm
             content: document.content.clone(),
             tags: document.tags.clone(),
         };
-        if ingest_candidate(conn, &document.source_id, &candidate)? {
+        if ingest_candidate(conn, &document.source_id, candidate)? {
             new_docs += 1;
         }
     }
@@ -150,6 +137,7 @@ pub fn import_pack_file(conn: &mut Connection, path: &Path) -> Result<ImportSumm
             format!("{documents} in pack, {new_docs} new snapshots")
         ],
     )?;
+    tx.commit()?;
     let message = if new_docs == 0 {
         format!("记忆包已读取：{documents} 条，均已在仓库中")
     } else {
@@ -163,7 +151,11 @@ pub fn import_pack_file(conn: &mut Connection, path: &Path) -> Result<ImportSumm
 }
 
 pub(crate) fn refresh_counts(conn: &Connection) -> Result<()> {
-    for source_id in ["myagents", "dsh", "codex", "assistant", "claude-code", "gemini-cli", "opencode", "workbuddy"] {
+    for source_id in trellis_local::MCP_CLIENTS
+        .iter()
+        .copied()
+        .chain(["assistant"])
+    {
         let count = latest_count(conn, source_id)?;
         conn.execute(
             "UPDATE memory_sources SET snapshot_count = ?1 WHERE id = ?2",
@@ -178,7 +170,7 @@ pub(crate) fn refresh_counts(conn: &Connection) -> Result<()> {
 /// that arrive through MCP rather than from memory files on disk.
 pub fn ingest_inbox_memory(conn: &Connection, item: &InboxItem) -> Result<bool> {
     let (source_id, agent_name) = match item.agent_id.as_str() {
-        "myagents" | "dsh" | "codex" | "claude-code" | "gemini-cli" | "opencode" | "workbuddy" => {
+        id if trellis_local::supports_mcp(id) => {
             let name: Option<String> = conn
                 .query_row(
                     "SELECT name FROM agents WHERE id = ?1",
@@ -201,7 +193,7 @@ pub fn ingest_inbox_memory(conn: &Connection, item: &InboxItem) -> Result<bool> 
             )?;
             ("assistant".to_string(), "内嵌助手".to_string())
         }
-        _ => ("dsh".to_string(), item.agent_id.clone()),
+        _ => bail!("未登记的记忆来源，无法采纳"),
     };
     let mut content = format!("# {}\n\n{}\n", item.title, item.summary);
     if let Some(detail) = &item.detail {
@@ -233,7 +225,7 @@ pub fn ingest_inbox_memory(conn: &Connection, item: &InboxItem) -> Result<bool> 
         content,
         tags: vec![agent_name, "Hub 收件箱".into()],
     };
-    let inserted = ingest_candidate(conn, &source_id, &candidate)?;
+    let inserted = ingest_candidate(conn, &source_id, candidate)?;
     if source_id == "dsh" {
         conn.execute(
             "UPDATE memory_sources SET workspace = 'DSH 记忆收件箱', note = 'Agent 提交记忆 · 只读派生快照' WHERE id = 'dsh'",
@@ -281,12 +273,13 @@ pub fn ensure_sources(conn: &Connection) -> Result<()> {
             params![id, name, kind, workspace, accent, note, ord],
         )?;
     }
-    conn.execute(
-        "INSERT OR IGNORE INTO memory_sources (id, name, kind, workspace, accent, snapshot_count, note, ord)
-         SELECT id, name, 'MCP 提交', 'Hub 收件箱', accent, 0, '采纳后保存记忆快照', ord + 1
-         FROM agents WHERE id IN ('claude-code','gemini-cli','opencode','workbuddy')",
-        [],
-    )?;
+    for id in trellis_local::MCP_CLIENTS {
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_sources (id, name, kind, workspace, accent, snapshot_count, note, ord)
+             SELECT id, name, 'MCP 提交', 'Hub 收件箱', accent, 0, '采纳后保存记忆快照', ord + 1
+             FROM agents WHERE id=?1", [id],
+        )?;
+    }
     Ok(())
 }
 
@@ -294,8 +287,18 @@ pub fn ensure_sources(conn: &Connection) -> Result<()> {
 /// memory item whose content changed. Existing source files are only read.
 pub fn scan(conn: &mut Connection) -> Result<ScanSummary> {
     let mut new_docs = 0usize;
-    let myagents = scan_myagents(conn, &mut new_docs)?;
-    scan_codex(conn, &mut new_docs)?;
+    let mut unreadable = 0;
+    let myagents = scan_myagents(conn, &mut new_docs, &mut unreadable).unwrap_or_else(|_| {
+        unreadable += 1;
+        MyAgentsScan {
+            workspaces: 0,
+            workspace_names: vec![],
+        }
+    });
+    if scan_codex(conn, &mut new_docs, &mut unreadable).is_err() {
+        unreadable += 1;
+    }
+    refresh_counts(conn)?;
 
     if myagents.workspaces > 0 {
         let doc_count = latest_count(conn, "myagents")?;
@@ -311,9 +314,9 @@ pub fn scan(conn: &mut Connection) -> Result<ScanSummary> {
         };
         conn.execute(
             "UPDATE memory_sources SET workspace = ?1, snapshot_count = ?2, note = ?3 WHERE id = 'myagents'",
-            params![workspace_label, doc_count, note],
+            params![identifier(&workspace_label), doc_count, note],
         )?;
-    } else {
+    } else if unreadable == 0 && latest_count(conn, "myagents")? == 0 {
         conn.execute(
             "UPDATE memory_sources SET workspace = '尚未发现', snapshot_count = 0, note = '未找到 MyAgents 工作区' WHERE id = 'myagents'",
             [],
@@ -334,7 +337,13 @@ pub fn scan(conn: &mut Connection) -> Result<ScanSummary> {
     } else {
         format!("记忆扫描完成：新增 {new_docs} 条只读快照")
     };
+    let message = if unreadable > 0 {
+        format!("{message}，有 {unreadable} 处来源未能读取，将重试")
+    } else {
+        message
+    };
     Ok(ScanSummary {
+        unreadable,
         new_docs,
         workspaces: myagents.workspaces,
         message,
@@ -346,75 +355,138 @@ struct MyAgentsScan {
     workspace_names: Vec<String>,
 }
 
-fn scan_myagents(conn: &Connection, new_docs: &mut usize) -> Result<MyAgentsScan> {
+// Two physical roots with the same folder name must not share a version
+// chain. Only persist an opaque root digest and the public, stable label.
+// Leave ambiguous pre-upgrade records separate instead of guessing a root.
+fn workspace_label(conn: &Connection, root: &Path, name: &str, ambiguous: bool) -> Result<String> {
+    let hash = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    if let Some(label) = conn
+        .query_row(
+            "SELECT label FROM myagents_workspaces WHERE root_digest=?1",
+            [&hash],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(label);
+    }
+    let name = identifier(name);
+    let used: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM myagents_workspaces WHERE label=?1)",
+        [&name],
+        |r| r.get(0),
+    )?;
+    let label = if ambiguous || used {
+        format!("{name} · {}", &hash[..12])
+    } else {
+        name
+    };
+    conn.execute(
+        "INSERT INTO myagents_workspaces(root_digest,label) VALUES(?1,?2)",
+        params![hash, label],
+    )?;
+    Ok(label)
+}
+
+fn scan_myagents(
+    conn: &Connection,
+    new_docs: &mut usize,
+    unreadable: &mut usize,
+) -> Result<MyAgentsScan> {
     let home = env_home("MYAGENTS_HOME", ".myagents");
     let mut workspaces: BTreeSet<PathBuf> = BTreeSet::new();
 
-    // We only read workspacePath fields. Parse errors are deliberately
-    // swallowed without printing the config content: the file contains
-    // credentials and may be rewritten while MyAgents is running.
-    if let Ok(text) = fs::read_to_string(home.join("config.json")) {
-        if let Ok(value) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
-            if let Some(agents) = value.get("agents").and_then(Value::as_array) {
-                for agent in agents {
-                    if let Some(path) = agent.get("workspacePath").and_then(Value::as_str) {
-                        let path = PathBuf::from(path);
-                        if path.is_dir() {
+    // Deserialize only the workspace references. Never report config contents.
+    #[derive(Deserialize)]
+    struct Local {
+        #[serde(default)]
+        agents: Vec<LocalAgent>,
+    }
+    #[derive(Deserialize)]
+    struct LocalAgent {
+        #[serde(rename = "workspacePath")]
+        path: Option<PathBuf>,
+    }
+    if storage::directory(&home)? {
+        let config = home.join("config.json");
+        if storage::regular(&config, false).unwrap_or_else(|_| {
+            *unreadable += 1;
+            false
+        }) {
+            let settings = storage::read_limited(&config, MAX_FILE_BYTES)
+                .ok()
+                .and_then(|b| {
+                    serde_json::from_slice::<Local>(b.strip_prefix(&[239, 187, 191]).unwrap_or(&b))
+                        .ok()
+                });
+            if let Some(local) = settings {
+                for path in local.agents.into_iter().filter_map(|a| a.path).take(256) {
+                    match storage::directory(&path) {
+                        Ok(true) => {
                             workspaces.insert(path);
                         }
+                        Ok(false) => {}
+                        Err(_) => *unreadable += 1,
                     }
+                }
+            } else {
+                *unreadable += 1
+            }
+        }
+        for entry in storage::entries(&home.join("projects"), 256, unreadable) {
+            if entry.file_type().is_ok_and(|m| m.is_dir()) {
+                let path = entry.path();
+                if storage::directory(&path).unwrap_or_else(|_| {
+                    *unreadable += 1;
+                    false
+                }) {
+                    workspaces.insert(path);
                 }
             }
         }
     }
-    if let Ok(entries) = fs::read_dir(home.join("projects")) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                workspaces.insert(path);
-            }
+    let mut names = std::collections::HashMap::new();
+    let mut candidates = Vec::new();
+    let mut canonical = BTreeSet::new();
+    for path in workspaces {
+        let Ok(workspace) = path.canonicalize() else {
+            *unreadable += 1;
+            continue;
+        };
+        if !canonical.insert(workspace.clone()) {
+            continue;
         }
-    }
-
-    let mut workspace_names = Vec::new();
-    let mut workspaces_with_memory = 0usize;
-    for workspace in &workspaces {
-        let workspace_name = workspace
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("workspace")
-            .to_string();
-        let files = myagents_memory_files(workspace);
+        let files = myagents_memory_files(&workspace, unreadable);
         if files.is_empty() {
             continue;
         }
+        let name = workspace
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace")
+            .to_owned();
+        *names.entry(name.clone()).or_insert(0usize) += 1;
+        candidates.push((workspace, name, files));
+    }
+    let mut workspace_names = Vec::new();
+    let mut workspaces_with_memory = 0usize;
+    for (workspace, name, files) in candidates {
+        let workspace_name = workspace_label(conn, &workspace, &name, names[&name] > 1)?;
         workspaces_with_memory += 1;
         if !workspace_names.contains(&workspace_name) {
             workspace_names.push(workspace_name.clone());
         }
         for path in files {
-            let Ok(metadata) = fs::metadata(&path) else {
+            let Some(content) = read_markdown(&path, unreadable) else {
                 continue;
             };
-            if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
-                continue;
-            }
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            let Ok(content) = String::from_utf8(bytes) else {
-                continue;
-            };
-            if content.trim().is_empty() {
-                continue;
-            }
             let rel_path = path
-                .strip_prefix(workspace)
+                .strip_prefix(&workspace)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
             let candidate = myagents_candidate(&workspace_name, &rel_path, content);
-            if ingest_candidate(conn, "myagents", &candidate)? {
+            if ingest_candidate(conn, "myagents", candidate)? {
                 *new_docs += 1;
             }
         }
@@ -425,10 +497,24 @@ fn scan_myagents(conn: &Connection, new_docs: &mut usize) -> Result<MyAgentsScan
     })
 }
 
-fn myagents_memory_files(workspace: &Path) -> Vec<PathBuf> {
+fn read_markdown(path: &Path, unreadable: &mut usize) -> Option<String> {
+    match storage::read_limited(path, MAX_FILE_BYTES)
+        .ok()
+        .and_then(|v| String::from_utf8(v).ok())
+    {
+        Some(text) if text.trim().is_empty() => None,
+        Some(text) => Some(text),
+        None => {
+            *unreadable += 1;
+            None
+        }
+    }
+}
+
+fn myagents_memory_files(workspace: &Path, unreadable: &mut usize) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    if let Ok(entries) = fs::read_dir(workspace) {
-        for entry in entries.flatten() {
+    {
+        for entry in storage::entries(workspace, MAX_FILES_PER_SOURCE, unreadable) {
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
@@ -439,65 +525,49 @@ fn myagents_memory_files(workspace: &Path) -> Vec<PathBuf> {
             if !has_markdown_ext(&path) {
                 continue;
             }
-            let name = path
+            if path
                 .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("")
-                .to_ascii_uppercase();
-            if ["USER", "MEMORY", "SOUL", "IDENTITY", "UPDATE_MEMORY"]
-                .iter()
-                .any(|marker| name.contains(marker))
+                .and_then(|n| n.to_str())
+                .is_some_and(transfer::restorable)
             {
                 files.push(path);
             }
         }
     }
     let memory_dir = workspace.join("memory");
-    if memory_dir.is_dir() {
-        collect_markdown_files(&memory_dir, &mut files, 0);
-    }
+    collect_markdown_files(&memory_dir, &mut files, 0, unreadable);
     files.sort();
     files.dedup();
     files.truncate(MAX_FILES_PER_SOURCE);
     files
 }
 
-fn scan_codex(conn: &Connection, new_docs: &mut usize) -> Result<()> {
+fn scan_codex(conn: &Connection, new_docs: &mut usize, unreadable: &mut usize) -> Result<()> {
     let home = env_home("CODEX_HOME", ".codex");
 
     let db_path = home.join("memories_1.sqlite");
-    if db_path.is_file() {
-        if let Err(error) = scan_codex_sqlite(conn, &db_path, new_docs) {
-            eprintln!("memory: Codex SQLite store was skipped: {error}");
-        }
+    if !storage::directory(&home)? {
+        return Ok(());
+    }
+    if storage::regular(&db_path, false).unwrap_or_else(|_| {
+        *unreadable += 1;
+        false
+    }) && scan_codex_sqlite(conn, &db_path, new_docs).is_err()
+    {
+        *unreadable += 1;
     }
 
     for directory_name in ["memories", "memories_v2"] {
         let directory = home.join(directory_name);
-        if !directory.is_dir() {
-            continue;
-        }
         let mut files = Vec::new();
-        collect_markdown_files(&directory, &mut files, 0);
+        collect_markdown_files(&directory, &mut files, 0, unreadable);
         files.sort();
         files.dedup();
         files.truncate(MAX_FILES_PER_SOURCE);
         for path in files {
-            let Ok(metadata) = fs::metadata(&path) else {
+            let Some(content) = read_markdown(&path, unreadable) else {
                 continue;
             };
-            if metadata.len() > MAX_FILE_BYTES {
-                continue;
-            }
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            let Ok(content) = String::from_utf8(bytes) else {
-                continue;
-            };
-            if content.trim().is_empty() {
-                continue;
-            }
             let rel_path = format!(
                 "{}/{}",
                 directory_name,
@@ -522,7 +592,7 @@ fn scan_codex(conn: &Connection, new_docs: &mut usize) -> Result<()> {
                 content,
                 tags: vec!["Codex".into(), "只读快照".into()],
             };
-            if ingest_candidate(conn, "codex", &candidate)? {
+            if ingest_candidate(conn, "codex", candidate)? {
                 *new_docs += 1;
             }
         }
@@ -542,12 +612,7 @@ fn scan_codex(conn: &Connection, new_docs: &mut usize) -> Result<()> {
 }
 
 fn scan_codex_sqlite(conn: &Connection, path: &Path, new_docs: &mut usize) -> Result<()> {
-    let readonly = Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| format!("opening read-only Codex memory store {}", path.display()))?;
-    let readonly = readonly;
+    let readonly = trellis_local::storage::open_local(path)?.context("未找到本机记忆数据库")?;
     let has_table: i64 = readonly
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'stage1_outputs'",
@@ -561,7 +626,9 @@ fn scan_codex_sqlite(conn: &Connection, path: &Path, new_docs: &mut usize) -> Re
     }
     let mut statement = readonly.prepare(
         "SELECT thread_id, COALESCE(raw_memory, ''), COALESCE(rollout_summary, ''), COALESCE(rollout_slug, '')
-         FROM stage1_outputs",
+         FROM stage1_outputs WHERE coalesce(length(CAST(raw_memory AS BLOB)),0)<=2097152
+            AND coalesce(length(CAST(rollout_summary AS BLOB)),0)<=2097152
+            AND coalesce(length(rollout_slug),0)<=4096 LIMIT 1200",
     )?;
     let rows = statement.query_map([], |row| {
         Ok((
@@ -604,7 +671,7 @@ fn scan_codex_sqlite(conn: &Connection, path: &Path, new_docs: &mut usize) -> Re
             content,
             tags: vec!["Codex".into(), "只读快照".into()],
         };
-        if ingest_candidate(conn, "codex", &candidate)? {
+        if ingest_candidate(conn, "codex", candidate)? {
             *new_docs += 1;
         }
     }
@@ -663,22 +730,125 @@ fn myagents_candidate(workspace: &str, rel_path: &str, content: String) -> Candi
     }
 }
 
-fn ingest_candidate(conn: &Connection, source_id: &str, candidate: &Candidate) -> Result<bool> {
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
+    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('memory_docs') WHERE name='privacy_version')",[],|r|r.get::<_,bool>(0))?{
+        conn.execute_batch("ALTER TABLE memory_docs ADD COLUMN privacy_version INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
+}
+
+fn identifier(name: &str) -> String {
+    if privacy::safe_text(name) {
+        name.to_owned()
+    } else {
+        let hash = format!("{:x}", Sha256::digest(name.as_bytes()));
+        format!("已隐藏名称-{}", &hash[..12])
+    }
+}
+
+impl Candidate {
+    fn filtered(mut self) -> Self {
+        let text = scrub(&self.content);
+        if text != self.content {
+            // Old excerpts and headings could quote the interior of a removed block.
+            self.title = extract_title(&text).unwrap_or_else(|| "已过滤的记忆".into());
+            self.excerpt = extract_excerpt(&text);
+            self.content = text;
+        }
+        self.workspace = identifier(&self.workspace);
+        self.rel_path = identifier(&self.rel_path);
+        for field in [
+            &mut self.title,
+            &mut self.layer,
+            &mut self.topic,
+            &mut self.excerpt,
+        ] {
+            *field = scrub(field);
+        }
+        self.tags.retain(|t| privacy::safe_text(t));
+        self
+    }
+}
+
+// Older snapshots stay on disk unchanged. Do not expose their unfiltered
+// fields, including derived previews, to a client, a tool, or a portable pack.
+pub(crate) fn map_memory_doc(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryDoc> {
+    let tags: String = row.get(15)?;
+    let mut c = Candidate {
+        workspace: row.get(2)?,
+        rel_path: row.get(3)?,
+        title: row.get(4)?,
+        layer: row.get(5)?,
+        topic: row.get(6)?,
+        excerpt: row.get(7)?,
+        content: row.get(8)?,
+        tags: serde_json::from_str(&tags).unwrap_or_default(),
+    };
+    let sha256 = if row.get::<_, i64>(16)? < 1 {
+        c = c.filtered();
+        format!("{:x}", Sha256::digest(c.content.as_bytes()))
+    } else {
+        row.get(9)?
+    };
+    Ok(MemoryDoc {
+        id: row.get(0)?,
+        source_id: row.get(1)?,
+        task_ids: vec![],
+        workspace: c.workspace,
+        rel_path: c.rel_path,
+        title: c.title,
+        layer: c.layer,
+        topic: c.topic,
+        excerpt: c.excerpt,
+        size_bytes: c.content.len() as u64,
+        content: c.content,
+        sha256,
+        snapshot_id: row.get(11)?,
+        snapshot_label: row.get(12)?,
+        captured_at: row.get(13)?,
+        immutable: row.get::<_, i64>(14)? != 0,
+        tags: c.tags,
+    })
+}
+
+pub(crate) const INSERT_SNAPSHOT:&str=
+    "INSERT INTO memory_docs (id,source_id,workspace,rel_path,title,layer,topic,excerpt,
+       content,sha256,size_bytes,snapshot_id,snapshot_label,captured_at,immutable,tags_json,privacy_version)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,1,?15,?16)";
+
+fn ingest_candidate(conn: &Connection, source_id: &str, candidate: Candidate) -> Result<bool> {
+    let candidate = candidate.filtered();
+    anyhow::ensure!(
+        candidate.content.len() <= MAX_FILE_BYTES as usize,
+        "记忆文档超过大小限制"
+    );
     let digest = Sha256::digest(candidate.content.as_bytes());
     let sha256 = format!("{digest:x}");
-    let existing: Option<(String, String)> = conn
+    let tags = serde_json::to_string(&candidate.tags)?;
+    // The digest is a lookup hint only. The last document must match in full.
+    let existing: Option<(bool, String)> = conn
         .query_row(
-            "SELECT sha256, snapshot_label FROM memory_docs
-             WHERE source_id = ?1 AND workspace = ?2 AND rel_path = ?3
-             ORDER BY captured_at DESC, rowid DESC LIMIT 1",
-            params![source_id, candidate.workspace, candidate.rel_path],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            "SELECT CASE WHEN sha256=?4 THEN content=?5 COLLATE BINARY AND title=?6 AND layer=?7
+            AND topic=?8 AND excerpt=?9 AND tags_json=?10 ELSE 0 END,snapshot_label
+         FROM memory_values WHERE source_id=?1 AND workspace=?2 AND rel_path=?3
+         ORDER BY captured_at DESC,rid DESC LIMIT 1",
+            params![
+                source_id,
+                candidate.workspace,
+                candidate.rel_path,
+                sha256,
+                candidate.content,
+                candidate.title,
+                candidate.layer,
+                candidate.topic,
+                candidate.excerpt,
+                tags
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if let Some((previous_sha, _)) = &existing {
-        if previous_sha == &sha256 {
-            return Ok(false);
-        }
+    if matches!(existing, Some((true, _))) {
+        return Ok(false);
     }
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM memory_docs WHERE source_id = ?1 AND workspace = ?2 AND rel_path = ?3",
@@ -689,17 +859,14 @@ fn ingest_candidate(conn: &Connection, source_id: &str, candidate: &Candidate) -
         .as_ref()
         .and_then(|(_, label)| label.strip_prefix("快照 "))
         .and_then(|number| number.trim().parse::<u32>().ok())
-        .map(|number| number + 1)
+        .map(|number| number.saturating_add(1))
         .unwrap_or(count as u32 + 1);
     let snapshot_label = format!("快照 {next_number:02}");
-    let id = format!("doc-{}", short_id());
-    let snapshot_id = format!("snap-{}", short_id());
+    let id = format!("doc-{}", uuid::Uuid::new_v4().simple());
+    let snapshot_id = format!("snap-{}", uuid::Uuid::new_v4().simple());
     let captured_at = crate::db::now_iso();
     conn.execute(
-        "INSERT INTO memory_docs (id, source_id, workspace, rel_path, title, layer, topic, excerpt,
-            content, sha256, size_bytes, snapshot_id, snapshot_label, captured_at, immutable,
-            tags_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1, ?15)",
+        INSERT_SNAPSHOT,
         params![
             id,
             source_id,
@@ -715,30 +882,15 @@ fn ingest_candidate(conn: &Connection, source_id: &str, candidate: &Candidate) -
             snapshot_id,
             snapshot_label,
             captured_at,
-            serde_json::to_string(&candidate.tags)?,
+            tags,
+            1,
         ],
     )?;
     Ok(true)
 }
 
 fn latest_count(conn: &Connection, source_id: &str) -> Result<i64> {
-    let mut statement = conn.prepare(
-        "SELECT workspace, rel_path FROM memory_docs WHERE source_id = ?1
-         ORDER BY captured_at DESC, rowid DESC",
-    )?;
-    let rows = statement.query_map(params![source_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let mut seen = HashSet::new();
-    for row in rows {
-        let (workspace, rel_path) = row?;
-        seen.insert((workspace, rel_path));
-    }
-    Ok(seen.len() as i64)
-}
-
-fn short_id() -> String {
-    uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
+    Ok(conn.query_row("SELECT COUNT(*) FROM (SELECT workspace,rel_path FROM memory_docs WHERE source_id=?1 GROUP BY workspace,rel_path)",[source_id],|r|r.get(0))?)
 }
 
 fn env_home(variable: &str, default_folder: &str) -> PathBuf {
@@ -755,14 +907,16 @@ fn has_markdown_ext(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }
 
-fn collect_markdown_files(directory: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+fn collect_markdown_files(
+    directory: &Path,
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+    unreadable: &mut usize,
+) {
     if depth > 6 || out.len() >= MAX_FILES_PER_SOURCE {
         return;
     }
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
+    for entry in storage::entries(directory, MAX_FILES_PER_SOURCE, unreadable) {
         if out.len() >= MAX_FILES_PER_SOURCE {
             return;
         }
@@ -778,7 +932,7 @@ fn collect_markdown_files(directory: &Path, out: &mut Vec<PathBuf>, depth: usize
             continue;
         }
         if file_type.is_dir() {
-            collect_markdown_files(&path, out, depth + 1);
+            collect_markdown_files(&path, out, depth + 1, unreadable);
         } else if file_type.is_file() && has_markdown_ext(&path) {
             out.push(path);
         }
@@ -830,111 +984,6 @@ fn clean_excerpt(text: &str) -> String {
     cleaned
 }
 
-/// Write the newest MyAgents workspace memory snapshots back to a target
-/// workspace. Existing different files are copied to a timestamped backup
-/// before being replaced; paths outside the memory layout are never touched.
-pub fn restore_workspace(
-    docs: &[MemoryDoc],
-    source_workspace: &str,
-    target_dir: &Path,
-) -> Result<RestoreSummary> {
-    if !target_dir.is_dir() {
-        bail!("目标工作区不存在或不是目录：{}", target_dir.display());
-    }
-    let selected: Vec<&MemoryDoc> = docs
-        .iter()
-        .filter(|doc| doc.source_id == "myagents" && doc.workspace == source_workspace)
-        .collect();
-    if selected.is_empty() {
-        bail!("记忆仓库中找不到 MyAgents 工作区「{source_workspace}」的记忆");
-    }
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
-    let mut written = 0usize;
-    let mut backed_up = 0usize;
-    let mut unchanged = 0usize;
-    let mut skipped = 0usize;
-    let mut files = Vec::new();
-    for doc in selected {
-        if !is_restorable_rel_path(&doc.rel_path) {
-            skipped += 1;
-            continue;
-        }
-        let destination = target_dir.join(&doc.rel_path);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("创建目录失败：{}", parent.display()))?;
-        }
-        let new_content = doc.content.as_bytes();
-        if destination.exists() {
-            let existing = fs::read(&destination)
-                .with_context(|| format!("读取目标文件失败：{}", destination.display()))?;
-            if existing == new_content {
-                unchanged += 1;
-                continue;
-            }
-            let backup = backup_path(&destination, &stamp);
-            fs::copy(&destination, &backup)
-                .with_context(|| format!("备份目标文件失败：{}", destination.display()))?;
-            backed_up += 1;
-        }
-        fs::write(&destination, new_content)
-            .with_context(|| format!("写入目标文件失败：{}", destination.display()))?;
-        written += 1;
-        files.push(doc.rel_path.clone());
-    }
-    Ok(RestoreSummary {
-        written,
-        backed_up,
-        unchanged,
-        skipped,
-        files,
-        target: target_dir.to_string_lossy().to_string(),
-    })
-}
-
-fn is_restorable_rel_path(rel_path: &str) -> bool {
-    if rel_path.is_empty() || rel_path.contains('\\') || rel_path.starts_with('/') {
-        return false;
-    }
-    if rel_path
-        .split('/')
-        .any(|part| part.is_empty() || part == "." || part == ".." || part.starts_with('.'))
-    {
-        return false;
-    }
-    if !rel_path.to_ascii_lowercase().ends_with(".md") {
-        return false;
-    }
-    if let Some(rest) = rel_path.strip_prefix("memory/") {
-        return !rest.is_empty();
-    }
-    let upper = rel_path.to_ascii_uppercase();
-    ["USER", "MEMORY", "SOUL", "IDENTITY", "UPDATE_MEMORY"]
-        .iter()
-        .any(|marker| upper.contains(marker))
-}
-
-fn backup_path(destination: &Path, stamp: &str) -> PathBuf {
-    let file_name = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("memory");
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    let mut attempt = 1u32;
-    loop {
-        let suffix = if attempt == 1 {
-            format!(".trellis-backup-{stamp}")
-        } else {
-            format!(".trellis-backup-{stamp}-{attempt}")
-        };
-        let candidate = parent.join(format!("{file_name}{suffix}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-        attempt += 1;
-    }
-}
-
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
@@ -942,4 +991,35 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut truncated: String = text.chars().take(max_chars).collect();
     truncated.push('…');
     truncated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn roots_with_the_same_name_keep_distinct_histories_after_repeated_scans() -> Result<()> {
+        let c = crate::db::Store::fixture_connection()?;
+        let a = Path::new("private-a/dashboard");
+        let b = Path::new("private-b/dashboard");
+        let one = workspace_label(&c, a, "dashboard", true)?;
+        let two = workspace_label(&c, b, "dashboard", true)?;
+        assert_ne!(one, two);
+        assert!(!one.contains("private-a"));
+        assert_eq!(one, workspace_label(&c, a, "dashboard", false)?);
+        assert_eq!(two, workspace_label(&c, b, "dashboard", false)?);
+        for name in [&one, &two] {
+            let entry = || myagents_candidate(name, "MEMORY.md", "工作进度".into());
+            assert!(ingest_candidate(&c, "myagents", entry())?);
+            assert!(!ingest_candidate(&c, "myagents", entry())?);
+        }
+        assert_eq!(latest_count(&c, "myagents")?, 2);
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM memory_bodies", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        assert_eq!(workspace_label(&c, b, "dashboard", false)?, two);
+        assert_eq!(workspace_label(&c, a, "dashboard", false)?, one);
+        Ok(())
+    }
 }

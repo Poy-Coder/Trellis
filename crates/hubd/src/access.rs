@@ -1,0 +1,191 @@
+//! A task is private unless the desktop assigns it or grants an agent access.
+//! MCP and the desktop share the same database policy, including legacy rows.
+use super::*;
+use anyhow::ensure;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+pub(super) fn disabled() -> String {
+    format!("off:{}", uuid::Uuid::new_v4())
+}
+
+pub(super) fn digest(token: &str) -> String {
+    format!("sha256:{:x}", Sha256::digest(token.as_bytes()))
+}
+
+pub(super) fn migrate(db: &Connection) -> Result<()> {
+    db.execute_batch("
+      CREATE INDEX IF NOT EXISTS idx_memory_latest ON memory_docs(source_id,workspace,rel_path,captured_at DESC);
+      CREATE TABLE IF NOT EXISTS mcp_task_access(
+         task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+         agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+         can_claim INTEGER NOT NULL CHECK(can_claim IN(0,1))
+      );
+      CREATE INDEX IF NOT EXISTS idx_grantee ON mcp_task_access(agent_id);
+      CREATE VIEW IF NOT EXISTS mcp_visible_tasks AS
+        SELECT id AS task_id,driver_agent AS agent_id,1 AS can_claim,1 AS owner
+          FROM tasks WHERE driver_agent IS NOT NULL AND status!='done'
+        UNION ALL
+        SELECT a.task_id,a.agent_id,a.can_claim AND t.driver_agent IS NULL,0
+          FROM mcp_task_access a JOIN tasks t ON a.task_id=t.id
+         WHERE t.status!='done' AND t.driver_agent IS NOT a.agent_id;
+      CREATE TRIGGER IF NOT EXISTS clear_task_access AFTER UPDATE ON tasks
+      WHEN NEW.driver_agent IS NOT OLD.driver_agent OR NEW.status='done'
+           OR NEW.project_id!=OLD.project_id OR (NEW.status='todo' AND OLD.status!='todo')
+      BEGIN DELETE FROM mcp_task_access WHERE task_id=NEW.id; END;
+    ")?;
+    // Previously issued configurations remain usable without keeping retrievable keys.
+    let legacy = db
+        .prepare("SELECT id,token FROM agents WHERE token GLOB 'th_*'")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, token) in legacy {
+        db.execute(
+            "UPDATE agents SET token=?1 WHERE id=?2",
+            params![digest(&token), id],
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Need {
+    Read,
+    Claim,
+    Owner,
+}
+
+pub(super) fn require(db: &Connection, agent: &Agent, task: &str, need: Need) -> Result<()> {
+    let ok = db
+        .query_row(
+            "SELECT can_claim,owner FROM mcp_visible_tasks WHERE agent_id=?1 AND task_id=?2",
+            params![agent.id, task],
+            |r| match need {
+                Need::Read => Ok(true),
+                Need::Claim => r.get(0),
+                Need::Owner => r.get(1),
+            },
+        )
+        .optional()?
+        .unwrap_or(false);
+    ensure!(ok, "没有此任务的相应权限，请在工作台交接任务");
+    Ok(())
+}
+
+pub(super) fn scope(db: &Connection, agent: &Agent, state: &mut AppState) -> Result<()> {
+    let ids = db
+        .prepare("SELECT task_id FROM mcp_visible_tasks WHERE agent_id=?1")?
+        .query_map([&agent.id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    state.tasks.retain(|t| ids.contains(&t.id));
+    let mut projects = HashSet::new();
+    let mut branches = HashSet::new();
+    for t in &mut state.tasks {
+        projects.insert(t.project_id.clone());
+        branches.insert(t.branch_id.clone());
+        if t.driver_agent.as_deref() != Some(&agent.id) {
+            t.session_ref = None;
+        }
+        t.provenance = None;
+    }
+    state.projects.retain(|p| projects.contains(&p.id));
+    state.branches.retain(|b| branches.contains(&b.id));
+    for p in &mut state.projects {
+        p.description.clear();
+    }
+    for b in &mut state.branches {
+        b.description.clear();
+    }
+    state
+        .task_dependencies
+        .retain(|d| ids.contains(&d.task_id) && ids.contains(&d.depends_on_task_id));
+    state
+        .task_events
+        .retain(|e| ids.contains(&e.subject) && e.actor == agent.id);
+    state.agents.retain(|a| a.id == agent.id);
+    state
+        .inbox
+        .retain(|i| i.agent_id == agent.id && i.task_id.as_ref().is_none_or(|id| ids.contains(id)));
+    state.memory_sources.retain(|s| s.id == agent.id);
+    state.memory_docs.retain(|d| d.source_id == agent.id);
+    for doc in &mut state.memory_docs {
+        doc.task_ids.retain(|id| ids.contains(id));
+    }
+    state.profile = None;
+    Ok(())
+}
+
+fn current(db: &Connection, task: &Task) -> Result<Value> {
+    let grant = db
+        .query_row(
+            "SELECT agent_id,can_claim FROM mcp_task_access WHERE task_id=?1",
+            [&task.id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    // A full fingerprint catches edits within the same wall-clock second.
+    let version = digest(&serde_json::to_string(&(task, &grant))?);
+    Ok(
+        json!({"version":version,"driver":task.driver_agent,"done":task.status==TaskStatus::Done,
+        "agent":grant.as_ref().map(|(a,_)|a),"claim":grant.is_some_and(|(_,claim)|claim)}),
+    )
+}
+
+impl Store {
+    pub fn task_access(&self, id: &str, body: &Value) -> Result<Value> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let task = load_task_conn(&tx, id)?;
+        let before = current(&tx, &task)?;
+        let action = body["action"].as_str().context("请指定权限操作")?;
+        if action == "query" {
+            return Ok(before);
+        }
+        ensure!(
+            body["version"] == before["version"],
+            "任务或授权已更新，请重新查看交接"
+        );
+        match action {
+            "read" | "claim" => {
+                let agent = body["agent"].as_str().context("请指定接手方")?;
+                ensure!(task.status != TaskStatus::Done, "任务已完成");
+                ensure!(
+                    task.driver_agent.as_deref() != Some(agent),
+                    "该客户端已经认领任务"
+                );
+                ensure!(
+                    task.driver_agent.is_none() || action == "read",
+                    "请先释放当前认领"
+                );
+                ensure!(
+                    trellis_local::supports_mcp(agent)
+                        && tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND kind=id)",
+                            [agent],
+                            |r| r.get::<_, bool>(0)
+                        )?,
+                    "不支持该接手方"
+                );
+                tx.execute("INSERT OR REPLACE INTO mcp_task_access(task_id,agent_id,can_claim) VALUES(?1,?2,?3)",
+                    params![id,agent,action=="claim"])?;
+            }
+            "revoke" => {
+                tx.execute("DELETE FROM mcp_task_access WHERE task_id=?1", [id])?;
+            }
+            _ => bail!("未知授权操作"),
+        }
+        let result = current(&tx, &task)?;
+        append_event(&tx, "user", "mcp.access", id, Some(action))?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn revoke_agent(&self, id: &str) -> Result<Value> {
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure!(tx.execute("UPDATE agents SET token=?1,status='pending',last_seen=NULL WHERE id=?2 AND kind!='doubao'",params![disabled(),id])?==1,"不支持该客户端");
+        tx.execute("DELETE FROM mcp_task_access WHERE agent_id=?1", [id])?;
+        tx.commit()?;
+        Ok(json!({"revoked":true}))
+    }
+}

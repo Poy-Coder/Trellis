@@ -4,7 +4,12 @@ use super::*;
 use crate::codex;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
+// One shared budget for both readers, expressed in MiB of session text.
 const BUDGET: usize = 24;
+const WINDOW_COST: usize = 2;
+const SOURCE_LIMIT: i64 = 16384;
+#[path = "review_storage.rs"]
+pub(crate) mod store;
 const WINDOW: u64 = 2 * 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -17,6 +22,7 @@ pub(super) struct Coverage {
     pub summary_restricted: usize,
     pub summary_missing: usize,
     pub windows: usize,
+    pub body_budget_mib: usize,
     pub total_unknown: bool,
 }
 impl Coverage {
@@ -41,60 +47,58 @@ struct Segment {
 }
 pub(super) struct Updates {
     pub snapshots: BTreeMap<String, Vec<Value>>,
-    pub budget: usize,
+    budget: usize,
+    pub retire: HashSet<String>,
     segments: Vec<Segment>,
-    active: Option<HashSet<String>>,
+    pub active: Option<HashSet<String>>,
 }
 impl Default for Updates {
     fn default() -> Self {
         Self {
             snapshots: BTreeMap::new(),
             budget: BUDGET,
+            retire: HashSet::new(),
             segments: vec![],
             active: None,
         }
     }
 }
-fn tables(c: &Connection) -> Result<()> {
-    c.execute_batch(
-        "CREATE TABLE IF NOT EXISTS review_observations (
-        source TEXT NOT NULL, segment INTEGER NOT NULL, body TEXT NOT NULL,
-        PRIMARY KEY (source,segment));
-        CREATE TABLE IF NOT EXISTS review_incoming (
-        source TEXT NOT NULL, segment INTEGER NOT NULL, body TEXT NOT NULL,
-        PRIMARY KEY(source,segment));
-        CREATE TABLE IF NOT EXISTS review_boundaries (
-        source TEXT PRIMARY KEY, size INTEGER NOT NULL, fingerprint INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS review_windows (
-        source TEXT PRIMARY KEY, stamp TEXT NOT NULL, position INTEGER NOT NULL);",
-    )?;
-    Ok(())
-}
 impl Updates {
-    pub fn commit(self, c: &Connection) -> Result<()> {
-        tables(c)?;
-        let mut put = c.prepare(
-            "INSERT OR REPLACE INTO review_observations(source,segment,body) VALUES(?1,?2,?3)",
-        )?;
+    pub(super) fn reserve(&mut self, agent: &str) -> bool {
+        let charge = match agent {
+            "doubao" => 8,
+            "dsh" | "workbuddy" | "claude-code" => 4,
+            "myagents" | "codex" => 2,
+            _ => 0,
+        };
+        // One long archive must be able to advance even while other clients
+        // are catching up, and vice versa.
+        if charge > 0 && self.budget < charge + WINDOW_COST {
+            return false;
+        }
+        self.budget -= charge;
+        true
+    }
+    pub(super) fn used(&self) -> usize {
+        BUDGET - self.budget
+    }
+
+    pub fn commit(mut self, c: &Connection) -> Result<bool> {
+        store::tables(c)?;
+        let mut changed = false;
         for (source, records) in self.snapshots {
-            if records.is_empty() {
-                c.execute(
-                    "DELETE FROM review_observations WHERE source=?1 AND segment=-1",
-                    [source],
-                )?;
-            } else {
-                put.execute(rusqlite::params![
-                    source,
-                    -1,
-                    serde_json::to_string(&records)?
-                ])?;
-            }
+            changed |= c.execute(
+                "DELETE FROM review_records WHERE source=?1 AND segment=-1",
+                [&source],
+            )? > 0;
+            changed |= store::insert(c, &source, false, -1, records)? > 0;
         }
         for row in self.segments {
-            // Build the new generation beside the previous complete set.
-            // An unreadable page or restart must not erase older open work.
             if row.reset {
-                c.execute("DELETE FROM review_incoming WHERE source=?1", [&row.source])?;
+                changed |= c.execute(
+                    "DELETE FROM review_records WHERE source=?1 AND staged=1",
+                    [&row.source],
+                )? > 0;
                 if let Some(boundary) = row.boundary {
                     c.execute(
                         "INSERT OR REPLACE INTO review_boundaries VALUES(?1,?2,?3)",
@@ -111,31 +115,22 @@ impl Updates {
                     )?;
                 }
             }
-            if row.append {
-                if !row.body.is_empty() {
-                    put.execute(rusqlite::params![
-                        row.source,
-                        i64::try_from(row.start)?,
-                        serde_json::to_string(&row.body)?
-                    ])?;
-                }
-            } else if !row.body.is_empty() {
-                c.execute(
-                    "INSERT OR REPLACE INTO review_incoming VALUES(?1,?2,?3)",
-                    rusqlite::params![
-                        row.source,
-                        i64::try_from(row.start)?,
-                        serde_json::to_string(&row.body)?
-                    ],
-                )?;
-            }
+            changed |= store::insert(
+                c,
+                &row.source,
+                !row.append,
+                i64::try_from(row.start)?,
+                row.body,
+            )? > 0;
             if row.start == 0 && !row.stamp.starts_with("partial:") {
-                c.execute(
-                    "DELETE FROM review_observations WHERE source=?1 AND segment>=0",
+                changed |= c.execute(
+                    "DELETE FROM review_records WHERE source=?1 AND segment>=0 AND staged=0",
                     [&row.source],
-                )?;
-                c.execute("INSERT OR REPLACE INTO review_observations SELECT * FROM review_incoming WHERE source=?1",[&row.source])?;
-                c.execute("DELETE FROM review_incoming WHERE source=?1", [&row.source])?;
+                )? > 0;
+                changed |= c.execute(
+                    "UPDATE review_records SET staged=0 WHERE source=?1 AND staged=1",
+                    [&row.source],
+                )? > 0;
             }
             c.execute(
                 "INSERT OR REPLACE INTO review_windows(source,stamp,position) VALUES(?1,?2,?3)",
@@ -150,16 +145,16 @@ impl Updates {
                 ],
             )?;
         }
-        // Only retire an archived conversation after a successful full index read.
         if let Some(active) = self.active {
-            for id in positions(c)?.into_keys().filter(|id| !active.contains(id)) {
-                c.execute("DELETE FROM review_observations WHERE source=?1", [&id])?;
-                c.execute("DELETE FROM review_incoming WHERE source=?1", [&id])?;
-                c.execute("DELETE FROM review_boundaries WHERE source=?1", [&id])?;
-                c.execute("DELETE FROM review_windows WHERE source=?1", [&id])?;
-            }
+            self.retire
+                .extend(positions(c)?.into_keys().filter(|id| !active.contains(id)));
         }
-        Ok(())
+        for id in self.retire {
+            changed |= c.execute("DELETE FROM review_records WHERE source=?1", [&id])? > 0;
+            c.execute("DELETE FROM review_boundaries WHERE source=?1", [&id])?;
+            c.execute("DELETE FROM review_windows WHERE source=?1", [&id])?;
+        }
+        store::trim(c, changed)
     }
 }
 // A completed, newline-aligned long rollout can accept an append. Store
@@ -180,7 +175,7 @@ impl Boundary {
         if size <= WINDOW {
             return Ok(None);
         }
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = siphasher::sip::SipHasher13::new();
         (size, created).hash(&mut hasher);
         let mut sample = [0; 4096];
         let tail = size - sample.len() as u64;
@@ -201,7 +196,7 @@ impl Boundary {
         next: Option<Self>,
         created: Option<std::time::SystemTime>,
     ) -> Result<bool> {
-        if !next.is_some_and(|n| n.size > self.size && n.size - self.size <= WINDOW) {
+        if !next.is_some_and(|n| n.size > self.size) {
             return Ok(false);
         }
         Ok(Self::read(file, self.size, created)? == Some(self))
@@ -213,7 +208,7 @@ struct Saved {
     boundary: Option<Boundary>,
 }
 fn positions(c: &Connection) -> Result<BTreeMap<String, Saved>> {
-    tables(c)?;
+    store::tables(c)?;
     let mut q = c.prepare(
         "SELECT w.source,w.stamp,w.position,b.size,b.fingerprint
         FROM review_windows w LEFT JOIN review_boundaries b ON b.source=w.source",
@@ -287,12 +282,30 @@ fn page(file: &mut (impl Read + Seek), end: u64, window: u64) -> Result<(u64, Ve
     Ok((start, out))
 }
 
+// Take a complete prefix of an append, even when it is larger than a
+// window. Persist a verified boundary for exactly the bytes consumed.
+fn append_page(
+    file: &mut (impl Read + Seek),
+    from: u64,
+    end: u64,
+) -> Result<Option<(u64, Vec<u8>)>> {
+    let len = end.saturating_sub(from).min(WINDOW) as usize;
+    let mut bytes = vec![0; len];
+    file.seek(SeekFrom::Start(from))?;
+    file.read_exact(&mut bytes)?;
+    let Some(stop) = bytes.iter().rposition(|b| *b == b'\n') else {
+        return Ok(None);
+    };
+    bytes.truncate(stop + 1);
+    Ok(Some((from + bytes.len() as u64, bytes)))
+}
+
 impl Batch<'_> {
     pub(super) fn extend_codex(&mut self, app: &App, state: &Value) -> Result<()> {
         if app.demo || app.preview {
             return Ok(());
         }
-        self.db.coverage.total_unknown = !rows(&state["errors"]).is_empty();
+        self.db.coverage.total_unknown |= !rows(&state["errors"]).is_empty();
         let Ok(home) = codex::codex_home() else {
             return Ok(());
         };
@@ -307,7 +320,11 @@ impl Batch<'_> {
             self.db.coverage.total_unknown = true;
             return Ok(());
         };
-        let records = codex::indexed_sessions(&conn, -1)?;
+        let mut records = codex::indexed_sessions(&conn, SOURCE_LIMIT + 1)?;
+        if records.len() > SOURCE_LIMIT as usize {
+            self.db.coverage.total_unknown = true;
+            records.truncate(SOURCE_LIMIT as usize);
+        }
         drop(conn);
         let saved = positions(&app.local.lock().unwrap())?;
         let mut active = HashSet::new();
@@ -329,13 +346,11 @@ impl Batch<'_> {
             {
                 continue;
             }
-            let source = format!(
-                "{:016x}",
-                hash(json!(["session", "codex", s.id]).to_string())
-            );
-            active.insert(source.clone());
+            store::remember(&mut self.roots, &s.workspace);
             let key = json!(["session", "codex", s.id]).to_string();
-            let new_stamp = format!("{}:{}", s.updated_at, hash(&path));
+            let source = identity::source(&key);
+            active.insert(source.clone());
+            let new_stamp = format!("{}:{}", s.updated_at, identity::text(&path));
             let prior = saved.get(&source);
             let same_path =
                 prior.filter(|p| p.stamp.rsplit(':').next() == new_stamp.rsplit(':').next());
@@ -385,15 +400,17 @@ impl Batch<'_> {
             queue.rotate_left(start);
         }
         queue.sort_by_key(|x| !x.5);
-        self.db.rotation = self.db.rotation.wrapping_add(BUDGET);
+        let slots = self.index.budget / WINDOW_COST;
+        self.db.rotation = self.db.rotation.wrapping_add(slots);
         for (i, (source, s, path, stamp, pos, _, new_stamp, observed, prior_boundary)) in
             queue.into_iter().enumerate()
         {
             let coverage = &mut self.db.coverage;
-            if i >= BUDGET {
+            if i >= slots {
                 coverage.pending += 1;
                 continue;
             }
+            self.index.budget -= WINDOW_COST;
             let Some(mut file) = codex::open_rollout(&sessions, &path, &s.id) else {
                 coverage.unreadable += 1;
                 continue;
@@ -407,15 +424,19 @@ impl Batch<'_> {
                 } else {
                     None
                 };
-                let append_at = match prior_boundary {
-                    Some(old) if old.extends(&mut file, boundary, created)? => Some(old.size),
-                    _ => None,
-                };
-                let window = append_at.map_or(WINDOW, |at| m.len() - at);
-                let (start, bytes) = page(&mut file, end.unwrap_or(m.len()), window)?;
-                Ok((start, bytes, end.is_none(), boundary, append_at.is_some()))
+                if let Some(old) = prior_boundary {
+                    if old.extends(&mut file, boundary, created)? {
+                        if let Some((to, bytes)) = append_page(&mut file, old.size, m.len())? {
+                            let mark = Boundary::read(&mut file, to, created)?;
+                            ensure!(mark.is_some(), "会话新增部分正在写入");
+                            return Ok((old.size, bytes, true, mark, true, to < m.len()));
+                        }
+                    }
+                }
+                let (start, bytes) = page(&mut file, end.unwrap_or(m.len()), WINDOW)?;
+                Ok((start, bytes, end.is_none(), boundary, false, false))
             });
-            let Ok((start, bytes, reset, boundary, append)) = result else {
+            let Ok((start, bytes, reset, boundary, append, remaining)) = result else {
                 coverage.unreadable += 1;
                 continue;
             };
@@ -462,7 +483,7 @@ impl Batch<'_> {
                 body.push(part);
             }
             let complete = start == 0 || append;
-            if !complete || new_stamp != stamp {
+            if !complete || remaining || new_stamp != stamp {
                 coverage.pending += 1;
             } else if readable {
                 coverage.checked += 1;
@@ -470,6 +491,7 @@ impl Batch<'_> {
                 coverage.partial += 1;
             }
             let stamp = match (complete, readable) {
+                _ if remaining => format!("more:{new_stamp}"),
                 (true, false) => format!("partial:{stamp}"),
                 (false, true) => format!("read:{stamp}"),
                 _ => stamp,
@@ -489,52 +511,9 @@ impl Batch<'_> {
     }
 }
 
-pub(super) fn attach(c: &Connection, view: &mut Value) -> Result<()> {
-    tables(c)?;
-    let mut q=c.prepare("SELECT body FROM (SELECT * FROM review_incoming UNION ALL SELECT * FROM review_observations) ORDER BY source,segment")?;
-    let mut rows = q.query([])?;
-    let mut refs = BTreeMap::<String, Value>::new();
-    let events = view["events"].as_array_mut().expect("checkpoint events");
-    let key = |e: &Value| {
-        hash([
-            field(e, "source"),
-            field(e, "kind"),
-            field(e, "text"),
-            field(e, "request"),
-            field(e, "at"),
-            field(e, "role"),
-            field(e, "request_at"),
-        ])
-    };
-    let mut seen: HashSet<_> = events.iter().map(key).collect();
-    while let Some(row) = rows.next()? {
-        for mut event in serde_json::from_str::<Vec<Value>>(&row.get::<_, String>(0)?)? {
-            if event["kind"] == "reference" {
-                let source = field(&event, "source").to_owned();
-                if refs.len() < 4096 || refs.contains_key(&source) {
-                    let paths = event["files"].take();
-                    let entry = refs.entry(source).or_insert_with(|| {
-                        event["files"] = json!([]);
-                        event
-                    });
-                    if let Some(files) = entry["files"].as_array_mut() {
-                        for path in super::rows(&paths) {
-                            if files.len() < 64 && !files.contains(path) {
-                                files.push(path.clone())
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            if seen.insert(key(&event)) {
-                event["historical"] = json!(true);
-                events.push(event);
-            }
-        }
-    }
-    view["file_links"] = json!(refs.into_values().collect::<Vec<_>>());
-    Ok(())
+#[cfg(test)]
+fn attach(c: &Connection, view: &mut Value) -> Result<()> {
+    store::events(c, view["events"].as_array_mut().unwrap())
 }
 
 #[cfg(test)]
@@ -635,7 +614,15 @@ mod tests {
             bytes[i] = b'x';
         }
         bytes.resize(bytes.len() + WINDOW as usize, b'\n');
-        assert!(!ok(&bytes)?);
+        assert!(ok(&bytes)?);
+        let (end, chunk) = append_page(
+            &mut std::io::Cursor::new(&bytes),
+            old_size,
+            bytes.len() as u64,
+        )?
+        .unwrap();
+        assert!(end > old_size && end < bytes.len() as u64);
+        assert_eq!(chunk, bytes[old_size as usize..end as usize]);
         Ok(())
     }
 

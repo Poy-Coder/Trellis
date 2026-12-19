@@ -127,7 +127,7 @@ def new_sources():
     # other resources require an explicit git add, even in interactive mode.
     sources = {p for p in unknown if re.fullmatch(
         r"crates/[^/]+/(?:web/)?(?:src|tests)/.+\.(?:rs|ts|tsx|css|js|mjs)|scripts/[\w.-]+\.(?:py|sh|ps1)"
-        r"|scripts/windows/setup/[\w.-]+\.(?:cs|manifest)",
+        r"|crates/[-\w]+/Cargo\.toml|scripts/windows/setup/[\w.-]+\.(?:cs|manifest)",
         p)}
     pending = {p for p in unknown - sources if p.startswith(("crates/", "scripts/", "docs/", ".github/"))}
     check(not pending, "有未纳入版本管理的项目文件，请 git add 要发布的资源或移走无关文件。\n"
@@ -242,8 +242,8 @@ def build_windows(version, folder):
     run(exe, "-NoProfile", "-File", "scripts/build-desk.ps1", "-RebuildWeb",
         "-OutputDirectory", str(binaries), env=env)
     run("node", "--test", f"{WEB}/tests/*.test.mjs", env=env)
-    run("cargo", "test", "--locked", "--release", "-p", "trellis", "-p", "hubd", "-p", "hub-core",
-        "-p", "trellis-diagnostics", env=env)
+    # Both release platforms use the root workspace's default-members.
+    run("cargo", "test", "--locked", "--release", env=env)
     python = (sys.executable, "-X", "utf8")
     run(*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py", env=env)
     for suite in ("desk", "upkeep", "upgrade", "mcp", "clients", "codex", "office", "manager",

@@ -4,7 +4,7 @@ use hub_core::{InboxItem, InboxKind, InboxStatus, Priority, Profile, ProfileSect
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 
-use crate::db::{iso, minutes_ago};
+use crate::db::{conn_insert_inbox, iso, minutes_ago};
 
 struct DemoTask<'a> {
     id: &'a str,
@@ -106,10 +106,7 @@ fn add_memory_doc(conn: &Connection, doc: DemoDoc<'_>) -> Result<()> {
     let digest = Sha256::digest(doc.content.as_bytes());
     let sha256 = format!("{digest:x}");
     conn.execute(
-        "INSERT INTO memory_docs (id, source_id, workspace, rel_path, title, layer, topic, excerpt,
-            content, sha256, size_bytes, snapshot_id, snapshot_label, captured_at, immutable,
-            tags_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1, ?15)",
+        crate::memory::INSERT_SNAPSHOT,
         params![
             doc.id,
             doc.source_id,
@@ -126,28 +123,7 @@ fn add_memory_doc(conn: &Connection, doc: DemoDoc<'_>) -> Result<()> {
             doc.snapshot_label,
             minutes_ago(doc.captured_ago_min),
             serde_json::to_string(doc.tags)?,
-        ],
-    )?;
-    Ok(())
-}
-
-fn add_inbox(conn: &Connection, item: &InboxItem) -> Result<()> {
-    conn.execute(
-        "INSERT INTO inbox (id, agent_id, kind, title, summary, detail, evidence_json, task_id,
-            status, created_at, confidence)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        params![
-            item.id,
-            item.agent_id,
-            item.kind.as_str(),
-            item.title,
-            item.summary,
-            item.detail,
-            serde_json::to_string(&item.evidence)?,
-            item.task_id,
-            item.status.as_str(),
-            item.created_at,
-            item.confidence,
+            0,
         ],
     )?;
     Ok(())
@@ -172,20 +148,8 @@ pub fn seed_demo(conn: &mut Connection) -> Result<()> {
     )?;
 
     let branches = [
-        (
-            "b-memory",
-            "记忆仓库",
-            "原文不改，理解常新",
-            "#7FA88E",
-            0,
-        ),
-        (
-            "b-tasks",
-            "任务中枢",
-            "任务、交接与进度联动",
-            "#D96C47",
-            1,
-        ),
+        ("b-memory", "记忆仓库", "原文不改，理解常新", "#7FA88E", 0),
+        ("b-tasks", "任务中枢", "任务、交接与进度联动", "#D96C47", 1),
         (
             "b-agents",
             "Agent 接入",
@@ -387,7 +351,8 @@ pub fn seed_demo(conn: &mut Connection) -> Result<()> {
             id: "t-research",
             branch_id: "b-tasks",
             title: "对比社区 Agent 任务管理项目",
-            summary: "看过 Continuity Plane、Sugar、Orc、Beads 等项目，确认任务与记忆连续性的空白。",
+            summary:
+                "看过 Continuity Plane、Sugar、Orc、Beads 等项目，确认任务与记忆连续性的空白。",
             status: TaskStatus::Done,
             progress: 100,
             priority: Priority::Low,
@@ -480,7 +445,7 @@ pub fn seed_demo(conn: &mut Connection) -> Result<()> {
         },
     ];
     for item in &inbox {
-        add_inbox(&tx, item)?;
+        conn_insert_inbox(&tx, item)?;
     }
 
     add_source(

@@ -17,7 +17,8 @@ import time
 import urllib.request
 from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
+from smoke_bridge import FixtureHub, prepare_stub
 from pathlib import Path
 from threading import Thread
 from uuid import uuid4
@@ -30,7 +31,7 @@ ACTIVE = "核对季度采购清单"
 ATTACHED = "制作年度经营报表"
 
 
-class Hub(BaseHTTPRequestHandler):
+class Hub(FixtureHub):
     def log_message(self, *_):
         pass
 
@@ -217,6 +218,7 @@ def main():
         shutil.copy2(args.bin_dir / exe.name, exe)
         shutil.copy2(args.bin_dir / "WebView2Loader.dll", root)
         stub = stack.enter_context(ThreadingHTTPServer((HOST, 0), Hub))
+        prepare_stub(stub, root / "data")
         Thread(target=stub.serve_forever, daemon=True).start()
         stack.callback(stub.shutdown)
         ui = port()

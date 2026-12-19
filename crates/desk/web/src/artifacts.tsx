@@ -38,6 +38,7 @@ import {
   useDesk,
 } from './store'
 import { evidence, type Upkeep } from './upkeepModel'
+import { bytes } from './fileSize'
 import './artifacts.css'
 
 type Source = {
@@ -131,16 +132,6 @@ const cards = [
 ] as const
 type Group = (typeof cards)[number]['id']
 
-function bytes(n: number | null) {
-  if (n === null) return '大小未知'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  let i = 0
-  while (n >= 1024 && i < units.length - 1) {
-    n /= 1024
-    i++
-  }
-  return Number(n.toFixed(n >= 100 || i === 0 ? 0 : 1)) + ' ' + units[i]
-}
 function sizeOf(rows: Artifact[]) {
   const known = rows.filter((r) => r.size !== null)
   if (!known.length && rows.length) return '大小未知'
@@ -674,7 +665,7 @@ function FilesPage({
             {active.hint}
           </span>
         </div>
-        <SpaceSummary rows={list} bytes={bytes} previous={previous} />
+        <SpaceSummary rows={list} previous={previous} />
         {!list.length ? (
           <Empty title={data.items.length ? '没有匹配的文件' : '暂无可核实的本机文件'}>
             {data.items.length ? (

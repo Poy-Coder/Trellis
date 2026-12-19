@@ -28,14 +28,14 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 
 ## 下载与试用
 
-[Trellis v0.13.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.13.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/SHA256SUMS.txt) 核对文件。
+[Trellis v0.14.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.14.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/SHA256SUMS.txt) 核对文件。
 
 | 电脑 | 下载文件 |
 | --- | --- |
-| Windows x64 安装与升级，推荐 | [Trellis-v0.13.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/Trellis-v0.13.0-windows-x64-setup.exe) |
-| Windows x64 便携版 | [Trellis-v0.13.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/Trellis-v0.13.0-windows-x64.zip) |
-| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.13.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/Trellis-v0.13.0-macos-arm64.zip) |
-| Intel Mac，macOS 14 或更新 | [Trellis-v0.13.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/Trellis-v0.13.0-macos-x86_64.zip) |
+| Windows x64 安装与升级，推荐 | [Trellis-v0.14.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-windows-x64-setup.exe) |
+| Windows x64 便携版 | [Trellis-v0.14.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-windows-x64.zip) |
+| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.14.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-macos-arm64.zip) |
+| Intel Mac，macOS 14 或更新 | [Trellis-v0.14.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-macos-x86_64.zip) |
 
 **Windows 升级不用先删旧版。** 下载区有 `-setup.exe` 时，双击它，核对旧版所在文件夹，保存工作后点「升级并打开」。以前用 ZIP 解压的版本也可以原地升级。没有自动找到时，点「选择文件夹」，选择原来的 `Trellis.exe` 所在目录。原来的任务、设置和快捷方式会保留。[了解备份与恢复](docs/DESKTOP.md#安装与升级)
 

@@ -288,6 +288,20 @@ export function Progress({ t }: { t: Task }) {
     </div>
   )
 }
+export function MirrorLink({ t }: { t: Task }) {
+  const { counterparts, scope, agentName, open } = useDesk()
+  const peer = scope ? undefined : counterparts.get(t.id)
+  if (!peer?.session_ref) return null
+  return (
+    <button
+      className="textBtn mirrorLink"
+      title="两端记录了同一条请求。查看另一端的原会话"
+      onClick={() => open({ type: 'session', agent: peer.driver_agent, sid: peer.session_ref })}
+    >
+      同一请求 · {agentName(peer.driver_agent)}
+    </button>
+  )
+}
 export function TaskRow({ t, latest }: { t: Task; latest?: boolean }) {
   const { open, taskAgent, agentName, taskSessions } = useDesk()
   const origins = taskSessions(t)

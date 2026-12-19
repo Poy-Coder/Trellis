@@ -3,7 +3,7 @@
 use crate::{extract::safe_text, App, Extracted, Session};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -504,19 +504,7 @@ fn quoted(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 fn sqlite(path: &Path, only: Option<&str>) -> Result<Vec<Collection>> {
-    // Immutable snapshots never create -wal or -shm sidecars. Uncheckpointed rows may be missing.
-    let file = path.to_str().context("无法识别数据库路径")?;
-    #[cfg(windows)]
-    let file = file.replace('\\', "/");
-    let file = file
-        .replace('%', "%25")
-        .replace('#', "%23")
-        .replace('?', "%3F");
-    let db = Connection::open_with_flags(
-        format!("file:{file}?mode=ro&immutable=1"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")?;
+    let db = trellis_local::storage::open_local(path)?.context("未找到本机数据库")?;
     let mut tab=db.prepare("SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite_%' ORDER BY (name LIKE '%session%' OR name LIKE '%thread%' OR name LIKE '%chat%') DESC,name LIMIT 128")?;
     let mut out = Vec::new();
     for name in tab
@@ -979,6 +967,7 @@ impl Profile {
                 }
                 .into(),
                 messages: None,
+                hints: Default::default(),
             };
             if let Some(prev) = map.get_mut(&sid) {
                 let count = prev.messages.unwrap_or(1) + 1;

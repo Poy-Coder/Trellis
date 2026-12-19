@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    hash::{DefaultHasher, Hash, Hasher},
     path::Path,
 };
 
@@ -669,10 +668,8 @@ impl<'a> Index<'a> {
                 kind = "cache";
                 reason = "来自指定构建目录的中间文件，需核对是否仍被本次构建使用。";
             }
-            let mut hash = DefaultHasher::new();
-            key.hash(&mut hash);
             items.push(json!({
-                "id": format!("file-{:016x}",hash.finish()),
+                "id": format!("file-{:016x}",crate::identity::text(&key)),
                 "path": path, "name": name, "kind":kind, "reason":reason,
                 "candidate":matches!(kind,"log"|"temp"|"cache"), "size":size, "exists":true,
                 "modified_at":modified,"sources":sources
@@ -839,7 +836,7 @@ impl App {
         };
         let mut state = self.state(&json!({"capRev":"skip"}))?;
         if !self.demo && !self.preview {
-            state["activity"]["file_links"] = self.review.lock().unwrap()["file_links"].clone();
+            state["activity"]["file_links"] = crate::review::links(self)?;
         }
         let mut index = Index::collect(&state, demo);
         if !self.demo && !self.preview && roots::add(&self.dir, &mut index).is_err() {

@@ -1,7 +1,6 @@
 use anyhow::{anyhow, Result};
 
 const DEFAULT_SERVICE: &str = "trellis-hub";
-const ACCOUNT: &str = "model-api-key";
 #[cfg(target_os = "macos")]
 const VAULT: &str = "macOS 钥匙串";
 #[cfg(windows)]
@@ -45,22 +44,6 @@ pub(crate) fn set(account: &str, key: Option<&str>) -> Result<()> {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(_) => Err(anyhow!("无法删除模型密钥，请检查{VAULT}")),
     }
-}
-
-pub fn save_api_key(api_key: &str) -> Result<()> {
-    set(ACCOUNT, Some(api_key.trim()))
-}
-
-pub fn load_api_key() -> Result<Option<String>> {
-    load(ACCOUNT)
-}
-
-pub fn has_api_key() -> bool {
-    matches!(load_api_key(), Ok(Some(_)))
-}
-
-pub fn delete_api_key() -> Result<()> {
-    set(ACCOUNT, None)
 }
 
 #[cfg(all(test, any(windows, target_os = "macos")))]

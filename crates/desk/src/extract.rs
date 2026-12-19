@@ -21,47 +21,26 @@ pub struct Extracted {
     pub topic_order: u64,
 }
 
-pub(crate) fn safe_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    if lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
-        .any(|w| w.starts_with("sk-") && w.len() > 8)
-    {
-        return false;
-    }
-    ![
-        "api_key",
-        "api-key",
-        "apikey",
-        "bearer ",
-        "password",
-        "secret",
-        "token=",
-        "密钥",
-        "密码",
-        "口令",
-        "验证码",
-        "authorization:",
-        "private key",
-        "access_token",
-        "-----begin",
-        "<environment_context>",
-        "<system",
-        "<instructions",
-        "<turn_",
-        "<developer",
-        "<user_",
-        "\x60\x60\x60",
-    ]
-    .iter()
-    .any(|token| lower.contains(token))
+pub(crate) use trellis_local::privacy::safe_text;
+
+pub(crate) fn request_label(text: &str) -> Option<String> {
+    ordinary_request(text).then(|| {
+        text.trim()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(120)
+            .collect()
+    })
 }
 
-// A maintenance request already has a dedicated, agent-scoped Hub order.
+// An assigned request already has a dedicated, agent-scoped Hub order.
 // Splitting its instructions into ordinary tasks would duplicate the work.
 pub(crate) fn maintenance_order(text: &str) -> bool {
     text.trim_start()
-        .strip_prefix("Trellis 工单 cap-")
+        .strip_prefix("Trellis 工单 ")
+        .and_then(|s| s.strip_prefix("cap-").or_else(|| s.strip_prefix("job-")))
         .and_then(|s| s.split_once(" · "))
         .is_some_and(|(id, _)| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
@@ -539,7 +518,8 @@ impl Cache {
                 }
                 let rows = scan(&group);
                 found.extend(rows.iter().cloned());
-                self.boards.insert(agent.into(), (rev, Instant::now(), rows));
+                self.boards
+                    .insert(agent.into(), (rev, Instant::now(), rows));
             }
         }
         normalize(sessions, found)
@@ -686,6 +666,7 @@ mod tests {
             updated_at: "t".into(),
             detail: String::new(),
             messages: None,
+            hints: Default::default(),
         };
         let other = Session {
             agent: "other".into(),
@@ -713,6 +694,18 @@ mod tests {
             ("stable", "done", 5)
         );
         assert_eq!(rows[1].topic_order, 0);
+    }
+
+    #[test]
+    fn both_order_types_stay_out_of_task_inference() {
+        for kind in ["job", "cap"] {
+            let s = format!(
+                "Trellis 工单 {kind}-{} · codex。请生成月度报表",
+                "a".repeat(32)
+            );
+            assert!(maintenance_order(&s));
+            assert!(request_titles(&s).is_empty());
+        }
     }
 
     #[test]
@@ -806,6 +799,7 @@ mod tests {
             updated_at: "t".into(),
             detail: "".into(),
             messages: None,
+            hints: Default::default(),
         };
         let mut v = normalize(std::slice::from_ref(&s), vec![]);
         assert_eq!(v[0].status, "");

@@ -1,5 +1,6 @@
 :root {
-  font-family: 'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  font-family:
+    'Segoe UI Variable Text', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
   font-size: 14px;
   color: #1d2436;
   background: #f6f7fb;
@@ -2017,8 +2018,8 @@ footer .btn {
   border-radius: 6px;
   color: #9ca6ba;
 }
-.cardGrip[draggable=true],
-.cardBody[draggable=true] {
+.cardGrip[draggable='true'],
+.cardBody[draggable='true'] {
   cursor: grab;
 }
 .cardGrip:hover {
@@ -2036,13 +2037,13 @@ footer .btn {
   outline: 1px dashed #bec4de;
   outline-offset: 4px;
 }
-.lane[data-drop=active] {
+.lane[data-drop='active'] {
   outline: 2px solid var(--primary);
   background: var(--tint);
   box-shadow: 0 0 0 5px var(--tint);
 }
-.lane[data-drop=active] .laneTitle,
-.lane[data-drop=active] .noTasks {
+.lane[data-drop='active'] .laneTitle,
+.lane[data-drop='active'] .noTasks {
   background: var(--tint);
   color: var(--accent);
 }
@@ -2081,7 +2082,7 @@ footer .btn {
   border: 1px dashed #b7bdd7;
   background: white;
 }
-.boardDropZone[data-drop=active] {
+.boardDropZone[data-drop='active'] {
   border: 2px solid var(--primary);
   color: var(--accent);
   background: var(--tint);
@@ -2802,4 +2803,49 @@ main.manageMode {
 }
 .winButtons .textBtn {
   padding: 8px 4px;
+}
+
+.snapshotSettings {
+  padding: 13px 22px;
+  border-bottom: 1px solid var(--line);
+  background: var(--hover);
+}
+.snapshotSettings summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.snapshotSettings small,
+.snapshotSettings p {
+  font-weight: 400;
+  color: var(--muted);
+  font-size: 13px;
+}
+.snapshotSettings fieldset {
+  display: grid;
+  gap: 7px;
+  border: none;
+  margin: 10px 0 0;
+  padding: 0;
+  min-width: 0;
+}
+.snapshotSettings label,
+.snapshotSettings fieldset > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+.snapshotSettings input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.snapshotSettings p {
+  max-width: 65em;
+}
+.snapshotSettings select {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 3px 6px;
+  background: white;
 }

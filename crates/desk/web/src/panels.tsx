@@ -34,6 +34,7 @@ import {
   Search,
   CornerDownLeft,
 } from 'lucide-react'
+import { waitLabel } from './waiting'
 import {
   type Panel,
   type Task,
@@ -47,7 +48,6 @@ import {
   inboxNames,
   refOf,
   follow,
-  stamp,
   time,
   age,
   sessionPanel,
@@ -58,8 +58,6 @@ import {
   originalTitle,
   jobMode,
   jobStatus,
-  jobStamp,
-  jobRef,
   matches,
 } from './store'
 import { Logo, DocRow, TaskRow, Progress, Empty, Filter, Section, State } from './common'
@@ -357,7 +355,7 @@ function OpenSession({ s, compact = false }: { s: Session; compact?: boolean }) 
   )
 }
 function JobDetail({ p }: { p: Panel }) {
-  const { jobs, sessions, agentName, busy, save, jobSeen, open } = useDesk()
+  const { jobs, sessions, agentName, busy, save, jobSeen, open, toggleSeen } = useDesk()
   const j = jobs.find((j) => j.id === p.id && (!p.agent || p.agent === j.agent))
   if (!j) return <Missing />
   const issue = j.status === 'blocked' || j.last?.ok === false
@@ -405,11 +403,7 @@ function JobDetail({ p }: { p: Panel }) {
           className="btn primary"
           disabled={busy}
           onClick={() =>
-            save(
-              'seen',
-              { ...jobRef(j), stamp: read ? '' : jobStamp(j) },
-              read ? '已恢复到待处理' : '已看过，新记录仍会提醒你',
-            )
+            save('seen', toggleSeen(j), read ? '已恢复到待处理' : '已看过，新记录仍会提醒你')
           }
         >
           <Check size={16} />
@@ -432,7 +426,7 @@ function JobDetail({ p }: { p: Panel }) {
   )
 }
 function SessionDetail({ p }: { p: Panel }) {
-  const { sessionJobs, go } = useDesk()
+  const { sessionJobs, go, toggleSeen } = useDesk()
   const { sessions, agentName, pinned, seen, save, open, docs, sessionTasks, explicit, busy } =
     useDesk()
   const s = sessions.find((s) => s.agent === p.agent && s.id === p.sid)
@@ -506,8 +500,8 @@ function SessionDetail({ p }: { p: Panel }) {
           onClick={() =>
             save(
               'seen',
-              { ...ref, stamp: read ? '' : stamp(s) },
-              read ? '已恢复到待处理' : '已标记看过，再次更新时将重新提醒',
+              toggleSeen(s),
+              read ? '已恢复到待处理' : '已标记看过，新问题或新一轮执行仍会提醒',
             )
           }
         >
@@ -895,10 +889,11 @@ function TaskDetail({ p }: { p: Panel }) {
         </button>
       </div>
       <Progress t={t} />
-      {t.blocked && (
+      {(t.blocked || t.waiting_on) && (
         <p className="warning">
-          {t.blocked_reason || '执行受阻'}
-          {t.waiting_on && ' · 等待 ' + t.waiting_on}
+          {[t.blocked_reason || (t.blocked && '执行受阻'), waitLabel(t)]
+            .filter(Boolean)
+            .join(' · ')}
         </p>
       )}
       <dl>
@@ -1463,16 +1458,36 @@ function Connect({ initial }: { initial?: string }) {
   const [copying, setCopying] = useState(false)
   const client = clients.get(id)!
   const hasSetup = !!client.setup && !h.server.demo && h.agents.some((a) => a.id === id)
-  const copySetup = async () => {
+  const [confirmSetup, setConfirmSetup] = useState<'rotate' | 'revoke'>()
+  const copySetup = async (action: 'issue' | 'rotate' | 'revoke') => {
     if (!hasSetup || copying) return
     setCopying(true)
+    let issued = false
     try {
-      const cfg = await request<{ snippet: string }>('agent-setup', { id })
+      const cfg = await request<{
+        snippet?: string
+        requires_rotation?: boolean
+        revoked?: boolean
+      }>('agent-setup', { id, action })
+      if (cfg.requires_rotation) {
+        setConfirmSetup('rotate')
+        return
+      }
+      setConfirmSetup(undefined)
+      if (cfg.revoked) {
+        toast('已撤销 ' + client.name + ' 的接入和待交接授权')
+        return
+      }
       if (!cfg.snippet) throw Error()
+      issued = true
       await navigator.clipboard.writeText(cfg.snippet)
       toast('已复制 ' + client.name + ' 的私密配置，请勿分享')
     } catch {
-      toast('无法复制配置，请在桌面应用内检查 Hub 版本和剪贴板权限')
+      toast(
+        issued
+          ? '新凭据已生效，剪贴板写入失败。请检查权限后重新生成。'
+          : '操作失败，请在桌面应用内检查 Hub 版本和接入状态',
+      )
     } finally {
       setCopying(false)
     }
@@ -1485,7 +1500,15 @@ function Connect({ initial }: { initial?: string }) {
     <>
       <div className="clientPicker">
         {[...clients].map(([key, entry]) => (
-          <button key={key} aria-pressed={id === key} disabled={copying} onClick={() => setId(key)}>
+          <button
+            key={key}
+            aria-pressed={id === key}
+            disabled={copying}
+            onClick={() => {
+              setConfirmSetup(undefined)
+              setId(key)
+            }}
+          >
             <Logo id={key} size={24} />
             {entry.name}
           </button>
@@ -1505,11 +1528,47 @@ function Connect({ initial }: { initial?: string }) {
             <p>如需 Agent 主动上报进度或提交记忆，可单独启用 MCP。{client.setup}</p>
             {hasSetup ? (
               <>
-                <p>配置包含该 Agent 的本机访问令牌。只合并 Trellis 条目，请勿上传或粘贴到聊天。</p>
-                <button className="btn" disabled={copying} onClick={copySetup}>
-                  <Copy size={15} />
-                  复制私密 MCP 配置
-                </button>
+                <p>
+                  凭据只在生成时提供一次。只合并 Trellis
+                  条目，请勿上传或粘贴到聊天。接入后可读本客户端的记忆，任务权限在交接时单独设置。
+                </p>
+                {confirmSetup ? (
+                  <>
+                    <p role="alert">
+                      {confirmSetup === 'rotate'
+                        ? '已有接入凭据。重新生成会立即停用旧凭据，请同步更新客户端配置。'
+                        : '撤销后此客户端将无法接入，未认领的授权也将取消。已认领的任务可在看板释放。'}
+                    </p>
+                    <button
+                      className="btn primary"
+                      disabled={copying}
+                      onClick={() => copySetup(confirmSetup)}
+                    >
+                      {confirmSetup === 'rotate' ? '重新生成并复制' : '确认撤销接入'}
+                    </button>
+                    <button
+                      className="btn"
+                      disabled={copying}
+                      onClick={() => setConfirmSetup(undefined)}
+                    >
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button className="btn" disabled={copying} onClick={() => copySetup('issue')}>
+                      <Copy size={15} />
+                      复制私密 MCP 配置
+                    </button>
+                    <button
+                      className="btn"
+                      disabled={copying}
+                      onClick={() => setConfirmSetup('revoke')}
+                    >
+                      撤销接入
+                    </button>
+                  </>
+                )}
               </>
             ) : (
               <p>

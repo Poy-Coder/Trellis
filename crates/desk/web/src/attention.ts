@@ -1,6 +1,8 @@
 import { independent } from './execution'
+import { watchId } from './projectLinks'
 import type { Alert, Data, Session, Task } from './store'
 import { localDay, stable, upkeepRefs, type Upkeep } from './upkeepModel'
+import { asksForDecision, externalParty, feedbackReason, waitLabel, waitingOnUser } from './waiting'
 
 export type Timer = { id: string; signature: string; at: number; until: number }
 export type Signal = {
@@ -33,6 +35,31 @@ const priority = (t?: Task) => ({ urgent: 4, high: 3, medium: 2, low: 1 })[t?.pr
 const byDate = (a: string, b: string) => (Date.parse(b) || 0) - (Date.parse(a) || 0)
 const sessionId = (agent?: string, id?: string) => JSON.stringify([agent, id])
 const day = 86_400_000
+
+function cause(a: Alert) {
+  return a.reasonKey
+    ? [a.key, a.reasonKey]
+    : [
+        a.key,
+        a.kind,
+        a.what,
+        a.why,
+        ['job', 'pause', 'upkeep'].includes(a.panel.type) || a.rank === 4 ? a.date : '',
+      ]
+}
+
+function conditions(t: Task, today: string) {
+  return [
+    t.status,
+    t.blocked_reason,
+    t.waiting_on,
+    t.next_action,
+    t.priority,
+    t.due,
+    !!t.due && t.due < today,
+    t.pause?.note,
+  ]
+}
 
 // Treat an explicit prerequisite at the start of a suggested next step as
 // a reason to check back, never as a change to the task's actual status.
@@ -104,6 +131,7 @@ export function buildPlan(input: Inputs, now = Date.now()) {
         if (
           linked.length === 1 &&
           t.status !== 'done' &&
+          !(a.incident && t.status === 'unsure') &&
           t.driver_agent === s.agent &&
           t.session_ref === s.id
         )
@@ -111,7 +139,10 @@ export function buildPlan(input: Inputs, now = Date.now()) {
       }
     }
     if (task && taskAgent(task) !== a.agent) task = undefined
-    const id = stable(JSON.stringify([a.agent, task ? ['task', task.id] : ['signal', a.key]]))
+    const id =
+      !task && a.incident
+        ? a.incident
+        : stable(JSON.stringify([a.agent, task ? ['task', task.id] : ['signal', a.key]]))
     const group = groups.get(id) || { alerts: [], task }
     group.alerts.push(a)
     groups.set(id, group)
@@ -119,39 +150,27 @@ export function buildPlan(input: Inputs, now = Date.now()) {
   const reminders = new Map((data.local.reminders || []).map((r) => [r.id, r]))
   const waiting: Signal[] = [],
     later: Signal[] = []
+  const feedback: Alert[] = []
+  const feedbackTasks = new Map<string, Alert>()
+  const agents = [...data.hub.agents, ...data.feeds]
   const byTask = new Map<string, Signal>()
   const retired: (Timer & { action: 'restore' | 'stop' })[] = []
   const today = localDay(new Date(now))
   for (const [id, group] of groups) {
     const { task, alerts: rows } = group
-    rows.sort((a, b) => weight(a) - weight(b) || a.key.localeCompare(b.key))
+    rows.sort(
+      (a, b) =>
+        weight(a) - weight(b) ||
+        Number(b.agent === 'myagents') - Number(a.agent === 'myagents') ||
+        a.key.localeCompare(b.key),
+    )
     const primary = rows[0]
     // Background timestamp churn should not re-alert. A changed question,
     // blocker, new turn completion or newly crossed deadline should.
     const signature = stable(
       JSON.stringify([
-        rows.map((a) =>
-          a.reasonKey
-            ? [a.key, a.reasonKey]
-            : [
-                a.key,
-                a.kind,
-                a.what,
-                a.why,
-                ['job', 'pause', 'upkeep'].includes(a.panel.type) || a.rank === 4 ? a.date : '',
-              ],
-        ),
-        task &&
-          !rows.every((a) => a.followUp) && [
-            task.status,
-            task.blocked_reason,
-            task.waiting_on,
-            task.next_action,
-            task.priority,
-            task.due,
-            !!task.due && task.due < today,
-            task.pause?.note,
-          ],
+        rows.map(cause),
+        task && !rows.every((a) => a.followUp) && conditions(task, today),
       ]),
     )
     const timer = reminders.get(id)
@@ -160,6 +179,13 @@ export function buildPlan(input: Inputs, now = Date.now()) {
     // original wording later comes back. A missing source is inconclusive.
     if (timer && timer.until > now && timer.signature !== signature)
       retired.push({ ...timer, action: 'restore' })
+    const why = !deferred && feedbackReason(task, rows, agents, today)
+    if (why) {
+      const entry = { ...primary, kind: '等待反馈', rank: 3, why }
+      feedback.push(entry)
+      if (task) feedbackTasks.set(task.id, entry)
+      continue
+    }
     const signal = { ...group, id, signature, primary, later: deferred }
     if (task) byTask.set(task.id, signal)
     if (deferred) later.push(signal)
@@ -215,6 +241,8 @@ export function buildPlan(input: Inputs, now = Date.now()) {
   if (last?.task && !last.active && last.timer.until > now)
     retired.push({ ...last.timer, action: 'stop' })
   const older = new Set<string>()
+  const requestThreads = new Map<string, string>()
+  const tracked = new Set((data.local.tracking?.rules || []).map((r) => r.id))
   const awaiting = new Set<string>()
   const retained = new Set([
     ...Object.keys(data.local.meta || {}),
@@ -236,6 +264,23 @@ export function buildPlan(input: Inputs, now = Date.now()) {
   )
   for (const t of recent) {
     if (waitingForInput(t)) awaiting.add(t.id)
+    if ((t.waiting_on || awaiting.has(t.id)) && !byTask.has(t.id) && !feedbackTasks.has(t.id)) {
+      const why = feedbackReason(t, [], agents, today)
+      if (why) {
+        const entry: Alert = {
+          key: 't' + t.id,
+          agent: taskAgent(t),
+          kind: '等待反馈',
+          rank: 3,
+          what: t.title,
+          why,
+          date: t.updated_at,
+          panel: { type: 'task', id: t.id },
+        }
+        feedback.push(entry)
+        feedbackTasks.set(t.id, entry)
+      }
+    }
     // Folding only affects unconfirmed requests and automatically derived
     // follow-ups. Never remove them from the board, search or the original DB.
     if (
@@ -249,14 +294,33 @@ export function buildPlan(input: Inputs, now = Date.now()) {
       t.waiting_on ||
       retained.has(t.id) ||
       dependencies.has(t.id) ||
-      byTask.has(t.id) ||
-      !(now - Date.parse(t.updated_at) >= 30 * day)
+      byTask.has(t.id)
     )
       continue
+    const refs = taskSessions(t)
+    const only = refs.length === 1 && refs[0]
+    if (
+      only &&
+      only.state === 'done' &&
+      only.id === t.session_ref &&
+      only.agent === t.driver_agent &&
+      t.status === 'unsure' &&
+      t.found.source === '用户请求' &&
+      !t.next_action &&
+      !t.conflict &&
+      !t.hold &&
+      !t.proof &&
+      !t.fileUpdate &&
+      !tracked.has(watchId(t)) &&
+      !pinned.has(sessionId(only.agent, only.id)) &&
+      Date.parse(only.updated_at) >= Date.parse(t.updated_at)
+    )
+      requestThreads.set(t.id, sessionId(only.agent, only.id))
+    if (!(now - Date.parse(t.updated_at) >= 30 * day)) continue
     if ([t.proof?.at, t.fileUpdate?.at].some((at) => at && now - Date.parse(at) < 30 * day))
       continue
     if (
-      taskSessions(t).some(
+      refs.some(
         (s) =>
           pinned.has(sessionId(s.agent, s.id)) || ['active', 'waiting', 'failed'].includes(s.state),
       )
@@ -271,6 +335,7 @@ export function buildPlan(input: Inputs, now = Date.now()) {
       t.conflict ||
       t.blocked ||
       t.waiting_on ||
+      feedbackTasks.has(t.id) ||
       older.has(t.id) ||
       awaiting.has(t.id) ||
       byTask.has(t.id) ||
@@ -324,9 +389,12 @@ export function buildPlan(input: Inputs, now = Date.now()) {
     .map((v) => v.t)
   return {
     waiting,
+    feedback: feedback.sort((a, b) => byDate(a.date, b.date)),
+    feedbackTasks,
     later,
     ready,
     older,
+    requestThreads,
     awaiting,
     current,
     history,
@@ -342,6 +410,62 @@ export function buildPlan(input: Inputs, now = Date.now()) {
 }
 
 export type Plan = ReturnType<typeof buildPlan>
+
+// Group after filtering so a hidden, out-of-scope or older row cannot
+// become the head of a visible group. Status changes still target one ID.
+export function groupRequests(items: Task[], threads?: Map<string, string>) {
+  const heads: Task[] = []
+  const first = new Map<string, Task>()
+  const related = new Map<string, Task[]>()
+  for (const t of items) {
+    const key = threads?.get(t.id)
+    const head = key && first.get(key)
+    if (head) {
+      const rows = related.get(head.id) || []
+      rows.push(t)
+      related.set(head.id, rows)
+    } else {
+      heads.push(t)
+      if (key) first.set(key, t)
+    }
+  }
+  return { heads, related }
+}
+export function scopedSignals(groups: Signal[], scope = '') {
+  if (!scope) return groups
+  return groups.flatMap((g) => {
+    const alerts = g.alerts.filter((a) => a.agent === scope)
+    return alerts.length ? [{ ...g, alerts, primary: alerts[0] }] : []
+  })
+}
+
+export function needsDecision(g: Signal) {
+  const t = g.task
+  return (
+    !!(
+      t &&
+      (waitingOnUser(t) ||
+        t.status === 'review' ||
+        asksForDecision(t.blocked_reason || '') ||
+        asksForDecision(t.next_action || ''))
+    ) ||
+    g.alerts.some(
+      (a) =>
+        (a.kind === '待回复' && !externalParty(a.why)) ||
+        [
+          '待验收',
+          '工单待验收',
+          '需要你确认',
+          '回执冲突',
+          '另一会话有完成记录',
+          '记忆建议',
+          '任务建议',
+          '测试有完成记录，请确认是否发布',
+        ].includes(a.kind),
+    )
+  )
+}
+
 export type Choice = { task?: Task; signal?: Signal; focus?: ReturnPoint }
 export function choices(plan: Plan, owner: Inputs['taskAgent'], scope = ''): Choice[] {
   const within = (agent?: string) => !scope || scope === agent
@@ -350,9 +474,8 @@ export function choices(plan: Plan, owner: Inputs['taskAgent'], scope = ''): Cho
   const items: Choice[] = pinned
     ? [{ task: pinned, focus: current, signal: plan.byTask.get(pinned.id) }]
     : []
-  for (const signal of plan.waiting) {
-    if (within(signal.primary.agent) && (!pinned || signal.task !== pinned))
-      items.push({ signal, task: signal.task })
+  for (const signal of scopedSignals(plan.waiting, scope)) {
+    if (!pinned || signal.task !== pinned) items.push({ signal, task: signal.task })
   }
   for (const task of plan.ready) {
     if (within(owner(task)) && task !== pinned) items.push({ task })
@@ -379,10 +502,11 @@ export function instruction(plan: Plan, t: Task, scope = '') {
   const signal = plan.byTask.get(t.id)?.primary
   if (signal?.kind === '待回复') return signal.why || '回原会话回复待确认的问题'
   if (signal?.kind === '执行失败') return signal.why || '查看本轮失败原因，再决定是否重试'
+  const feedback = plan.feedbackTasks.get(t.id)
+  if (feedback) return feedback.why
+  if (waitingOnUser(t)) return t.blocked_reason || t.next_action || '等待你确认后继续'
   if (t.blocked || t.waiting_on)
-    return (
-      t.blocked_reason || (t.waiting_on && '等待' + t.waiting_on) || '核对受阻原因和需要补充的条件'
-    )
+    return t.blocked_reason || waitLabel(t) || '核对受阻原因和需要补充的条件'
   if (t.status === 'review') return '核对交付和验收依据，再决定是否完成'
   if (t.pause?.note && (!scope || scope === t.pause.agent)) return t.pause.note
   if (t.pause) return '核对暂存记录，决定是否恢复跟进'
@@ -419,17 +543,36 @@ export function describe(plan: Plan, choice: Choice, scope = '') {
 // Hold the pre-focus baseline until quiet time ends. Each still-pending
 // change then produces at most one native attention request for the batch.
 export function notifications(previous: Set<string> | undefined, plan: Plan) {
-  // Acknowledging one of two changes on the same task must not re-announce
-  // the other one. Preserve the last good sample through partial source reads.
-  const values = plan.waiting
-    .filter((g) => !g.alerts.length || !g.alerts.every((a) => a.historical))
-    .flatMap((g) =>
-      g.alerts.every((a) => a.followUp)
-        ? g.alerts.map((a) => a.key + '/' + a.reasonKey)
-        : [g.id + '/' + g.signature],
-    )
-  if (plan.current) return { notify: false, baseline: previous || new Set(values) }
-  const baseline = new Set(values)
+  // A group can lose one entry or gain a task link without a new question.
+  // Compare the individual causes, independently of their current grouping.
+  const groups = plan.waiting.map((g) =>
+    g.alerts
+      .filter((a) => !a.historical)
+      .map((a) =>
+        stable(
+          JSON.stringify([
+            a.agent,
+            cause(a),
+            a.panel.type === 'task' && !a.followUp && g.task && conditions(g.task, plan.today),
+          ]),
+        ),
+      ),
+  )
+  const baseline = new Set(groups.flat())
+  if (plan.current) return { notify: false, baseline: previous || baseline }
   if (previous && plan.incomplete) for (const id of previous) baseline.add(id)
-  return { notify: !!previous && values.some((k) => !previous.has(k)), baseline }
+  const notify =
+    !!previous &&
+    groups.some((keys, i) => {
+      // A second source indexing the same run is not a new failure.
+      const g = plan.waiting[i]
+      if (
+        g.primary.incident &&
+        g.alerts.every((a) => a.incident === g.primary.incident) &&
+        keys.some((k) => previous.has(k))
+      )
+        return false
+      return keys.some((k) => !previous.has(k))
+    })
+  return { notify, baseline }
 }

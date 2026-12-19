@@ -1,7 +1,6 @@
 """End-to-end smoke test for the Trellis local API + MCP server.
 
-By default a temporary demo Hub is started from Trellis/hubd.exe.
-To use a running local demo instead, pass --base http://127.0.0.1:17874.
+Only the temporary demo Hub created by this test is used.
 The checks intentionally modify demo tasks, inbox items and memories.
 
 The script avoids system proxies (agents talk to loopback directly), pulls a
@@ -17,59 +16,35 @@ import re
 import shutil
 import sys
 import tempfile
-import urllib.error
-import urllib.request
-
-
-def client(base: str):
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-    def request(method: str, path: str, payload=None, headers=None):
-        data = None if payload is None else json.dumps(payload).encode("utf-8")
-        all_headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        all_headers.update(headers or {})
-        req = urllib.request.Request(base + path, data=data, headers=all_headers, method=method)
-        try:
-            with opener.open(req, timeout=8) as response:
-                body = response.read().decode("utf-8")
-                return response.status, (json.loads(body) if body else None)
-        except urllib.error.HTTPError as error:
-            body = error.read().decode("utf-8")
-            return error.code, (json.loads(body) if body else None)
-
-    return request
+from smoke_bridge import DemoHub
 
 
 def main() -> int:
     from smoke_desk import BIN, port, service
 
     parser = argparse.ArgumentParser()
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--base", help="Existing demo Hub (loopback only)")
-    mode.add_argument("--bin-dir", type=Path, default=BIN, help="Folder containing hubd.exe")
+    parser.add_argument("--bin-dir", type=Path, default=BIN, help="Folder containing hubd.exe")
     parser.add_argument("--agent", default="codex")
     args = parser.parse_args()
-    if args.base:
-        if not re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):[0-9]{1,5}/?", args.base):
-            parser.error("--base must be a local demo Hub URL, e.g. http://127.0.0.1:17874")
-        return exercise(args.base.rstrip("/"), args.agent)
     with tempfile.TemporaryDirectory(prefix="trellis-mcp-") as tmp:
         folder = Path(tmp)
         shutil.copyfile(args.bin_dir / "hubd.exe", folder / "hubd.exe")
         number = port()
-        with service(folder, "hubd.exe", number, "--port", number) as base:
+        with service(folder, "hubd.exe", number, "--port", number, admin=True) as base:
             return exercise(base, args.agent, maintenance=True)
 
 
 def demo_session(base: str, agent: str):
     """Connect only to a demo server used by a local smoke test."""
-    request = client(base)
+    if not isinstance(base, DemoHub) or not re.fullmatch(r"[a-z-]+", agent):
+        raise ValueError("A disposable demo service and a client ID are required")
+    request = base.request
     status, health = request("GET", "/api/health")
     if (status != 200 or health.get("name") != "Trellis Hub"
             or health.get("demo") is not True or health.get("ok") is not True):
         raise RuntimeError("Refusing to modify a non-demo Hub.")
 
-    status, setup = request("GET", f"/api/agents/{agent}/setup")
+    status, setup = request("POST", f"/api/agents/{agent}/setup", {"action": "issue"})
     if status != 200:
         raise RuntimeError(f"demo setup failed ({status})")
     match = re.search(r"th_[0-9a-f]+", setup["snippet"])
@@ -126,6 +101,14 @@ def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
     assert len(tools) == 9, tools
     print("tools ->", ", ".join(tools))
 
+    def grant(task_id, action):
+        path = f"/api/tasks/{task_id}/access"
+        status, info = request("POST", path, {"action": "query"})
+        assert status == 200 and info["driver"] is None
+        status, result = request("POST", path, {"action": action, "agent": agent, "version": info["version"]})
+        assert status == 200 and result["agent"] == agent
+    grant("t-dsh", "claim")
+    grant("t-codex-memory", "read")
     context = call("get_context")
     assert context and context["you"]["name"], context
     print("get_context ->", len(context["active_tasks"]), "active tasks for", context["you"]["name"])
@@ -142,8 +125,12 @@ def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
         assert pending["capability_orders"][0]["task_id"] == order_id
         assert all(t["id"] != order_id for t in pending["active_tasks"])
         assert call("get_resume_packet", {"task_id":order_id})["task"]["instruction"] == created["prompt"]
-        assert call("claim_task", {"task_id":order_id})["task"]["status"] == "doing"
-        report = call("report_progress", {"task_id":order_id,"status":"done",
+        claim = call("claim_task", {"task_id":order_id})["task"]
+        assert claim["status"] == "doing" and claim["claim_id"]
+        _, current = request("GET", "/api/state?capability_orders=true")
+        assert all("claim_id" not in order for order in current["capability_orders"])
+        assert claim["claim_id"] not in json.dumps(current)
+        report = call("report_progress", {"task_id":order_id,"status":"done","claim_id":claim["claim_id"],
                                          "summary":"演示验证已完成，无实际改动"})
         assert report["task"]["status"] == "review"
         assert not call("get_context").get("capability_orders")
@@ -155,7 +142,7 @@ def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
         assert status == 200 and resolved["order"]["status"] == "done"
         print("PASS dedicated maintenance delivery, claim, report, desktop review and acceptance")
 
-    task = next((t for t in context["active_tasks"] if t["status"] == "todo"), None)
+    task = next((t for t in context["active_tasks"] if t["id"] == "t-dsh"), None)
     assert task, "demo data has no todo task"
     claimed = call("claim_task", {"task_id": task["id"], "session_ref": "smoke-test"})
     assert claimed and claimed["task"]["status"] == "doing", claimed
@@ -174,12 +161,12 @@ def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
     assert progress and progress["task"]["progress"] >= 37, progress
     print("report_progress ->", progress["task"]["status"], progress["task"]["progress"])
 
-    other = next((t for t in context["active_tasks"] if t["id"] != task["id"]), task)
+    other = next(t for t in context["active_tasks"] if t["id"] == "t-codex-memory")
     memory = call(
         "submit_memory",
         {
             "title": "smoke test memory",
-            "related_task_ids": [task["id"], other["id"], task["id"], "no-such-task"],
+            "related_task_ids": [task["id"], other["id"], task["id"]],
             "summary": "任务和记忆都应该属于 Hub，而不是某个 Agent 会话。",
             "evidence": ["scripts/smoke_mcp.py"],
             "confidence": 0.9,
@@ -218,15 +205,12 @@ def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
     assert released and released["task"]["driver_agent"] is None, released
     print("release_task -> driver cleared")
 
-    memory_hits = call("memory_search", {"query": "协作", "source_id": "myagents", "limit": 5})
-    assert memory_hits and memory_hits["returned"] >= 1, memory_hits
-    first_hit = memory_hits["results"][0]
-    assert first_hit["read_only"] is True, first_hit
-    print("memory_search ->", memory_hits["total"], "matches; first:", first_hit["title"])
-
-    memory_doc = call("memory_read", {"doc_id": first_hit["doc_id"]})
-    assert memory_doc and memory_doc["immutable"] is True and memory_doc["content"].strip(), memory_doc
-    print("memory_read ->", memory_doc["doc_id"], "snapshot:", memory_doc["snapshot"], "chars:", len(memory_doc["content"]))
+    assert not call("get_resume_packet", {"task_id": task["id"]})["ok"]
+    grant(task["id"], "read")
+    if agent != "myagents":
+        hits = call("memory_search", {"query": "", "source_id": "myagents", "limit": 5})
+        assert hits and hits["returned"] == 0
+    print("PASS release ends access, read-only handoff and source isolation")
 
     status, state = request("GET", "/api/state")
     assert status == 200
@@ -256,12 +240,17 @@ def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
         assert accepted_doc["id"] in [m["doc_id"] for m in hits["results"]]
     packet = call("get_resume_packet", {"task_id": task["id"]})
     brief = call("get_resume_packet", {"task_id": task["id"], "compact": True})
+    assert brief["continuity_rule"] == packet["continuity_rule"]
+    for phrase in ("memory_search", "已采纳决定", "合并询问", "未答复不代表同意"):
+        assert phrase in packet["continuity_rule"]
     sizes = [len(json.dumps(p, ensure_ascii=False, separators=(",", ":")).encode()) for p in (packet, brief)]
     assert sizes[0] > sizes[1], sizes
     print("get_resume_packet bytes (full / compact):", *sizes)
     assert call("memory_search", {"task_id": "no-such-task", "query": ""})["returned"] == 0
     assert accepted_doc["immutable"] is True and "任务和记忆都应该属于 Hub" in accepted_doc["content"]
     print("accept memory -> vault snapshot", accepted_doc["snapshot_label"], "source", accepted_doc["source_id"])
+    memory_doc = call("memory_read", {"doc_id": accepted_doc["id"]})
+    assert memory_doc and memory_doc["immutable"] and memory_doc["content"].strip()
 
     accepted_hits = call("memory_search", {"query": "smoke test memory", "source_id": agent})
     assert accepted_hits and accepted_hits["returned"] >= 1, accepted_hits

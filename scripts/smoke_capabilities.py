@@ -1,6 +1,7 @@
 """Verify capability flows against a disposable desktop and demo Hub."""
 import argparse
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,48 @@ import urllib.request
 from playwright.sync_api import expect, sync_playwright
 from preview_focus import demo
 from smoke_desk import BIN, HOST, port
+
+
+def legacy_data(data):
+    """The released 0.13 schema had no version, pool, or retention columns."""
+    with closing(sqlite3.connect(data / "trellis.db")) as db:
+        db.execute("""CREATE TABLE memory_docs (
+            id TEXT PRIMARY KEY, source_id TEXT NOT NULL, workspace TEXT NOT NULL,
+            rel_path TEXT NOT NULL, title TEXT NOT NULL, layer TEXT NOT NULL,
+            topic TEXT NOT NULL, excerpt TEXT NOT NULL, content TEXT NOT NULL,
+            sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL, snapshot_id TEXT NOT NULL,
+            snapshot_label TEXT NOT NULL, captured_at TEXT NOT NULL,
+            immutable INTEGER NOT NULL DEFAULT 1, tags_json TEXT NOT NULL DEFAULT '[]')""")
+        for i, (workspace, body) in enumerate([("A","first"), ("A","first"), ("A","edit"),
+                                               ("A","first"), ("B","first")]):
+            stamp = f"2026-01-01T00:00:0{i}Z"
+            db.execute("INSERT INTO memory_docs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                f"legacy-{i}", "dsh", workspace, "note.md", "sample", "", "", "", body,
+                hashlib.sha256(body.encode()).hexdigest(), len(body), f"s-{i}", str(i), stamp, 1, "[]"))
+        db.commit()
+    with closing(sqlite3.connect(data / "desk.db")) as db:
+        db.execute("""CREATE TABLE review_observations(source TEXT NOT NULL,segment INTEGER NOT NULL,
+                    body TEXT NOT NULL, PRIMARY KEY(source,segment))""")
+        observation = {"source":"fixture","kind":"todo","text":"复核旧项目","workspace":str(data.parent)}
+        db.execute("INSERT INTO review_observations VALUES('fixture',-1,?)",
+                   (json.dumps([observation,observation]),))
+        db.commit()
+
+
+def verify_migration(data):
+    with closing(sqlite3.connect(data / "trellis.db")) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] >= 5
+        history = db.execute("SELECT id,workspace,content FROM memory_values ORDER BY rid").fetchall()
+        assert history == [("legacy-1","A","first"), ("legacy-2","A","edit"),
+                           ("legacy-3","A","first"), ("legacy-4","B","first")]
+        assert db.execute("SELECT count(*) FROM memory_bodies").fetchone()[0] == 2
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    with closing(sqlite3.connect(data / "desk.db")) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] >= 2
+        entries = db.execute("SELECT body FROM review_records WHERE source='fixture'").fetchall()
+        assert len(entries) == 1 and "workspace" not in json.loads(entries[0][0])
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    print("PASS upgrade of old memory versions and duplicate review entries, integrity of both databases")
 
 
 def verify_history(codex, data, scan):
@@ -48,10 +91,13 @@ def verify_history(codex, data, scan):
         with closing(sqlite3.connect(data / "desk.db")) as db:
             position = db.execute("SELECT position FROM review_windows").fetchone()[0]
             sections = [json.loads(row[0]) for row in db.execute(
-                "SELECT body FROM review_observations WHERE segment>=0 UNION ALL SELECT body FROM review_incoming")]
-            observed = [x for part in sections for x in part if x.get("session") == sid]
+                "SELECT body FROM review_records WHERE segment>=0 ORDER BY source,segment,ordinal")]
+            observed = [x for x in sections if x.get("session") == sid]
+            assert all("workspace" not in item for item in observed)
+            assert all(item.get("workspace_ref") for item in observed)
             coverage = json.loads(db.execute("SELECT body FROM review_checkpoint").fetchone()[0])["coverage"]
             assert "PRIVATE-FILLER" not in json.dumps(sections)
+            assert 0 <= coverage["body_budget_mib"] <= 24
         return position, observed, coverage["windows"]
 
     my = codex.parent / ".myagents"
@@ -126,6 +172,68 @@ def verify_history(codex, data, scan):
     assert "星河进度报表" in evidence and "星河预算报表" not in evidence
     assert snapshot(codex) == edited and snapshot(my) == restored
     print("PASS append-only review, stable older steps, fallback for changed content and read-only profiles")
+    # A long growing thread must not jump back to its tail on every tick.
+    def mark():
+        with closing(sqlite3.connect(data / "desk.db")) as db:
+            return db.execute("SELECT size FROM review_boundaries").fetchone()[0]
+
+    cursor = mark()
+    for turn in (3, 4):
+        with path.open("a", encoding="utf-8") as stream:
+            for _ in range(21):
+                stream.write(filler + "\n")
+        append(path, day.replace(minute=turn), f"advance-{turn}", user(f"补查第{turn}轮交付清单"))
+        grown = advance()
+        pos, _, count = replay()
+        assert pos == 0 and count == 1 and cursor < mark() <= cursor + 2 * 1024 * 1024
+        cursor = mark()
+    pos, extended, count = replay()
+    assert pos == 0 and count == 1 and mark() == path.stat().st_size
+    assert all(any(f"补查第{t}轮" in item["text"] for item in extended) for t in (3,4)), extended
+    assert replay() == (0, extended, 0) and snapshot(codex) == grown
+    print("PASS continuous multi-window growth advances a bounded prefix without losing earlier work")
+
+
+def verify_snapshot_policy(codex, data, scan):
+    """Only the isolated profile and disposable SQLite databases of this test."""
+    notice = codex / "memories" / "sample.md"
+    originals = notice.read_bytes()
+    database = data / "trellis.db"
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT count(*) FROM memory_docs WHERE source_id='codex'").fetchone()[0] == 0
+        policy = dict(auto_scan=True, auto_prune=False, auto_dedup=True, days=90, revision="test")
+        db.execute("INSERT INTO settings VALUES('memory.policy',?)", (json.dumps(policy),))
+        db.commit()
+    workspace = data.parent / "test-project"
+    workspace.mkdir()
+    config = data / "review-roots.json"
+    config.write_text("{", encoding="utf-8")
+    scan()
+    with closing(sqlite3.connect(data / "desk.db")) as db:
+        body = json.loads(db.execute("SELECT body FROM review_checkpoint").fetchone()[0])
+        assert body["coverage"]["unreadable"] >= 1 and body["sweep"]
+    def scans():
+        with closing(sqlite3.connect(database)) as db:
+            return db.execute("SELECT COUNT(*) FROM events WHERE kind='memory.scan'").fetchone()[0]
+    before = scans()
+    scan()
+    assert scans() == before, "one broken source must not trigger a full Hub scan on each tick"
+    config.write_text(json.dumps([dict(path=str(workspace), agent="myagents")]), encoding="utf-8")
+    def refresh(n):
+        # A newly tracked source requests an automatic memory scan.
+        folder = workspace / "memory"
+        folder.mkdir(exist_ok=True)
+        (folder / (str(n) + ".md")).write_text("# 合成测试记录", encoding="utf-8")
+        scan()
+    refresh(1)
+    refresh(2)
+    with closing(sqlite3.connect(database)) as db:
+        docs = db.execute("SELECT content FROM memory_values WHERE source_id='codex'").fetchall()
+        assert len(docs) == 1 and "保留本行" in docs[0][0] and "已隐藏" in docs[0][0]
+        assert "PRIVATE" not in str(docs)
+        assert "PRIVATE" not in str(db.execute("SELECT content FROM memory_bodies").fetchall())
+    assert notice.read_bytes() == originals
+    print("PASS default-off collection, partial review, opted-in redaction, unchanged content reuse and source preservation")
 
 
 def verify_review(bin_dir):
@@ -140,9 +248,13 @@ def verify_review(bin_dir):
         skill.parent.mkdir(parents=True)
         skill.write_text("---\nname: report\ndescription: 编写报表\nversion: 1.0\n---\nPRIVATE-BODY", encoding="utf-8")
         codex.mkdir()
+        (codex / "memories").mkdir()
+        (codex / "memories" / "sample.md").write_text(
+            "# 合成样本\n密码=PRIVATE-TEST\n保留本行\n", encoding="utf-8")
         conf = codex / "config.toml"
         conf.write_text('[mcp_servers.demo]\nenabled = true\nargs = ["PRIVATE-ARGS"]\n', encoding="utf-8")
         data.mkdir()
+        legacy_data(data)
         events = data / "capability-events/codex.json"
         events.parent.mkdir()
         events.write_text(json.dumps({"agent":"codex", "events":[dict(
@@ -184,6 +296,7 @@ def verify_review(bin_dir):
             else:
                 raise RuntimeError("Timed out waiting for isolated Hub")
             initial = scan()
+            verify_migration(data)
             assert len(initial["report"]["events"]) == 1
             assert {r["name"] for r in initial["inventory"]["items"]} == {"report","demo"}
             conf.write_text("invalid = [",encoding="utf-8")
@@ -199,6 +312,7 @@ def verify_review(bin_dir):
             assert recovered["inventory"]["items"][0]["mode"] == "disabled"
             assert not recovered["report"]["events"]
             verify_history(codex, data, scan)
+            verify_snapshot_policy(codex, data, scan)
             print("PASS isolated review, malformed client config, independent cursors, recovery and read-only files")
         finally:
             if proc.poll() is None:

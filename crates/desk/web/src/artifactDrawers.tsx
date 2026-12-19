@@ -1,5 +1,6 @@
 import { useMemo, useState, type ReactNode } from 'react'
 import { ChevronDown, Clipboard, Send, ShieldCheck, HardDrive } from 'lucide-react'
+import { bytes } from './fileSize'
 import { Logo } from './common'
 import { copy, useDesk, type Session } from './store'
 import type { Artifact, Snapshot } from './artifacts'
@@ -112,14 +113,11 @@ export function spaceGroups(rows: Artifact[], previous?: ReadonlyMap<string, num
     (a, b) => Number(b.system) - Number(a.system) || b.total - a.total,
   )
 }
-type Size = (n: number | null) => string
 export function SpaceSummary({
   rows,
-  bytes,
   previous,
 }: {
   rows: Artifact[]
-  bytes: Size
   previous?: ReadonlyMap<string, number | null>
 }) {
   const volumes = useMemo(() => spaceGroups(rows, previous), [rows, previous])

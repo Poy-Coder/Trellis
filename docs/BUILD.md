@@ -1,5 +1,7 @@
 # 构建 Trellis
 
+当前源码配套构建桌面端 `trellis` 和本机服务 `hubd`，二者共用 `trellis-local`。升级时请一起替换。仓库里的 `crates/hub-ui` 是早期界面，不在默认构建和发行包内，无法连接采用新认证方式的 Hub。
+
 ## 在 macOS 上构建
 
 面向 macOS 14 及以上版本。在 Apple 芯片或 Intel Mac 上使用对应架构的稳定版 Rust、Node.js 24、Python 3.11 及以上、Xcode Command Line Tools 和系统的 WKWebView。切换架构时请使用对应的原生终端和 Rust 工具链。
@@ -85,7 +87,7 @@ $preview = Start-Process -FilePath .\Trellis\Trellis.exe -WindowStyle Hidden -Pa
 
 ## 验证构建
 
-请先完成一次前端与桌面打包。Rust 测试会编译包含嵌入资源的桌面程序。
+请先完成一次前端与桌面打包。Rust 测试会编译包含嵌入资源的桌面程序。Windows 和 macOS 的发布脚本统一执行 `cargo test --locked --release`，由根目录 `Cargo.toml` 的 `default-members` 指定测试范围。
 
 ```powershell
 cargo test --locked
@@ -94,7 +96,7 @@ python -X utf8 scripts/smoke_mcp.py --bin-dir Trellis
 python -X utf8 scripts/smoke_upgrade.py --bin-dir Trellis
 ```
 
-MCP 测试默认在临时目录中启动演示 Hub，验证任务认领、进度、提议、记忆和交接。它会写入演示数据库。指定 `--base` 时仅可使用本机演示 Hub。升级测试使用临时数据库和本机模拟的旧版接口。
+MCP 测试只启动临时演示 Hub，验证授权、认领、进度、提议、记忆和交接，不接受外部服务地址。升级测试核对身份不匹配时拒绝连接，配套服务可正常复用。共享库 `trellis-local` 的测试包含本机通信、数据库迁移、只读访问和内容过滤。
 
 如需运行界面测试，可在已安装 Microsoft Edge 的环境中执行以下命令。测试使用无头 Edge、自建的临时演示目录和本机服务，无需真实 Agent 或模型密钥。
 
@@ -109,6 +111,7 @@ python -X utf8 scripts/smoke_manager.py --bin-dir Trellis
 python -X utf8 scripts/smoke_focus.py --bin-dir Trellis
 python -X utf8 scripts/smoke_projects.py --bin-dir Trellis
 python -X utf8 scripts/smoke_capabilities.py --bin-dir Trellis
+python -X utf8 scripts/smoke_delegation.py --bin-dir Trellis
 python -X utf8 scripts/smoke_windows.py --bin-dir Trellis
 ```
 
@@ -117,6 +120,22 @@ Windows 构建将 `crates/desk/icon.png` 编入桌面程序的九档图标资源
 界面测试覆盖任务、会话、交接、日常办公、长期维护、管理助手、专注切换和提醒。运行 `python -X utf8 scripts/preview_focus.py --bin-dir Trellis` 可在浏览器中[试用专注工作流](FOCUS.md)，按回车清理临时演示目录。在真实桌面上仍需单独检查系统托盘、单实例唤回、资源管理器定位和第三方 Agent 跳转。
 
 如需核对本机安装的工作客户端，可显式执行 `cargo test --locked -p trellis local_office_counts -- --ignored --nocapture`。这项诊断只读访问当前用户的本机工作记录，打印会话、请求、清单、记忆、近期文件引用的数量和扫描耗时。默认测试不会执行。WorkBuddy 的 MCP 流程可在隔离演示库用 `python scripts/smoke_mcp.py --bin-dir Trellis --agent workbuddy` 验证。
+
+### 安全与存储回归检查
+
+下表沿用 [v0.13.0 评测](https://niuxue.org/review/trellis-v0.13.0/) 的编号，便于对照当前源码和上面的测试。Windows 测试使用临时数据库、本机模拟服务和合成会话。请勿将真实数据目录或模型凭据用作测试样本。
+
+| 编号 | 验证重点 | 相关测试 |
+| --- | --- | --- |
+| 1、3、4 | Hub 按配置、地址和凭据版本检查授权，撤销后停止调用。任务更改需有用户确认记录。 | Hub 的 `profiles`、`manager`、`db` 模块和 `smoke_manager.py` |
+| 2、10 | 校验来源和本机身份。派单、退回和验收受桌面端授权约束。回报关联本次认领，普通状态中不能出现认领编号。 | `gateway`、`capability_orders`、`smoke_upgrade.py`、`smoke_mcp.py` |
+| 5、7 | 记忆包限制目录与大小。升级合并连续重复记录，保留跨项目记录、改回旧内容的历史和最新版本。 | `memory_io`、`memory_pool`、`memory_policy`、`smoke_clients.py`、`smoke_capabilities.py` |
+| 6 | 令牌轮换与吊销、单项授权、释放后的权限变化、分来源记忆读取。 | `db` 和 `smoke_mcp.py` 的多种 Agent 身份 |
+| 8、9 | 缓存失效、只读打开源数据库、读取失败后恢复、敏感内容过滤、响应大小限制及数据库迁移。 | `trellis-local`、`file_cache`、`model`、`smoke_clients.py`、`smoke_capabilities.py` |
+| 11、12 | 历史索引受条数、字节和期限限制。验证连续大段追加能够续读，单个异常来源不会触发整库反复重扫。 | 桌面端的 `review` 模块和 `smoke_capabilities.py` |
+| 13 | 文件名规则一致、退回意见边界、队列分页、决定保留期和旧标识兼容。 | `decisions`、`capability_orders`、`identity`、`smoke_delegation.py` |
+
+安装后的权限与数据保留范围见[数据与安全](../SECURITY.md)。上述回归测试没有使用在线模型，也不衡量真实机器的磁盘吞吐量。
 
 ## 生成 Windows 安装包与便携包
 

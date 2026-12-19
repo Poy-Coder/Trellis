@@ -4,7 +4,6 @@ use anyhow::{ensure, Context, Result};
 use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{fs::File, io::Read};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,13 +35,10 @@ pub fn scan() -> Result<Vec<Value>> {
     if !path.try_exists()? {
         return Ok(vec![]);
     }
-    let mut data = String::new();
-    const LIMIT: u64 = 16 * 1024 * 1024;
-    File::open(path)?
-        .take(LIMIT + 1)
-        .read_to_string(&mut data)?;
-    ensure!((data.len() as u64) <= LIMIT, "MyAgents 任务文件过大");
-    parse(&data)
+    crate::file_cache::read(&path, "myagents-jobs", (), || {
+        parse(&crate::myagents::read_index(path.clone()).ok()?).ok()
+    })
+    .context("无法解析 MyAgents 计划任务")
 }
 
 fn parse(data: &str) -> Result<Vec<Value>> {

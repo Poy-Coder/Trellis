@@ -7,7 +7,7 @@ use serde::{
     Deserialize,
 };
 use serde_json::Value;
-use std::{fs, io::Read, path::Path};
+use std::{fs, path::Path};
 
 #[path = "dsh_tasks.rs"]
 mod extraction;
@@ -28,18 +28,49 @@ fn scan_dir(dir: &Path, hub: Option<&Value>) -> Result<(Vec<Session>, Vec<Extrac
     let now = Utc::now().timestamp_millis();
     let mut result = Vec::new();
     let mut tasks = Vec::new();
-    visit::<Rows>(
+    // Only a completed DSH receipt affects interpretation of the projection.
+    let revision = crate::file_cache::fingerprint(hub.map(|state| {
+        state["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["driver_agent"] == "dsh" && t["status"] == "done" && t["blocked"] != true)
+            .map(|t| (t["id"].as_str(), t["updated_at"].as_str()))
+            .collect::<Vec<_>>()
+    }));
+    visit(
         dir,
-        |_| true,
-        |id, record, bytes| {
-            let last_turn = record.rows.last_turn();
-            if let Some(mut session) = record.session(id, now) {
-                if let Some(hub) = hub {
-                    // Use the exact same projection for the session and its task board.
-                    // DSH can change a task without changing the last message timestamp.
-                    extraction::read_board(bytes, &mut session, last_turn, hub, &mut tasks);
-                }
-                result.push(session);
+        |path, id| {
+            crate::file_cache::timed(
+                path,
+                if hub.is_some() {
+                    "dsh-work"
+                } else {
+                    "dsh-session"
+                },
+                revision,
+                || {
+                    let record = read::<Rows>(path)?;
+                    let turn = record.rows.last_turn();
+                    let Some(mut session) = record.session(id, now) else {
+                        return Some(None);
+                    };
+                    let mut board = Vec::new();
+                    if let Some(hub) = hub {
+                        extraction::read_board(record.rows, &mut session, turn, hub, &mut board);
+                    }
+                    Some(Some((session, board)))
+                },
+                |item| {
+                    item.as_ref()
+                        .and_then(|pair| crate::file_cache::session_lifetime(&pair.0))
+                },
+            )
+        },
+        |_, item| {
+            if let Some((s, mut board)) = item {
+                result.push(s);
+                tasks.append(&mut board);
             }
         },
     )?;
@@ -47,15 +78,19 @@ fn scan_dir(dir: &Path, hub: Option<&Value>) -> Result<(Vec<Session>, Vec<Extrac
     Ok((result, tasks))
 }
 
-fn visit<R: DeserializeOwned>(
+fn read<R: DeserializeOwned>(path: &Path) -> Option<Record<R>> {
+    let bytes = trellis_local::storage::read_limited(path, 4 * 1024 * 1024).ok()?;
+    Some(serde_json::from_slice::<Projection<R>>(&bytes).ok()?.record)
+}
+
+fn visit<T>(
     dir: &Path,
-    include: impl Fn(&str) -> bool,
-    mut handle: impl FnMut(&str, Record<R>, &[u8]),
+    mut load: impl FnMut(&Path, &str) -> Option<T>,
+    mut handle: impl FnMut(&str, T),
 ) -> Result<()> {
     let entries = fs::read_dir(dir).context("未找到或无法读取 DSH 会话索引")?;
     let mut files = 0;
     let mut parsed = 0;
-    let mut buf = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !entry.file_type().is_ok_and(|t| t.is_file())
@@ -66,25 +101,10 @@ fn visit<R: DeserializeOwned>(
         let Some(id) = path.file_stem().and_then(|v| v.to_str()) else {
             continue;
         };
-        if !include(id) {
-            continue;
-        }
         files += 1;
-        // DSH may be replacing a projection right now. A malformed or oversized
-        // file must not prevent the other sessions from appearing.
-        const LIMIT: u64 = 4 * 1024 * 1024;
-        buf.clear();
-        let Ok(size) =
-            fs::File::open(path.as_path()).and_then(|f| f.take(LIMIT + 1).read_to_end(&mut buf))
-        else {
-            continue;
-        };
-        if size as u64 > LIMIT {
-            continue;
-        }
-        if let Ok(projection) = serde_json::from_slice::<Projection<R>>(&buf) {
+        if let Some(item) = load(&path, id) {
             parsed += 1;
-            handle(id, projection.record, &buf);
+            handle(id, item)
         }
     }
     if files > 0 && parsed == 0 {
@@ -116,8 +136,7 @@ struct Row<T = Value> {
     val: Option<T>,
 }
 
-// Allow-list projections. serde skips turnOutline, systemSections, tool
-// payloads and all other unused values without materializing their contents.
+// The board and session use a single allow-list projection. Never materialize tool payloads.
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct Rows {
@@ -128,9 +147,10 @@ struct Rows {
     turn_boundary: Row,
     subagent: Row,
     user_questions: Row<Questions>,
-    todos: Row<Vec<Item>>,
-    agent_team: Row<Team>,
-    goal: Row<Goal>,
+    todos: Row<Vec<extraction::Item>>,
+    agent_team: Row<extraction::Board>,
+    goal: Row<extraction::Goal>,
+    turn_outline: Row<extraction::Outline>,
 }
 
 struct LastTurn {
@@ -172,10 +192,10 @@ pub fn navigation_id(session: &str) -> Option<String> {
     let mut found = false;
     let mut parent = Vec::new();
     let mut main = false;
-    visit::<Navigation>(
+    visit(
         &home.join(INDEX),
-        |_| true,
-        |id, record, _| {
+        |path, _| read::<Navigation>(path),
+        |id, record| {
             let row = record.rows;
             if !row
                 .session_list_metadata
@@ -244,37 +264,7 @@ struct Active {
     active: Vec<IgnoredAny>,
 }
 
-#[derive(Deserialize, Default)]
-struct Item {
-    status: String,
-    #[serde(default, rename = "blockedBy")]
-    blocked_by: Vec<IgnoredAny>,
-}
-
-#[derive(Deserialize, Default)]
-struct Team {
-    tasks: Option<Vec<Item>>,
-}
-
-#[derive(Deserialize, Default)]
-struct Goal {
-    current: Option<Current>,
-    // A projection replay error invalidates this goal, not the whole session.
-    failure: Option<IgnoredAny>,
-}
-
-#[derive(Deserialize)]
-struct Current {
-    goal: Phase,
-    #[serde(rename = "updatedAt")]
-    updated_at: i64,
-}
-
-#[derive(Deserialize)]
-struct Phase {
-    phase: String,
-}
-
+use extraction::Item;
 fn summarize(items: &[Item], name: &str, parts: &mut Vec<String>) {
     let total = items.iter().filter(|t| t.status != "deleted").count();
     if total == 0 {
@@ -294,9 +284,9 @@ fn summarize(items: &[Item], name: &str, parts: &mut Vec<String>) {
 }
 
 impl Record {
-    fn session(self, id: &str, now: i64) -> Option<Session> {
-        let rows = self.rows;
-        let list = rows.session_list_metadata.val?;
+    fn session(&self, id: &str, now: i64) -> Option<Session> {
+        let rows = &self.rows;
+        let list = rows.session_list_metadata.val.as_ref()?;
         if list["blank"].as_bool()? {
             return None;
         }
@@ -304,17 +294,25 @@ impl Record {
         let message = rows
             .time_context
             .val
+            .as_ref()
             .and_then(|t| t["lastMessageTime"].as_i64());
         let latest = message.max(prompt).or(self.identity.created_at)?;
         let updated_at = DateTime::<Utc>::from_timestamp_millis(latest)?
             .to_rfc3339_opts(SecondsFormat::Millis, true);
-        let sub = rows.subagent.val.unwrap_or_default();
+        let sub = rows.subagent.val.as_ref().unwrap_or(&Value::Null);
         let child = sub["identity"].is_object();
         let title = rows
             .title
             .val
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| sub["identity"]["label"].as_str().map(String::from))
+            .as_ref()
+            .filter(|s| !s.trim().is_empty() && crate::extract::safe_text(s))
+            .cloned()
+            .or_else(|| {
+                sub["identity"]["label"]
+                    .as_str()
+                    .filter(|s| crate::extract::safe_text(s))
+                    .map(String::from)
+            })
             .unwrap_or_else(|| {
                 format!(
                     "DSH 会话 {}",
@@ -328,17 +326,19 @@ impl Record {
         if child {
             parts.push("子 Agent".to_owned());
         }
-        let boundary = rows.turn_boundary.val.unwrap_or_default();
+        let boundary = rows.turn_boundary.val.as_ref().unwrap_or(&Value::Null);
         let questions = rows
             .user_questions
             .val
-            .and_then(|q| q.questions)
+            .as_ref()
+            .and_then(|q| q.questions.as_ref())
             .map_or(0, |q| q.active.len());
         let complete = rows
             .goal
             .val
+            .as_ref()
             .filter(|g| g.failure.is_none())
-            .and_then(|g| g.current)
+            .and_then(|g| g.current.as_ref())
             .is_some_and(|g| {
                 g.goal.phase == "complete" && prompt.is_some_and(|t| g.updated_at >= t)
             });
@@ -368,11 +368,11 @@ impl Record {
         if let Some(turns) = boundary["lastTurn"].as_u64().filter(|n| *n > 0) {
             parts.push(format!("{turns} 轮对话"));
         }
-        if let Some(todos) = rows.todos.val {
-            summarize(&todos, "待办", &mut parts);
+        if let Some(items) = &rows.todos.val {
+            summarize(items, "待办", &mut parts);
         }
-        if let Some(tasks) = rows.agent_team.val.and_then(|t| t.tasks) {
-            summarize(&tasks, "团队任务", &mut parts);
+        if let Some(team) = &rows.agent_team.val {
+            summarize(&team.tasks, "团队任务", &mut parts);
         }
         Some(Session {
             agent: "dsh".into(),
@@ -381,13 +381,17 @@ impl Record {
             workspace: rows
                 .working_directory
                 .val
+                .as_ref()
                 .filter(|s| !s.trim().is_empty())
-                .or(self.identity.cwd)
+                .or(self.identity.cwd.as_ref())
+                .filter(|v| crate::extract::safe_text(v))
+                .cloned()
                 .unwrap_or_default(),
             updated_at,
             state: state.into(),
             detail: parts.join(" · "),
             messages: None, // DSH counts turns, not messages.
+            hints: Default::default(),
         })
     }
 }
@@ -458,7 +462,7 @@ mod tests {
         let turn = p.record.rows.last_turn();
         let mut session = p.record.session("session-1", 8000).unwrap();
         let mut tasks = Vec::new();
-        extraction::read_board(&bytes, &mut session, turn, hub, &mut tasks);
+        extraction::read_board(p.record.rows, &mut session, turn, hub, &mut tasks);
         (session, tasks)
     }
 

@@ -1,6 +1,6 @@
 import type { Task, Data } from './store'
 import type { Thread } from './projectLinks'
-import { pathKey, sameDeliverable } from './evidence'
+import { pathKey, requestTime, sameDeliverable } from './evidence'
 
 type Access = 'read' | 'snapshot' | 'write' | 'unknown'
 type Use = { keys: Set<string>; access: Access }
@@ -95,7 +95,7 @@ function applies(fact: Decision, t: Task) {
   if (!/这次|这轮|这个版本|本轮|本次|当前版本|仅此|暂时先/.test(fact.text)) return true
   if (fact.task) return t.id === fact.task
   if (fact.agent !== t.driver_agent || fact.session !== t.session_ref) return false
-  const requested = t.found?.topic_order || Date.parse(t.found?.updated_at || t.updated_at)
+  const requested = t.found ? requestTime(t.found) : Date.parse(t.updated_at)
   return Number.isFinite(requested) && requested <= fact.time
 }
 export function projectConstraints(data: Data, projects: Iterable<Thread>) {

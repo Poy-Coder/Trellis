@@ -1,5 +1,6 @@
 //! Extract named V2 tool inputs. Keep only a numeric task ID and the success
 //! flag from matching receipts. Never use the end of a turn as task completion.
+use super::events::Event;
 use super::{home_dir, open_v2, read_index, regular_path, Goals, Row};
 use crate::{
     extract::{request_titles as request_items, safe_text},
@@ -201,50 +202,6 @@ fn add_goals(data: &str, known: &HashMap<&str, &Session>, result: &mut Vec<Extra
 }
 
 #[derive(Deserialize)]
-struct Record<'a> {
-    #[serde(borrow)]
-    batch: Batch<'a>,
-}
-#[derive(Deserialize)]
-struct Batch<'a> {
-    #[serde(borrow)]
-    operations: Vec<Event<'a>>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Event<'a> {
-    kind: &'a str,
-    message: Option<&'a RawValue>,
-    message_id: Option<&'a str>,
-    message_ids: Option<Vec<&'a str>>,
-    content: Option<&'a RawValue>,
-    block: Option<&'a RawValue>,
-    block_id: Option<&'a str>,
-    block_ids: Option<Vec<&'a str>>,
-    subagent_tool_id: Option<&'a str>,
-    field: Option<&'a str>,
-    offset: Option<usize>,
-    text: Option<&'a RawValue>,
-    target: Option<&'a str>,
-    details: Option<&'a RawValue>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Message<'a> {
-    id: &'a str,
-    role: &'a str,
-    timestamp: DateTime<Utc>,
-    #[serde(borrow)]
-    content: Option<&'a RawValue>,
-    metadata: Option<Metadata<'a>>,
-    message_kind: Option<&'a str>,
-    async_question_reply: Option<&'a RawValue>,
-}
-#[derive(Deserialize)]
-struct Metadata<'a> {
-    source: &'a str,
-}
-#[derive(Deserialize)]
 struct Block<'a> {
     id: &'a str,
     #[serde(borrow)]
@@ -427,13 +384,7 @@ fn extract_sample(s: &Session, data: &[u8], desktop: bool, gap: Option<usize>) -
         {
             continue;
         }
-        let Ok(record) = serde_json::from_str::<Record>(line) else {
-            continue;
-        };
-        for op in record.batch.operations {
-            if op.subagent_tool_id.is_some() {
-                continue;
-            }
+        for op in super::events::operations(line.as_bytes()) {
             if let Some(ids) = op.message_ids {
                 removed.extend(ids);
                 continue;
@@ -443,26 +394,19 @@ fn extract_sample(s: &Session, data: &[u8], desktop: bool, gap: Option<usize>) -
                 continue;
             }
             if op.kind == "message-create" {
-                let Some(msg) = op
-                    .message
-                    .and_then(|m| serde_json::from_str::<Message>(m.get()).ok())
-                else {
+                let Some(msg) = op.created() else { continue };
+                let Some(timestamp) = msg.time() else {
                     continue;
                 };
                 if tools {
-                    message_times.insert(msg.id, msg.timestamp);
+                    message_times.insert(msg.id, timestamp);
                 }
-                if desktop
-                    && msg.role == "user"
-                    && msg.async_question_reply.is_none()
-                    && msg.message_kind.is_none()
-                    && msg.metadata.is_none_or(|m| m.source == "desktop")
-                {
+                if desktop && msg.role == "user" && msg.ordinary() {
                     order += 1;
                     user_ids.insert(msg.id, requests.len());
                     requests.push(Request {
                         id: msg.id,
-                        at: msg.timestamp,
+                        at: timestamp,
                         order,
                         text: match msg.content {
                             Some(raw) => string(raw).filter(|s| s.len() <= 4096),
@@ -723,6 +667,7 @@ mod tests {
             state: "done".into(),
             detail: String::new(),
             messages: Some(4),
+            hints: Default::default(),
         }
     }
     fn batch(ops: Value) -> Vec<u8> {

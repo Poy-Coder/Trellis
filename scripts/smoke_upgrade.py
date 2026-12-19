@@ -1,4 +1,4 @@
-"""Check the desktop against a running legacy Hub using a temporary demo DB only."""
+"""Require matching Hub identity, then verify normal confirmed edits in a disposable demo."""
 import argparse
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
+from smoke_bridge import prepare_stub
 import tempfile
 from threading import Thread
 import urllib.error
@@ -41,22 +43,29 @@ def test(path):
             shutil.copy2(path / file, folder / file)
         local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         hub_port = port()
-        # A separate demo Hub owns the database so the test also covers concurrent access.
-        demo = stack.enter_context(service(folder, 'hubd.exe', hub_port, '--port', hub_port))
+        # Exercise a verified shared listener and an earlier, unverified version.
+        demo = stack.enter_context(service(folder, 'hubd.exe', hub_port, '--port', hub_port, admin=True))
 
         def state():
-            with local.open(demo + '/api/state', timeout=4) as resp:
-                data = json.load(resp)
-                assert data['server']['demo'] is True
-                return data
+            status, data = demo.request("GET", "/api/state")
+            assert status == 200 and data["server"]["demo"] is True
+            return data
         current = state()['tasks'][0]
         old = stack.enter_context(ThreadingHTTPServer((HOST, 0), Legacy))
         old.unexpected = []
+        prepare_stub(old, folder, demo=True)
         Thread(target=old.serve_forever, daemon=True).start()
         stack.callback(old.shutdown)
+        # A successful legacy health response alone cannot authorize a launch.
+        refused = subprocess.run(
+            [folder / 'trellis.exe', '--demo', '--data-dir', folder,
+             '--port', str(old.server_port), '--preview', port()], cwd=folder,
+            capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=20)
+        assert refused.returncode == 1 and not old.unexpected
+        assert state()['tasks'][0] == current
         ui = port()
         base = stack.enter_context(service(folder, 'trellis.exe', ui,
-                                           '--port', str(old.server_port), '--preview', ui))
+                                           '--port', hub_port, '--preview', ui))
         with local.open(base, timeout=5) as resp:
             token = re.search('name="desk" content="([^"]+)"', resp.read().decode())[1]
         payload = {k: current[k] for k in ('id', 'title', 'status', 'priority', 'updated_at', 'labels')}
@@ -74,7 +83,7 @@ def test(path):
         assert saved['labels'] == ['升级测试']
         assert saved['status'] == current['status']
         assert not old.unexpected, old.unexpected
-        print('PASS legacy Hub compatibility, confirmed edit and stale-preview rejection without restart')
+        print('PASS unverified Hub refused, matched Hub shared, confirmed edit and stale-preview rejection')
 
 
 if __name__ == '__main__':

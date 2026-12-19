@@ -1,6 +1,7 @@
 import { independent } from './execution'
 import type { Brief, Source } from './brief'
-import { choices, describe, instruction } from './attention'
+import { choices, describe, instruction, needsDecision, scopedSignals } from './attention'
+import { waitLabel } from './waiting'
 import { checkpoint, internal, sensitive, progressEvidence } from './recall'
 import { memoryRef } from './upkeepModel'
 import {
@@ -100,7 +101,7 @@ export function taskOutline(d: Desk, scope: string, requested = '') {
   const agent = owner(d, scope, requested)
   const { clean } = formatter(d)
   const groups = new Map<string, string[]>()
-  for (const t of d.recent) {
+  for (const t of agent ? d.recent : d.overview) {
     const id = d.taskAgent(t)
     if (agent && id !== agent) continue
     const key = t.status === 'unsure' ? '待确认请求' : clean(d.agentName(id), 48) || '未分配'
@@ -203,6 +204,7 @@ export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Pane
           ? '已暂存 ' + (t.pause.resume || '日期待定') + ' ' + t.pause.note
           : '',
         labels.length ? '标签 ' + labels.join('、') : '',
+        waitLabel(t),
         t.blocked_reason,
         t.next_action,
         t.summary !== t.title ? t.summary : '',
@@ -342,7 +344,7 @@ export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Pane
     )
   }
 
-  const tasks = d.recent.filter(
+  const tasks = (agent ? d.recent : d.overview).filter(
     (t) =>
       within(d.taskAgent(t)) &&
       inRange(t.updated_at) &&
@@ -418,12 +420,14 @@ export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Pane
           'resume',
           'parallel',
           'waiting',
+          'feedback',
           'projects',
           'promises',
           'intervene',
+          'decisions',
         ])
       : 'all'
-  if (focus === 'projects' || focus === 'promises' || focus === 'intervene') {
+  if (['projects', 'promises', 'intervene', 'decisions'].includes(focus)) {
     // Rebuild the visible slice before counting projects or choosing evidence.
     // Neither a secondary link nor an inferred sibling grants read access.
     const visible = d.projects.items.filter(
@@ -436,8 +440,8 @@ export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Pane
         ) &&
         matches(query, w.task.title, w.action, w.project.solo ? '' : w.project.name),
     )
-    if (focus === 'intervene') {
-      const signals = d.plan.waiting.filter(
+    if (focus === 'intervene' || focus === 'decisions') {
+      const signals = scopedSignals(d.plan.waiting, agent).filter(
         (g) =>
           g.primary.rank !== 4 &&
           g.primary.panel.type !== 'capability' &&
@@ -453,10 +457,16 @@ export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Pane
             (w) => w.id === g.primary.followUp && (!w.evidence || within(d.taskAgent(w.evidence))),
           ),
       )
+      const decisions = rows.filter(needsDecision)
+      const other = rows.filter((g) => !needsDecision(g))
+      const shown = focus === 'decisions' ? decisions : [...decisions, ...other]
+      const message = decisions.length
+        ? '有 ' + decisions.length + ' 项明确等你回复或决定。'
+        : '没有明确等你回复或决定的事项。'
       return result(
-        rows.length ? '目前有 ' + rows.length + ' 项需要你处理。' : '当前没有需要你介入的变化。',
-        rows.length,
-        rows.slice(0, limit).map((g) => alertSource(g.primary)),
+        message + (other.length ? '另有 ' + other.length + ' 项异常或提醒，可在待处理查看。' : ''),
+        shown.length,
+        shown.slice(0, limit).map((g) => alertSource(g.primary)),
       )
     }
     if (focus === 'projects' && query && !visible.length) {
@@ -570,29 +580,55 @@ export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Pane
       items,
     )
   }
+  if (focus === 'feedback') {
+    const outside = d.plan.feedback.filter(
+      (a) => within(a.agent) && inRange(a.date) && matches(query, a.what, a.why),
+    )
+    return result(
+      outside.length
+        ? '有 ' + outside.length + ' 项在等外部反馈，无需现在回复。'
+        : '当前范围没有符合条件的外部反馈等待记录。',
+      outside.length,
+      outside.slice(0, limit).map(alertSource),
+    )
+  }
   if (focus === 'waiting') {
     const rows = tasks.filter(
       (t) =>
         open(t) &&
         !t.pause &&
-        (t.waiting_on || t.blocked || d.plan.pending.has(t.id) || d.plan.awaiting.has(t.id)),
+        (t.waiting_on ||
+          t.blocked ||
+          d.plan.pending.has(t.id) ||
+          d.plan.awaiting.has(t.id) ||
+          d.plan.feedbackTasks.has(t.id)),
     )
+    const linked = new Set(rows.map((t) => d.plan.feedbackTasks.get(t.id)))
+    const feedback = d.plan.feedback.filter(
+      (a) => !linked.has(a) && within(a.agent) && inRange(a.date) && matches(query, a.what, a.why),
+    )
+    const total = rows.length + feedback.length
     return result(
-      rows.length
-        ? rows.length + ' 项任务有未完成的前置任务、等待对象或阻塞记录。'
+      total
+        ? total + ' 项有未完成的前置任务、等待对象或阻塞记录。'
         : '没有找到明确的等待或阻塞记录。',
-      rows.length,
-      rows.slice(0, limit).map((t) => {
-        const detail = [
-          d.plan.pending.has(t.id) && instruction(d.plan, t, agent),
-          t.waiting_on && '等待 ' + t.waiting_on,
-          d.plan.awaiting.has(t.id) && '下一步注明 · ' + t.next_action,
-          t.blocked_reason,
-        ]
-          .filter(Boolean)
-          .join(' · ')
-        return { ...taskSource(t), detail: clean(detail) || '需要进一步核对受阻原因' }
-      }),
+      total,
+      [
+        ...feedback.map(alertSource),
+        ...rows.slice(0, limit).map((t) => {
+          const outside = d.plan.feedbackTasks.get(t.id)
+          if (outside) return { ...taskSource(t), detail: clean(outside.why) }
+          const detail = [
+            d.plan.pending.has(t.id) && instruction(d.plan, t, agent),
+            waitLabel(t),
+            d.plan.awaiting.has(t.id) && '下一步注明 · ' + t.next_action,
+            t.blocked_reason,
+          ]
+            .filter(Boolean)
+            .join(' · ')
+          return { ...taskSource(t), detail: clean(detail) || '需要进一步核对受阻原因' }
+        }),
+      ].slice(0, limit),
     )
   }
   if (focus === 'next') {
@@ -621,7 +657,9 @@ export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Pane
   if (focus === 'resume') {
     // A follow-up can only resolve a pointer selected by the local UI. Do not
     // accept an opaque id from model arguments, or guess among similar titles.
-    const eligible = d.recent.filter((t) => within(d.taskAgent(t)) && inRange(t.updated_at))
+    const eligible = (agent ? d.recent : d.overview).filter(
+      (t) => within(d.taskAgent(t)) && inRange(t.updated_at),
+    )
     const byTitle = eligible.filter((t) => matches(query, t.title))
     const exact = byTitle.filter((t) => t.title.trim().toLowerCase() === query.toLowerCase())
     const last = d.plan.history.find((r) => r.task && eligible.includes(r.task))?.task
@@ -852,7 +890,7 @@ export function runTool(d: Desk, scope: string, call: ToolCall, reference?: Pane
         : total('review')
           ? '建议先验收已提交的任务。'
           : pending
-            ? '建议核对待确认请求的实际进度。'
+            ? '待确认请求缺少进度依据，无需逐条确认。'
             : ''),
   ]
     .filter(Boolean)

@@ -1,12 +1,11 @@
 //! Keep independent requests across turns, even when the same thread has
 //! a goal or a plan. A completed chat turn never marks a request as done.
-use super::{codex_home, database, open_rollout, tail, Session, EVENT_LIMIT, LIMIT};
+use super::{codex_home, database, tail, Session, EVENT_LIMIT, LIMIT};
 use crate::{extract::request_titles, Extracted};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
-use std::hash::{DefaultHasher, Hasher};
 
 const MIB: u64 = 1024 * 1024;
 // Preserve a tail for every selected session (20 MiB in total). Spend at
@@ -70,10 +69,21 @@ pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
         let mut batch = Batch::default();
         let child = s.title.starts_with("子 Agent · ");
         if i < EVENT_LIMIT {
-            if let Some(tail) = open_rollout(&root, &path, &s.id)
-                .and_then(|mut file| task_tail(&mut file, i, child, &mut extra))
-            {
-                batch = events(s, &tail);
+            if let Some(file) = super::rollout_path(&root, &path, &s.id) {
+                if let Some(result) = crate::file_cache::timed(
+                    file,
+                    "codex-tasks",
+                    (&s.id, &s.title, &s.state, &s.updated_at, i, child, extra),
+                    || {
+                        let mut remaining = extra;
+                        let mut f = trellis_local::storage::open_regular(file).ok()?;
+                        let bytes = task_tail(&mut f, i, child, &mut remaining)?;
+                        Some((events(s, &bytes), remaining))
+                    },
+                    |_| crate::file_cache::session_lifetime(s),
+                ) {
+                    (batch, extra) = result;
+                }
             }
         }
         if let Some(db) = goals.as_ref() {
@@ -106,12 +116,10 @@ fn task(s: &Session, kind: &str, name: &str, status: &str, at: DateTime<Utc>) ->
     }
     // The same checklist item keeps its identity across updates and reordering.
     // Never include a raw title or user prompt in the key.
-    let mut digest = DefaultHasher::new();
-    digest.write(title.as_bytes());
     Some(Extracted {
         agent: "codex".into(),
         session: s.id.clone(),
-        key: format!("{kind}-{:016x}", digest.finish()),
+        key: format!("{kind}-{:016x}", crate::identity::bytes(&title)),
         title,
         status: status.into(),
         blocked: false,
@@ -171,7 +179,7 @@ fn first_requests(db: &Connection, s: &Session) -> Option<Vec<Extracted>> {
     )
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize)]
 struct Batch {
     steps: Vec<Extracted>,
     goal: Option<Extracted>,
@@ -186,6 +194,7 @@ struct Batch {
     completed_by_plan: bool,
 }
 
+#[derive(Clone, serde::Serialize)]
 struct Progress {
     status: &'static str,
     source: &'static str,
@@ -532,15 +541,11 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
                                 // Preserve the first occurrence's key and any existing manual
                                 // choice. Suffix newer ones by their own immutable turn identity.
                                 let previous = &mut batch.requests[idx];
-                                let mut digest = DefaultHasher::new();
-                                if let Some(turn_id) = newer_turn {
-                                    digest.write(turn_id.as_bytes());
-                                } else {
-                                    digest.write(previous.updated_at.as_bytes());
-                                }
-                                previous
-                                    .key
-                                    .push_str(&format!(":r{:016x}", digest.finish()));
+                                let suffix = newer_turn.as_deref().unwrap_or(&previous.updated_at);
+                                previous.key.push_str(&format!(
+                                    ":r{:016x}",
+                                    crate::identity::bytes(suffix)
+                                ));
                             }
                             occurrences.insert(
                                 row.key.clone(),

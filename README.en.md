@@ -12,14 +12,14 @@ Trellis is a local-first desktop app for Windows and macOS for tracking work acr
 
 ## Download and try the demo
 
-[Trellis v0.13.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.13.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/SHA256SUMS.txt).
+[Trellis v0.14.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.14.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/SHA256SUMS.txt).
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 installer, recommended | [Trellis-v0.13.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/Trellis-v0.13.0-windows-x64-setup.exe) |
-| Windows x64 portable | [Trellis-v0.13.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/Trellis-v0.13.0-windows-x64.zip) |
-| Apple Silicon, macOS 14 or later | [Trellis-v0.13.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/Trellis-v0.13.0-macos-arm64.zip) |
-| Intel, macOS 14 or later | [Trellis-v0.13.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.13.0/Trellis-v0.13.0-macos-x86_64.zip) |
+| Windows x64 installer, recommended | [Trellis-v0.14.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-windows-x64-setup.exe) |
+| Windows x64 portable | [Trellis-v0.14.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-windows-x64.zip) |
+| Apple Silicon, macOS 14 or later | [Trellis-v0.14.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-macos-arm64.zip) |
+| Intel, macOS 14 or later | [Trellis-v0.14.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-macos-x86_64.zip) |
 
 **Windows upgrades keep your current folder.** When the download list includes a file ending in `-setup.exe`, run it and confirm the folder that contains your existing `Trellis.exe`. This also works with an extracted ZIP. If the installer can't find it, click “选择文件夹” to locate it. Save your work and choose “升级并打开” to upgrade and reopen Trellis. Your data and existing shortcuts stay in place.
 

@@ -63,8 +63,8 @@ fn tools() -> Value {
     );
     define(
         "analyze_progress",
-        "优先级建议用 focus=next。跨会话项目进展用 projects，未落实约定用 promises，需要本人介入的变化用 intervene。并行候选用 parallel，等待对象或前置任务用 waiting。恢复上下文用 resume，query 填任务标题，省略则查询最近专注。区分待确认、已采纳记忆与当前状态。也能看总览、待处理、停滞和重复任务。",
-        json!({"focus":choices(&["all","attention","stale","duplicates","next","resume","parallel","waiting","projects","promises","intervene"]),"days":{"type":"integer","minimum":1,"maximum":365}}),
+        "优先级建议用 focus=next。跨会话项目进展用 projects，未落实约定用 promises。只看明确等本人回复或决定的事项用 decisions，连同异常提醒一起看用 intervene。并行候选用 parallel，仅等待外部反馈用 feedback，全部等待对象或前置任务用 waiting。恢复上下文用 resume，query 填任务标题，省略则查询最近专注。区分待确认、已采纳记忆与当前状态。也能看总览、待处理、停滞和重复任务。",
+        json!({"focus":choices(&["all","attention","stale","duplicates","next","resume","parallel","waiting","feedback","projects","promises","intervene","decisions"]),"days":{"type":"integer","minimum":1,"maximum":365}}),
         &[],
     );
     define(
@@ -204,66 +204,6 @@ impl Turn {
 }
 
 impl App {
-    /// Only a missing capability endpoint selects the bundled one-shot Hub.
-    /// Never retry a submitted model call or confirmed edit on failure.
-    pub fn manager_request(&self, op: &str, body: &Value) -> Result<Value> {
-        ensure!(matches!(op, "probe" | "turn" | "change"), "未知管理操作");
-        let version = self.hub_request("manager/turn", None)?;
-        if version["legacy"] != true {
-            ensure!(version["version"] == 1, "当前 Hub 版本不匹配");
-            return if op == "probe" {
-                Ok(version)
-            } else {
-                self.hub_request(&format!("manager/{op}"), Some(body))
-            };
-        }
-        self.manager_once(op, body)
-    }
-
-    fn manager_once(&self, op: &str, body: &Value) -> Result<Value> {
-        use std::{
-            io::Write,
-            process::{Command, Stdio},
-        };
-        let exe = crate::hub_executable()?;
-        ensure!(
-            self.dir
-                .join(if self.demo { "demo.db" } else { "trellis.db" })
-                .is_file(),
-            "请使用相同的数据目录，或重启配套 Hub"
-        );
-        let mut cmd = Command::new(exe);
-        cmd.arg("--manager-once")
-            .arg("--data-dir")
-            .arg(&self.dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if self.demo {
-            cmd.arg("--demo");
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let mut child = cmd.spawn().context("无法启动配套的 Hub")?;
-        let data = serde_json::to_vec(&json!({"op":op,"body":body}))?;
-        let written = child
-            .stdin
-            .take()
-            .context("无法连接本机 Hub")?
-            .write_all(&data);
-        let output = child.wait_with_output()?;
-        written.context("无法提交本机请求")?;
-        ensure!(output.status.success(), "请检查配套 Hub 版本和本机数据目录");
-        let result: Value = serde_json::from_slice(&output.stdout)?;
-        if let Some(msg) = result["error"].as_str() {
-            bail!("{msg}")
-        }
-        Ok(result["result"].clone())
-    }
-
     pub fn manager(&self, op: &str, p: &Value) -> Result<Value> {
         if op == "manager-cancel" {
             if let Some(ticket) = p["ticket"].as_str() {
@@ -292,15 +232,14 @@ impl App {
             "请先在模型配置中完善服务地址、模型和密钥"
         );
         let setup = p["purpose"] == "setup";
+        ensure!(
+            settings["trusted"] == true,
+            "请先在管理助手中确认启用此模型"
+        );
         if setup {
             ensure!(
                 p.get("ticket").is_none() && p.get("history").is_none(),
                 "接入建议仅接受本次问题"
-            );
-        } else {
-            ensure!(
-                settings["trusted"] == true,
-                "请先在管理助手中确认启用此模型"
             );
         }
         let mut turn = if let Some(ticket) = p["ticket"].as_str() {
@@ -322,20 +261,13 @@ impl App {
         let allow = turn.rounds < 3 && !setup;
         let mut body = json!({"model":settings["model"],"protocol":settings["protocol"],"base_url":settings["base_url"],
             "messages":turn.messages,"tools":if allow{tools()}else{json!([])}});
-        let custom = settings["id"] != "hub";
-        if custom {
-            body["profile_id"] = settings["id"].clone();
-            body["revision"] = settings["revision"].clone();
-        }
+        body["profile_id"] = settings["id"].clone();
+        body["revision"] = settings["revision"].clone();
         ensure!(
             serde_json::to_vec(&body)?.len() < 500 * 1024,
             "上下文过长，请缩小查询范围"
         );
-        let response = if custom {
-            self.manager_once("profile-turn", &body)?
-        } else {
-            self.manager_request("turn", &body)?
-        };
+        let response = self.hub_request("manager/turn", Some(&body))?;
         let message = &response["message"];
         ensure!(message["role"] == "assistant", "模型回复格式无效");
         if message["tool_calls"]
@@ -383,6 +315,8 @@ mod tests {
         assert!(parse_calls(&call("analyze_progress", r#"{"focus":"next"}"#)).is_ok());
         assert!(parse_calls(&call("analyze_progress", r#"{"focus":"parallel"}"#)).is_ok());
         assert!(parse_calls(&call("analyze_progress", r#"{"focus":"waiting"}"#)).is_ok());
+        assert!(parse_calls(&call("analyze_progress", r#"{"focus":"decisions"}"#)).is_ok());
+        assert!(parse_calls(&call("analyze_progress", r#"{"focus":"feedback"}"#)).is_ok());
         assert!(parse_calls(&call(
             "analyze_progress",
             r#"{"focus":"resume","query":"月报"}"#

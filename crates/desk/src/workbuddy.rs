@@ -13,7 +13,6 @@ use serde_json::{value::RawValue, Value};
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
-    hash::{DefaultHasher, Hasher},
     io::Read,
     path::{Path, PathBuf},
 };
@@ -144,6 +143,7 @@ pub(crate) fn indexed(root: &Path) -> Result<Vec<Session>> {
             detail: detail.into(),
             updated_at,
             messages: None,
+            hints: Default::default(),
         });
     }
     Ok(sessions)
@@ -152,46 +152,12 @@ pub(crate) fn indexed(root: &Path) -> Result<Vec<Session>> {
 // Discover only direct project transcripts. Never follow a cwd stored by the client.
 pub(crate) fn transcripts(root: &Path) -> HashMap<String, PathBuf> {
     let mut files = HashMap::new();
-    let projects = root.join("projects");
-    if !directory(&projects) {
-        return HashMap::new();
-    }
-    let mut budget = 8192;
-    for project in fs::read_dir(projects)
-        .into_iter()
-        .flatten()
-        .take(1024)
-        .flatten()
+    for (at, id, path) in
+        crate::cli::project_transcripts(&root.join("projects"), valid_id).unwrap_or_default()
     {
-        if budget == 0 {
-            break;
-        }
-        if !regular_path(&project.path(), true) {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(project.path()) else {
-            continue;
-        };
-        for entry in entries.take(budget).flatten() {
-            budget -= 1;
-            let path = entry.path();
-            let Some(id) = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(".jsonl"))
-            else {
-                continue;
-            };
-            if !valid_id(id) || !regular_path(&path, false) {
-                continue;
-            }
-            let Ok(at) = entry.metadata().and_then(|m| m.modified()) else {
-                continue;
-            };
-            let value = files.entry(id.to_owned()).or_insert((at, path.clone()));
-            if at > value.0 {
-                *value = (at, path);
-            }
+        let value = files.entry(id).or_insert_with(|| (at, path.clone()));
+        if at > value.0 {
+            *value = (at, path)
         }
     }
     files
@@ -233,12 +199,10 @@ fn read_at(root: &Path) -> Result<Work> {
                         } else if requests.len() == 64 {
                             requests.remove(0);
                         }
-                        let mut hash = DefaultHasher::new();
-                        hash.write(title.as_bytes());
                         requests.push(Extracted {
                             agent: AGENT.into(),
                             session: s.id.clone(),
-                            key: format!("request-{:016x}", hash.finish()),
+                            key: format!("request-{:016x}", crate::identity::bytes(&title)),
                             title,
                             status: String::new(),
                             blocked: false,

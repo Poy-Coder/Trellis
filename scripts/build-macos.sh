@@ -25,8 +25,12 @@ mkdir -p "$bin" "$res"
 
 (cd crates/desk/web && npm ci --no-audit --no-fund && npm run build)
 if [[ "${1:-}" == --test ]]; then
+  # macOS can expose TMPDIR through /var, a symlink to /private/var.
+  # Use the physical location for isolated fixtures, like a real local source.
+  TMPDIR="$(cd "${TMPDIR:-/tmp}" && pwd -P)/"
+  export TMPDIR
   node --test "crates/desk/web/tests/*.test.mjs"
-  cargo test --locked --release -p trellis -p hubd -p hub-core -p trellis-diagnostics
+  cargo test --locked --release
 fi
 cargo build --locked --release -p trellis -p hubd
 install -m 755 target/release/trellis "$bin/Trellis"

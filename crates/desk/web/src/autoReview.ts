@@ -1,7 +1,7 @@
 import { watchId } from './projectLinks'
 import { localDeliveries, type Delivery } from './deliveries'
 import type { Data, Doc, Task } from './store'
-import { exportTarget, pathKey, personalCheck, sameDeliverable } from './evidence'
+import { exportTarget, pathKey, personalCheck, requestTime, sameDeliverable } from './evidence'
 import type { Continuation, ReviewItem } from './continuation'
 import { localDay, memoryRef, stable } from './upkeepModel'
 
@@ -36,6 +36,8 @@ export type Observation = {
   summary_only?: boolean
 }
 export type Activity = {
+  revision?: string
+  indexed?: number
   deliveries?: Delivery[]
   delivery_error?: string
   last?: string
@@ -49,6 +51,7 @@ export type Activity = {
     unreadable: number
     total_unknown: boolean
     windows: number
+    body_budget_mib?: number
   }
   changed?: number
   sources?: number
@@ -56,6 +59,26 @@ export type Activity = {
   error?: string
   products?: { path: string; at: string }[]
   events: Observation[]
+}
+
+// A normal state poll does not carry the local evidence cache.
+export async function withEvidence(
+  summary: Omit<Activity, 'events'>,
+  current: Activity | null | undefined,
+  read: () => Promise<Pick<Activity, 'revision' | 'events'>>,
+): Promise<Activity> {
+  if (!summary.revision) return { ...summary, events: [] }
+  if (current?.revision === summary.revision) return { ...summary, events: current.events }
+  try {
+    return { ...summary, ...(await read()) }
+  } catch {
+    return {
+      ...summary,
+      revision: undefined,
+      events: current?.events || [],
+      error: '暂时无法读取复盘依据，稍后自动重试',
+    }
+  }
 }
 
 const compact = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
@@ -183,8 +206,14 @@ function match(t: Task, e: Observation) {
   if (!sameDeliverable(t.title, shortAnswer ? e.request || '' : e.text)) return 0
   if (e.request_at && sameThread && (t.found?.source === '用户请求' || t.found?.topic_order)) {
     const anchor = Date.parse(e.request_at),
-      round = t.found.topic_order || Date.parse(t.found.updated_at)
-    if (anchor < round || (question === title && anchor !== round)) return 0
+      round = requestTime(t.found)
+    if (
+      !Number.isFinite(anchor) ||
+      !Number.isFinite(round) ||
+      anchor < round ||
+      (question === title && anchor !== round)
+    )
+      return 0
   }
   if (
     (e.kind === 'done' || e.kind === 'checked') &&
@@ -308,7 +337,7 @@ export function newActions(data: Data, docs: Doc[], hints: Continuation[], known
       continue
     const sameSource = (t: Task) =>
       t.driver_agent === e.agent &&
-      !(oldRequest && t.found?.topic_order && Date.parse(e.at) !== t.found.topic_order) &&
+      !(oldRequest && t.found?.topic_order && Date.parse(e.at) !== requestTime(t.found)) &&
       (e.session ? t.session_ref === e.session : t.continuation?.memory?.workspace === e.workspace)
     if (
       bySource
@@ -537,8 +566,8 @@ export function reconcile(data: Data, found: Task[]) {
           e.agent === t.driver_agent &&
           e.session === t.session_ref &&
           normalize(e.request || '') === normalize(t.title) &&
-          (t.found?.topic_order ?? Date.parse(t.found?.updated_at || '')) ===
-            Date.parse(e.request_at!),
+          t.found &&
+          requestTime(t.found) === Date.parse(e.request_at!),
       )
       if (exact.length === 1) matches = exact
     }

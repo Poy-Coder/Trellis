@@ -10,7 +10,20 @@ pub(super) fn init(db: &rusqlite::Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS order_decisions_v1(
         principal TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
         result TEXT NOT NULL, recorded_at INTEGER NOT NULL,
-        PRIMARY KEY(principal,request_id))",
+        PRIMARY KEY(principal,request_id));
+        CREATE INDEX IF NOT EXISTS order_decisions_time ON order_decisions_v1(recorded_at)",
+    )?;
+    Ok(())
+}
+
+// A valid retry must never lose its idempotency record. Fresh requests live
+// for at most a day. Keep the last 4096 decisions up to 30 days as well.
+pub(super) fn prune(db: &rusqlite::Connection, now: i64) -> Result<()> {
+    db.execute(
+        "DELETE FROM order_decisions_v1 WHERE recorded_at<?1 OR
+        (recorded_at<?2 AND rowid IN (SELECT rowid FROM order_decisions_v1
+        ORDER BY recorded_at DESC,rowid DESC LIMIT -1 OFFSET 4096))",
+        params![now - 30 * 86400, now - 86400],
     )?;
     Ok(())
 }
@@ -77,7 +90,10 @@ pub(super) fn submit(
         result["replayed"] = json!(true);
         return Ok(result);
     }
-    ensure!(now < intent.expires, "本次决定已过期，请重新查看");
+    ensure!(
+        now < intent.expires && intent.expires <= now + 86400,
+        "本次决定已过期或超出有效期，请重新查看"
+    );
     ensure!(current == intent.round, "对象已更新，请核对新一轮内容");
     let result = decide()?;
     tx.execute(
@@ -90,6 +106,7 @@ pub(super) fn submit(
             now
         ],
     )?;
+    prune(tx, now)?;
     Ok(result)
 }
 
@@ -108,6 +125,30 @@ mod tests {
             s.swap(i, index);
         }
     }
+    #[test]
+    fn retention_keeps_live_retry_windows_then_discards_expired_decisions() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        init(&db)?;
+        let now = 40 * 86400;
+        db.execute(
+            "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<4100)
+            INSERT INTO order_decisions_v1 SELECT 'desktop',n,'digest','{}',?1 FROM ids",
+            [now],
+        )?;
+        let count = || {
+            db.query_row("SELECT count(*) FROM order_decisions_v1", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        };
+        prune(&db, now + 3600)?;
+        assert_eq!(count()?, 4100);
+        prune(&db, now + 2 * 86400)?;
+        assert_eq!(count()?, 4096);
+        prune(&db, now + 31 * 86400)?;
+        assert_eq!(count()?, 0);
+        Ok(())
+    }
+
     #[test]
     fn duplicate_races_replacement_notes_and_rollback() {
         let mut db = Connection::open_in_memory().unwrap();

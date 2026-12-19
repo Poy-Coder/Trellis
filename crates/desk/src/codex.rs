@@ -2,14 +2,13 @@
 use crate::Session;
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
     env, fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 const LIMIT: usize = 300;
@@ -52,10 +51,7 @@ pub(crate) fn database(home: &Path, prefix: &str) -> Result<Option<Connection>> 
         })
         .max_by_key(|(version, _)| *version);
     let Some((_, path)) = db else { return Ok(None) };
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    conn.busy_timeout(Duration::from_millis(250))?;
-    conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
-    Ok(Some(conn))
+    trellis_local::storage::open_local(&path)
 }
 
 pub fn scan() -> Result<Vec<Session>> {
@@ -63,9 +59,12 @@ pub fn scan() -> Result<Vec<Session>> {
     // JSONL includes stale names for archived threads. Never merge it into an
     // authoritative SQLite result, even if the active list is empty.
     let Some(conn) = database(&home, "state_")? else {
-        let mut index =
-            fs::File::open(home.join("session_index.jsonl")).context("未找到 Codex 会话索引")?;
-        return Ok(from_index(&tail(&mut index, 1024 * 1024)?));
+        let path = home.join("session_index.jsonl");
+        return crate::file_cache::read(&path, "codex-index", (), || {
+            let mut index = trellis_local::storage::open_regular(&path).ok()?;
+            Some(from_index(&tail(&mut index, 1024 * 1024).ok()?))
+        })
+        .context("未找到 Codex 会话索引");
     };
     let records = from_db(&conn)?;
     drop(conn);
@@ -76,8 +75,32 @@ pub fn scan() -> Result<Vec<Session>> {
         .enumerate()
         .map(|(i, (mut session, rollout))| {
             if i < EVENT_LIMIT {
-                if let Some(bytes) = rollout_tail(&root, &rollout, &session.id, EVENT_BYTES) {
-                    apply_events(&mut session, &bytes, now);
+                if let Some(path) = rollout_path(&root, &rollout, &session.id) {
+                    let version = (
+                        &session.id,
+                        &session.title,
+                        &session.workspace,
+                        &session.updated_at,
+                        EVENT_BYTES,
+                    );
+                    if let Some(current) = crate::file_cache::timed(
+                        path,
+                        "codex-status",
+                        version,
+                        || {
+                            let bytes = tail(
+                                &mut trellis_local::storage::open_regular(path).ok()?,
+                                EVENT_BYTES,
+                            )
+                            .ok()?;
+                            let mut current = session.clone();
+                            apply_events(&mut current, &bytes, now);
+                            Some(current)
+                        },
+                        crate::file_cache::session_lifetime,
+                    ) {
+                        session = current;
+                    }
                 }
             }
             session
@@ -160,7 +183,7 @@ pub(crate) fn indexed_sessions(conn: &Connection, limit: i64) -> Result<Vec<(Ses
 
 fn session(id: String, title: &str, cwd: &str, updated: DateTime<Utc>) -> Session {
     let title = title.lines().next().unwrap_or("").trim();
-    let title = if title.is_empty() || title.starts_with('<') {
+    let title = if title.is_empty() || title.starts_with('<') || !crate::extract::safe_text(title) {
         let suffix = id.get(id.len().saturating_sub(6)..).unwrap_or(&id);
         format!("Codex 会话 · {suffix}")
     } else {
@@ -175,6 +198,7 @@ fn session(id: String, title: &str, cwd: &str, updated: DateTime<Utc>) -> Sessio
         state: "unknown".into(),
         detail: "仅有会话索引".into(),
         messages: None,
+        hints: Default::default(),
     }
 }
 
@@ -224,7 +248,7 @@ pub(crate) fn rollout_tail(root: &Path, value: &str, id: &str, limit: u64) -> Op
     tail(&mut open_rollout(root, value, id)?, limit).ok()
 }
 
-pub(crate) fn open_rollout(root: &Path, value: &str, id: &str) -> Option<fs::File> {
+fn rollout_path<'a>(root: &Path, value: &'a str, id: &str) -> Option<&'a Path> {
     // Only Codex's own sessions/YYYY/MM/DD/rollout-...-ID.jsonl files.
     // Reject foreign paths in the index before opening any file.
     let path = Path::new(value.strip_prefix(r"\\?\").unwrap_or(value));
@@ -249,7 +273,10 @@ pub(crate) fn open_rollout(root: &Path, value: &str, id: &str) -> Option<fs::Fil
     {
         return None;
     }
-    fs::File::open(path).ok()
+    Some(path)
+}
+pub(crate) fn open_rollout(root: &Path, value: &str, id: &str) -> Option<fs::File> {
+    trellis_local::storage::open_regular(rollout_path(root, value, id)?).ok()
 }
 
 // Deserialise only the event header. Message bodies, tool inputs/outputs,
@@ -337,6 +364,8 @@ fn apply_events(session: &mut Session, bytes: &[u8], now: DateTime<Utc>) {
     if let Some(turn) = latest_turn(&session.id, bytes, now) {
         session.state = turn.state.into();
         session.detail = turn.detail.into();
+        session.hints.question_id = (turn.state == "waiting")
+            .then(|| format!("{:016x}", crate::identity::stamp((turn.id, turn.at))));
         let stamp = turn.at.to_rfc3339_opts(SecondsFormat::Millis, true);
         if stamp > session.updated_at {
             session.updated_at = stamp;
@@ -375,6 +404,29 @@ mod tests {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "after");
+    }
+
+    #[test]
+    fn question_identity_uses_the_event_without_exposing_its_text() {
+        let now: DateTime<Utc> = "2026-01-01T12:00:00Z".parse().unwrap();
+        let mut s = session("abc".into(), "", "", now);
+        let request = |turn| {
+            serde_json::to_vec(&serde_json::json!({
+                "timestamp": "2026-01-01T11:59:59Z", "type": "event_msg",
+                "payload": { "type":"request_user_input", "turn_id":turn, "question":"private" }
+            }))
+            .unwrap()
+        };
+        apply_events(&mut s, &request("private-a"), now);
+        let first = s.hints.question_id.clone().unwrap();
+        assert!(!serde_json::to_string(&s).unwrap().contains("private"));
+        s.updated_at = (now + chrono::Duration::minutes(1)).to_rfc3339();
+        apply_events(&mut s, &request("private-a"), now);
+        assert_eq!(s.hints.question_id.as_ref(), Some(&first));
+        apply_events(&mut s, &request("private-b"), now);
+        assert_ne!(s.hints.question_id.as_ref(), Some(&first));
+        apply_events(&mut s, br#"{"timestamp":"2026-01-01T12:00:00Z","type":"event_msg","payload":{"type":"task_complete"}}"#, now);
+        assert!(s.hints.question_id.is_none());
     }
 
     #[test]

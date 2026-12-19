@@ -1,11 +1,23 @@
 import { useEffect, useState } from 'react'
-import { ArrowRight, FolderSearch, Database, ShieldCheck, ChevronDown, Copy, Trash2 } from 'lucide-react'
+import {
+  ArrowRight,
+  FolderSearch,
+  Database,
+  ShieldCheck,
+  ChevronDown,
+  Copy,
+  Trash2,
+} from 'lucide-react'
 import { useDesk, request, copy, type Panel, type Profile } from './store'
 import type { ModelProfile } from './modelSettings'
+import { bytes } from './fileSize'
 import './discover.css'
 type FileRow = { path: string; size: number }
 type Probe = { roots: string[]; files: FileRow[]; partial: boolean }
-type Plan = Pick<Profile, 'mode' | 'kind' | 'list' | 'fields'> & { columns: string[]; score: number }
+type Plan = Pick<Profile, 'mode' | 'kind' | 'list' | 'fields'> & {
+  columns: string[]
+  score: number
+}
 type Found = { path: string; kind: string; plans: Plan[]; sample: string }
 type Test = { sessions: number; tasks: number; memories: number; titles: string[] }
 const roles: Record<string, string> = { sessions: '会话', tasks: '任务', memories: '记忆' }
@@ -19,7 +31,8 @@ const columns: Record<string, string> = {
   detail: '摘要或正文',
 }
 const leaf = (p: string) => p.split(/[\\/]/).at(-1)
-const label = (p: Plan) => (p.kind === 'sqlite' ? '表 ' + p.list : p.list === '$' ? '根记录' : p.list)
+const label = (p: Plan) =>
+  p.kind === 'sqlite' ? '表 ' + p.list : p.list === '$' ? '根记录' : p.list
 export function Discover({ p }: { p: Panel }) {
   const d = useDesk()
   const previous = d.data.mappings?.find((v) => v.id === p.id)
@@ -100,7 +113,7 @@ export function Discover({ p }: { p: Panel }) {
   }
   useEffect(() => {
     request<{ profiles: ModelProfile[] }>('manager-info', { profiles: true })
-      .then((r) => setModels(r.profiles.filter((m) => m.configured)))
+      .then((r) => setModels(r.profiles.filter((m) => m.configured && m.trusted)))
       .catch(() => {})
     if (previous || p.sid || p.agent) probe()
   }, [])
@@ -112,7 +125,9 @@ export function Discover({ p }: { p: Panel }) {
           ? '用 ' + plan.fields.id + ' 区分记录。'
           : '没有编号时按标题生成本地标识，同名记录可能合并。',
         !plan.fields.updated ? '未提供更新时间，使用文件修改时间。' : '',
-        !plan.fields.state && plan.mode !== 'memories' ? '未提供状态的记录将标成未上报或待确认。' : '',
+        !plan.fields.state && plan.mode !== 'memories'
+          ? '未提供状态的记录将标成未上报或待确认。'
+          : '',
       ].join('')
     : ''
   const prompt =
@@ -123,7 +138,9 @@ export function Discover({ p }: { p: Panel }) {
           '文件类型 ' + found.kind,
           '建议 ' + proposal,
           '集合及字段 ' +
-            JSON.stringify(found.plans.slice(0, 8).map((v) => ({ list: v.list, columns: v.columns }))),
+            JSON.stringify(
+              found.plans.slice(0, 8).map((v) => ({ list: v.list, columns: v.columns })),
+            ),
           sample && found.sample ? '已选择的本机摘录 ' + found.sample : '',
         ]
           .filter(Boolean)
@@ -157,7 +174,9 @@ export function Discover({ p }: { p: Panel }) {
             value={path}
             aria-label="本机文件或目录"
             placeholder={
-              d.h.server.demo ? '只读取演示目录 demo-feeds' : '留空按名称查找，或粘贴任意本机绝对路径'
+              d.h.server.demo
+                ? '只读取演示目录 demo-feeds'
+                : '留空按名称查找，或粘贴任意本机绝对路径'
             }
             onChange={(e) => {
               reset()
@@ -204,7 +223,7 @@ export function Discover({ p }: { p: Panel }) {
                         {leaf(f.path)}
                         <small className="ellipsis">{f.path}</small>
                       </span>
-                      <small>{Math.ceil(f.size / 1024)} KB</small>
+                      <small>{bytes(f.size)}</small>
                     </button>
                   ))}
                 </div>

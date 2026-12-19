@@ -15,7 +15,8 @@ import time
 import urllib.request
 from collections import deque
 from contextlib import ExitStack
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
+from smoke_bridge import FixtureHub, prepare_stub
 from pathlib import Path
 from threading import Thread
 from urllib.parse import urlsplit
@@ -44,7 +45,7 @@ def tool(name, **args):
     }
 
 
-class Stub(BaseHTTPRequestHandler):
+class Stub(FixtureHub):
     def log_message(self, *_):
         pass
 
@@ -71,27 +72,32 @@ class Stub(BaseHTTPRequestHandler):
             # The Rust --demo flag disables all model turns. Only the handshake
             # simulates live mode; no requests ever reach a real Hub.
             return self.send(dict(name="Trellis Hub", ok=True, demo=False))
-        if self.path == "/api/model/settings":
-            return self.send(self.server.config)
-        if self.path == TURN:
+        if self.path == "/api/manager/profiles":
             self.server.probes += 1
-            return self.send({"version": 1})
+            return self.send({"profiles": [self.server.config]})
         self.reject()
 
     def do_POST(self):
-        if self.path == "/api/model/settings":
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            # The UI may rename the model, but it must neither retrieve nor
-            # resend a stored API key when the endpoint hasn't changed.
-            if (self.server.saves or body.get("model") != NEW_MODEL or body.get("api_key")
-                    or body.get("base_url") != self.server.config["base_url"]):
-                return self.reject()
-            self.server.saves += 1
-            self.server.config.update(model=NEW_MODEL)
-            return self.send(self.server.config)
-        if self.path != TURN or not self.server.replies:
-            return self.reject()
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        config = self.server.config
+        if self.path == "/api/manager/profiles":
+            item = body["body"]
+            if item.get("id") != "hub" or item.get("revision") != config["revision"]:
+                return self.reject()
+            if body["op"] == "profile-trust":
+                config["trusted"] = item["trusted"] is True
+            elif body["op"] == "profile-save" and not self.server.saves:
+                if item.get("base_url") != config["base_url"] or item.get("api_key") or item["model"] != NEW_MODEL:
+                    return self.reject()
+                self.server.saves += 1
+                config.update(model=NEW_MODEL, revision="r2", trusted=False)
+            else:
+                return self.reject()
+            return self.send({"profiles": [config]})
+        if self.path != TURN or not self.server.replies or not config["trusted"]:
+            return self.reject()
+        if body.get("profile_id") != config["id"] or body.get("revision") != config["revision"]:
+            return self.reject()
         self.server.calls.append(body)
         self.send({"message": self.server.replies.popleft()})
 
@@ -190,7 +196,7 @@ def exercise(page, stub, url):
     check(0)
     manager.get_by_label("助手范围").select_option("checker")
     mode.select_option("ai")
-    assert stub.probes, "The stateless manager endpoint was not checked"
+    assert stub.probes, "Desktop did not ask the Hub for current model permissions"
 
     # Cancelling leaves us in local mode and sends nothing to a provider.
     consent.get_by_role("button", name="取消", exact=True).click()
@@ -211,7 +217,8 @@ def exercise(page, stub, url):
     expect(replies.last).to_contain_text(FINAL)
     check(3)
     first = stub.calls[0]
-    assert set(first) == {"base_url", "model", "protocol", "messages", "tools"}
+    assert set(first) == {"base_url", "model", "protocol", "messages", "tools", "profile_id", "revision"}
+    assert first["profile_id"] == "hub" and first["revision"] == "r1"
     assert all(first[k] == stub.config[k] for k in ("base_url", "model", "protocol"))
     assert [m["role"] for m in first["messages"]] == ["system", "user"]
     prompt = first["messages"][-1]["content"]
@@ -352,7 +359,9 @@ def main():
         shutil.copy2(args.bin_dir / exe.name, exe)
         shutil.copy2(args.bin_dir / "WebView2Loader.dll", root / "WebView2Loader.dll")
         stub = stack.enter_context(ThreadingHTTPServer((HOST, 0), Stub))
-        stub.config = dict(model="stub", protocol="openai", has_key=True,
+        prepare_stub(stub, root)
+        stub.config = dict(id="hub", name="Hub 共享配置", revision="r1", trusted=False,
+                           model="stub", protocol="openai", has_key=True,
                            base_url=f"http://{HOST}:{stub.server_port}/mock-model")
         stub.probes, stub.saves, stub.calls, stub.replies, stub.unexpected = 0, 0, [], deque(), []
         Thread(target=stub.serve_forever, daemon=True).start()

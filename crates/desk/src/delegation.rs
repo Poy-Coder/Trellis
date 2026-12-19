@@ -1,6 +1,6 @@
 //! Derive the destination from local records immediately before handoff.
 //! The UI sends opaque row identifiers. No user-supplied paths or client IDs.
-use crate::{extract::safe_text, App};
+use crate::App;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -22,26 +22,8 @@ pub(crate) fn thread(agent: &str, session: &str) -> String {
         hash(json!([agent, session]))
     }
 }
-pub(crate) fn supported(agent: &str) -> bool {
-    matches!(
-        agent,
-        "codex"
-            | "myagents"
-            | "claude-code"
-            | "workbuddy"
-            | "dsh"
-            | "gemini-cli"
-            | "opencode"
-            | "doubao"
-    )
-}
-pub(crate) fn shareable(s: &str, limit: usize) -> bool {
-    !s.trim().is_empty()
-        && safe_text(s)
-        && s.chars().count() <= limit
-        && !s.contains(['\\', '/', '@', '<', '>', '\u{202e}'])
-        && !s.chars().any(char::is_control)
-}
+pub(crate) use trellis_local::privacy::order_field as shareable;
+pub(crate) use trellis_local::supports_handoff as supported;
 pub(crate) fn workspace_label(workspace: &str) -> &str {
     workspace
         .trim_end_matches(['\\', '/'])
@@ -95,7 +77,7 @@ pub(crate) fn annotate(state: &mut Value) {
 }
 fn work(state: &Value, p: &Value) -> Result<Value> {
     let id = field(p, "id");
-    ensure!(id.len() == 64, "请从已定位的任务派回原端");
+    ensure!(trellis_local::is_sha256(id), "请从已定位的任务派回原端");
     let mut matches = rows(&state["hub"]["tasks"])
         .iter()
         .chain(rows(&state["extracted"]))

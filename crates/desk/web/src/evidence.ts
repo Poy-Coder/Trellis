@@ -1,3 +1,11 @@
+import type { Extracted } from './store'
+
+// Codex uses the request instant (milliseconds) even when progress was
+// updated later. Other clients order turns by sequence or message count.
+// A historical request has its own event time in updated_at.
+export const requestTime = (x: Pick<Extracted, 'agent' | 'updated_at' | 'topic_order'>) =>
+  x.agent === 'codex' && x.topic_order ? x.topic_order : Date.parse(x.updated_at)
+
 // Compare delivery identity before removing punctuation from human wording.
 // An imprecise name can be useful for discovery, never for changing a status.
 const version =

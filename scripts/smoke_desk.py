@@ -28,7 +28,7 @@ def port():
 
 
 @contextmanager
-def service(folder, name, number, *args):
+def service(folder, name, number, *args, admin=False):
     proc = subprocess.Popen(
         [folder / name, "--demo", "--data-dir", folder, *args],
         cwd=folder, creationflags=subprocess.CREATE_NO_WINDOW,
@@ -49,7 +49,11 @@ def service(folder, name, number, *args):
                 time.sleep(0.1)
         else:
             raise RuntimeError(f"{name} failed to start on {number}, exit={proc.poll()}")
-        yield url
+        if hub and admin:
+            from smoke_bridge import DemoHub
+            yield DemoHub(folder, number, proc)
+        else:
+            yield url
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -539,6 +543,26 @@ def exercise(page, folder, screenshots=False):
     click("通用文本")
     expect(ticket).to_have_value(full)
     close()
+
+    # A draft and its permissions are independent. Only an explicit grant
+    # changes the test task. Verify persistence, promotion and revocation.
+    handoff(".lane.todo .card", "跨 Agent 用户画像 v1")
+    click("MCP 短指令")
+    dialog.get_by_label("目标 Agent", exact=True).select_option("codex")
+    expect(dialog.get_by_role("status")).to_contain_text("暂无额外授权")
+    click("仅允许查看")
+    expect(dialog.get_by_role("status")).to_contain_text("可查看")
+    close()
+    handoff(".lane.todo .card", "跨 Agent 用户画像 v1")
+    dialog.get_by_label("目标 Agent", exact=True).select_option("codex")
+    click("MCP 短指令")
+    expect(dialog.get_by_role("status")).to_contain_text("可查看")
+    click("允许认领")
+    expect(dialog.get_by_role("status")).to_contain_text("可认领")
+    click("撤销授权")
+    expect(dialog.get_by_role("status")).to_contain_text("暂无额外授权")
+    close()
+    print("PASS explicit MCP grant, read-only persistence, claim and revocation")
 
     handoff(".lane.review .card.fromSession", second)
     expect(dialog.get_by_text("MCP 短指令", exact=True)).to_have_count(0)

@@ -8,7 +8,7 @@ const { outputFiles } = buildSync({
   stdin: {
     resolveDir: fileURLToPath(new URL('../src/', import.meta.url)),
     contents:
-      "export {artifactResults,scopedArtifacts,upkeepArtifacts} from './artifacts';export {artifactGroups,spaceGroups} from './artifactDrawers';export {compareFiles} from './workOrders'",
+      "export {artifactResults,scopedArtifacts,upkeepArtifacts} from './artifacts';export {artifactGroups,spaceGroups} from './artifactDrawers';export {compareFiles} from './workOrders';export {bytes} from './fileSize'",
   },
   bundle: true,
   write: false,
@@ -25,9 +25,19 @@ const {
   artifactGroups,
   spaceGroups,
   compareFiles,
+  bytes,
 } = await import(
   'data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64')
 )
+test('file summaries and snapshot accounting share binary size calculations', () => {
+  assert.equal(bytes(null), '大小未知')
+  assert.equal(bytes(0, 'binary'), '0 B')
+  assert.equal(bytes(1023, 'binary'), '1023 B')
+  assert.equal(bytes(2048), '2 KB')
+  assert.equal(bytes(2048, 'binary'), '2.0 KiB')
+  assert.equal(bytes(15 * 1024 * 1024, 'binary'), '15.0 MiB')
+  assert.equal(bytes(1.5 * 1024 ** 3, 'binary'), '1.5 GiB')
+})
 const now = Date.parse('2026-12-17T00:00:00Z')
 const first = { kind: 'memory', agent: 'writer', session: 's1', id: 'document', task: '' }
 const second = { kind: 'session', agent: 'other', session: 's1', id: 's1', task: '' }

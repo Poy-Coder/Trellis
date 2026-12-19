@@ -1,5 +1,5 @@
 //! Structured DSH task snapshots take precedence over the human prompt previews.
-use super::{LastTurn, Projection, Row};
+use super::{LastTurn, Rows as TaskRows};
 use crate::{
     extract::{request_titles, safe_text},
     Extracted, Session,
@@ -11,58 +11,44 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
-struct TaskRows {
-    todos: Row<Vec<Todo>>,
-    agent_team: Row<Board>,
-    goal: Row<Goal>,
-    turn_outline: Row<Outline>,
-    subagent: Row,
-}
-
-#[derive(Deserialize)]
-struct Todo {
-    content: String,
-    status: String,
-}
-
-#[derive(Deserialize, Default)]
-struct Board {
-    id: Option<String>,
-    #[serde(default)]
-    tasks: Vec<TeamTask>,
-}
-
-#[derive(Deserialize)]
-struct TeamTask {
+pub(super) struct Item {
     id: String,
     subject: String,
-    status: String,
-    #[serde(default, rename = "blockedBy")]
-    blocked_by: Vec<String>,
+    content: String,
+    pub(super) status: String,
+    pub(super) blocked_by: Vec<String>,
+}
+#[derive(Deserialize, Default)]
+pub(super) struct Board {
+    id: Option<String>,
+    #[serde(default)]
+    pub(super) tasks: Vec<Item>,
 }
 
 #[derive(Deserialize, Default)]
-struct Goal {
-    current: Option<Current>,
-    failure: Option<serde::de::IgnoredAny>,
+pub(super) struct Goal {
+    pub(super) current: Option<Current>,
+    pub(super) failure: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
-struct Current {
-    goal: Objective,
+pub(super) struct Current {
+    pub(super) goal: Objective,
     #[serde(rename = "updatedAt")]
-    updated_at: i64,
+    pub(super) updated_at: i64,
 }
 
 #[derive(Deserialize)]
-struct Objective {
+pub(super) struct Objective {
+    #[serde(default)]
     id: String,
+    #[serde(default)]
     objective: String,
-    phase: String,
+    pub(super) phase: String,
 }
 
 #[derive(Deserialize, Default)]
-struct Outline {
+pub(super) struct Outline {
     #[serde(default)]
     turns: Vec<Preview>,
 }
@@ -72,6 +58,7 @@ struct Outline {
 // the task ID in a completion receipt, never the reply or a tool event.
 #[derive(Deserialize)]
 struct Preview {
+    #[serde(default)]
     seq: u64,
     prompt: Option<String>,
     turn: Option<u64>,
@@ -190,16 +177,12 @@ impl TaskRows {
 }
 
 pub(super) fn read_board(
-    bytes: &[u8],
+    rows: TaskRows,
     session: &mut Session,
     turn: Option<LastTurn>,
     hub: &Value,
     out: &mut Vec<Extracted>,
 ) {
-    let Ok(projection) = serde_json::from_slice::<Projection<TaskRows>>(bytes) else {
-        return;
-    };
-    let rows = projection.record.rows;
     let closed = rows.closed_project(session, turn, hub);
     if let Some(id) = closed {
         session.detail = format!("项目已结项（Hub {id}） · DSH 原始记录 · {}", session.detail);
@@ -504,6 +487,7 @@ mod tests {
             state: "idle".into(),
             detail: String::new(),
             messages: None,
+            hints: Default::default(),
         };
         let mut out = Vec::new();
         rows.extract(&session, &mut out, false);

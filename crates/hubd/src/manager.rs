@@ -1,9 +1,9 @@
 //! Stateless Chat Completions bridge for the desktop manager. Never load the
 //! workspace, dispatch tools, or write the shared assistant's chat history.
-use super::{api_error, resolve_model_config, ApiResult};
+use super::{api_error, ApiResult};
 use crate::AppCtx;
 use anyhow::{bail, ensure, Context, Result};
-use axum::extract::{rejection::JsonRejection, State};
+use axum::extract::State;
 use axum::Json;
 use hub_core::{ModelConfig, ModelSettings};
 use serde::Deserialize;
@@ -30,55 +30,37 @@ pub(crate) struct Turn {
     tools: Vec<Value>,
 }
 
-pub(super) async fn version() -> Json<Value> {
-    Json(json!({ "version": 1 }))
-}
-
-/// Only called from the companion process on inherited pipes. Never routed over HTTP.
-pub(crate) async fn profile_once(ctx: AppCtx, op: String, body: Value) -> ApiResult<Value> {
-    if ctx.server.demo {
-        return Err(api_error("演示模式不支持外部模型配置"));
-    }
-    tokio::task::spawn_blocking(move || ctx.store.profile_request(&op, body))
-        .await
-        .map_err(|_| api_error("模型配置操作异常"))?
-        .map(Json)
-        .map_err(api_error)
-}
-
-pub(crate) async fn turn(
-    State(ctx): State<AppCtx>,
-    input: Result<Json<Turn>, JsonRejection>,
-) -> ApiResult<Value> {
+async fn execute(ctx: AppCtx, op: &'static str, body: Value) -> ApiResult<Value> {
     if ctx.server.demo {
         return Err(api_error("演示模式不调用模型"));
     }
-    let Json(request) = input.map_err(|e| {
-        (
-            e.status(),
-            Json(json!({"error":"管理助手请求格式无效或超过 512 KiB"})),
-        )
-    })?;
-    let message = tokio::task::spawn_blocking(move || {
-        let saved = ctx.store.model_settings()?;
-        let config = request.checked_config(saved)?;
-        let config = resolve_model_config(&ctx, config);
-        crate::model::manager_completion(&config, &request.messages, request.tools)
-    })
-    .await
-    .map_err(|_| api_error("管理助手模型调用异常"))?
-    .map_err(api_error)?;
-    Ok(Json(json!({ "message": message })))
+    tokio::task::spawn_blocking(move || ctx.store.profile_request(op, body))
+        .await
+        .map_err(|_| api_error("管理助手操作异常"))?
+        .map(Json)
+        .map_err(api_error)
+}
+pub(super) async fn list(State(ctx): State<AppCtx>) -> ApiResult<Value> {
+    execute(ctx, "profiles", Value::Null).await
+}
+pub(super) async fn configure(
+    State(ctx): State<AppCtx>,
+    Json(mut input): Json<Value>,
+) -> ApiResult<Value> {
+    let op = match input["op"].as_str() {
+        Some("profile-save") => "profile-save",
+        Some("profile-trust") => "profile-trust",
+        Some("profile-remove") => "profile-remove",
+        _ => return Err(api_error("未知配置操作")),
+    };
+    execute(ctx, op, input["body"].take()).await
+}
+pub(super) async fn turn(State(ctx): State<AppCtx>, Json(body): Json<Value>) -> ApiResult<Value> {
+    execute(ctx, "profile-turn", body).await
 }
 
 impl Turn {
-    pub(crate) fn profile_message(
-        self,
-        saved: ModelSettings,
-        load_key: impl FnOnce() -> Result<String>,
-    ) -> Result<Value> {
-        let mut config = self.checked_config(saved)?;
-        config.api_key = load_key()?;
+    pub(crate) fn send(self, config: ModelConfig) -> Result<Value> {
         // An HTTP error from a provider may quote its Authorization header.
         let message = crate::model::manager_completion(&config, &self.messages, self.tools)
             .map_err(|_| {
@@ -101,7 +83,7 @@ impl Turn {
 
     /// Treat the desktop's identity as a precondition, never a destination.
     /// Resolve credentials only after the entire request has been checked.
-    fn checked_config(&self, saved: ModelSettings) -> Result<ModelConfig> {
+    pub(crate) fn checked_config(&self, saved: ModelSettings) -> Result<ModelConfig> {
         ensure!(
             !saved.model.trim().is_empty()
                 && !saved.base_url.trim().is_empty()
@@ -229,7 +211,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn demo_advertises_capability_without_accepting_turns() {
+    async fn demo_never_accepts_model_configuration_or_turns() {
         let ctx = AppCtx {
             store: std::sync::Arc::new(
                 crate::db::Store::open(std::path::Path::new(":memory:"), true).unwrap(),
@@ -242,13 +224,8 @@ mod tests {
                 demo: true,
             },
         };
-        assert_eq!(version().await.0, json!({"version":1}));
-        for op in ["profiles", "profile-save", "profile-remove", "profile-turn"] {
-            assert!(profile_once(ctx.clone(), op.to_string(), Value::Null)
-                .await
-                .is_err());
-        }
-        let (_, Json(error)) = turn(State(ctx), Ok(Json(request()))).await.unwrap_err();
+        assert!(list(State(ctx.clone())).await.is_err());
+        let (_, Json(error)) = turn(State(ctx), Json(Value::Null)).await.unwrap_err();
         assert_eq!(error["error"], "演示模式不调用模型");
     }
 

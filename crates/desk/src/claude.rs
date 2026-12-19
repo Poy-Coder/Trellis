@@ -12,8 +12,7 @@ use serde::{de::IgnoredAny, Deserialize};
 use serde_json::value::RawValue;
 use std::{
     collections::{BTreeMap, HashSet},
-    env, fs,
-    hash::{DefaultHasher, Hasher},
+    fs,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
@@ -23,11 +22,7 @@ const KIB: usize = 1024;
 const HEAD: usize = 64 * KIB;
 
 pub fn scan() -> Result<(Vec<Session>, Vec<Extracted>)> {
-    let home = env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| env::home_dir().map(|p| p.join(".claude")));
-    match home {
+    match crate::cli::claude_home() {
         Some(path) => scan_home(&path),
         None => Ok(Default::default()),
     }
@@ -35,42 +30,12 @@ pub fn scan() -> Result<(Vec<Session>, Vec<Extracted>)> {
 
 fn scan_home(home: &Path) -> Result<(Vec<Session>, Vec<Extracted>)> {
     let root = home.join("projects");
-    // Avoid following junctions and symbolic links, including in an override.
-    if !crate::cli::directory(&root) {
-        return Ok(Default::default());
-    }
-    let mut files = vec![];
-    let projects = fs::read_dir(root).context("无法读取 Claude Code 的本地项目目录")?;
-    let mut remaining = 8192;
-    for project in projects.take(1024).flatten() {
-        if remaining == 0 {
-            break;
-        }
-        if !regular_path(&project.path(), true) {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(project.path()) else {
-            continue;
-        };
-        for entry in entries.take(remaining).flatten() {
-            remaining -= 1;
-            let path = entry.path();
-            let Some(id) = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(".jsonl"))
-            else {
-                continue;
-            };
-            // Subagent transcripts are nested or have an agent-* prefix.
-            if id.len() != 36 || uuid::Uuid::try_parse(id).is_err() || !regular_path(&path, false) {
-                continue;
-            }
-            if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
-                files.push((modified, id.to_owned(), path));
-            }
-        }
-    }
+    let mut files = crate::cli::project_transcripts(&root, |id| {
+        id.len() == 36 && uuid::Uuid::try_parse(id).is_ok()
+    })
+    .context(
+        "无法读取 Claude Code 目录。请将 CLAUDE_CONFIG_DIR 指向本机实际目录，避开软链接或目录联接",
+    )?;
     files.sort_unstable_by(|a, b| b.cmp(a));
     let mut sessions = vec![];
     let mut rows = vec![];
@@ -86,10 +51,16 @@ fn scan_home(home: &Path) -> Result<(Vec<Session>, Vec<Extracted>)> {
             continue;
         }
         let limit = if rank < 8 { 4096 * KIB } else { 256 * KIB };
-        let Ok((data, gap)) = sample(&path, limit) else {
-            continue;
-        };
-        let Some((session, mut requests)) = parse(&id, &data, gap, at.into()) else {
+        let Some((session, mut requests)) = crate::file_cache::timed(
+            &path,
+            "claude-session",
+            limit,
+            || {
+                let (data, gap) = sample(&path, limit).ok()?;
+                parse(&id, &data, gap, at.into())
+            },
+            |pair| crate::file_cache::session_lifetime(&pair.0),
+        ) else {
             continue;
         };
         seen.insert(id);
@@ -190,6 +161,19 @@ fn user_text(raw: &RawValue) -> Option<String> {
             .collect::<Vec<_>>()
             .join("\n")
     };
+    if text.len() <= 4096
+        && !ordinary_request(&text)
+        && safe_text(&text)
+        && !text.trim_start().starts_with(['<', '{', '['])
+        && (text.contains("://")
+            || text.contains(":\\")
+            || text.contains('@')
+            || text.contains("/home/")
+            || text.contains("/Users/"))
+    {
+        // Display the session, without turning a path, URL or mention into a title/task.
+        return Some(String::new());
+    }
     (text.len() <= 4096
         && ordinary_request(&text)
         && ![
@@ -226,16 +210,27 @@ fn parse(
 
 pub(crate) fn review_lines(id: &str) -> Vec<(bool, String)> {
     let mut lines = vec![];
-    if uuid::Uuid::try_parse(id).is_err() { return lines; }
-    let Some(home) = env::var_os("CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| env::home_dir().map(|p| p.join(".claude"))) else { return lines; };
+    if uuid::Uuid::try_parse(id).is_err() {
+        return lines;
+    }
+    let Some(home) = crate::cli::claude_home() else {
+        return lines;
+    };
     let root = home.join("projects");
-    if !crate::cli::directory(&root) { return lines; }
-    for entry in fs::read_dir(&root).into_iter().flatten().take(1024).flatten() {
+    if !crate::cli::directory(&root) {
+        return lines;
+    }
+    for entry in fs::read_dir(&root)
+        .into_iter()
+        .flatten()
+        .take(1024)
+        .flatten()
+    {
         let dir = entry.path();
         let path = dir.join(format!("{id}.jsonl"));
-        if !regular_path(&dir, true) || !regular_path(&path, false) { continue; }
+        if !regular_path(&dir, true) || !regular_path(&path, false) {
+            continue;
+        }
         if let Ok((data, gap)) = sample(&path, 2048 * KIB) {
             parse_with_review(id, &data, gap, Utc::now(), Some(&mut lines));
         }
@@ -255,6 +250,7 @@ fn parse_with_review(
     let mut generated = None;
     let mut summary = None;
     let mut first = None;
+    let mut generic = false;
     let mut workspace = String::new();
     let mut messages = 0;
     let mut requests: Vec<Extracted> = Vec::new();
@@ -324,10 +320,17 @@ fn parse_with_review(
             match m.role {
                 "user" => {
                     let Some(text) = m.content.and_then(user_text) else {
-                        if let Some(rows) = review.as_mut() { rows.push((true, String::new())); }
+                        if let Some(rows) = review.as_mut() {
+                            rows.push((true, String::new()));
+                        }
                         continue;
                     };
-                    if let Some(rows) = review.as_mut() { rows.push((true, text.clone())); }
+                    if text.is_empty() {
+                        generic = true;
+                    }
+                    if let Some(rows) = review.as_mut() {
+                        rows.push((true, text.clone()));
+                    }
                     if first.is_none() {
                         first = label(&text);
                     }
@@ -340,12 +343,10 @@ fn parse_with_review(
                         } else if requests.len() == 64 {
                             requests.remove(0);
                         }
-                        let mut digest = DefaultHasher::new();
-                        digest.write(title.as_bytes());
                         requests.push(Extracted {
                             agent: AGENT.into(),
                             session: id.into(),
-                            key: format!("request-{:016x}", digest.finish()),
+                            key: format!("request-{:016x}", crate::identity::bytes(&title)),
                             title,
                             status: String::new(),
                             blocked: false,
@@ -357,7 +358,9 @@ fn parse_with_review(
                 }
                 "assistant" => {
                     if let Some(rows) = review.as_mut() {
-                        if r.api_error != Some(true) && matches!(m.stop_reason, Some("end_turn" | "stop_sequence")) {
+                        if r.api_error != Some(true)
+                            && matches!(m.stop_reason, Some("end_turn" | "stop_sequence"))
+                        {
                             if let Some(text) = m.content.and_then(user_text) {
                                 rows.push((false, text));
                             }
@@ -390,7 +393,14 @@ fn parse_with_review(
     if messages == 0 {
         return None;
     }
-    let title = custom.or(generated).or(summary).or(first)?;
+    let title = custom.or(generated).or(summary).or(first).or_else(|| {
+        generic.then(|| {
+            format!(
+                "Claude Code 会话 · {}",
+                id.chars().take(8).collect::<String>()
+            )
+        })
+    })?;
     Some((
         Session {
             agent: AGENT.into(),
@@ -401,6 +411,7 @@ fn parse_with_review(
             state: state.0.into(),
             detail: state.1.into(),
             messages: gap.is_none().then_some(messages),
+            hints: Default::default(),
         },
         requests,
     ))
@@ -415,7 +426,7 @@ pub(crate) fn read_tasks(
     agent: &str,
     source: &str,
 ) -> Vec<Extracted> {
-    #[derive(Deserialize)]
+    #[derive(Clone, Deserialize, serde::Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Item {
         id: String,
@@ -450,14 +461,11 @@ pub(crate) fn read_tasks(
             continue;
         }
         *budget -= meta.len() as usize;
-        let Ok(file) = fs::File::open(&path) else {
-            continue;
-        };
-        let mut bytes = vec![];
-        if file.take(meta.len()).read_to_end(&mut bytes).is_err() {
-            continue;
-        }
-        let Ok(item) = serde_json::from_slice::<Item>(&bytes) else {
+        let Some(item) = crate::file_cache::read(&path, "checklist", agent, || {
+            let bytes = trellis_local::storage::read_limited(&path, 64 * KIB as u64).ok()?;
+            let item = serde_json::from_slice::<Item>(&bytes).ok()?;
+            (safe_text(&item.subject) && item.id == key).then_some(item)
+        }) else {
             continue;
         };
         if item.id != key {
@@ -586,6 +594,18 @@ mod tests {
     }
 
     #[test]
+    fn path_only_titles_are_generic_and_do_not_contain_the_prompt() {
+        for value in [
+            "请查看 https://example.invalid/a",
+            "检查 @company",
+            "打开 E:\\private\\sample",
+        ] {
+            let (s, tasks) = parse(ID, &log(&[user(value)]), None, Utc::now()).unwrap();
+            assert!(s.title.starts_with("Claude Code 会话"));
+            assert!(tasks.is_empty());
+        }
+    }
+    #[test]
     fn skip_meta_cross_session_tools_and_private_prompts() {
         let mut hidden = vec![
             user("帮我检查密码和 token=private"),
@@ -628,7 +648,7 @@ mod tests {
 
     #[test]
     fn read_native_checklist_and_large_gapped_session_only() {
-        let dir = env::temp_dir()
+        let dir = std::env::temp_dir()
             .canonicalize()
             .unwrap()
             .join(format!("trellis-claude-{}", uuid::Uuid::new_v4()));

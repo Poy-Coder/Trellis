@@ -1,5 +1,7 @@
 //! Session status uses indexes and bounded V2 turn metadata. Task extraction
 //! is separate so routine status polling never needs conversation text.
+#[path = "myagents_events.rs"]
+pub(crate) mod events;
 #[path = "myagents_tasks.rs"]
 mod task_extract;
 use crate::Session;
@@ -11,7 +13,6 @@ use std::{
     collections::HashMap,
     env,
     fs::File,
-    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 pub use task_extract::tasks;
@@ -22,6 +23,8 @@ pub use task_extract::tasks;
 #[serde(rename_all = "camelCase")]
 struct Row {
     id: String,
+    sdk_session_id: Option<serde_json::Value>,
+    unified_session: Option<serde_json::Value>,
     title: Option<String>,
     agent_dir: Option<String>,
     last_active_at: Option<DateTime<Utc>>,
@@ -76,11 +79,7 @@ struct Goal {
 
 pub(crate) fn read_index(path: PathBuf) -> Result<String> {
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
-    let mut data = String::new();
-    let file = File::open(path)?;
-    ensure!(file.metadata()?.is_file(), "MyAgents 索引必须是普通文件");
-    file.take(MAX_BYTES + 1).read_to_string(&mut data)?;
-    ensure!(data.len() as u64 <= MAX_BYTES, "MyAgents 索引超过 16 MiB");
+    let mut data = String::from_utf8(trellis_local::storage::read_limited(&path, MAX_BYTES)?)?;
     if data.starts_with('\u{feff}') {
         data.remove(0);
     }
@@ -96,11 +95,24 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 
 pub fn scan() -> Result<Vec<Session>> {
     let home = home_dir().context("未找到 MyAgents 目录")?;
-    let index = read_index(home.join("sessions.json")).context("无法读取 MyAgents 会话索引")?;
-    // Older clients may have neither of the optional outcome indexes.
-    let tasks = read_index(home.join("tasks.jsonl")).unwrap_or_default();
-    let goals = read_index(home.join("session_goals.json")).unwrap_or_default();
-    let mut sessions = parse(&index, &tasks, &goals)?;
+    let index = home.join("sessions.json");
+    let tasks = home.join("tasks.jsonl");
+    let goals = home.join("session_goals.json");
+    let mut sessions = crate::file_cache::read(
+        &index,
+        "myagents-index",
+        (
+            crate::file_cache::stamp(&tasks),
+            crate::file_cache::stamp(&goals),
+        ),
+        || {
+            let data = read_index(index.clone()).ok()?;
+            let tasks = read_index(tasks).unwrap_or_default();
+            let goals = read_index(goals).unwrap_or_default();
+            parse(&data, &tasks, &goals).ok()
+        },
+    )
+    .context("无法读取 MyAgents 会话索引")?;
     let root = home.join("sessions-v2");
     if regular_path(&home, true) && regular_path(&root, true) {
         let now = Utc::now();
@@ -119,37 +131,15 @@ pub fn scan() -> Result<Vec<Session>> {
 }
 
 pub(crate) fn regular_path(path: &Path, dir: bool) -> bool {
-    let Ok(meta) = path.symlink_metadata() else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return false;
-        } // Includes junctions.
-    }
-    if dir {
-        meta.is_dir()
-    } else {
-        meta.is_file()
-    }
+    trellis_local::storage::regular(path, dir).unwrap_or(false)
 }
 
-#[derive(Deserialize)]
-struct Entry {
-    batch: Option<Batch>,
-}
-#[derive(Deserialize)]
-struct Batch {
-    operations: Vec<Op>,
-}
 #[derive(Deserialize)]
 struct Op {
     kind: String,
     turn: Option<Turn>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Turn {
     started_at: DateTime<Utc>,
@@ -157,7 +147,7 @@ struct Turn {
     status: String,
 }
 
-pub(crate) fn open_v2(root: &Path, id: &str) -> Option<File> {
+fn v2_path(root: &Path, id: &str) -> Option<PathBuf> {
     // Only native UUID filenames. No arbitrary paths from the session index.
     if id.len() != 36
         || !id.bytes().enumerate().all(|(i, c)| {
@@ -176,28 +166,27 @@ pub(crate) fn open_v2(root: &Path, id: &str) -> Option<File> {
     {
         return None;
     }
-    File::open(path).ok()
+    Some(path)
+}
+pub(crate) fn open_v2(root: &Path, id: &str) -> Option<File> {
+    trellis_local::storage::open_regular(&v2_path(root, id)?).ok()
 }
 
 fn last_turn(root: &Path, id: &str) -> Option<Turn> {
     const LIMIT: u64 = 64 * 1024;
-    let mut file = open_v2(root, id)?;
-    let start = file.metadata().ok()?.len().saturating_sub(LIMIT);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut bytes = Vec::new();
-    file.take(LIMIT).read_to_end(&mut bytes).ok()?;
-    let lines = if start > 0 {
-        &bytes[bytes.iter().position(|b| *b == b'\n')? + 1..]
-    } else {
-        &bytes[..]
-    };
-    latest_update(lines)
+    let path = v2_path(root, id)?;
+    crate::file_cache::read(&path, "myagents-turn", LIMIT, || {
+        let mut file = trellis_local::storage::open_regular(&path).ok()?;
+        let bytes = crate::codex::tail(&mut file, LIMIT).ok()?;
+        Some(latest_update(&bytes))
+    })
+    .flatten()
 }
 
 fn latest_update(lines: &[u8]) -> Option<Turn> {
     for line in lines.rsplit(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         // A partially-written last record must not resurrect a prior turn.
-        let entry = serde_json::from_slice::<Entry>(line).ok()?;
+        let entry = serde_json::from_slice::<events::Record<Op>>(line).ok()?;
         let Some(batch) = entry.batch else { continue };
         for op in batch.operations.into_iter().rev() {
             if op.kind == "turn-update" {
@@ -324,27 +313,42 @@ pub(crate) fn parse(index: &str, tasks: &str, goals: &str) -> Result<Vec<Session
         }
         let title = row
             .title
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty() && crate::extract::safe_text(s))
             .unwrap_or_else(|| {
                 let workspace = row
                     .agent_dir
                     .as_deref()
                     .unwrap_or("")
                     .rsplit(['/', '\\'])
-                    .find(|part| !part.is_empty())
+                    .find(|part| !part.is_empty() && crate::extract::safe_text(part))
                     .unwrap_or("未命名会话");
                 let id = row.id.strip_prefix("session-").unwrap_or(&row.id);
                 format!("{workspace} · {}", id.chars().take(8).collect::<String>())
             });
+        // The SDK may also record this same desktop turn in Claude Code.
+        // Do not expose the SDK configuration or infer links from a title.
+        let shared = row.unified_session.as_ref().and_then(|v| v.as_bool()) == Some(true)
+            && row.sdk_session_id.as_ref().and_then(|v| v.as_str()) == Some(row.id.as_str())
+            && row.id.len() == 36
+            && uuid::Uuid::try_parse(&row.id).is_ok()
+            && row.cron_task_id.is_none()
+            && detail == "桌面会话";
         sessions.push(Session {
             agent: "myagents".into(),
             id: row.id,
             title,
-            workspace: row.agent_dir.unwrap_or_default(),
+            workspace: row
+                .agent_dir
+                .filter(|s| crate::extract::safe_text(s))
+                .unwrap_or_default(),
             updated_at: updated.to_rfc3339_opts(SecondsFormat::Millis, true),
             state: state.into(),
             detail: detail.into(),
             messages: row.stats.and_then(|v| v.messages),
+            hints: crate::sources::SessionHints {
+                shared_sdk: shared.then_some(true),
+                ..Default::default()
+            },
         });
     }
     ensure!(
@@ -405,6 +409,35 @@ mod tests {
             now + chrono::Duration::seconds(20),
         );
         assert_eq!(session.state, "idle");
+    }
+
+    #[test]
+    fn sdk_link_requires_a_verified_desktop_index_entry() {
+        let id = "50ab6de2-793b-4d85-ae3a-a1bff22ac223";
+        let row = serde_json::json!({
+            "id":id, "lastActiveAt":"2026-01-01T00:00:00Z",
+            "sdkSessionId":id, "unifiedSession":true, "providerEnvJson":"private"
+        });
+        let read = |entry| {
+            parse(&serde_json::json!([entry]).to_string(), "", "")
+                .unwrap()
+                .remove(0)
+        };
+        let s = read(row.clone());
+        assert_eq!(s.hints.shared_sdk, Some(true));
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(!text.contains("private") && !text.contains("sdkSessionId"));
+        for (key, value) in [
+            ("sdkSessionId", serde_json::json!("different")),
+            ("unifiedSession", serde_json::json!(false)),
+            ("unifiedSession", serde_json::json!("true")),
+            ("origin", serde_json::json!({"kind":"agent-channel"})),
+            ("cronTaskId", serde_json::json!("scheduled")),
+        ] {
+            let mut changed = row.clone();
+            changed[key] = value;
+            assert!(read(changed).hints.shared_sdk.is_none());
+        }
     }
 
     #[test]

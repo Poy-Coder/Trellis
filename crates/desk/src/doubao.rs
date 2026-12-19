@@ -2,7 +2,7 @@
 //! agent_mode workspace. No browser stores, cloud calls or ordinary chat data.
 use crate::{
     cli::{directory, read_doc},
-    extract::{ordinary_request, request_titles, safe_text},
+    extract::{request_titles, safe_text},
     myagents::regular_path,
     Extracted, Session,
 };
@@ -13,7 +13,6 @@ use serde_json::{value::RawValue, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env, fs,
-    hash::{DefaultHasher, Hash, Hasher},
     io::Read,
     path::{Component, Path, PathBuf},
     time::SystemTime,
@@ -308,15 +307,10 @@ fn status(s: &str) -> Option<(&'static str, bool)> {
 }
 
 fn short(text: &str) -> Option<String> {
-    (text.len() <= 4096 && ordinary_request(text)).then(|| {
-        text.trim()
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .take(120)
-            .collect()
-    })
+    if text.len() > 4096 {
+        return None;
+    }
+    crate::extract::request_label(text)
 }
 
 impl View {
@@ -645,15 +639,20 @@ fn sample(r: &Record, budget: &mut u64) -> View {
 }
 
 pub fn artifacts(id: &str) -> Vec<String> {
+    review(id).1
+}
+
+pub(crate) fn review(id: &str) -> (Vec<(bool, String)>, Vec<String>) {
     find(id)
-        .map(|r| sample(&r, &mut (8 * MIB)).paths)
+        .map(|r| {
+            let view = sample(&r, &mut (8 * MIB));
+            (view.snippets.into(), view.paths)
+        })
         .unwrap_or_default()
 }
 
 pub fn snippets(id: &str) -> Vec<(bool, String)> {
-    find(id)
-        .map(|r| sample(&r, &mut (8 * MIB)).snippets.into())
-        .unwrap_or_default()
+    review(id).0
 }
 
 pub fn scan() -> Result<(Vec<Session>, Vec<Extracted>)> {
@@ -694,6 +693,7 @@ fn scan_roots(roots: &[PathBuf]) -> (Vec<Session>, Vec<Extracted>) {
             state: state.into(),
             detail: detail.into(),
             messages: Some(v.messages.max(v.requests.len() as u64)),
+            hints: Default::default(),
             updated_at: updated.clone(),
         });
         for (key, item) in v.tasks.into_iter().take(128) {
@@ -718,12 +718,10 @@ fn scan_roots(roots: &[PathBuf]) -> (Vec<Session>, Vec<Extracted>) {
                 if !seen.insert(title.clone()) {
                     continue;
                 }
-                let mut hash = DefaultHasher::new();
-                title.hash(&mut hash);
                 tasks.push(Extracted {
                     agent: ID.into(),
                     session: r.id.clone(),
-                    key: format!("request-{:016x}", hash.finish()),
+                    key: format!("request-{:016x}", crate::identity::text(&title)),
                     title,
                     status: String::new(),
                     blocked: false,

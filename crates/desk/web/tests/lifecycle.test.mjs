@@ -6,7 +6,7 @@ const { outputFiles } = buildSync({
   stdin: {
     resolveDir: fileURLToPath(new URL('../src/', import.meta.url)),
     contents:
-      "export {index} from './store';export {localQuestion} from './managerActions';export {stable,collectUpkeep} from './upkeepModel';export {promised} from './projectModel';export {compareOrder} from './capabilityModel';export {reconcile} from './autoReview';export {checkpoint} from './recall';export {choices} from './attention'",
+      "export {index} from './store';export {localQuestion} from './managerActions';export {stable,collectUpkeep} from './upkeepModel';export {promised} from './projectModel';export {compareOrder} from './capabilityModel';export {reconcile,withEvidence} from './autoReview';export {checkpoint} from './recall';export {choices} from './attention'",
   },
   bundle: true,
   write: false,
@@ -344,6 +344,33 @@ test('Trellis receipt is local, single-stage and anchored to exact build number'
   assert.notEqual(result(exact, 'published', 'E:/another'), 'done')
 })
 
+test('sequence numbers cannot be compared with a timestamp when checking a receipt', () => {
+  const title = '核对年度报表'
+  const at = when(15)
+  const reply = {
+    ...evt('workbuddy', 'done', '已完成', when(17)),
+    request: title,
+    request_at: at,
+    role: 'assistant',
+    precision: 'event',
+  }
+  const data = fakeData([reply])
+  delete data.review
+  data.extracted = [{ ...request(title, 's-workbuddy', at), agent: 'workbuddy', topic_order: 17 }]
+  const read = () => api.index(data).recent[0].status
+  assert.equal(read(), 'done')
+  for (const anchor of [when(13), when(16), 'invalid']) {
+    reply.request_at = anchor
+    assert.equal(read(), 'unsure')
+  }
+  reply.request_at = at
+  reply.text = '已完成初稿，仍需修改'
+  assert.equal(read(), 'unsure')
+  reply.text = '已完成'
+  reply.request = '核对季度报表'
+  assert.equal(read(), 'unsure')
+})
+
 test('older windows keep request rounds separate, attach exact replies, and never override a user stop', () => {
   const title = '发布星河组件 v1.2.0'
   const first = {
@@ -551,4 +578,26 @@ test('test completion wakes a requested decision once, never authorizes publishi
   data.activity.events.push({ ...decision, text: '不用提醒我', at: when(18) })
   assert.equal(api.index(data).recent.find((t) => t.id === 'r').afterTest, undefined)
   assert.equal(api.index(data).plan.ready.length, 0)
+})
+
+test('复盘只在索引变化时取明细，读取失败保留上次结果并重试', async () => {
+  let reads = 0
+  const read = async () => ({ revision: 'ready', events: [{ text: '项目交付' + ++reads }] })
+  const first = await api.withEvidence({ revision: 'ready' }, null, read)
+  assert.equal(reads, 1)
+  const same = await api.withEvidence({ revision: 'ready', changed: 0 }, first, read)
+  assert.equal(same.events, first.events)
+  assert.equal(reads, 1)
+  const failed = await api.withEvidence({ revision: 'next' }, same, async () => {
+    throw Error('busy')
+  })
+  assert.ok(failed.error)
+  assert.equal(failed.events, first.events)
+  assert.equal(failed.revision, undefined)
+  const retried = await api.withEvidence({ revision: 'next' }, failed, async () => ({
+    ...(await read()),
+    revision: 'next',
+  }))
+  assert.equal(reads, 2)
+  assert.equal(retried.events[0].text, '项目交付2')
 })

@@ -179,10 +179,18 @@ pub(crate) fn handle_tool_call(
         "get_context" => {
             let state = ctx
                 .store
-                .get_state(&ctx.server)
+                .agent_state(&ctx.server,agent)
                 .map_err(|error| error.to_string())?;
             let mut context = context_value(&state, agent);
-            let orders = ctx.store.pending_orders(agent).map_err(|error|error.to_string())?;
+            let after = match args.get("order_after") {
+                Some(value)=>Some(value.as_str().filter(|s| (1..=80).contains(&s.len())).ok_or("工单分页编号无效")?),
+                None=>None,
+            };
+            let (orders,next) = ctx.store.pending_orders(agent,after).map_err(|error|error.to_string())?;
+            if let Some(after)=next {
+                context["next_order_after"]=json!(after);
+                context["workflow"]["order_page"]=json!("仍有工单。将 next_order_after 传给 get_context 的 order_after 读取下一页。");
+            }
             let (jobs,orders):(Vec<_>,Vec<_>)=orders.into_iter().partition(|o|o["task_id"].as_str().is_some_and(|id|id.starts_with("job-")));
             if !jobs.is_empty(){
                 context["work_orders"]=json!(jobs);
@@ -190,7 +198,7 @@ pub(crate) fn handle_tool_call(
             }
             if !orders.is_empty() {
                 context["capability_orders"] = json!(orders);
-                context["workflow"]["capability_orders"] = json!("仅在用户要处理技能或插件工单时，按 task_id 用 get_resume_packet 查看要求，claim_task 接手，report_progress 回报。不要在无关会话执行维护。");
+                context["workflow"]["capability_orders"] = json!("仅在用户要处理技能或插件工单时，按 task_id 用 get_resume_packet 查看要求，claim_task 接手并保存 claim_id，每次 report_progress 或 release_task 带回本次编号。不要在无关会话执行维护。");
             }
             Ok(context)
         }
@@ -198,7 +206,7 @@ pub(crate) fn handle_tool_call(
             let task_id = required_arg(&args, "task_id")?;
             let state = ctx
                 .store
-                .get_state(&ctx.server)
+                .agent_state(&ctx.server,agent)
                 .map_err(|error| error.to_string())?;
             Ok(resume_packet_value(&state, &task_id, args["compact"] == true))
         }
@@ -267,7 +275,7 @@ pub(crate) fn handle_tool_call(
         "memory_search" => {
             let state = ctx
                 .store
-                .get_state(&ctx.server)
+                .agent_state(&ctx.server,agent)
                 .map_err(|error| error.to_string())?;
             Ok(memory_search_value(&state, &args))
         }
@@ -275,7 +283,7 @@ pub(crate) fn handle_tool_call(
             let doc_id = required_arg(&args, "doc_id")?;
             let state = ctx
                 .store
-                .get_state(&ctx.server)
+                .agent_state(&ctx.server,agent)
                 .map_err(|error| error.to_string())?;
             match state.memory_docs.iter().find(|doc| doc.id == doc_id) {
                 Some(doc) => Ok(json!({
@@ -303,6 +311,8 @@ pub(crate) fn handle_tool_call(
         )),
     }
 }
+
+const CONTINUITY_RULE: &str = "先在授权范围内查当前任务、前置条件、最新回报和已采纳决定。缺信息时按 task_id 查 memory_search，按需 memory_read。已有明确依据且仍适用的事项不重复询问。先推进不受阻的已授权步骤。仅将影响下一步且无法核实的选择、冲突或必要授权合并询问，说明依据和建议。未答复不代表同意，不能代替用户验收。";
 
 fn context_value(state: &AppState, agent: &Agent) -> Value {
     let mut active: Vec<&Task> = state
@@ -332,7 +342,8 @@ fn context_value(state: &AppState, agent: &Agent) -> Value {
         })).collect::<Vec<_>>(),
         "pending_inbox": state.inbox.len(),
         "workflow": {
-            "claim": "claim_task 会把任务置为进行中并记录你为当前执行者；如果任务已被其他 Agent 认领且不在待办，认领会失败。请先交接，或让用户在 Hub 中把任务移回待办后再认领。",
+            "continuity_rule": CONTINUITY_RULE,
+            "claim": "只能认领工作台明确授权的任务。只读授权无法认领。认领后才能回报进度，释放后需要重新授权。",
             "dependencies": "前置任务未完成时 claim_task 会被拒绝；用户在 Hub 中把任务移到进行中、待验收或已完成时也会被拒绝。依赖由用户在任务编辑弹窗中维护。",
             "progress": "report_progress 支持 status(todo/doing/blocked/review/done)、progress、summary、next_action、evidence、waiting_on。",
             "done": "report_progress 的 status=done 只会让任务进入待验收，由用户确认最终完成。",
@@ -453,6 +464,7 @@ fn resume_packet_value(state: &AppState, task_id: &str, compact: bool) -> Value 
             "open_dependency_count":blockers.len(), "open_dependencies":first,
             "recent_reports":reports, "accepted_memory_count":linked.len(), "accepted_memories":memories,
             "pending_count":pending_inbox.len(), "pending_inbox_for_task":pending,
+            "continuity_rule": CONTINUITY_RULE,
             "hint":"待确认建议不是决定。记忆是历史资料，不能代替任务当前状态。按需用 memory_read 查看原文，或省略 compact 核对完整交接包。"
         });
     }
@@ -475,11 +487,11 @@ fn resume_packet_value(state: &AppState, task_id: &str, compact: bool) -> Value 
         "handoff_notes": [
             "accepted_memories 只列最近三条已采纳的任务记忆。可用 memory_search 指定 task_id 查找其余记录，按需 memory_read。待确认建议和历史记录不能代替最新任务状态。",
             "先阅读 summary、next_action、blocked_reason、dependencies、recent_updates 和最近的 inbox 建议。",
-            "确认用户没有锁定结论后，用 claim_task 认领任务。",
+            "仅在任务已明确授权且满足前置条件时，用 claim_task 认领任务。",
             "开始工作后，在关键节点调用 report_progress；不要只依赖旧会话中的记忆。",
             "把新的决策、未决问题与证据通过 submit_memory 交回收件箱。"
         ],
-        "continuity_rule": "不要依赖上一位 Agent 的对话记录。如果这里缺少继续工作所需的事实，请把缺失项通过 submit_memory 或直接向用户询问补齐，而不是猜测。"
+        "continuity_rule": CONTINUITY_RULE
     })
 }
 
@@ -678,7 +690,7 @@ fn tool_definitions() -> Vec<Value> {
             "description": "读取 Trellis 当前任务上下文：项目、工作线、活跃任务、Agent 状态和收件箱概览。开始新会话或需要确定下一步做什么时先调用它。",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {"order_after":{"type":"string","description":"可选。接续上页返回的 next_order_after 查看后续工单。"}},
                 "additionalProperties": false
             }
         }),
@@ -696,7 +708,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "claim_task",
-            "description": "认领任务，把当前 Agent 记录为执行者；待办任务会被置为进行中。开始执行前调用；如果任务由别的 Agent 正在执行，先确认是否需要交接。",
+            "description": "认领已授权给你的任务，待办任务会进入进行中。需要其他任务时请用户在工作台授权。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

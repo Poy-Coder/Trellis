@@ -11,8 +11,9 @@ import {
   Clipboard,
 } from 'lucide-react'
 import { useDesk, type Task, type Panel, age, time, lanes, matches, sessionPanel } from './store'
-import { AgentSelect, Title, Logo, Tabs, Empty, Filter } from './common'
+import { AgentSelect, Title, Logo, Tabs, Empty, Filter, MirrorLink } from './common'
 import { TaskStatus } from './taskStatus'
+import { groupRequests } from './attention'
 import { Returns } from './focus'
 import './resume.css'
 
@@ -166,7 +167,7 @@ export function PausePanel({ p }: { p: Panel }) {
 
 const codexSignals = new Set(['本轮执行中', '等待输入', '本轮中断', '本轮失败'])
 
-function Entry({ t }: { t: Task }) {
+function Entry({ t, related }: { t: Task; related?: Task[] }) {
   const d = useDesk(),
     id = d.taskAgent(t),
     origin = d.taskSessions(t),
@@ -195,6 +196,7 @@ function Entry({ t }: { t: Task }) {
       </div>
       {t.hold && <small className="waitInput">发布已暂停</small>}
       {t.conflict && <small className="waitInput">回执冲突 · 查看依据</small>}
+      <MirrorLink t={t} />
       {d.plan.awaiting.has(t.id) && <small className="waitInput">下一步需等待反馈</small>}
       <button
         className="resumeTitle"
@@ -219,6 +221,19 @@ function Entry({ t }: { t: Task }) {
           summary ||
           '还没有接续备注'}
       </p>
+      {related && (
+        <details className="relatedRequests">
+          <summary>同一会话另有 {related.length} 条未核实的请求</summary>
+          {related.map((item) => (
+            <div key={item.id} className="line">
+              <button className="grow" onClick={() => d.open({ type: 'task', id: item.id })}>
+                {item.title}
+              </button>
+              <TaskStatus t={item} />
+            </div>
+          ))}
+        </details>
+      )}
       {pause && !t.missing && (
         <div className="resumeDay">
           <span className={'resumeState ' + (due(t) ? 'now' : 'later')}>
@@ -275,12 +290,12 @@ function Entry({ t }: { t: Task }) {
   )
 }
 
-function Entries({ items }: { items: Task[] }) {
+function Entries({ items, related }: { items: Task[]; related?: Map<string, Task[]> }) {
   const [limit, more] = useState(36)
   return (
     <div className="resumeGrid">
       {items.slice(0, limit).map((t) => (
-        <Entry key={t.id} t={t} />
+        <Entry key={t.id} t={t} related={related?.get(t.id)} />
       ))}
       {limit < items.length && (
         <button className="textBtn" onClick={() => more(limit + 36)}>
@@ -299,7 +314,9 @@ export function Resume() {
   const filter = (t: Task) =>
     d.inAgent(t, d.scope) && (d.taskMatch(t, q) || matches(q, t.pause?.note))
   const saved = d.paused.filter(filter)
-  const open = d.recent.filter((t) => !t.pause && t.status !== 'done' && filter(t))
+  const open = (d.scope ? d.recent : d.overview).filter(
+    (t) => !t.pause && t.status !== 'done' && filter(t),
+  )
   const current = open.filter((t) => t.status !== 'unsure')
   const pending = open.filter((t) => t.status === 'unsure')
   const stale = current.filter((t) => Date.now() - Date.parse(t.updated_at) >= 3 * 86400000)
@@ -341,6 +358,10 @@ export function Resume() {
   const visible = (t: Task) => !older.length || showOlder || !d.plan.older.has(t.id)
   const list = (primary[tab] || []).filter(visible)
   const requests = pending.filter(visible)
+  const grouped = groupRequests(
+    requests,
+    tab === 'all' && !q.trim() ? d.plan.requestThreads : undefined,
+  )
   const showPending = (tab === 'all' || tab === 'pending') && requests.length > 0
   return (
     <>
@@ -408,6 +429,15 @@ export function Resume() {
               已查会话 {coverage.checked} · 待补查 {coverage.pending} · 仅摘要 {coverage.partial} ·
               暂不可读 {coverage.unreadable}
             </p>
+            {activity.indexed != null && (
+              <details>
+                <summary>本机复盘索引 · {activity.indexed} 条</summary>
+                <p>
+                  最多保留 8,192 条或 8 MiB，每个来源最多 256 条。收录超过 180 天的依据自动清理。
+                </p>
+                <small>只清理可重新读取的索引。原会话、任务、手动标记和记忆快照不受影响。</small>
+              </details>
+            )}
             {!!coverage.partial && (
               <details>
                 <summary>哪些会话只有摘要？</summary>
@@ -505,9 +535,9 @@ export function Resume() {
             <h2 id="resumePendingTitle">
               待确认 <small>{requests.length}</small>
             </h2>
-            <span>选择状态即可归类，误识别的事项可在状态菜单中隐藏。</span>
+            <span>这些请求缺少明确的进度记录，无需逐条确认。可随时更改状态或隐藏。</span>
           </div>
-          <Entries items={requests} />
+          <Entries items={grouped.heads} related={grouped.related} />
         </section>
       )}
       {!list.length && !showPending && !showReview && !older.length && (

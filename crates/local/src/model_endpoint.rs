@@ -1,6 +1,6 @@
 //! Model configuration checks shared by the desktop and its companion Hub.
 use anyhow::{ensure, Context, Result};
-use axum::http::Uri;
+use http::Uri;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 fn field(raw: &str, limit: usize, label: &str) -> Result<String> {

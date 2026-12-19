@@ -2,7 +2,7 @@
 //! The official ChatRecordingService writes append-only JSONL. Older installs
 //! use a single JSON ConversationRecord with an embedded messages array.
 use crate::{
-    extract::{ordinary_request, request_titles},
+    extract::{ordinary_request, request_label as label, request_titles},
     myagents::regular_path,
     Extracted, Session,
 };
@@ -13,7 +13,6 @@ use serde_json::{value::RawValue, Value};
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
-    hash::{DefaultHasher, Hash, Hasher},
     io::Read,
     path::{Component, Path, PathBuf},
 };
@@ -149,14 +148,15 @@ fn scan_roots(roots: &[PathBuf]) -> Result<(Vec<Session>, Vec<Extracted>)> {
             break;
         }
         let jsonl = path.extension().is_some_and(|v| v == "jsonl");
-        let Some(bytes) = sample(&path, jsonl, &mut budget) else {
+        let Some((session, mut rows)) =
+            crate::file_cache::read(&path, "gemini-session", (&workspace, jsonl), || {
+                let bytes = sample(&path, jsonl, &mut budget)?;
+                Some(History::parse(&bytes, jsonl)?.finish(workspace.clone(), mtime.into()))
+            })
+        else {
             continue;
         };
-        let Some(chat) = History::parse(&bytes, jsonl) else {
-            continue;
-        };
-        if seen.insert(chat.id.to_owned()) {
-            let (session, mut rows) = chat.finish(workspace, mtime.into());
+        if seen.insert(session.id.clone()) {
             sessions.push(session);
             tasks.append(&mut rows);
         }
@@ -396,16 +396,15 @@ impl<'a> History<'a> {
             state: "unknown".into(),
             detail: "本地会话记录 · 未提供实时执行状态".into(),
             messages: Some(self.rows.len() as u64),
+            hints: Default::default(),
             updated_at: stamp(updated),
         };
         let mut tasks = vec![];
         let mut add = |title: String, status: &str, blocked: bool, order: u64, at: String| {
-            let mut digest = DefaultHasher::new();
-            title.hash(&mut digest);
             tasks.push(Extracted {
                 agent: ID.into(),
                 session: self.id.into(),
-                key: format!("task-{:016x}", digest.finish()),
+                key: format!("task-{:016x}", crate::identity::text(&title)),
                 title,
                 status: status.into(),
                 blocked,
@@ -444,18 +443,6 @@ impl<'a> History<'a> {
         }
         (session, tasks)
     }
-}
-
-fn label(text: &str) -> Option<String> {
-    ordinary_request(text).then(|| {
-        text.trim()
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .take(120)
-            .collect()
-    })
 }
 
 fn user_text(row: &Record<'_>) -> Option<String> {

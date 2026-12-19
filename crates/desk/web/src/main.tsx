@@ -1,3 +1,4 @@
+import { withEvidence } from './autoReview'
 import { pendingRescans } from './capabilityModel'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -117,6 +118,12 @@ function App() {
         capRev: current.current?.capabilities?.revision,
       })
       if (n !== round.current) return
+      if (d.activity) {
+        d.activity = await withEvidence(d.activity, current.current?.activity, () =>
+          request('review-evidence', {}),
+        )
+        if (n !== round.current) return
+      }
       d.capabilities ??= current.current?.capabilities
       const latest = current.current?.local.tracking
       if (latest && latest.revision > (d.local.tracking?.revision ?? -1)) d.local.tracking = latest

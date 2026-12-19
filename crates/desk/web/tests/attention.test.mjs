@@ -7,8 +7,8 @@ const { outputFiles } = buildSync({
   stdin: {
     resolveDir: fileURLToPath(new URL('../src/', import.meta.url)),
     contents: [
-      "export {index} from './store'",
-      "export {buildPlan, notifications, choices, describe} from './attention'",
+      "export {index, stamp, jobStamp} from './store'",
+      "export {buildPlan, notifications, choices, describe, groupRequests, needsDecision, scopedSignals} from './attention'",
       "export {checkpoint} from './recall'",
       "export {replyBasis} from './reply'",
       "export {runTool} from './managerTools'",
@@ -108,6 +108,380 @@ const pause = {
   at: when(16),
   title: '预算',
 }
+
+function acknowledge(data, { agent, session, stamp }) {
+  data.local.marks = data.local.marks.filter((m) => m.agent !== agent || m.session !== session)
+  data.local.marks.push({ agent, session, pinned: false, seen: stamp })
+}
+
+test('heartbeat, distinct questions at the same time, identical next rounds and legacy reads', () => {
+  const s = waiting()
+  const data = fixture([], [s])
+  const seen = build(data).toggleSeen(s)
+  acknowledge(data, seen)
+  assert.ok(!seen.stamp.includes(s.detail))
+  s.updated_at = when(17)
+  assert.equal(build(data).plan.waiting.length, 0)
+  s.detail = '能使用新口径吗？'
+  assert.equal(build(data).plan.waiting.length, 1)
+  s.question_id = 'turn-2'
+  acknowledge(data, build(data).toggleSeen(s))
+  s.messages = 45
+  assert.ok(build(data).seen(s))
+  s.question_id = 'turn-3'
+  assert.ok(!build(data).seen(s))
+  const d = build(data)
+  data.local.reminders = [defer(d.plan.waiting[0])]
+  s.question_id = 'turn-4'
+  assert.equal(build(data).plan.waiting.length, 1)
+  data.local.reminders = []
+  acknowledge(data, { ...seen, stamp: s.updated_at + '|waiting' })
+  assert.ok(build(data).seen(s))
+  s.state = 'failed'
+  assert.equal(build(data).plan.waiting[0].primary.kind, '执行失败')
+  const generic = session('a', { state: 'waiting', detail: '等待输入' })
+  data.sessions = [generic]
+  acknowledge(data, { ...seen, stamp: api.stamp(generic) })
+  generic.updated_at = when(17)
+  assert.equal(build(data).plan.waiting.length, 1)
+})
+
+test('one acknowledgement leaves an existing blocker quiet but changed conditions notify', () => {
+  const s = waiting()
+  const t = task('one', { blocked: true, blocked_reason: '缺票据' })
+  const data = fixture([t], [s])
+  const before = build(data)
+  const base = api.notifications(undefined, before.plan).baseline
+  acknowledge(data, before.toggleSeen(before.sessions[0]))
+  const left = build(data)
+  assert.equal(left.plan.waiting[0].primary.kind, '已阻塞')
+  assert.equal(api.notifications(base, left.plan).notify, false)
+  t.blocked_reason = '缺签字'
+  assert.equal(api.notifications(base, build(data).plan).notify, true)
+  t.blocked_reason = '缺票据'
+  t.due = '2026-12-16'
+  assert.equal(api.notifications(base, build(data).plan).notify, true)
+  delete t.due
+  s.detail = '还需要补充发票吗？'
+  assert.equal(api.notifications(base, build(data).plan).notify, true)
+})
+
+test('external waits are visible outside the queue, with user decisions and failures separated', () => {
+  const supplier = task('vendor', {
+    blocked: true,
+    waiting_on: '供应商',
+    blocked_reason: '等供应商回复报价',
+  })
+  const user = task('user', { session_ref: 'user', waiting_on: 'user' })
+  const data = fixture(
+    [supplier, user, task('client', { session_ref: 'other', waiting_on: '客户' })],
+    [
+      session('b', { id: 'finance', state: 'waiting', detail: '等财务提供数据' }),
+      session('b', { id: 'failed', state: 'failed', detail: '本轮请求失败' }),
+    ],
+  )
+  const d = build(data)
+  assert.equal(d.plan.feedback.length, 3)
+  assert.equal(d.plan.waiting.length, 2)
+  assert.equal(d.plan.ready.length, 0)
+  assert.equal(d.plan.waiting.filter(api.needsDecision).length, 1)
+  assert.equal(supplier.blocked, true)
+  assert.equal(question(d, '有哪些要我拍板？').items[0].panel.id, 'user')
+  for (const q of ['我需要确认什么？', '我还需要回复哪些问题？', '哪些需要我来选？']) {
+    assert.deepEqual(
+      question(d, q).items.map((v) => v.panel.id),
+      ['user'],
+    )
+  }
+  assert.equal(question(d, '还有哪些在等别人？').items.length, 3)
+  assert.deepEqual(
+    question(d, '哪些还在等客户？').items.map((v) => v.panel.id),
+    ['client'],
+  )
+  assert.deepEqual(
+    question(d, '等财务提供资料的有哪些？').items.map((v) => v.agent),
+    ['b'],
+  )
+  assert.equal(question(d, '哪些在等财务？', undefined, 'a').items.length, 0)
+  assert.equal(question(d, '需要我介入的有哪些？').items.length, 2)
+  assert.match(question(d, '需要我确认哪些？', undefined, 'b').summary, /没有明确.*另有 1 项/)
+  assert.deepEqual(
+    question(d, '在等谁', undefined, 'b').items.map((r) => r.panel.sid),
+    ['finance'],
+  )
+  assert.doesNotMatch(question(d, '在等谁', undefined, 'b').context, /供应商|报价|客户/)
+  assert.match(question(d, '在等谁', undefined, 'a').context, /供应商/)
+  assert.equal(api.notifications(new Set(), build(fixture([supplier])).plan).notify, false)
+  supplier.waiting_on = 'user'
+  assert.equal(api.notifications(new Set(), build(fixture([supplier])).plan).notify, true)
+})
+
+test('silence requires unambiguous agreement and never suppresses time-sensitive or mixed problems', () => {
+  const base = { blocked: true, waiting_on: '供应商', blocked_reason: '等待供应商报价' }
+  for (const patch of [
+    { waiting_on: 'user' },
+    { waiting_on: '某人' },
+    { blocked_reason: '等供应商报价，需你签字' },
+    { blocked_reason: '等财务提供数据' },
+    { priority: 'high' },
+    { blocked_reason: '请你确认预算' },
+    { next_action: '先联系客户' },
+    { priority: 'urgent' },
+    { due: '2026-12-17' },
+    { due: '2026-12-16' },
+    { status: 'review' },
+  ]) {
+    const d = build(fixture([task('one', { ...base, ...patch })]))
+    assert.equal(d.plan.waiting.length, 1, JSON.stringify(patch))
+    assert.equal(d.plan.feedback.length, 0)
+  }
+  const mixed = fixture([task('one', base)], [waiting()])
+  assert.equal(build(mixed).plan.waiting[0].alerts.length, 2)
+  mixed.sessions[0].detail = '等供应商报价，是否需要催促？'
+  assert.equal(build(mixed).plan.feedback.length, 0)
+  mixed.sessions[0].detail = '等供应商报价'
+  assert.equal(build(mixed).plan.feedback.length, 1)
+  assert.equal(question(build(mixed), '在等谁').items.length, 1)
+  mixed.sessions[0].state = 'failed'
+  assert.equal(build(mixed).plan.waiting[0].alerts.length, 2)
+  mixed.sessions = []
+  mixed.hub.tasks[0].blocked_reason = '需要你确认后才能付款'
+  assert.equal(question(build(mixed), '哪些需要我决定').items.length, 1)
+})
+
+const atOffset = (ms) => new Date(Date.parse(when(16)) + ms).toISOString()
+const request = (agent, order, title, offset) => ({
+  agent,
+  session: 'same',
+  key: 'r' + order,
+  title,
+  status: '',
+  blocked: false,
+  topic_order: order,
+  source: '用户请求',
+  updated_at: atOffset(offset),
+})
+
+function mirrored() {
+  const state = 'failed'
+  const data = fixture(
+    [],
+    [
+      session('myagents', {
+        shared_sdk: true,
+        workspace: 'D:\\Shared\\',
+        state,
+        detail: '本轮请求失败',
+        updated_at: atOffset(60000),
+      }),
+      session('claude-code', {
+        workspace: 'd:/shared',
+        state,
+        detail: '最近一轮出现错误',
+        updated_at: atOffset(62537),
+      }),
+    ],
+  )
+  data.hub.agents = data.sessions.map((s) => ({ id: s.agent, name: s.agent }))
+  data.extracted = [
+    request('myagents', 3, '编制季度预算', 0),
+    request('myagents', 8, '核对办公费用', 30000),
+    request('myagents', 10, '补充预算说明', 45000),
+    request('claude-code', 1, '编制季度预算', 26736),
+    request('claude-code', 202, '核对办公费用', 30032),
+    request('claude-code', 212, '补充预算说明', 45042),
+  ]
+  return data
+}
+
+test('verified desktop SDK records collapse only in the overview, preserving each source and one acknowledgement', () => {
+  for (const agent of ['claude-code', 'myagents']) {
+    const data = mirrored()
+    const d = build(data)
+    assert.equal(d.recent.length, 6)
+    assert.equal(d.overview.length, 4)
+    assert.equal(d.overview.filter((t) => t.title === '编制季度预算').length, 2)
+    assert.equal(d.plan.waiting.length, 1)
+    assert.equal(d.plan.waiting[0].alerts.length, 2)
+    assert.equal(d.plan.waiting[0].primary.agent, 'myagents')
+    assert.equal(items(d, agent)[0].signal.primary.agent, agent)
+    assert.equal(items(d, agent)[0].signal.alerts.length, 1)
+    const pending = question(d, '待确认请求有哪些', undefined, agent)
+    assert.equal(pending.items.length, 3)
+    assert.ok(pending.items.every((r) => r.agent === agent))
+    assert.equal(question(d, '待确认请求有哪些').items.length, 4)
+    assert.equal(question(d, '有哪些需要我介入', undefined, agent).items.length, 1)
+    const g = d.plan.waiting[0]
+    data.local.reminders = [defer(g)]
+    assert.equal(api.scopedSignals(build(data).plan.later, agent)[0].primary.agent, agent)
+    data.local.reminders = []
+    const current = d.sessions.find((s) => s.agent === agent)
+    const m = d.toggleSeen(current)
+    acknowledge(data, m)
+    const read = build(data)
+    assert.equal(read.plan.waiting.length, 0)
+    assert.ok(read.sessions.every(read.seen))
+    const undo = read.toggleSeen(read.sessions.find((s) => s.agent !== agent))
+    assert.deepEqual(undo, { ...m, stamp: '' })
+    const partial = structuredClone(data)
+    partial.sessions = partial.sessions.filter((s) => s.agent !== agent)
+    partial.errors = [{ id: agent, error: 'temporarily unavailable' }]
+    const lone = build(partial)
+    assert.equal(lone.plan.waiting.length, 0)
+    assert.deepEqual(lone.toggleSeen(lone.sessions[0]), undo)
+    partial.sessions[0].updated_at = atOffset(80000)
+    assert.equal(build(partial).plan.waiting.length, 1)
+    acknowledge(data, undo)
+    assert.equal(build(data).plan.waiting.length, 1)
+    acknowledge(data, m)
+    data.sessions.find((s) => s.agent !== agent).updated_at = atOffset(79000)
+    assert.equal(build(data).plan.waiting.length, 1)
+  }
+})
+
+test('a later duplicate import stays quiet, different events and ambiguous client links stay separate', () => {
+  const data = mirrored()
+  const single = mirrored()
+  single.extracted = single.extracted.filter((t) => t.title === '补充预算说明')
+  assert.equal(build(single).plan.waiting.length, 1)
+  const only = structuredClone(data)
+  only.sessions.splice(1, 1)
+  const baseline = api.notifications(undefined, build(only).plan).baseline
+  assert.equal(api.notifications(baseline, build(data).plan).notify, false)
+  for (const apply of [
+    (x) => {
+      delete x.sessions[0].shared_sdk
+    },
+    (x) => {
+      x.local.links.push({ task: 'explicit', agent: 'myagents', session: 'same' })
+    },
+    (x) => {
+      x.sessions[0].workspace = ''
+    },
+    (x) => {
+      x.sessions[0].workspace = 'D:/Shared/other'
+    },
+    (x) => {
+      x.sessions[0].workspace = '/work/A'
+      x.sessions[1].workspace = '/work/a'
+    },
+    (x) => {
+      x.extracted[5].title = '补充预算说明（二）'
+    },
+    (x) => {
+      x.extracted[5].updated_at = atOffset(48000)
+    },
+    (x) => {
+      x.extracted[5].blocked = true
+    },
+    (x) => {
+      x.extracted[5].status = 'done'
+    },
+    (x) => {
+      x.extracted[5].source = '会话任务'
+    },
+    (x) => {
+      x.extracted.push(request('claude-code', 225, '补充预算说明', 45027))
+    },
+    (x) => {
+      x.sessions[1].detail = '会话目标执行失败'
+    },
+    (x) => {
+      x.sessions[1].updated_at = atOffset(72000)
+    },
+  ]) {
+    const x = structuredClone(data)
+    apply(x)
+    const d = build(x)
+    assert.equal(
+      d.plan.waiting.filter((g) => g.primary.kind === '执行失败').length,
+      2,
+      String(apply),
+    )
+  }
+})
+
+test('an explicit local choice need not be repeated and never overwrites a second choice', () => {
+  const data = mirrored()
+  const initial = build(data)
+  const leader = initial.overview.find((t) => t.title === '核对办公费用')
+  const peer = initial.counterparts.get(leader.id)
+  for (const state of ['todo', 'done', 'hidden']) {
+    data.local.flags[leader.id] = state
+    const d = build(data)
+    assert.equal(
+      d.overview.filter((t) => t.title === leader.title && t.status === 'unsure').length,
+      0,
+    )
+    assert.equal(d.recent.find((t) => t.id === peer.id).status, 'unsure')
+    assert.equal(d.hidden.length, Number(state === 'hidden'))
+    assert.equal(data.local.flags[peer.id], undefined)
+  }
+  data.local.flags[leader.id] = 'todo'
+  data.local.flags[peer.id] = 'done'
+  assert.equal(build(data).overview.filter((t) => t.title === leader.title).length, 2)
+  data.local.flags = {}
+  assert.equal(build(data).overview.length, initial.overview.length)
+  data.local.notes = [doc('note', { task: peer.id })]
+  assert.equal(build(data).overview.length, initial.overview.length + 1)
+})
+
+test('one failed scheduled run has a reversible read mark, heartbeat tolerance and distinct new blockers', () => {
+  const data = fixture([], [session('myagents', { state: 'failed', detail: '本次自动执行失败' })])
+  const j = {
+    id: 'schedule',
+    agent: 'myagents',
+    name: '整理账目',
+    status: 'running',
+    mode: 'recurring',
+    updated_at: when(16),
+    sessions: ['same'],
+    last: { session: 'same', ok: false, at: when(16) },
+  }
+  data.jobs = [j]
+  const d = build(data)
+  assert.equal(d.plan.waiting.length, 1)
+  assert.equal(d.plan.waiting[0].alerts.length, 2)
+  const mark = d.toggleSeen(j)
+  acknowledge(data, mark)
+  j.updated_at = when(17)
+  assert.equal(build(data).plan.waiting.length, 0)
+  const read = build(data)
+  acknowledge(data, read.toggleSeen(read.sessions[0]))
+  assert.equal(build(data).plan.waiting.length, 1)
+  acknowledge(data, { ...mark, stamp: [when(16), 'running', when(16), false].join('|') })
+  assert.ok(build(data).jobSeen(j))
+  j.status = 'blocked'
+  assert.equal(build(data).plan.waiting.length, 2)
+  j.status = 'running'
+  acknowledge(data, mark)
+  j.last = { ...j.last, session: 'later', at: when(17) }
+  assert.ok(!build(data).jobSeen(j))
+  data.jobs.push({ ...j, id: 'schedule2', last: { session: 'same', ok: false, at: when(16) } })
+  data.jobs[0].last = data.jobs[1].last
+  data.local.marks = []
+  assert.equal(build(data).plan.waiting.length, 3)
+})
+
+test('only unprotected unknown requests from a finished thread share a preview', () => {
+  const data = mirrored()
+  data.sessions[0].state = 'done'
+  data.sessions[0].detail = '本轮已结束'
+  data.sessions[1].shared_sdk = false
+  const d = build(data)
+  const grouped = api.groupRequests(d.overview, d.plan.requestThreads)
+  const latest = grouped.heads.find((t) => t.driver_agent === 'myagents')
+  assert.equal(latest.title, '补充预算说明')
+  assert.equal(grouped.related.get(latest.id).length, 2)
+  assert.equal(api.groupRequests(d.overview).heads.length, d.overview.length)
+  data.local.meta = { [latest.id]: { priority: 'high', labels: [] } }
+  assert.ok(!build(data).plan.requestThreads.has(latest.id))
+  data.local.marks = [{ agent: 'myagents', session: 'same', pinned: true, seen: '' }]
+  assert.equal(build(data).plan.requestThreads.size, 0)
+  data.local.marks = []
+  data.sessions[0].state = 'waiting'
+  assert.equal(build(data).plan.requestThreads.size, 0)
+})
 
 test('manual intent outranks inferred work, older suggestions stay retrievable and protected records stay visible', () => {
   const current = {

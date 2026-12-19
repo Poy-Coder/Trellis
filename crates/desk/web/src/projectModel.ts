@@ -3,6 +3,7 @@ import { projectConstraints } from './execution'
 import { localDay } from './upkeepModel'
 import { safe } from './recall'
 import { waitingForInput, type Signal } from './attention'
+import { asksForDecision as ask } from './waiting'
 import {
   connectProjects,
   defaultRule,
@@ -50,14 +51,6 @@ function wording(s: string, p: Thread) {
     !p.solo && rest.length && compact(first) === compact(p.name) ? rest.join(' · ') : s,
   )
 }
-const human =
-  /^(?:(?:请|需要?)(?:你|您|本人|用户|我来)?(?:先|尽快|手动)?|(?:等待|等|待)(?:你|您|本人|用户|我)(?:来|先|手动)?)(?:确认|决定|选择|验收|复核|核对|审核|审批|批准|回复|授权|签字|签署|提供|补充|实测|测试|拍板)/
-const ask = (s: string) =>
-  s
-    .split(/[。！；\n，,]/)
-    .some(
-      (part) => human.test(part.trim()) && !/(?:不用|不需要|无需|已确认|请勿|不必|暂不)/.test(part),
-    )
 const complete =
   /^(?:已完成|已取消|无需|不再|已落实|放弃|示例|例如|无$|暂无|如果|待定|取消|已处理|没有)/
 const usable = (n: number) => (Number.isFinite(n) ? n : 0)

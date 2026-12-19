@@ -114,6 +114,14 @@ CREATE TABLE IF NOT EXISTS memory_docs (
     immutable INTEGER NOT NULL DEFAULT 1,
     tags_json TEXT NOT NULL DEFAULT '[]'
 );
+CREATE TABLE IF NOT EXISTS myagents_workspaces (
+    root_digest TEXT PRIMARY KEY,
+    label TEXT UNIQUE NOT NULL
+);
+CREATE VIEW IF NOT EXISTS memory_versions AS SELECT rowid AS rid,id,source_id,captured_at,
+    ROW_NUMBER() OVER (
+        PARTITION BY source_id,workspace,rel_path ORDER BY captured_at DESC,rowid DESC
+    ) AS n FROM memory_docs;
 CREATE TABLE IF NOT EXISTS profile (
     id TEXT PRIMARY KEY,
     version TEXT NOT NULL,
@@ -175,8 +183,17 @@ pub struct Store {
     data_dir: std::path::PathBuf,
 }
 
+#[path = "access.rs"]
+mod access;
+#[path = "memory_policy.rs"]
+mod memory_policy;
+#[path = "memory_pool.rs"]
+mod memory_pool;
 #[path = "profiles.rs"]
 mod profiles;
+use crate::memory::map_memory_doc;
+use access::Need;
+use trellis_local::storage;
 
 /// Exact values shown in the confirmation, never used as replacement fields.
 #[derive(serde::Deserialize)]
@@ -234,7 +251,7 @@ fn insert_agent_if_missing(conn: &Connection, seed: &AgentSeed<'_>) -> Result<()
             serde_json::to_string(seed.capabilities)?,
             seed.model_hint,
             seed.transport,
-            new_token(),
+            access::disabled(),
             seed.ord
         ],
     )?;
@@ -347,23 +364,6 @@ fn ensure_agents(conn: &Connection) -> Result<()> {
 }
 
 impl Store {
-    /// Compatibility only. A running older Hub owns setup, migration and scanning.
-    /// Never create a database or seed data in this short-lived connection.
-    pub(crate) fn manager_connection(path: &Path, demo: bool, write: bool) -> Result<Self> {
-        let flags = if write {
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-        } else {
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-        };
-        let conn = Connection::open_with_flags(path, flags)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-            demo,
-            data_dir: path.parent().context("缺少数据目录")?.to_owned(),
-        })
-    }
-
     pub fn open(path: &Path, demo: bool) -> Result<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -373,6 +373,14 @@ impl Store {
         }
         let mut conn = Connection::open(path)
             .with_context(|| format!("opening hub database {}", path.display()))?;
+        let steps: &[storage::Migration] = &[
+            access::migrate,
+            profiles::init,
+            crate::memory::migrate,
+            memory_pool::migrate,
+            capability_orders::upgrade,
+        ];
+        storage::compatible(&conn, steps)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -381,10 +389,13 @@ impl Store {
         )?;
         conn.execute_batch(SCHEMA)?;
         capability_orders::init(&conn)?;
+        storage::migrate(&conn, steps)?;
+        capability_orders::maintain(&conn)?;
         ensure_agents(&conn)?;
         crate::memory::ensure_sources(&conn)?;
         if !demo {
             ensure_live_workspace(&conn)?;
+            memory_policy::finish_upgrade(&mut conn)?;
         }
         if demo {
             crate::seed::seed_demo(&mut conn)?;
@@ -401,112 +412,25 @@ impl Store {
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.conn.lock().expect("database lock poisoned")
+    #[cfg(test)]
+    pub(crate) fn fixture_connection() -> Result<Connection> {
+        Ok(Self::open(Path::new(":memory:"), false)?
+            .conn
+            .into_inner()
+            .unwrap())
     }
 
-    pub fn scan_memory(&self) -> Result<crate::memory::ScanSummary> {
-        let mut conn = self.lock();
-        crate::memory::scan(&mut conn)
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
 
-    pub fn import_memory_pack(&self, path: &Path) -> Result<crate::memory::ImportSummary> {
-        let mut conn = self.lock();
-        crate::memory::import_pack_file(&mut conn, path)
-    }
-
-    pub fn save_profile(
-        &self,
-        summary: String,
-        sections: Vec<ProfileSection>,
-        model: String,
-        source_count: u32,
-        tags: Vec<String>,
-    ) -> Result<Profile> {
-        let conn = self.lock();
-        let previous: Option<String> = conn
-            .query_row(
-                "SELECT version FROM profile WHERE id = 'current'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let next_version = previous
-            .as_deref()
-            .and_then(|version| version.strip_prefix('v'))
-            .and_then(|number| number.parse::<u32>().ok())
-            .unwrap_or(0)
-            + 1;
-        let version = format!("v{next_version}");
-        let generated_at = now_iso();
-        let sections_json = serde_json::to_string(&sections)?;
-        let tags_json = serde_json::to_string(&tags)?;
-        conn.execute(
-            "INSERT INTO profile (id, version, summary, sections_json, generated_at, model, source_count, tags_json)
-             VALUES ('current', ?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(id) DO UPDATE SET
-                version = excluded.version,
-                summary = excluded.summary,
-                sections_json = excluded.sections_json,
-                generated_at = excluded.generated_at,
-                model = excluded.model,
-                source_count = excluded.source_count,
-                tags_json = excluded.tags_json",
-            params![
-                version,
-                summary,
-                sections_json,
-                generated_at,
-                Some(model),
-                source_count,
-                tags_json
-            ],
-        )?;
-        let event_detail = format!("new profile from {source_count} memory snapshots");
-        append_event(
-            &conn,
-            "assistant",
-            "profile.generate",
-            "profile",
-            Some(event_detail.as_str()),
-        )?;
-        let profile = conn.query_row(
-            "SELECT id, version, summary, sections_json, generated_at, model, source_count, tags_json
-             FROM profile WHERE id = 'current'",
-            [],
-            map_profile,
-        )?;
-        Ok(profile)
-    }
-
-    pub fn model_settings(&self) -> Result<ModelSettings> {
-        let conn = self.lock();
-        Ok(ModelSettings {
-            protocol: get_setting(&conn, "model.protocol")?.unwrap_or_else(|| "openai".into()),
-            base_url: get_setting(&conn, "model.base_url")?.unwrap_or_default(),
-            model: get_setting(&conn, "model.model")?.unwrap_or_default(),
-            has_key: false,
-        })
-    }
-
-    pub fn save_model_settings(&self, protocol: &str, base_url: &str, model: &str) -> Result<()> {
-        let conn = self.lock();
-        for (key, value) in [
-            ("model.protocol", protocol),
-            ("model.base_url", base_url),
-            ("model.model", model),
-        ] {
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, value],
-            )?;
-        }
-        Ok(())
+    pub fn import_memory_pack(&self, file: &str) -> Result<crate::memory::ImportSummary> {
+        let pack = crate::memory::transfer::read_pack(self.data_dir(), file)?;
+        crate::memory::import_pack(&mut self.lock(), &pack)
     }
 
     pub fn memory_doc_history(&self, doc_id: &str) -> Result<Vec<MemoryDoc>> {
@@ -523,12 +447,9 @@ impl Store {
         };
         let docs = conn
             .prepare(
-                "SELECT id, source_id, workspace, rel_path, title, layer, topic, excerpt,
-                        content, sha256, size_bytes, snapshot_id, snapshot_label, captured_at,
-                        immutable, tags_json
-                 FROM memory_docs
+                "SELECT * FROM memory_values
                  WHERE source_id = ?1 AND workspace = ?2 AND rel_path = ?3
-                 ORDER BY captured_at DESC, rowid DESC",
+                 ORDER BY captured_at DESC,rid DESC",
             )?
             .query_map(params![source_id, workspace, rel_path], map_memory_doc)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -536,6 +457,12 @@ impl Store {
     }
 
     pub fn get_state(&self, server: &ServerInfo) -> Result<AppState> {
+        self.scoped_state(server, None)
+    }
+    pub fn agent_state(&self, server: &ServerInfo, agent: &Agent) -> Result<AppState> {
+        self.scoped_state(server, Some(agent))
+    }
+    fn scoped_state(&self, server: &ServerInfo, viewer: Option<&Agent>) -> Result<AppState> {
         let conn = self.lock();
         let projects = conn
             .prepare("SELECT id, name, description, accent FROM projects ORDER BY rowid")?
@@ -574,28 +501,15 @@ impl Store {
             )?
             .query_map([], map_memory_source)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let all_memory_docs = conn
+        // Rank metadata first so only the current body of each visible file is decoded.
+        let mut memory_docs = conn
             .prepare(
-                "SELECT id, source_id, workspace, rel_path, title, layer, topic, excerpt,
-                        content, sha256, size_bytes, snapshot_id, snapshot_label, captured_at,
-                        immutable, tags_json
-                 FROM memory_docs ORDER BY captured_at DESC, rowid DESC",
+                "SELECT * FROM memory_values WHERE rid IN (
+                SELECT rid FROM memory_versions WHERE n=1 AND (?1 IS NULL OR source_id=?1)
+            ) ORDER BY captured_at DESC,rid DESC",
             )?
-            .query_map([], map_memory_doc)?
+            .query_map([viewer.map(|a| a.id.as_str())], map_memory_doc)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        // The vault keeps every snapshot immutably. The UI and memory tools
-        // work with the newest snapshot for each source/workspace/path.
-        let mut seen_latest = HashSet::new();
-        let mut memory_docs: Vec<_> = all_memory_docs
-            .into_iter()
-            .filter(|doc| {
-                seen_latest.insert((
-                    doc.source_id.clone(),
-                    doc.workspace.clone(),
-                    doc.rel_path.clone(),
-                ))
-            })
-            .collect();
         // Join only confirmed inbox snapshots. Matching a title or a bare file
         // name would attach unrelated decisions to the next agent's packet.
         let live: HashSet<_> = tasks.iter().map(|t| t.id.as_str()).collect();
@@ -677,7 +591,7 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        Ok(AppState {
+        let mut state = AppState {
             server: server.clone(),
             projects,
             branches,
@@ -689,30 +603,11 @@ impl Store {
             profile,
             task_events,
             task_dependencies,
-        })
-    }
-
-    pub fn append_assistant_exchange(
-        &self,
-        user_content: &str,
-        assistant_content: &str,
-    ) -> Result<()> {
-        let conn = self.lock();
-        let now = now_iso();
-        conn.execute(
-            "INSERT INTO assistant_messages (role, content, created_at) VALUES ('user', ?1, ?2)",
-            params![user_content, now],
-        )?;
-        conn.execute(
-            "INSERT INTO assistant_messages (role, content, created_at) VALUES ('assistant', ?1, ?2)",
-            params![assistant_content, now],
-        )?;
-        conn.execute(
-            "DELETE FROM assistant_messages
-             WHERE id NOT IN (SELECT id FROM assistant_messages ORDER BY id DESC LIMIT 500)",
-            [],
-        )?;
-        Ok(())
+        };
+        if let Some(agent) = viewer {
+            access::scope(&conn, agent, &mut state)?;
+        }
+        Ok(state)
     }
 
     pub fn assistant_history(&self, limit: usize) -> Result<Vec<ChatMessage>> {
@@ -743,11 +638,12 @@ impl Store {
             .query_row(
                 "SELECT id, name, kind, tagline, description, accent, status, last_seen,
                         capabilities_json, model_hint, transport
-                 FROM agents WHERE token = ?1 AND kind != 'doubao'",
-                params![token],
+                 FROM agents WHERE token = ?1 AND kind=id",
+                params![access::digest(token)],
                 map_agent,
             )
             .optional()?
+            .filter(|a| trellis_local::supports_mcp(&a.id))
             .ok_or_else(|| anyhow!("invalid agent token"))?;
         let seen = now_iso();
         conn.execute(
@@ -760,7 +656,12 @@ impl Store {
         Ok(updated)
     }
 
-    pub fn agent_setup(&self, agent_id: &str, endpoint: &str) -> Result<AgentSetup> {
+    pub fn issue_setup(
+        &self,
+        agent_id: &str,
+        endpoint: &str,
+        rotate: bool,
+    ) -> Result<Option<AgentSetup>> {
         let conn = self.lock();
         let row: Option<(String, String, String)> = conn
             .query_row(
@@ -769,7 +670,14 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let (name, kind, token) = row.ok_or_else(|| anyhow!("unknown agent: {agent_id}"))?;
+        let (name, kind, previous) = row.ok_or_else(|| anyhow!("未知客户端"))?;
+        if agent_id != kind || !trellis_local::supports_mcp(agent_id) {
+            bail!("此客户端只支持本机读取");
+        }
+        if !previous.starts_with("off:") && !rotate {
+            return Ok(None);
+        }
+        let token = new_token();
 
         let (format, snippet, instructions): (&str, String, Vec<String>) = match kind.as_str() {
             "myagents" => (
@@ -862,13 +770,15 @@ impl Store {
             }
             other => bail!("unsupported agent kind: {other}"),
         };
-        Ok(AgentSetup {
+        anyhow::ensure!(conn.execute("UPDATE agents SET token=?1,status='pending',last_seen=NULL WHERE id=?2 AND token=?3",
+            params![access::digest(&token),agent_id,previous])?==1,"接入已变更，请刷新");
+        Ok(Some(AgentSetup {
             agent_id: agent_id.to_string(),
             display_name: name,
             format: format.to_string(),
             snippet,
             instructions,
-        })
+        }))
     }
 
     fn next_lane_order(conn: &Connection, project_id: &str, status: TaskStatus) -> Result<i64> {
@@ -1135,13 +1045,7 @@ impl Store {
             branch_id,
             Some(&format!("编辑工作线：{name}")),
         )?;
-        let branch = conn.query_row(
-            "SELECT id, project_id, name, description, color, ord
-             FROM branches WHERE id = ?1",
-            params![branch_id],
-            map_branch,
-        )?;
-        Ok(branch)
+        load_branch_conn(&conn, branch_id)
     }
 
     pub fn move_branch(&self, branch_id: &str, direction: &str) -> Result<Branch> {
@@ -1204,26 +1108,12 @@ impl Store {
                 "下移工作线"
             }),
         )?;
-        let branch = conn.query_row(
-            "SELECT id, project_id, name, description, color, ord
-             FROM branches WHERE id = ?1",
-            params![branch_id],
-            map_branch,
-        )?;
-        Ok(branch)
+        load_branch_conn(&conn, branch_id)
     }
 
     pub fn delete_branch(&self, branch_id: &str) -> Result<Branch> {
         let conn = self.lock();
-        let branch = conn
-            .query_row(
-                "SELECT id, project_id, name, description, color, ord
-                 FROM branches WHERE id = ?1",
-                params![branch_id],
-                map_branch,
-            )
-            .optional()?
-            .ok_or_else(|| anyhow!("未知工作线：{branch_id}"))?;
+        let branch = load_branch_conn(&conn, branch_id)?;
         let task_count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM tasks WHERE branch_id = ?1",
             params![branch_id],
@@ -1256,66 +1146,19 @@ impl Store {
         task_id: &str,
         depends_on_task_id: &str,
     ) -> Result<TaskDependency> {
-        let conn = self.lock();
-        if task_id == depends_on_task_id {
-            bail!("任务不能依赖自己");
-        }
+        let mut guard = self.lock();
+        let conn = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let task = load_task_conn(&conn, task_id)?;
-        let depends_on = load_task_conn(&conn, depends_on_task_id)?;
-        if task.project_id != depends_on.project_id {
-            bail!(
-                "不能跨工作区添加任务依赖：任务「{}」和前置任务「{}」属于不同的工作区",
-                task.title,
-                depends_on.title
-            );
+        if let Some(title) = add_dependency_conn(&conn, &task, depends_on_task_id)? {
+            append_event(
+                &conn,
+                "user",
+                "task.dependency.add",
+                task_id,
+                Some(&format!("添加前置任务：{title}")),
+            )?;
         }
-        let existing: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM task_dependencies WHERE task_id = ?1 AND depends_on_task_id = ?2",
-                params![task_id, depends_on_task_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if existing.is_some() {
-            return Ok(TaskDependency {
-                task_id: task_id.to_string(),
-                depends_on_task_id: depends_on_task_id.to_string(),
-            });
-        }
-        let edges: Vec<(String, String)> = conn
-            .prepare("SELECT task_id, depends_on_task_id FROM task_dependencies")?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut stack = vec![depends_on_task_id.to_string()];
-        let mut seen = HashSet::new();
-        while let Some(current) = stack.pop() {
-            if current == task_id {
-                bail!(
-                    "添加这条依赖会形成循环：{} 已经在等待 {}",
-                    depends_on.title,
-                    task.title
-                );
-            }
-            if !seen.insert(current.clone()) {
-                continue;
-            }
-            for (from, to) in &edges {
-                if from == &current {
-                    stack.push(to.clone());
-                }
-            }
-        }
-        conn.execute(
-            "INSERT INTO task_dependencies (task_id, depends_on_task_id) VALUES (?1, ?2)",
-            params![task_id, depends_on_task_id],
-        )?;
-        append_event(
-            &conn,
-            "user",
-            "task.dependency.add",
-            task_id,
-            Some(&format!("添加前置任务：{}", depends_on.title)),
-        )?;
+        conn.commit()?;
         Ok(TaskDependency {
             task_id: task_id.to_string(),
             depends_on_task_id: depends_on_task_id.to_string(),
@@ -1370,7 +1213,8 @@ impl Store {
         actor: &str,
         detail: &str,
     ) -> Result<Task> {
-        let conn = self.lock();
+        let mut guard = self.lock();
+        let conn = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current = load_task_conn(&conn, task_id)?;
         let title = match request.title.as_deref() {
             Some(title) => {
@@ -1398,7 +1242,7 @@ impl Store {
         };
         let priority = request.priority.unwrap_or(current.priority);
         if let Some(depends_on) = &request.depends_on {
-            sync_task_dependencies(&conn, task_id, depends_on)?;
+            sync_task_dependencies(&conn, &current, depends_on)?;
         }
         conn.execute(
             "UPDATE tasks
@@ -1415,7 +1259,9 @@ impl Store {
             ],
         )?;
         append_event(&conn, actor, "task.update", task_id, Some(detail))?;
-        load_task_conn(&conn, task_id)
+        let task = load_task_conn(&conn, task_id)?;
+        conn.commit()?;
+        Ok(task)
     }
 
     pub fn update_task(&self, task_id: &str, request: &UpdateTaskRequest) -> Result<Task> {
@@ -1481,13 +1327,7 @@ impl Store {
             &id,
             Some(&format!("创建工作线：{name}")),
         )?;
-        let branch = conn.query_row(
-            "SELECT id, project_id, name, description, color, ord
-             FROM branches WHERE id = ?1",
-            params![id],
-            map_branch,
-        )?;
-        Ok(branch)
+        load_branch_conn(&conn, &id)
     }
 
     pub fn create_task(&self, req: &CreateTaskRequest) -> Result<Task> {
@@ -1515,22 +1355,6 @@ impl Store {
         }
         let detail = format!("手动移动：{} → {}", current.status.label(), status.label());
         self.move_task_conn(&conn, current, task_id, status, "user", &detail)
-    }
-
-    /// 以指定 actor 与事件明细移动任务；旧 `move_task` 委托到本方法，保持原有事件文本。
-    pub fn move_task_as(
-        &self,
-        task_id: &str,
-        status: TaskStatus,
-        actor: &str,
-        detail: &str,
-    ) -> Result<Task> {
-        let conn = self.lock();
-        let current = load_task_conn(&conn, task_id)?;
-        if current.status == status {
-            return Ok(current);
-        }
-        self.move_task_conn(&conn, current, task_id, status, actor, detail)
     }
 
     fn move_progress(conn: &Connection, current: &Task, status: TaskStatus) -> Result<u8> {
@@ -1701,7 +1525,8 @@ impl Store {
         accepted: bool,
         fallback_project_id: Option<&str>,
     ) -> Result<InboxItem> {
-        let conn = self.lock();
+        let mut guard = self.lock();
+        let conn = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let item = load_inbox_conn(&conn, inbox_id)?;
         if item.status != InboxStatus::Pending {
             return Ok(item);
@@ -1732,7 +1557,9 @@ impl Store {
             inbox_id,
             Some(if accepted { "已采纳" } else { "已忽略" }),
         )?;
-        load_inbox_conn(&conn, inbox_id)
+        let resolved = load_inbox_conn(&conn, inbox_id)?;
+        conn.commit()?;
+        Ok(resolved)
     }
 
     fn create_task_from_proposal(
@@ -1825,44 +1652,18 @@ impl Store {
         task_id: &str,
         session_ref: Option<String>,
     ) -> Result<Task> {
-        let conn = self.lock();
+        let mut guard = self.lock();
+        let conn = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        access::require(&conn, agent, task_id, Need::Claim)?;
         let current = load_task_conn(&conn, task_id)?;
-        if current.status == TaskStatus::Done {
-            bail!("任务已完成，不能继续认领；请先在 Hub 里重新打开它");
-        }
-        if current.status != TaskStatus::Todo {
-            if let Some(owner) = current.driver_agent.as_deref() {
-                if owner != agent.id {
-                    let owner_name: Option<String> = conn
-                        .query_row(
-                            "SELECT name FROM agents WHERE id = ?1",
-                            params![owner],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    let owner_name = owner_name.unwrap_or_else(|| owner.to_string());
-                    bail!(
-                        "任务当前由 {owner_name}（{owner}）认领，状态为「{}」。如确需接手，请先让原执行者调用 release_task，或在 Hub 中把任务移回待办后再认领。",
-                        current.status.label()
-                    );
-                }
-            }
-        }
-        let unmet_dependencies: Vec<String> = conn
-            .prepare(
-                "SELECT dependency.title
-                 FROM task_dependencies edge
-                 JOIN tasks dependency ON dependency.id = edge.depends_on_task_id
-                 WHERE edge.task_id = ?1 AND dependency.status != 'done'
-                 ORDER BY dependency.title",
-            )?
-            .query_map(params![task_id], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if !unmet_dependencies.is_empty() {
-            bail!(
-                "任务仍在等待前置任务完成：{}。完成后再认领。",
-                unmet_dependencies.join("、")
-            );
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_dependencies edge
+            JOIN tasks d ON d.id=edge.depends_on_task_id
+            WHERE edge.task_id=?1 AND d.status!='done')",
+            [task_id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            bail!("任务仍在等待前置任务完成，请稍后认领");
         }
         let new_status = if current.status == TaskStatus::Todo {
             TaskStatus::Doing
@@ -1879,7 +1680,12 @@ impl Store {
         } else {
             current.lane_order
         };
-        let session = session_ref.or(current.session_ref.clone());
+        let session = session_ref.or_else(|| {
+            current
+                .driver_agent
+                .as_ref()
+                .and(current.session_ref.clone())
+        });
         let now = now_iso();
         conn.execute(
             "UPDATE tasks
@@ -1903,52 +1709,55 @@ impl Store {
             task_id,
             Some(&format!("{} 认领任务", agent.name)),
         )?;
-        load_task_conn(&conn, task_id)
+        let mut task = load_task_conn(&conn, task_id)?;
+        task.provenance = None;
+        conn.commit()?;
+        Ok(task)
     }
 
     pub fn release_task(&self, agent: &Agent, task_id: &str) -> Result<Task> {
-        let conn = self.lock();
-        let current = load_task_conn(&conn, task_id)?;
-        if current.driver_agent.as_deref() != Some(agent.id.as_str()) {
-            bail!("该任务当前不是由 {} 执行，无法释放", agent.name);
-        }
-        conn.execute(
-            "UPDATE tasks SET driver_agent = NULL, session_ref = NULL, updated_at = ?1 WHERE id = ?2",
-            params![now_iso(), task_id],
-        )?;
-        append_event(
-            &conn,
-            &agent.id,
-            "mcp.release_task",
-            task_id,
-            Some(&format!("{} 释放任务", agent.name)),
-        )?;
-        load_task_conn(&conn, task_id)
+        self.release_driver(task_id, Some(agent))
     }
 
     pub fn release_task_driver(&self, task_id: &str) -> Result<Task> {
-        let conn = self.lock();
-        let current = load_task_conn(&conn, task_id)?;
-        if current.driver_agent.is_none() {
-            return Ok(current);
-        }
+        self.release_driver(task_id, None)
+    }
+
+    fn release_driver(&self, task_id: &str, agent: Option<&Agent>) -> Result<Task> {
+        let mut guard = self.lock();
+        let conn = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (actor, kind, detail) = if let Some(agent) = agent {
+            access::require(&conn, agent, task_id, Need::Owner)?;
+            (
+                agent.id.as_str(),
+                "mcp.release_task",
+                format!("{} 释放任务", agent.name),
+            )
+        } else {
+            let current = load_task_conn(&conn, task_id)?;
+            if current.driver_agent.is_none() {
+                return Ok(current);
+            }
+            ("user", "task.release", "用户释放了任务执行者".to_string())
+        };
         conn.execute(
             "UPDATE tasks SET driver_agent = NULL, session_ref = NULL, updated_at = ?1 WHERE id = ?2",
             params![now_iso(), task_id],
         )?;
-        append_event(
-            &conn,
-            "user",
-            "task.release",
-            task_id,
-            Some("用户释放了任务执行者"),
-        )?;
-        load_task_conn(&conn, task_id)
+        append_event(&conn, actor, kind, task_id, Some(&detail))?;
+        let mut task = load_task_conn(&conn, task_id)?;
+        if agent.is_some() {
+            task.provenance = None;
+        }
+        conn.commit()?;
+        Ok(task)
     }
 
     pub fn report_progress(&self, agent: &Agent, args: &Value) -> Result<Task> {
-        let conn = self.lock();
+        let mut guard = self.lock();
+        let conn = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let task_id = arg_str(args, "task_id").ok_or_else(|| anyhow!("task_id 是必填项"))?;
+        access::require(&conn, agent, &task_id, Need::Owner)?;
         let current = load_task_conn(&conn, &task_id)?;
         if current.status == TaskStatus::Done {
             bail!("任务已完成；如要继续，请让用户在 Hub 里重新打开任务");
@@ -2059,9 +1868,9 @@ impl Store {
         conn.execute(
             "UPDATE tasks
              SET status = ?1, progress = ?2, next_action = ?3, blocked = ?4, blocked_reason = ?5,
-                 waiting_on = ?6, session_ref = ?7, driver_agent = COALESCE(driver_agent, ?8),
+                 waiting_on = ?6, session_ref = ?7, driver_agent = ?8,
                  updated_at = ?9, lane_order = ?10
-             WHERE id = ?11",
+             WHERE id = ?11 AND driver_agent=?8",
             params![
                 status.as_str(),
                 progress as i64,
@@ -2092,10 +1901,17 @@ impl Store {
             &task_id,
             Some(&detail.to_string()),
         )?;
-        load_task_conn(&conn, &task_id)
+        let mut task = load_task_conn(&conn, &task_id)?;
+        task.provenance = None;
+        conn.commit()?;
+        Ok(task)
     }
 
     pub fn submit_memory(&self, agent: &Agent, args: &Value) -> Result<InboxItem> {
+        // Filter before the pending inbox is persisted, not only at acceptance.
+        let mut clean = args.clone();
+        scrub_fields(&mut clean);
+        let args = &clean;
         let summary = arg_str(args, "summary")
             .or_else(|| arg_str(args, "content"))
             .ok_or_else(|| anyhow!("summary 是必填项"))?;
@@ -2113,7 +1929,11 @@ impl Store {
         } else {
             collect_strings(args.get("source_refs"))
         };
+        let conn = self.lock();
         let mut related = task_links(args);
+        for task in related.iter().chain(arg_str(args, "task_id").iter()) {
+            access::require(&conn, agent, task, Need::Read)?;
+        }
         let primary = if related.is_empty() {
             arg_str(args, "task_id")
         } else {
@@ -2134,7 +1954,7 @@ impl Store {
             .and_then(Value::as_f64)
             .map(|v| v.clamp(0.0, 1.0) as f32);
         conn_insert_inbox(
-            &self.lock(),
+            &conn,
             &InboxItem {
                 id: id.clone(),
                 agent_id: agent.id.clone(),
@@ -2149,7 +1969,6 @@ impl Store {
                 confidence,
             },
         )?;
-        let conn = self.lock();
         append_event(
             &conn,
             &agent.id,
@@ -2256,6 +2075,15 @@ fn append_event(
     Ok(())
 }
 
+fn scrub_fields(v: &mut Value) {
+    match v {
+        Value::String(t) => *t = trellis_local::privacy::scrub(t),
+        Value::Array(list) => list.iter_mut().for_each(scrub_fields),
+        Value::Object(obj) => obj.values_mut().for_each(scrub_fields),
+        _ => {}
+    }
+}
+
 fn task_links(args: &Value) -> Vec<String> {
     let mut links = Vec::new();
     if let Some(ids) = args["related_task_ids"].as_array() {
@@ -2287,7 +2115,7 @@ pub(crate) fn memory_tasks(primary: Option<String>, detail: Option<&str>) -> Vec
     ids
 }
 
-fn conn_insert_inbox(conn: &Connection, item: &InboxItem) -> Result<()> {
+pub(crate) fn conn_insert_inbox(conn: &Connection, item: &InboxItem) -> Result<()> {
     conn.execute(
         "INSERT INTO inbox (id, agent_id, kind, title, summary, detail, evidence_json, task_id,
             status, created_at, confidence)
@@ -2366,6 +2194,16 @@ fn map_project(row: &Row<'_>) -> rusqlite::Result<Project> {
     })
 }
 
+fn load_branch_conn(conn: &Connection, id: &str) -> Result<Branch> {
+    conn.query_row(
+        "SELECT id, project_id, name, description, color, ord FROM branches WHERE id=?1",
+        [id],
+        map_branch,
+    )
+    .optional()?
+    .ok_or_else(|| anyhow!("未知工作线：{id}"))
+}
+
 fn map_branch(row: &Row<'_>) -> rusqlite::Result<Branch> {
     Ok(Branch {
         id: row.get(0)?,
@@ -2377,82 +2215,67 @@ fn map_branch(row: &Row<'_>) -> rusqlite::Result<Branch> {
     })
 }
 
-fn sync_task_dependencies(conn: &Connection, task_id: &str, target_ids: &[String]) -> Result<()> {
-    let mut target = Vec::new();
-    for id in target_ids {
-        let id = id.trim();
-        if !id.is_empty() && !target.iter().any(|existing| existing == id) {
-            target.push(id.to_string());
-        }
-    }
-    if target.iter().any(|id| id == task_id) {
+// Every new edge goes through the same checks. Following an existing path
+// stops at the task itself, so its outgoing edges need not be removed first.
+// UNION also terminates for a legacy graph containing a cycle.
+fn add_dependency_conn(conn: &Connection, task: &Task, id: &str) -> Result<Option<String>> {
+    if id == task.id {
         bail!("任务不能依赖自己");
     }
-    let task = load_task_conn(conn, task_id)?;
-    for id in &target {
-        let dependency =
-            load_task_conn(conn, id).with_context(|| format!("前置任务不存在：{id}"))?;
-        if dependency.project_id != task.project_id {
-            bail!(
-                "不能跨工作区添加任务依赖：任务「{}」和前置任务「{}」属于不同的工作区",
-                task.title,
-                dependency.title
-            );
+    let dependency = load_task_conn(conn, id).with_context(|| format!("前置任务不存在：{id}"))?;
+    if dependency.project_id != task.project_id {
+        bail!(
+            "不能跨工作区添加任务依赖：任务「{}」和前置任务「{}」属于不同的工作区",
+            task.title,
+            dependency.title
+        );
+    }
+    let cycle: bool = conn.query_row(
+        "WITH RECURSIVE waiting(id) AS (
+             SELECT ?1 UNION
+             SELECT d.depends_on_task_id FROM task_dependencies d JOIN waiting w ON w.id=d.task_id
+         ) SELECT EXISTS(SELECT 1 FROM waiting WHERE id=?2)",
+        params![id, task.id],
+        |r| r.get(0),
+    )?;
+    if cycle {
+        bail!(
+            "添加这条依赖会形成循环：{} 已经在等待 {}",
+            dependency.title,
+            task.title
+        );
+    }
+    let added = conn.execute(
+        "INSERT INTO task_dependencies(task_id,depends_on_task_id) VALUES(?1,?2)
+         ON CONFLICT(task_id,depends_on_task_id) DO NOTHING",
+        params![task.id, id],
+    )?;
+    Ok((added > 0).then_some(dependency.title))
+}
+
+fn sync_task_dependencies(conn: &Connection, task: &Task, target_ids: &[String]) -> Result<()> {
+    let task_id = task.id.as_str();
+    let mut removed = conn
+        .prepare("SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ?1")?
+        .query_map([task_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<HashSet<String>>>()?;
+    let mut seen = HashSet::new();
+    let mut added = false;
+    for id in target_ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+    {
+        if seen.insert(id) && !removed.remove(id) {
+            added |= add_dependency_conn(conn, task, id)?.is_some();
         }
     }
-    let current: Vec<String> = conn
-        .prepare("SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ?1")?
-        .query_map(params![task_id], |row| row.get(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let target_set: HashSet<String> = target.iter().cloned().collect();
-    let current_set: HashSet<String> = current.iter().cloned().collect();
-    let added: Vec<String> = target
-        .iter()
-        .filter(|id| !current_set.contains(*id))
-        .cloned()
-        .collect();
-    let removed: Vec<String> = current
-        .iter()
-        .filter(|id| !target_set.contains(*id))
-        .cloned()
-        .collect();
-    if added.is_empty() && removed.is_empty() {
+    if !added && removed.is_empty() {
         return Ok(());
     }
-    let mut edges: Vec<(String, String)> = conn
-        .prepare("SELECT task_id, depends_on_task_id FROM task_dependencies")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    edges.retain(|(from, _)| from != task_id);
-    for dependency in &target {
-        edges.push((task_id.to_string(), dependency.clone()));
-    }
-    for dependency in &added {
-        let mut stack = vec![dependency.clone()];
-        let mut seen = HashSet::new();
-        while let Some(current) = stack.pop() {
-            if current == task_id {
-                bail!("添加这条依赖会形成循环：任务不能直接或间接等待自己");
-            }
-            if !seen.insert(current.clone()) {
-                continue;
-            }
-            for (from, to) in &edges {
-                if from == &current {
-                    stack.push(to.clone());
-                }
-            }
-        }
-    }
-    for dependency in &removed {
+    for dependency in removed {
         conn.execute(
             "DELETE FROM task_dependencies WHERE task_id = ?1 AND depends_on_task_id = ?2",
-            params![task_id, dependency],
-        )?;
-    }
-    for dependency in &target {
-        conn.execute(
-            "INSERT OR IGNORE INTO task_dependencies (task_id, depends_on_task_id) VALUES (?1, ?2)",
             params![task_id, dependency],
         )?;
     }
@@ -2536,34 +2359,11 @@ fn map_memory_source(row: &Row<'_>) -> rusqlite::Result<MemorySource> {
         id: row.get(0)?,
         name: row.get(1)?,
         kind: row.get(2)?,
-        workspace: row.get(3)?,
+        workspace: trellis_local::privacy::scrub(&row.get::<_, String>(3)?),
         accent: row.get(4)?,
         snapshot_count: row.get::<_, i64>(5)?.max(0) as u32,
         note: row.get(6)?,
         ord: row.get(7)?,
-    })
-}
-
-fn map_memory_doc(row: &Row<'_>) -> rusqlite::Result<MemoryDoc> {
-    let tags_json: String = row.get(15)?;
-    Ok(MemoryDoc {
-        id: row.get(0)?,
-        task_ids: vec![],
-        source_id: row.get(1)?,
-        workspace: row.get(2)?,
-        rel_path: row.get(3)?,
-        title: row.get(4)?,
-        layer: row.get(5)?,
-        topic: row.get(6)?,
-        excerpt: row.get(7)?,
-        content: row.get(8)?,
-        sha256: row.get(9)?,
-        size_bytes: row.get::<_, i64>(10)?.max(0) as u64,
-        snapshot_id: row.get(11)?,
-        snapshot_label: row.get(12)?,
-        captured_at: row.get(13)?,
-        immutable: row.get::<_, i64>(14)? != 0,
-        tags: serde_json::from_str(&tags_json).unwrap_or_default(),
     })
 }
 
@@ -2667,6 +2467,7 @@ mod tests {
         };
         let task = new_task();
         let other = new_task();
+        grant(&db, &task.id, "codex", "read");
         let memory = db
             .submit_memory(
                 &agent,
@@ -2718,9 +2519,10 @@ mod tests {
             |t: &Task, next| db.apply_confirmed_edit(snapshot(t), ConfirmedEdit::Status(next));
         assert!(status(&task, TaskStatus::Done).is_err());
         db.move_task(&first.id, TaskStatus::Done).unwrap();
-        let claimed = db
-            .claim_task(&test_agent(), &task.id, Some("s".into()))
-            .unwrap();
+        let mut agent = test_agent();
+        agent.id = "codex".into();
+        grant(&db, &task.id, "codex", "claim");
+        let claimed = db.claim_task(&agent, &task.id, Some("s".into())).unwrap();
         assert!(status(&claimed, TaskStatus::Todo).is_err());
         let review = status(&claimed, TaskStatus::Review).unwrap();
         assert_eq!(review.driver_agent, claimed.driver_agent);
@@ -2788,7 +2590,7 @@ mod tests {
     fn cli_setup_and_inbox_are_isolated_on_upgrade() {
         let (db, dir) = test_store();
         let endpoint = "http://127.0.0.1:9412/mcp";
-        let existing = db.agent_setup("codex", endpoint).unwrap().snippet;
+        assert!(db.issue_setup("codex", endpoint, false).unwrap().is_some());
         // Simulate a Hub last opened before the three CLI readers shipped.
         db.lock()
             .execute_batch(
@@ -2797,8 +2599,8 @@ mod tests {
             .unwrap();
         drop(db);
         let db = Store::open(&dir.join("hub.db"), false).unwrap();
-        assert!(db.agent_setup("codex", endpoint).unwrap().snippet == existing);
-        assert!(db.agent_setup("doubao", endpoint).is_err());
+        assert!(db.issue_setup("codex", endpoint, false).unwrap().is_none());
+        assert!(db.issue_setup("doubao", endpoint, false).is_err());
         let local: String = db
             .lock()
             .query_row("SELECT token FROM agents WHERE id='doubao'", [], |r| {
@@ -2807,7 +2609,7 @@ mod tests {
             .unwrap();
         assert!(db.authenticate(&local).is_err());
         for id in ["claude-code", "gemini-cli", "opencode", "workbuddy"] {
-            let setup = db.agent_setup(id, endpoint).unwrap();
+            let setup = db.issue_setup(id, endpoint, false).unwrap().unwrap();
             let cfg: Value = serde_json::from_str(&setup.snippet).unwrap();
             let key = if id == "opencode" {
                 "mcp"
@@ -2849,6 +2651,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn task_grant_is_limited_to_one_agent_and_consumed_on_handoff() -> Result<()> {
+        let db = Store::open(Path::new(":memory:"), false)?;
+        let agents = query_agents(&db.lock())?;
+        let a = agents.iter().find(|a| a.id == "codex").unwrap();
+        let b = agents.iter().find(|a| a.id == "dsh").unwrap();
+        let server = test_server();
+        let task = db.create_task(&CreateTaskRequest {
+            title: "授权的数据".into(),
+            ..Default::default()
+        })?;
+        let other = db.create_task(&CreateTaskRequest {
+            title: "独立事项".into(),
+            ..Default::default()
+        })?;
+        let v = db.task_access(&task.id, &json!({"action":"query"}))?;
+        let report = json!({"task_id":task.id,"status":"doing","progress":65});
+        assert!(db.agent_state(&server, a)?.tasks.is_empty());
+        assert!(db.claim_task(a, &task.id, None).is_err());
+        grant(&db, &task.id, &a.id, "read");
+        assert!(db
+            .task_access(&task.id, &json!({"action":"revoke","version":v["version"]}))
+            .is_err());
+        assert!(db.claim_task(a, &task.id, None).is_err());
+        assert!(db.report_progress(a, &report).is_err());
+        assert!(db
+            .submit_memory(
+                a,
+                &json!({"summary":"条目","related_task_ids":[task.id,other.id]})
+            )
+            .is_err());
+        let accepted = db.submit_memory(a, &json!({"summary":"已核实","task_id":task.id}))?;
+        db.resolve_inbox(&accepted.id, true, None)?;
+        assert_eq!(db.agent_state(&server, a)?.memory_docs.len(), 1);
+        grant(&db, &task.id, &a.id, "claim");
+        let claimed = db.claim_task(a, &task.id, Some("session-a".into()))?;
+        assert_eq!(claimed.driver_agent.as_deref(), Some("codex"));
+        assert!(db.task_access(&task.id, &json!({"action":"query"}))?["agent"].is_null());
+        assert!(db.report_progress(b, &report).is_err());
+        assert!(db.release_task(b, &task.id).is_err());
+        assert!(db.claim_task(b, &task.id, None).is_err());
+        db.report_progress(a, &report)?;
+        grant(&db, &task.id, &b.id, "read");
+        let visible = db.agent_state(&server, b)?;
+        assert!(visible.memory_docs.is_empty() && visible.profile.is_none());
+        assert_eq!(visible.tasks.len(), 1);
+        assert_eq!(visible.tasks[0].progress, 65);
+        assert!(visible.tasks[0].session_ref.is_none());
+        assert!(visible.task_events.is_empty());
+        assert!(db.claim_task(b, &task.id, None).is_err());
+        db.release_task(a, &task.id)?;
+        for agent in [a, b] {
+            assert!(db.agent_state(&server, agent)?.tasks.is_empty());
+        }
+        grant(&db, &task.id, &b.id, "claim");
+        db.revoke_agent(&b.id)?;
+        assert!(db.claim_task(b, &task.id, None).is_err());
+        assert_eq!(db.get_state(&server)?.tasks.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_access_migrates_once_and_can_be_rotated_or_revoked() -> Result<()> {
+        let (db, dir) = test_store();
+        let endpoint = "http://127.0.0.1:1/mcp";
+        let legacy = new_token();
+        db.lock().execute(
+            "UPDATE agents SET token=?1 WHERE id='claude-code'",
+            [&legacy],
+        )?;
+        db.lock().pragma_update(None, "user_version", 0)?;
+        drop(db);
+        let db = Store::open(&dir.join("hub.db"), false)?;
+        let client = "claude-code";
+        assert_eq!(db.authenticate(&legacy)?.id, client);
+        assert!(db.issue_setup(client, endpoint, false)?.is_none());
+        let next = db.issue_setup(client, endpoint, true)?.unwrap();
+        let settings: Value = serde_json::from_str(&next.snippet)?;
+        let auth = settings["mcpServers"]["trellis"]["headers"]["Authorization"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Bearer ")
+            .unwrap();
+        assert!(db.authenticate(&legacy).is_err());
+        assert_eq!(db.authenticate(auth)?.id, client);
+        assert_eq!(
+            db.lock().query_row(
+                "SELECT COUNT(*) FROM agents WHERE token GLOB 'th_*'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        db.revoke_agent(client)?;
+        assert!(db.authenticate(auth).is_err());
+        assert!(db.issue_setup(client, endpoint, false)?.is_some());
+        cleanup(db, dir);
+        Ok(())
+    }
+    fn grant(db: &Store, id: &str, agent: &str, action: &str) {
+        let v = db.task_access(id, &json!({"action":"query"})).unwrap();
+        db.task_access(
+            id,
+            &json!({"action":action,"agent":agent,"version":v["version"]}),
+        )
+        .unwrap();
+    }
     fn test_agent() -> Agent {
         Agent {
             id: "agent-test".into(),
@@ -3033,6 +2942,51 @@ mod tests {
         assert_eq!(dependency.task_id, task_a2.id);
         assert_eq!(dependency.depends_on_task_id, task_a.id);
         cleanup(store, dir);
+    }
+
+    #[test]
+    fn dependency_edits_reject_cycles_and_roll_back_as_a_group() -> Result<()> {
+        let db = Store::open(Path::new(":memory:"), false)?;
+        let make = |title: &str| {
+            db.create_task(&CreateTaskRequest {
+                title: title.into(),
+                ..Default::default()
+            })
+        };
+        let (a, b, c, d) = (make("a")?, make("b")?, make("c")?, make("d")?);
+        db.add_task_dependency(&a.id, &b.id)?;
+        db.add_task_dependency(&a.id, &b.id)?;
+        db.add_task_dependency(&b.id, &c.id)?;
+        assert!(db
+            .add_task_dependency(&c.id, &a.id)
+            .unwrap_err()
+            .to_string()
+            .contains("循环"));
+        let edit = |targets| {
+            db.update_task(
+                &c.id,
+                &UpdateTaskRequest {
+                    depends_on: Some(targets),
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(edit(vec![d.id.clone(), a.id.clone()])
+            .unwrap_err()
+            .to_string()
+            .contains("循环"));
+        let count = || {
+            db.lock()
+                .query_row("SELECT COUNT(*) FROM task_dependencies", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+        };
+        assert_eq!(count()?, 2);
+        edit(vec![d.id.clone(), format!(" {} ", d.id)])?;
+        assert_eq!(count()?, 3);
+        edit(vec![])?;
+        assert_eq!(count()?, 2);
+        Ok(())
     }
 
     #[test]

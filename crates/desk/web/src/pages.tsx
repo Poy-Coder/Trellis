@@ -1,8 +1,10 @@
+import { bytes } from './fileSize'
 import { mac } from './platform'
 import { DesktopOptions } from './desktopOptions'
 import { NextUp, Returns, SignalRow } from './focus'
+import { needsDecision, scopedSignals } from './attention'
 import { clients, supportsMcp } from './clients'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { UpkeepAction, UpkeepOverview } from './upkeep'
 import { TaskStatus } from './taskStatus'
 import { useBoardDrag } from './boardDrag'
@@ -30,6 +32,7 @@ import {
   type Task,
   type Session,
   type Agent,
+  request,
   type Page,
   jobMode,
   jobStatus,
@@ -38,6 +41,7 @@ import {
 import {
   DocRow,
   AlertRow,
+  MirrorLink,
   TaskRow,
   Progress,
   Empty,
@@ -188,13 +192,28 @@ export function Overview() {
 }
 
 function OverviewDetails({ days }: { days: number }) {
-  const { agents, plan, recent, sessions, pinned, go, docs, data, sessionTasks } = useDesk()
+  const {
+    agents,
+    plan,
+    overview: recent,
+    sessions,
+    pinned,
+    go,
+    docs,
+    data,
+    sessionTasks,
+  } = useDesk()
   const [tab, setTab] = useState('all')
   const alerts = plan.waiting.map((g) => g.primary)
-  const activeAgents = agents.filter((a) =>
-    !clients.has(a.id) || a.last_seen || sessions.some((s) => s.agent === a.id) ||
-    docs.some((d) => d.source_id === a.id) || recent.some((t) => t.driver_agent === a.id) ||
-    data.jobs.some((job) => job.agent === a.id) || data.errors.some((e) => e.id === a.id)
+  const activeAgents = agents.filter(
+    (a) =>
+      !clients.has(a.id) ||
+      a.last_seen ||
+      sessions.some((s) => s.agent === a.id) ||
+      docs.some((d) => d.source_id === a.id) ||
+      recent.some((t) => t.driver_agent === a.id) ||
+      data.jobs.some((job) => job.agent === a.id) ||
+      data.errors.some((e) => e.id === a.id),
   )
   const items = sessions.filter(
     (s) =>
@@ -336,40 +355,79 @@ export function AllSessions() {
 export function Attention() {
   const { scope, plan } = useDesk()
   const [tab, setTab] = useState('all')
-  const deferred = plan.later.filter((g) => !scope || g.primary.agent === scope)
-  const items = tab === 'later' ? deferred : plan.waiting.filter(
-    (g) => (!scope || g.primary.agent === scope) && (tab === 'all' || g.alerts.some(a =>
-      a.panel.type === tab || (tab === 'task' && ['job','pause'].includes(a.panel.type)))),
-  )
+  const deferred = scopedSignals(plan.later, scope)
+  const waiting = scopedSignals(plan.waiting, scope)
+  const decisions = waiting.filter(needsDecision)
+  const feedback = plan.feedback.filter((a) => !scope || a.agent === scope)
+  const items =
+    tab === 'later'
+      ? deferred
+      : tab === 'decision'
+        ? decisions
+        : waiting.filter(
+            (g) =>
+              tab === 'all' ||
+              g.alerts.some(
+                (a) =>
+                  a.panel.type === tab ||
+                  (tab === 'task' && ['job', 'pause'].includes(a.panel.type)),
+              ),
+          )
+  const showFeedback = tab === 'feedback'
   return (
     <>
       <Title title="待处理">
         <AgentSelect />
       </Title>
-      <section className="box mainBox">
+      <section className="box mainBox attentionList">
         <div className="filters">
           <Tabs
             active={tab}
             set={setTab}
             items={{
               all: '全部',
+              decision: '等我决定 ' + decisions.length,
+              ...(feedback.length || showFeedback
+                ? { feedback: '等待反馈 ' + feedback.length }
+                : {}),
               task: '任务',
               session: '会话',
               upkeep: '维护复核',
-              ...(tab==='capability'||plan.waiting.some(g=>g.primary.panel.type==='capability')?{capability:'能力复核'}:{}),
+              ...(tab === 'capability' || waiting.some((g) => g.primary.panel.type === 'capability')
+                ? { capability: '能力复核' }
+                : {}),
               inbox: 'Agent 建议',
               ...(deferred.length || tab === 'later' ? { later: '稍后 ' + deferred.length } : {}),
             }}
           />
-          <small>{items.length} 项</small>
+          <small>{showFeedback ? feedback.length : items.length} 项</small>
         </div>
-        {items.map((g) => (
-          <SignalRow key={g.id} group={g} tab={tab} />
-        ))}
-        {!items.length && (
+        {showFeedback ? (
+          <>
+            {feedback.length ? (
+              <p className="feedbackNote">正在等其他人或客户端反馈。这里的记录不计入待处理提醒。</p>
+            ) : (
+              <Empty title="没有等待外部反馈的记录" />
+            )}
+            {feedback.map((a) => (
+              <AlertRow key={a.key} a={a} />
+            ))}
+          </>
+        ) : items.length ? (
+          items.map((g) => <SignalRow key={g.id} group={g} tab={tab} />)
+        ) : tab === 'decision' ? (
+          <Empty success title="没有明确等你回复或决定的事项">
+            {waiting.length
+              ? '还有 ' + waiting.length + ' 项其他提醒，可在「全部」查看。'
+              : '新问题会显示在这里。'}
+          </Empty>
+        ) : (
           <Empty success title={tab === 'later' ? '没有推迟的提醒' : '当前没有待处理事项'}>
-            {tab === 'later' ? '到时间或问题发生变化时，提醒会自动恢复。' :
-                deferred.length ? '有 ' + deferred.length + ' 项已推迟，可在「稍后」恢复。' : '新问题、失败的执行、阻塞和需要验收的任务会自动汇总。'}
+            {tab === 'later'
+              ? '到时间或问题发生变化时，提醒会自动恢复。'
+              : deferred.length
+                ? '有 ' + deferred.length + ' 项已推迟，可在「稍后」恢复。'
+                : '新问题、失败的执行、阻塞和需要验收的任务会自动汇总。'}
           </Empty>
         )}
       </section>
@@ -454,6 +512,7 @@ function Card({ t, drag }: { t: Task; drag: ReturnType<typeof useBoardDrag> }) {
           <time>{age(t.updated_at)}</time>
         </div>
       </button>
+      <MirrorLink t={t} />
       <div className="cardLinks">
         {n > 0 && (
           <button className="textBtn" onClick={jump}>
@@ -487,13 +546,25 @@ function Card({ t, drag }: { t: Task; drag: ReturnType<typeof useBoardDrag> }) {
   )
 }
 export function Board() {
-  const { scope, open, agentName, recent, h, inAgent, taskMatch, jobs, hidden, mark, busy } =
-    useDesk()
+  const {
+    scope,
+    open,
+    agentName,
+    recent,
+    overview,
+    h,
+    inAgent,
+    taskMatch,
+    jobs,
+    hidden,
+    mark,
+    busy,
+  } = useDesk()
   const [view, setView] = useState('all')
   const native = jobs.filter((j) => !scope || j.agent === scope)
   const [q, setQ] = useState(''),
     [project, setProject] = useState('')
-  const matched = recent.filter((t) => inAgent(t, scope) && taskMatch(t, q))
+  const matched = (scope ? recent : overview).filter((t) => inAgent(t, scope) && taskMatch(t, q))
   const plans = native.filter((j) => matches(q, j.name, j.workspace, j.id, agentName(j.agent)))
   const items = matched.filter(
     (t) =>
@@ -567,7 +638,7 @@ export function Board() {
         {project && <UpkeepAction link={{ kind: 'project', id: project, agent: '' }} />}
         {hasTasks && view === 'all' && !project && choices.length > 0 && (
           <button className="textBtn" onClick={() => setView('unsure')}>
-            {choices.length} 条请求缺少明确状态，去确认 <ArrowRight size={14} />
+            {choices.length} 条请求暂无进度依据，查看记录 <ArrowRight size={14} />
           </button>
         )}
       </div>
@@ -668,6 +739,179 @@ export function Board() {
     </>
   )
 }
+type SnapshotSettings = {
+  auto_scan: boolean
+  auto_prune: boolean
+  auto_dedup: boolean
+  days: number
+  revision: string
+}
+type SnapshotInfo = {
+  policy: SnapshotSettings
+  selection: string
+  eligible: number
+  removed: number
+  stats: {
+    snapshots: number
+    bodies: number
+    stored_bytes: number
+    saved_bytes: number
+    deduplicated: number
+    reusable_bytes: number
+  }
+}
+function SnapshotPolicy() {
+  const { toast } = useDesk()
+  const [saved, setSaved] = useState<SnapshotInfo>()
+  const [draft, setDraft] = useState<SnapshotSettings>()
+  const [pending, setPending] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const [confirm, setConfirm] = useState(false)
+  const change = async (action: 'query' | 'save' | 'purge') => {
+    if (pending) return
+    setPending(true)
+    try {
+      const info = await request<SnapshotInfo>('memory-policy', {
+        action,
+        ...draft,
+        selection: saved?.selection,
+        confirmed: action === 'purge' && confirm,
+      })
+      setDraft(info.policy)
+      setSaved(info)
+      setFailed(false)
+      if (action === 'purge') toast('已清理 ' + info.removed + ' 份旧快照，最新版已保留')
+      if (action === 'save') toast('已保存记忆设置')
+    } catch {
+      setFailed(true)
+    } finally {
+      setConfirm(false)
+      setPending(false)
+    }
+  }
+  useEffect(() => {
+    void change('query')
+  }, [])
+  if (failed)
+    return (
+      <div className="filters" role="alert">
+        无法读取或更新快照设置，请在桌面端重新核对。
+        <button className="btn" disabled={pending} onClick={() => change('query')}>
+          重试
+        </button>
+      </div>
+    )
+  if (!saved || !draft) return <p className="filters">正在读取快照设置…</p>
+  const changed = JSON.stringify(draft) !== JSON.stringify(saved.policy)
+  const update = (patch: Partial<SnapshotSettings>) => {
+    setDraft({ ...draft, ...patch })
+    setConfirm(false)
+  }
+  const { stats } = saved
+  return (
+    <details className="snapshotSettings">
+      <summary>
+        快照与清理　
+        <small>
+          自动去重{saved.policy.auto_dedup ? '已开启' : '已关闭'} · 自动采集
+          {saved.policy.auto_scan ? '已开启' : '已关闭'}
+          {saved.policy.auto_prune ? ' · 定期清理已开启' : ''}
+        </small>
+      </summary>
+      <fieldset disabled={pending}>
+        <label>
+          <input
+            type="checkbox"
+            checked={draft.auto_dedup}
+            onChange={(e) => update({ auto_dedup: e.target.checked })}
+          />
+          自动清理连续重复的快照
+        </label>
+        <p>
+          只合并同一来源、同一路径且正文和记录信息一致的相邻版本。跨项目共享相同正文，保留各自的历史和关联。
+        </p>
+        <p>
+          累计清理 {stats.deduplicated} 份重复记录。当前 {stats.snapshots} 份快照保存了{' '}
+          {stats.bodies} 份正文， 共占 {bytes(stats.stored_bytes, 'binary')}，共享正文节省了{' '}
+          {bytes(stats.saved_bytes, 'binary')}。
+        </p>
+        <p>
+          Hub 数据库内有 {bytes(stats.reusable_bytes, 'binary')}{' '}
+          可供新数据复用。清理后数据库文件可能不会立即缩小。
+        </p>
+        <label>
+          <input
+            type="checkbox"
+            checked={draft.auto_scan}
+            onChange={(e) => update({ auto_scan: e.target.checked })}
+          />
+          复盘时自动采集 MyAgents 和 Codex 记忆
+        </label>
+        <p>
+          采集会将过滤后的正文保存在本机。可能遗漏敏感内容，请在分享前核对。关闭后仍可手动采集，已保存的记忆会保留。
+        </p>
+        <label>
+          <input
+            type="checkbox"
+            checked={draft.auto_prune}
+            onChange={(e) => update({ auto_prune: e.target.checked })}
+          />
+          自动清理过期的不同版本
+        </label>
+        <label>
+          历史保留期
+          <select
+            aria-label="历史保留期"
+            value={draft.days}
+            onChange={(e) => update({ days: Number(e.target.value) })}
+          >
+            {[30, 90, 180, 365].map((n) => (
+              <option key={n} value={n}>
+                {n} 天
+              </option>
+            ))}
+          </select>
+        </label>
+        <p>
+          清理会永久删除超出保留期或最近 10
+          份以外的旧快照。每份记忆的最新版始终保留，原文件不受影响。
+        </p>
+        <div>
+          {changed ? (
+            <>
+              <button className="btn primary" onClick={() => change('save')}>
+                保存设置
+              </button>
+              <button className="btn" onClick={() => update(saved.policy)}>
+                取消修改
+              </button>
+            </>
+          ) : confirm ? (
+            <>
+              <span role="alert">确定永久删除 {saved.eligible} 份旧快照？</span>
+              <button className="btn" onClick={() => change('purge')}>
+                确认删除
+              </button>
+              <button className="btn" onClick={() => setConfirm(false)}>
+                取消
+              </button>
+            </>
+          ) : (
+            <>
+              <button className="btn" disabled={!saved.eligible} onClick={() => setConfirm(true)}>
+                清理旧快照（{saved.eligible}）
+              </button>
+              <button className="btn" onClick={() => change('query')}>
+                重新统计
+              </button>
+            </>
+          )}
+        </div>
+      </fieldset>
+    </details>
+  )
+}
+
 export function Library() {
   const { scope, docs, agentName, docMatch, open, h, busy, save } = useDesk()
   const [q, setQ] = useState(''),
@@ -696,6 +940,7 @@ export function Library() {
       </Title>
       <AgentNav />
       <section className="box mainBox">
+        {!h.server.demo && <SnapshotPolicy />}
         <div className="filters">
           <Tabs
             active={tab}
@@ -747,17 +992,31 @@ export function Settings() {
               <div className="grow">
                 <strong>{a.name}</strong>
                 <p>
-                  {error?.error || (a.kind === 'mapped' ? '自定义只读映射' :
-                    a.kind === 'feed' ? '本地 JSON 文件' :
-                    h.server.demo ? '演示数据' : native?.summary || '本地来源')}
+                  {error?.error ||
+                    (a.kind === 'mapped'
+                      ? '自定义只读映射'
+                      : a.kind === 'feed'
+                        ? '本地 JSON 文件'
+                        : h.server.demo
+                          ? '演示数据'
+                          : native?.summary || '本地来源')}
                 </p>
               </div>
               <span>{threads} 个会话</span>
               <span>{memories} 条记忆</span>
-              <State state={error ? 'failed' : empty ? 'unknown' : 'done'}
-                label={error ? '读取异常' : empty ? '暂无记录' : '可读取'} />
-              {native && <button className="btn" aria-label={a.name + ' 接入说明'}
-                onClick={() => open({type:'connect', agent:a.id})}>接入说明</button>}
+              <State
+                state={error ? 'failed' : empty ? 'unknown' : 'done'}
+                label={error ? '读取异常' : empty ? '暂无记录' : '可读取'}
+              />
+              {native && (
+                <button
+                  className="btn"
+                  aria-label={a.name + ' 接入说明'}
+                  onClick={() => open({ type: 'connect', agent: a.id })}
+                >
+                  接入说明
+                </button>
+              )}
             </div>
           )
         })}
@@ -805,8 +1064,8 @@ export function Settings() {
         </p>
         <p>
           已配置 Trellis MCP 的 Agent 可通过 claim_task 和 report_progress 传入
-          session_ref，把会话与任务关联。原始记忆由 Hub
-          在启动或手动采集时读取，手写记忆仅保存在中枢。
+          session_ref，把会话与任务关联。任务在交接时授权，认领后才能上报进度。 Hub
+          默认只在手动采集时保存经过过滤的记忆。可在记忆库调整采集和清理设置。
         </p>
         <div className="codeLine">
           <code>{h.server.endpoint}</code>
@@ -818,12 +1077,14 @@ export function Settings() {
             <Clipboard size={16} />
           </button>
         </div>
-        {h.agents.filter((a) => supportsMcp(a.id)).map((a) => (
-          <div className="line" key={a.id}>
-            <span>{a.name}</span>
-            <span>最近 MCP 连接　{time(a.last_seen)}</span>
-          </div>
-        ))}
+        {h.agents
+          .filter((a) => supportsMcp(a.id))
+          .map((a) => (
+            <div className="line" key={a.id}>
+              <span>{a.name}</span>
+              <span>最近 MCP 连接　{time(a.last_seen)}</span>
+            </div>
+          ))}
       </section>
     </>
   )
