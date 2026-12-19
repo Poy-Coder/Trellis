@@ -1,30 +1,47 @@
-<p align="center"><img src="crates/desk/icon.png" width="78" alt=""></p>
+<p align="center"><img src="crates/desk/icon.png" width="72" alt=""></p>
 
 <h1 align="center">Trellis</h1>
 
-<p align="center"><strong>把散在不同 AI 会话里的任务、进度和文件放到同一个桌面。</strong></p>
-
-<p align="center">
-  <a href="https://github.com/Poy-Coder/Trellis/releases/latest"><img alt="下载 Windows 和 macOS 版" src="https://img.shields.io/github/v/release/Poy-Coder/Trellis?label=Windows%20%2B%20macOS&color=635bdf"></a>
-  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-178260"></a>
-  <a href="docs/BUILD.md"><img alt="Rust and TypeScript" src="https://img.shields.io/badge/Rust%20%2B%20TypeScript-2d3955"></a>
-</p>
+<p align="center"><strong>让分散在不同 AI 中的工作保持连续。</strong></p>
 
 <p align="center">
   <a href="https://github.com/Poy-Coder/Trellis/releases/latest">下载 Windows 和 macOS 版</a> ·
+  <a href="AGENTS.md">给 Agent 的速读版</a> ·
   <a href="docs/DESKTOP.md">使用手册</a> ·
   <a href="docs/INTEGRATION.md">接入 Agent</a> ·
-  <a href="docs/BUILD.md">从源码构建</a> ·
   <a href="README.en.md">English</a>
 </p>
 
-你让一个 Agent 写文章，另一个做月报，还让第三个长期维护个人网站。几天后，哪份稿子在等你确认？报表放在哪个目录？网站上次检查是什么时候？
+**一个月前的任务，你可能已经忘了。Trellis 还记得。**
 
-Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处理」就能查看需要你介入的事项，再从任务回到对应会话、记忆或文件。日常整理可以离线使用，无需先配置模型。
+上个月，你和 Claude Code 定了预算口径，又让 Codex 做了表。今天客户来催，你只记得一句「上次好像改过」。
 
-[项目跟进](docs/FOCUS.md#项目跟进)把不同会话中的任务、决定和未落实的约定放在一起，需要确认、复查或核对交付时会提醒你。切换工作前可以记下决定，回来后打开「接续简报」查看变化和下一步。
+打开 Trellis，从项目里找回当时的决定、改过的文件和没做完的事。原来，**保留原币种**早就定了，**验收清单**还没交。换一个 Agent，也能带着这两条接着做。等到预算超了、必须取舍时，再带着方案来找你。
 
-![Trellis 工作总览，使用演示数据](docs/screenshots/desk-overview.png)
+Trellis 是一个本地优先的人机协作工作台。**人做人的工作，Agent 做 Agent 的工作。** 人定方向、做取舍、验收结果，Agent 查证、执行、自检。你可以暂时放下一件事，不必一直把它记在脑子里。
+
+## 今天，Trellis 能做什么？
+
+| 你想少操的心 | Trellis 能帮上的忙 |
+| --- | --- |
+| 追进度、找文件 | 从 Codex、Claude Code 等 **8 种客户端**只读汇总本机记录。按[项目](docs/FOCUS.md#项目跟进)查看决定、未落实的约定和进展，回到原会话找交付文件。日常整理无需模型。 |
+| 反复确认 | 把「等我决定」和「等待反馈」分开。能核实的重复提醒合并显示，执行失败和计划受阻仍然可查。 |
+| 重讲背景 | 把决定和下一步写进[交接工单](docs/DESKTOP.md#用交接工单换-agent)。接入同一 Hub 的 Agent 可用 [MCP](docs/INTEGRATION.md#按任务取回上下文) 查授权任务和自己可见的已采纳记忆。上报 `done` 后仍由人验收。 |
+| 从头找工具 | 有明确成功记录时，可按同类已完成任务[推荐技能或插件](docs/AGENT_CAPABILITIES.md#找回以前用过的能力)。换客户端后，按接手方实际可用的能力推荐。 |
+
+> **一次真实回放**　我们用同一份工作区记录（6 个来源、527 个会话）对比[提醒和折叠规则](docs/FOCUS.md#哪些信息值得占用注意力)调整前后的变化。「继续工作」默认展开的待确认卡片从 **21 张减到 15 张**。3 张重复记录被合并，另 3 张可以展开查看，66 条手动标记全部保留。这次测的是页面上要看多少张卡片，实际节省的精力还需长期验证。
+
+![演示工作区里，预算口径已经确定，验收清单仍待提交](docs/screenshots/desk-project-thread.png)
+
+## 我们的终极目标
+
+**让人用更少的精力，和 Agent 一起把事情做得更好。**
+
+一件事可以隔一个月再做，也可以换好几个 AI 来做。只要记录还在，你就能找到上次停在哪里、为什么这么做、下一步该做什么。
+
+**新来的 Agent，也应该少踩一次同样的坑。** 比如核对预算时，先按币种核对小计，再查汇率和舍入差异。这样的做法，只有反复验证能明显省时或减少返工，才值得传给做同类工作的 Agent。各自的私人记忆仍然分开。
+
+Trellis 还在成长。它能找回用过的工具，也能让 Agent 按共同的协作规则先查再问。它还不能自动判断哪套做法更有效，再把它教给新 Agent。本机记录不全时，也可能漏掉进展或关联错任务。
 
 ## 下载与试用
 
@@ -36,6 +53,15 @@ Trellis 是一个本地优先的 Windows 和 macOS 工作台。打开「待处�
 | Windows x64 便携版 | [Trellis-v0.14.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-windows-x64.zip) |
 | Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.14.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-macos-arm64.zip) |
 | Intel Mac，macOS 14 或更新 | [Trellis-v0.14.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-macos-x86_64.zip) |
+
+**先试试交接。** Windows 在程序目录运行 `.\Trellis.exe --demo`，macOS 运行 `open -a Trellis --args --demo`。打开「任务看板」，点一条任务，选择「生成交接工单」。演示模式跳过真实客户端扫描。
+
+**升级前**　工作台与 Hub 请成套更新。Windows 可用安装包选择旧目录原地升级。Windows 版未签名，Mac 版未经过 Apple 公证，请先核对校验值。[安装与恢复](docs/DESKTOP.md#安装与升级)
+
+> **首次正式启动前请注意**　工作台会读取支持的本机会话索引和部分消息，Hub 默认关闭自动采集。手动采集或开启自动采集后，过滤过的记忆快照保存在 `data/` 中。旧快照及备份可能含原文。请在可信的个人电脑上使用，避免把该目录放在共享盘或提交到 Git。详见[数据与隐私](SECURITY.md)。
+
+<details>
+<summary>Windows 和 macOS 安装、升级与切换演示模式</summary>
 
 **Windows 升级不用先删旧版。** 下载区有 `-setup.exe` 时，双击它，核对旧版所在文件夹，保存工作后点「升级并打开」。以前用 ZIP 解压的版本也可以原地升级。没有自动找到时，点「选择文件夹」，选择原来的 `Trellis.exe` 所在目录。原来的任务、设置和快捷方式会保留。[了解备份与恢复](docs/DESKTOP.md#安装与升级)
 
@@ -56,35 +82,14 @@ v0.12.0 及更早版本的 Windows 下载只提供 ZIP。手动升级请退出�
 
 安装时可以选择添加桌面或开始菜单快捷方式。使用便携包时，可在首次进入正式工作总览时选择。稍后也能在「接入设置」中创建，或[查看本机运行记录](docs/DESKTOP.md#排查意外退出)。
 
-> **首次正式启动前请注意**　工作台会读取支持的本机会话索引和部分消息，Hub 会在 `data/` 中保存采集到的记忆原文。请在可信的个人电脑上使用，避免把该目录放在共享盘或提交到 Git。详见[数据与隐私](SECURITY.md)。
-
-## 按工作场景使用
-
-| 你想知道 | 去哪里看 |
-| --- | --- |
-| 上次写到哪了？ | 在「继续工作」查看暂存备注、下次继续日期和产物。到期后「待处理」会提醒你。 |
-| 不同会话里还有什么没做？ | 打开「项目跟进」，或问管理助手“哪些约定还没落实”。在接续简报里记下决定和下一步，后续可回到原文核对。 |
-| 哪些旧任务还要继续？ | 「继续工作 → 自动接续」汇总会话和项目记忆里明确的下一步。工作台会[定期复盘](docs/DESKTOP.md#自动复盘)，有明确完成依据时自动更新本地进度，保留手动标记。 |
-| 怎样快速改状态？ | 在「任务看板」把卡片拖到目标列或顶部状态区，也可以点状态标签选择。按 `Esc` 取消拖动。自动识别的任务可在手动标记后 8 秒内点「撤销」。 |
-| 同一会话里交代的三件事都做完了吗？ | 「任务看板」分开显示会话任务、中枢任务、客户端计划和待确认请求。完成一轮对话不会自动判定所有工作完成。 |
-| 哪些项目需要长期维护？ | 「长期维护」根据多次修复、迭代和发布记录推荐项目。纳入后自动关联新任务、会话、记忆和产物，单次交付完成后仍可持续跟进。 |
-| 交给另一位 Agent，需要复制整段聊天吗？ | 「交接工单」生成可编辑的精简文本。接入同一 Hub 的 Agent 还可用 MCP 短指令按需取回上下文。 |
-| 上次用过哪个技能？插件该不该更新？ | [技能与插件](docs/AGENT_CAPABILITIES.md)按用途找回能力、查看调用依据和上下文影响。点「派发」把更新、清理或优化交给原 Agent，再核对回报。 |
-| 文档、脚本和日志落在哪了？ | 「产物与清理」按会话展开文件，核对占用和保留建议，可[派回原会话或 Agent 核对](docs/DESKTOP.md#把产物交给原会话或-agent)，实际清理需另行授权。 |
-| 哪些任务还在等我？ | 「管理助手」支持本机查询，结果可点回来源。任务变更需要确认，交接内容由你决定何时发给谁。 |
-
-![长期维护中的网站、服务、进程和待确认建议，使用演示数据](docs/screenshots/desk-upkeep.png)
-
-<details>
-<summary>查看更多界面，包括任务看板、继续工作和交接工单</summary>
-
-![任务看板](docs/screenshots/desk-board.png)
-![继续工作](docs/screenshots/desk-resume.png)
-![交接工单](docs/screenshots/desk-handoff.png)
-
 </details>
 
 ## 支持哪些 Agent
+
+MyAgents、DeepSeek Harness（DSH）、Codex、Claude Code、Gemini CLI、OpenCode、WorkBuddy 和豆包工作均可只读接入。查看本机记录无需 MCP。其他客户端可以[映射本地文件](docs/DESKTOP.md#用接入助手添加其他客户端)或用 [JSON 上报](docs/SESSION_FEED.md)。
+
+<details>
+<summary>每个客户端能读什么、怎么回到原会话</summary>
 
 | 来源 | 接入方式 | 返回原会话 |
 | --- | --- | --- |
@@ -105,6 +110,32 @@ macOS 上，Codex 和 WorkBuddy 可请求打开原会话，MyAgents、DSH 和豆
 
 自动识别有读取范围限制。没有本地副本的对话、长会话中未被抽取的片段和含糊指令可能遗漏。原会话定位受客户端版本和系统设置影响。长期维护汇总本机记录，不会连接服务器执行巡检。
 
+</details>
+
+## 常用入口
+
+- [项目跟进和提醒](docs/FOCUS.md) · [历史复盘](docs/DESKTOP.md#自动复盘) · [长期维护](docs/DESKTOP.md#单独跟进长期维护)
+- [技能与插件](docs/AGENT_CAPABILITIES.md) · [产物与清理](docs/DESKTOP.md#把产物交给原会话或-agent) · [记忆快照与清理](docs/DESKTOP.md#快照与清理)
+
+<details>
+<summary>查看工作总览、任务看板、继续工作和交接工单</summary>
+
+![工作总览](docs/screenshots/desk-overview.png)
+![任务看板](docs/screenshots/desk-board.png)
+![继续工作](docs/screenshots/desk-resume.png)
+![交接工单](docs/screenshots/desk-handoff.png)
+
+</details>
+
+## 面向开发者
+
+桌面端采用 Rust、winit、WebView2 或 WKWebView、React 和 TypeScript。`hubd` 提供本机 HTTP 与 MCP 服务，使用 SQLite 保存数据。在「管理助手 → 模型配置」添加和切换模型。Hub 核对服务地址、模型版本和授权后，问题和所选范围的工具查询结果会发送给该服务。升级旧共享配置时需重新填写密钥并授权。在「接入设置 → 接入说明」复制对应客户端的 MCP 配置。
+
+- [构建与测试](docs/BUILD.md) · [接入指南](docs/INTEGRATION.md) · [上报字段](docs/SESSION_FEED.md)
+- [贡献指南](CONTRIBUTING.md) · [发布记录](CHANGELOG.md)
+
+Trellis 按 [MIT 协议](LICENSE)开源。[第三方依赖](THIRD_PARTY_NOTICES.md)沿用各自许可证。Trellis 是独立项目，与所列客户端的开发方没有隶属关系。
+
 ## 联系作者
 
 欢迎分享你使用 Trellis 的场景。合作交流或不方便公开的反馈，可以通过以下方式联系我。
@@ -113,12 +144,3 @@ macOS 上，Codex 和 WorkBuddy 可请求打开原会话，MyAgents、DSH 和豆
 - **微信**　`PrimeY111`。添加微信时请备注来源，例如「GitHub · Trellis」。
 
 使用问题和功能建议请提交到 [GitHub Issues](https://github.com/Poy-Coder/Trellis/issues)，方便大家跟进处理进度。涉及隐私或安全时，请先阅读[反馈说明](SECURITY.md#负责任地报告问题)。
-
-## 面向开发者
-
-桌面端采用 Rust、winit、WebView2 或 WKWebView、React 和 TypeScript。`hubd` 提供本机 HTTP 与 MCP 服务，使用 SQLite 保存数据。在「管理助手 → 模型配置」添加和切换模型。首次授权后，问题和所选范围的工具查询结果会自动发送给该服务。在「接入设置 → 接入说明」复制对应客户端的 MCP 配置。
-
-- [构建与测试](docs/BUILD.md) · [接入指南](docs/INTEGRATION.md) · [上报字段](docs/SESSION_FEED.md)
-- [贡献指南](CONTRIBUTING.md) · [发布记录](CHANGELOG.md)
-
-Trellis 按 [MIT 协议](LICENSE)开源。[第三方依赖](THIRD_PARTY_NOTICES.md)沿用各自许可证。Trellis 是独立项目，与所列客户端的开发方没有隶属关系。
