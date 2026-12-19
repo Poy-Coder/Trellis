@@ -41,14 +41,14 @@ Trellis is still growing. Today it can surface tools used in the past and tell a
 
 ## Download and try the demo
 
-[Trellis v0.15.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.15.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.15.0/SHA256SUMS.txt).
+[Trellis v0.16.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.16.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/SHA256SUMS.txt).
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 installer, recommended | [Trellis-v0.15.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.15.0/Trellis-v0.15.0-windows-x64-setup.exe) |
-| Windows x64 portable | [Trellis-v0.15.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.15.0/Trellis-v0.15.0-windows-x64.zip) |
-| Apple Silicon, macOS 14 or later | [Trellis-v0.15.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.15.0/Trellis-v0.15.0-macos-arm64.zip) |
-| Intel, macOS 14 or later | [Trellis-v0.15.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.15.0/Trellis-v0.15.0-macos-x86_64.zip) |
+| Windows x64 installer, recommended | [Trellis-v0.16.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/Trellis-v0.16.0-windows-x64-setup.exe) |
+| Windows x64 portable | [Trellis-v0.16.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/Trellis-v0.16.0-windows-x64.zip) |
+| Apple Silicon, macOS 14 or later | [Trellis-v0.16.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/Trellis-v0.16.0-macos-arm64.zip) |
+| Intel, macOS 14 or later | [Trellis-v0.16.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.16.0/Trellis-v0.16.0-macos-x86_64.zip) |
 
 **Try a handoff.** Run `.\Trellis.exe --demo` in the application folder on Windows or `open -a Trellis --args --demo` on macOS. Open 任务看板, choose a task and select 生成交接工单. Demo mode skips real client data.
 
