@@ -99,8 +99,15 @@ def exercise(page, sample, url, shots):
     assert sample.first("report_progress", record)["work_method"]["awaiting_acceptance"]
     assert sample.first("report_progress", record)["work_method"]["duplicate"]
     assert card()["wins"] == 0
+    click("刷新记录")
+    expect(row).to_contain_text("1 项待验收")
+    click("移除")
+    expect(row.get_by_role("button", name="确认移除")).to_be_visible()
     sample.accept(task)
     assert card()["wins"] == 1
+    click("刷新记录")
+    expect(row).to_contain_text("1 项达标")
+    expect(row.get_by_role("button", name="确认移除")).to_have_count(0)
     second = sample.task("二季度")
     assert sample.first("claim_task", {"task_id": second})["work_method"] == offer
     record["task_id"] = second
@@ -217,10 +224,37 @@ def exercise(page, sample, url, shots):
     click("在其他项目试用")
     row.get_by_label("中枢项目").select_option("p-trellis")
     row.get_by_label("试用客户端").select_option("workbuddy")
+    draft = row.locator(".wmForm")
+    draft.get_by_label("方法名称").fill("先核对币种，再逐笔查重")
+    draft.get_by_label("对比指标").select_option("seconds")
+    click("刷新记录")
+    expect(draft.get_by_role("status")).to_have_count(0)
+    update = sample.task("跨项目试用期间", "workbuddy")
+    origin = sample.second("claim_task", {"task_id": update})["work_method"]
+    sample.second("report_progress", {
+        "task_id": update, "status": "done", "summary": "核对通过",
+        "work_method": {
+            "id": origin["id"], "round": origin["round"],
+            "baseline": 2, "actual": 1, "checked": True,
+        },
+    })
+    expect(row).to_contain_text("1 项待验收", timeout=10000)
+    expect(draft).to_be_visible()
+    expect(draft.get_by_role("status")).to_contain_text("原方法已有更新")
+    sample.accept(update)
+    click("刷新记录")
+    expect(row).to_contain_text("1 项达标")
+    expect(draft.get_by_label("中枢项目")).to_have_value("p-trellis")
+    expect(draft.get_by_label("试用客户端")).to_have_value("workbuddy")
+    expect(draft.get_by_label("方法名称")).to_have_value("先核对币种，再逐笔查重")
+    expect(draft.get_by_label("对比指标")).to_have_value("seconds")
+    capture("trial-draft")
     click("保存试用")
     expect(row).to_have_count(2)
     scope = sample.manage()
     assert len(scope["reviews"]) == 1 and card()["project"] == "p-trellis"
+    assert card()["recipe"]["title"] == "先核对币种，再逐笔查重"
+    assert card()["recipe"]["metric"] == "seconds"
     assert card()["samples"] == [] and card()["mode"] == "trial"
     assert card()["id"] != scope["reviews"][0]["method"]
     assert sample.packet(alt)["work_method"]["id"] == card()["id"]

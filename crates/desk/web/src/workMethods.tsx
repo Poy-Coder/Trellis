@@ -100,7 +100,8 @@ function TrialForm({
 }) {
   const d = useDesk()
   const agents = d.h.agents.filter((a) => supportsMcp(a.id) && a.id === a.kind)
-  const initial = source?.recipe ?? review?.response?.proposal ?? (seed ? example : undefined)
+  const [original] = useState(source)
+  const initial = original?.recipe ?? review?.response?.proposal ?? (seed ? example : undefined)
   return (
     <form
       className="box wmBlock wmForm"
@@ -134,6 +135,9 @@ function TrialForm({
         <p>
           只复制下面的做法，不复制原项目的摘录、试用结果或共享状态。请按新场景调整任务词和核验条件。
         </p>
+      )}
+      {source && source.version !== original?.version && (
+        <p role="status">原方法已有更新，已保留你的输入。请核对上方最新记录后再保存。</p>
       )}
       {review && (
         <p>只有下方的方法会提供给试用端。原始摘录和提炼理由留在本机，试用成绩从零开始。</p>
@@ -282,7 +286,12 @@ function Method({
   busy: boolean
 }) {
   const d = useDesk()
-  const [confirm, setConfirm] = useState<'share' | 'remove' | 'retry' | null>(null)
+  type Action = 'share' | 'remove' | 'retry'
+  const [decision, setDecision] = useState<{ action: Action; version: string }>()
+  // An open draft survives new evidence, but a confirmation only covers the reviewed version.
+  const confirm = decision?.version === c.version ? decision.action : null
+  const setConfirm = (action: Action | null) =>
+    setDecision(action ? { action, version: c.version } : undefined)
   const [copying, setCopying] = useState(false)
   const confirmArea = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -720,7 +729,7 @@ export function WorkMethods() {
       {on &&
         sorted.map((card) => (
           <Method
-            key={card.id + card.version}
+            key={card.id}
             card={card}
             review={reviews.find((r) => r.method === card.id)}
             required={p.required}
