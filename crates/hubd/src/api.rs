@@ -28,6 +28,10 @@ pub fn router(ctx: AppCtx) -> Router {
         .route("/api/health", get(health))
         .route("/api/state", get(get_state))
         .route("/api/capability-orders", post(capability_order))
+        .route(
+            "/api/work-methods",
+            post(work_methods).layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
+        )
         .route("/api/tasks", post(create_task))
         .route("/api/tasks/{id}", post(update_task).delete(delete_task))
         .route("/api/branches", post(create_branch))
@@ -117,6 +121,17 @@ async fn get_state(
         capability_orders,
         work_orders,
     }))
+}
+
+async fn work_methods(
+    State(ctx): State<AppCtx>,
+    axum::Extension(desktop): axum::Extension<crate::gateway::DesktopRequest>,
+    Json(request): Json<Value>,
+) -> ApiResult<Value> {
+    ctx.store
+        .verified_methods(desktop, &request)
+        .map(Json)
+        .map_err(api_error)
 }
 
 async fn capability_order(

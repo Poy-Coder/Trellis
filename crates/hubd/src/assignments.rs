@@ -39,7 +39,16 @@ pub(crate) enum Goal {
     Artifacts {
         files: Vec<File>,
         checked_at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        purpose: Option<DocumentPurpose>,
     },
+}
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DocumentPurpose {
+    Trace,
+    Archive,
+    Discard,
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
@@ -92,7 +101,11 @@ impl Job {
                     "交接只接受简短目标和限制"
                 )
             }
-            Goal::Artifacts { files, checked_at } => {
+            Goal::Artifacts {
+                files,
+                checked_at,
+                purpose,
+            } => {
                 ensure!(
                     (1..=16).contains(&files.len())
                         && chrono::DateTime::parse_from_rfc3339(checked_at).is_ok(),
@@ -106,6 +119,8 @@ impl Job {
                             && f.id[5..].bytes().all(|b| b.is_ascii_hexdigit())
                             && ids.insert(&f.id)
                             && display(&f.name, 120)
+                            && (purpose.is_none()
+                                || trellis_local::documents::extension(&f.name).is_some())
                             && (f.stamp.is_empty() || digest(&f.stamp))
                             && chrono::DateTime::parse_from_rfc3339(&f.modified_at).is_ok(),
                         "产物清单包含重复或无效的引用"
@@ -140,7 +155,11 @@ impl Job {
                     .join("，");
                 format!("{base}请回到原工作「{}」，核对「{}」。本轮差异「{}」。保留条件「{constraints}」。只核对本轮证据、剩余步骤与验收条件，回报可验证结果和未结项。不得自行发布、删除、对外发送或替用户验收。",quoted(&self.name),quoted(stage),quoted(difference))
             }
-            Goal::Artifacts { files, checked_at } => {
+            Goal::Artifacts {
+                files,
+                checked_at,
+                purpose,
+            } => {
                 let list = files
                     .iter()
                     .filter(|f| {
@@ -164,6 +183,14 @@ impl Job {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
+                if let Some(purpose) = purpose {
+                    let request=match purpose {
+                        DocumentPurpose::Trace=>"查明用途。说明每份为何生成、是否交付或仍被引用，给出保留或清理建议。",
+                        DocumentPurpose::Archive=>"整理归档。逐份核对差异、留存要求和引用关系，提出可恢复的归档方案。",
+                        DocumentPurpose::Discard=>"申请删除所选版本。先确认另有可用的保留版，查清独有修改、交付和留存要求。获原端授权后优先移入回收站，保留恢复办法。",
+                    };
+                    return format!("{base}请核对 {checked_at} 的文档版本。用户选择{request}文件名、大小和新旧顺序不能证明冗余。核实任务是否已结束，默认保留原件、唯一内容、交付件、在用、多人共用和无法确认的文件。本单不授予删除、移动、改写权限，实际变更须在原端另获本人明确授权。仅处理列出的引用，在 outcomes 逐项回报 handled（已核对，注明实际处置）、kept（保留）、failed（失败）或 unknown（未核实），附简短理由。\n{list}");
+                }
                 format!("{base}请在原会话核对 {checked_at} 的清单。清理候选先说明用途、留存风险与处理方案，只有原端另获本人明确授权才能处理。此单不授予删除、移动、改写权限。保留共享、唯一、备份、在用及无法确认的文件，不扩大范围。按引用逐项在 outcomes 里回报 handled（核对完成）、kept（保留）、failed（失败）、unknown（未核实），注明依据。未列出的项目不重复处理。\n{list}")
             }
         }

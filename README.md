@@ -45,14 +45,14 @@ Trellis 还在成长。它能找回用过的工具，也能让 Agent 按共同�
 
 ## 下载与试用
 
-[Trellis v0.14.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.14.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/SHA256SUMS.txt) 核对文件。
+[Trellis v0.15.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.15.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.15.0/SHA256SUMS.txt) 核对文件。
 
 | 电脑 | 下载文件 |
 | --- | --- |
-| Windows x64 安装与升级，推荐 | [Trellis-v0.14.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-windows-x64-setup.exe) |
-| Windows x64 便携版 | [Trellis-v0.14.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-windows-x64.zip) |
-| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.14.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-macos-arm64.zip) |
-| Intel Mac，macOS 14 或更新 | [Trellis-v0.14.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.14.0/Trellis-v0.14.0-macos-x86_64.zip) |
+| Windows x64 安装与升级，推荐 | [Trellis-v0.15.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.15.0/Trellis-v0.15.0-windows-x64-setup.exe) |
+| Windows x64 便携版 | [Trellis-v0.15.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.15.0/Trellis-v0.15.0-windows-x64.zip) |
+| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.15.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.15.0/Trellis-v0.15.0-macos-arm64.zip) |
+| Intel Mac，macOS 14 或更新 | [Trellis-v0.15.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.15.0/Trellis-v0.15.0-macos-x86_64.zip) |
 
 **先试试交接。** Windows 在程序目录运行 `.\Trellis.exe --demo`，macOS 运行 `open -a Trellis --args --demo`。打开「任务看板」，点一条任务，选择「生成交接工单」。演示模式跳过真实客户端扫描。
 
@@ -114,6 +114,7 @@ macOS 上，Codex 和 WorkBuddy 可请求打开原会话，MyAgents、DSH 和豆
 
 ## 常用入口
 
+- [核对文档版本](docs/DESKTOP.md#核对文档版本) · [工作方法复用（实验性功能，默认关闭）](docs/AGENT_CAPABILITIES.md#工作方法实验)
 - [项目跟进和提醒](docs/FOCUS.md) · [历史复盘](docs/DESKTOP.md#自动复盘) · [长期维护](docs/DESKTOP.md#单独跟进长期维护)
 - [技能与插件](docs/AGENT_CAPABILITIES.md) · [产物与清理](docs/DESKTOP.md#把产物交给原会话或-agent) · [记忆快照与清理](docs/DESKTOP.md#快照与清理)
 

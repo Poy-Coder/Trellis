@@ -111,9 +111,15 @@ python -X utf8 scripts/smoke_manager.py --bin-dir Trellis
 python -X utf8 scripts/smoke_focus.py --bin-dir Trellis
 python -X utf8 scripts/smoke_projects.py --bin-dir Trellis
 python -X utf8 scripts/smoke_capabilities.py --bin-dir Trellis
+python -X utf8 scripts/smoke_work_methods.py --bin-dir Trellis
+python -X utf8 scripts/smoke_versions.py --bin-dir Trellis
 python -X utf8 scripts/smoke_delegation.py --bin-dir Trellis
 python -X utf8 scripts/smoke_windows.py --bin-dir Trellis
 ```
+
+Windows 上可以用 `python -X utf8 scripts/preview_methods.py --bin-dir Trellis` 在临时演示库试用[工作方法](AGENT_CAPABILITIES.md#工作方法实验)。两项示例任务已经验收，第三项交给另一客户端。先在终端按回车看接续结果，在页面确认共享后再按回车比较。输入 `q` 结束并清理。追加 `--check` 只运行隔离协议检查。
+
+运行 `python -X utf8 scripts/preview_versions.py --bin-dir Trellis` 可在临时演示库试用[文档版本](DESKTOP.md#核对文档版本)与工作方法。按回车结束。演示仅使用临时样本，不接入真实 Agent。安装了 `python-docx`、`python-pptx` 和 `openpyxl` 时，脚本会生成完整的 Office 示例，否则使用最小测试组件。追加 `--check` 只核对演示环境。
 
 Windows 构建将 `crates/desk/icon.png` 编入桌面程序的九档图标资源。MSVC 和 GNU LLVM 链接器直接使用生成的 `.res`，使用传统 MinGW 时需要 `windres`。Windows 专项测试检查图标提取、临时 Hub 被强制结束后的记录、首次快捷方式选项和预览隔离。Rust 测试在临时目录中创建和读回原生快捷方式。
 
@@ -166,7 +172,7 @@ python -X utf8 scripts/release.py 0.11.0 -m "优化看板筛选" --publish
 首次使用需要上文的 Windows 构建工具、Python 3.12、Playwright、Edge、Git、curl 和已登录 GitHub 的 `gh`。本机需有向 `Poy-Coder/Trellis` 的 `main` 推送代码、读取 Actions 构建和发布 Releases 的权限。脚本使用 Git 和 GitHub CLI 已有的登录配置。
 
 1. 脚本会提交已跟踪的改动、暂存区的新增文件、`crates/*` 下源码及测试目录里的新代码和 `scripts/` 下的新脚本。新资源和文档请先单独 `git add`。请在确认时检查是否混入无关改动。未提交的个人配置、数据库和本地安装目录应留在忽略列表里。
-2. 脚本更新桌面端和前端版本、锁文件、中英文下载链接和更新记录并创建本地提交。它会重新安装前端依赖、编译 Windows 程序、运行单元测试和十三组隔离测试。输出位于 `target/releases/`，不会替换正在使用的程序。
+2. 脚本更新桌面端和前端版本、锁文件、中英文下载链接和更新记录并创建本地提交。它会重新安装前端依赖、编译 Windows 程序、运行单元测试和十五组隔离测试。输出位于 `target/releases/`，不会替换正在使用的程序。
 3. Windows 安装版还会单独执行安装与升级测试。脚本核对安装包中嵌入的 ZIP 是否与便携包逐字节一致，两份文件的摘要都会写入本地构建记录。
 4. 本地验证通过后，脚本直接推送到 `main`，等待同一提交的 Apple 芯片和 Intel 构建。安装程序和三个压缩包全部通过检查后才会生成 `SHA256SUMS.txt`，上传五个附件，核对草稿，发布为最新正式版，再从公开链接下载校验。v0.12.0 及以前的版本仍按四个附件核对。
 

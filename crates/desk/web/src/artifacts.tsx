@@ -1,5 +1,7 @@
 import { ArtifactDrawer, artifactGroups, SpaceSummary } from './artifactDrawers'
 import { WorkQueue } from './workOrders'
+import { VersionList } from './versionList'
+import { documentFamilies } from './documentVersions'
 import type { Policy } from './orderDelivery'
 import { useEffect, useMemo, useState } from 'react'
 import {
@@ -50,6 +52,8 @@ type Source = {
   task: string
 }
 export type Artifact = {
+  document?: import('./documentVersions').DocumentInfo
+  folder?: { id: string; stamp: string }
   kept?: boolean
   group_ref?: string
   thread?: string
@@ -75,6 +79,7 @@ export type Artifact = {
   sources: Source[]
 }
 export type Snapshot = {
+  folder_partial?: boolean
   checked_at?: string
   items: Artifact[]
   truncated: boolean
@@ -450,6 +455,7 @@ function FilesPage({
   const [query, setQuery] = useState(filter?.query || '')
   const [source, setSource] = useState(filter?.source || '')
   const [group, setGroup] = useState<Group>('all')
+  const [versions, setVersions] = useState(!!filter?.versions)
   const [kind, setKind] = useState('')
   const [sort, setSort] = useState('latest')
   const [limit, setLimit] = useState(40)
@@ -459,7 +465,7 @@ function FilesPage({
   const upkeep = d.upkeep.find((u) => u.id === filter?.upkeep)
   const session =
     filter?.session && d.sessions.find((s) => s.agent === filter.agent && s.id === filter.session)
-  const rows = useMemo(() => {
+  const scoped = useMemo(() => {
     const related = task ? d.taskSessions(task) : []
     const base = filter?.upkeep
       ? upkeep
@@ -469,13 +475,16 @@ function FilesPage({
     const current = task?.continuation?.memory
       ? { ...filter, memory: task.continuation.memory.id }
       : filter
-    const items = scopedArtifacts(base, scope, current, related).filter(
+    return scopedArtifacts(base, scope, current, related).filter(
       (row) =>
         !source ||
         row.sources.some((s) => s.kind === source || (source === 'task' && s.kind === 'event')),
     )
-    if (!query.trim()) return items
-    return items.filter(
+  }, [data.items, scope, filter, task, d, upkeep, source])
+  const families = useMemo(() => documentFamilies(scoped, 'completed'), [scoped])
+  const rows = useMemo(() => {
+    if (!query.trim()) return scoped
+    return scoped.filter(
       (r) =>
         matches(
           query,
@@ -504,7 +513,7 @@ function FilesPage({
           ),
         ),
     )
-  }, [data.items, scope, filter, task, d, upkeep, query, source])
+  }, [scoped, query, d])
   const { stats, list, total } = useMemo(
     () => artifactResults(rows, group, kind, sort, now),
     [rows, group, kind, sort, now],
@@ -527,7 +536,10 @@ function FilesPage({
     if (revealing) return
     setRevealing(row.id)
     try {
-      const result = await request<{ ok: boolean }>('artifact-reveal', { id: row.id })
+      const result = await request<{ ok: boolean }>('artifact-reveal', {
+        id: row.id,
+        folder: row.folder,
+      })
       if (!result.ok) throw Error('无法打开目录，请重新核对路径')
     } catch (e) {
       d.toast((e as Error).message)
@@ -567,168 +579,209 @@ function FilesPage({
           {data.partial?.join('、') || '本次核对'}达到读取上限，统计仅含已核实的文件。
         </div>
       )}
-      <div className="afStats">
-        {stats.map(({ id, title, icon: Icon, hint, count, size }) => (
+      <div className="dvSwitch">
+        <div className="tabs">
           <button
-            key={id}
-            className={'box afMetric af-' + id}
-            aria-pressed={id === group}
-            onClick={() => choose(id)}
-            title={hint}
+            className={!versions ? 'active' : ''}
+            aria-pressed={!versions}
+            onClick={() => setVersions(false)}
           >
-            <span className="afMetricTitle">
-              <Icon size={17} />
-              {title}
-            </span>
-            <span className="afNumber">
-              <strong>{count.toLocaleString()}</strong>
-              <small>{size}</small>
-            </span>
+            按会话查看
           </button>
-        ))}
+          <button
+            className={versions ? 'active' : ''}
+            aria-pressed={versions}
+            onClick={() => setVersions(true)}
+          >
+            文档版本{!versions && families.length ? ' · ' + families.length : ''}
+          </button>
+        </div>
+        <small>
+          {versions
+            ? '只看当前范围的文档，核对后交给原 Agent。'
+            : '按同名文档找副本、修订稿和备份。'}
+        </small>
       </div>
-      <WorkQueue
-        kind="artifacts"
-        snapshot={data}
-        ids={
-          filter?.task || filter?.session || filter?.upkeep || filter?.memory
-            ? new Set(rows.map((r) => r.id))
-            : undefined
-        }
-        thread={session ? session.desk_thread : undefined}
-      />
-      <section className="box afResults" aria-label="文件列表">
-        <div className="afTools">
-          <Filter
-            q={query}
-            set={(v) => {
-              resetRows()
-              setQuery(v)
-            }}
-            placeholder="搜索文件名、路径或来源"
-          />
-          <div className="spacer" />
-          <select
-            aria-label="引用来源"
-            value={source}
-            onChange={(e) => {
-              resetRows()
-              setSource(e.target.value)
-            }}
-          >
-            <option value="">全部来源</option>
-            <option value="memory">记忆引用</option>
-            <option value="task">任务与事件</option>
-            <option value="session">会话引用</option>
-            <option value="cache">构建目录</option>
-            <option value="output">产物目录</option>
-          </select>
-          {options.length > 0 && (
-            <select
-              aria-label="文件类型"
-              value={kind}
-              onChange={(e) => {
-                resetRows()
-                setKind(e.target.value)
-              }}
-            >
-              <option value="">全部类型</option>
-              {options.map(([k, title]) => {
-                const subset = rows.filter((r) => r.kind === k && fits(r, group, now))
-                return (
-                  <option value={k} key={k}>
-                    {title} · {subset.length} 份 · {sizeOf(subset)}
-                  </option>
-                )
-              })}
-            </select>
-          )}
-          <select
-            aria-label="文件排序"
-            value={sort}
-            onChange={(e) => {
-              resetRows()
-              setSort(e.target.value)
-            }}
-          >
-            <option value="latest">最近修改</option>
-            <option value="largest">大小优先</option>
-            <option value="oldest">最早修改</option>
-          </select>
-        </div>
-        <div className="afSummary">
-          <span role="status">
-            {groups.length} 组 · {list.length} 个文件 · {total}
-          </span>
-          <span className="afCaption">
-            <Info size={14} />
-            {active.hint}
-          </span>
-        </div>
-        <SpaceSummary rows={list} previous={previous} />
-        {!list.length ? (
-          <Empty title={data.items.length ? '没有匹配的文件' : '暂无可核实的本机文件'}>
-            {data.items.length ? (
+      {versions ? (
+        <VersionList
+          scoped={scoped}
+          data={data}
+          families={families}
+          query={query}
+          setQuery={setQuery}
+          visible={new Set(rows.map((r) => r.id))}
+          source={source}
+          setSource={setSource}
+          reveal={reveal}
+          revealing={revealing}
+          sources={(f) => f.sources.map((s, i) => <SourceLinks key={i} source={s} />)}
+        />
+      ) : (
+        <>
+          <div className="afStats">
+            {stats.map(({ id, title, icon: Icon, hint, count, size }) => (
               <button
-                className="textBtn"
-                onClick={() => {
-                  setQuery('')
-                  setSource('')
-                  choose('all')
-                  d.go('artifacts')
+                key={id}
+                className={'box afMetric af-' + id}
+                aria-pressed={id === group}
+                onClick={() => choose(id)}
+                title={hint}
+              >
+                <span className="afMetricTitle">
+                  <Icon size={17} />
+                  {title}
+                </span>
+                <span className="afNumber">
+                  <strong>{count.toLocaleString()}</strong>
+                  <small>{size}</small>
+                </span>
+              </button>
+            ))}
+          </div>
+          <WorkQueue
+            kind="artifacts"
+            snapshot={data}
+            ids={
+              filter?.task || filter?.session || filter?.upkeep || filter?.memory
+                ? new Set(rows.map((r) => r.id))
+                : undefined
+            }
+            thread={session ? session.desk_thread : undefined}
+          />
+          <section className="box afResults" aria-label="文件列表">
+            <div className="afTools">
+              <Filter
+                q={query}
+                set={(v) => {
+                  resetRows()
+                  setQuery(v)
+                }}
+                placeholder="搜索文件名、路径或来源"
+              />
+              <div className="spacer" />
+              <select
+                aria-label="引用来源"
+                value={source}
+                onChange={(e) => {
+                  resetRows()
+                  setSource(e.target.value)
                 }}
               >
-                清除所有筛选
-              </button>
-            ) : (
-              <>
-                <span>在记忆或任务中记录产物的完整本机路径，再回来重新核对。</span>
-                <button className="textBtn" onClick={() => d.go('memory')}>
-                  查看记忆库
-                </button>
-              </>
-            )}
-          </Empty>
-        ) : (
-          groups
-            .slice(0, limit)
-            .map((g) => (
-              <ArtifactDrawer
-                key={JSON.stringify([
-                  g.id,
-                  scope,
-                  source,
-                  group,
-                  kind,
-                  query,
-                  filter?.session,
-                  filter?.task,
-                  filter?.upkeep,
-                  filter?.memory,
-                ])}
-                group={g}
-                data={data}
-                initial={!!(filter?.task || filter?.session || query)}
-                sizeOf={sizeOf}
-                render={(row) => (
-                  <FileRow
-                    row={row}
-                    now={now}
-                    expanded={row.id === expanded}
-                    toggle={() => expand(expanded === row.id ? '' : row.id)}
-                    reveal={() => reveal(row)}
-                    revealing={revealing}
-                  />
+                <option value="">全部来源</option>
+                <option value="memory">记忆引用</option>
+                <option value="task">任务与事件</option>
+                <option value="session">会话引用</option>
+                <option value="cache">构建目录</option>
+                <option value="output">产物目录</option>
+              </select>
+              {options.length > 0 && (
+                <select
+                  aria-label="文件类型"
+                  value={kind}
+                  onChange={(e) => {
+                    resetRows()
+                    setKind(e.target.value)
+                  }}
+                >
+                  <option value="">全部类型</option>
+                  {options.map(([k, title]) => {
+                    const subset = rows.filter((r) => r.kind === k && fits(r, group, now))
+                    return (
+                      <option value={k} key={k}>
+                        {title} · {subset.length} 份 · {sizeOf(subset)}
+                      </option>
+                    )
+                  })}
+                </select>
+              )}
+              <select
+                aria-label="文件排序"
+                value={sort}
+                onChange={(e) => {
+                  resetRows()
+                  setSort(e.target.value)
+                }}
+              >
+                <option value="latest">最近修改</option>
+                <option value="largest">大小优先</option>
+                <option value="oldest">最早修改</option>
+              </select>
+            </div>
+            <div className="afSummary">
+              <span role="status">
+                {groups.length} 组 · {list.length} 个文件 · {total}
+              </span>
+              <span className="afCaption">
+                <Info size={14} />
+                {active.hint}
+              </span>
+            </div>
+            <SpaceSummary rows={list} previous={previous} />
+            {!list.length ? (
+              <Empty title={data.items.length ? '没有匹配的文件' : '暂无可核实的本机文件'}>
+                {data.items.length ? (
+                  <button
+                    className="textBtn"
+                    onClick={() => {
+                      setQuery('')
+                      setSource('')
+                      choose('all')
+                      d.go('artifacts')
+                    }}
+                  >
+                    清除所有筛选
+                  </button>
+                ) : (
+                  <>
+                    <span>在记忆或任务中记录产物的完整本机路径，再回来重新核对。</span>
+                    <button className="textBtn" onClick={() => d.go('memory')}>
+                      查看记忆库
+                    </button>
+                  </>
                 )}
-              />
-            ))
-        )}
-        {groups.length > limit && (
-          <button className="more" onClick={() => setLimit(limit + 40)}>
-            继续显示 · 还有 {groups.length - limit} 组
-          </button>
-        )}
-      </section>
+              </Empty>
+            ) : (
+              groups
+                .slice(0, limit)
+                .map((g) => (
+                  <ArtifactDrawer
+                    key={JSON.stringify([
+                      g.id,
+                      scope,
+                      source,
+                      group,
+                      kind,
+                      query,
+                      filter?.session,
+                      filter?.task,
+                      filter?.upkeep,
+                      filter?.memory,
+                    ])}
+                    group={g}
+                    data={data}
+                    initial={!!(filter?.task || filter?.session || query)}
+                    sizeOf={sizeOf}
+                    render={(row) => (
+                      <FileRow
+                        row={row}
+                        now={now}
+                        expanded={row.id === expanded}
+                        toggle={() => expand(expanded === row.id ? '' : row.id)}
+                        reveal={() => reveal(row)}
+                        revealing={revealing}
+                      />
+                    )}
+                  />
+                ))
+            )}
+            {groups.length > limit && (
+              <button className="more" onClick={() => setLimit(limit + 40)}>
+                继续显示 · 还有 {groups.length - limit} 组
+              </button>
+            )}
+          </section>
+        </>
+      )}
     </>
   )
 }

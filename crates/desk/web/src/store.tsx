@@ -219,6 +219,7 @@ export type PauseRecord = {
   session: string
 }
 export type ArtifactFilter = {
+  versions?: boolean
   upkeep?: string
   memory?: string
   task?: string

@@ -1,5 +1,6 @@
 //! Local policies shared by the desktop and Hub. Wire types stay in hub-core.
 pub mod bridge;
+pub mod documents;
 pub mod model_endpoint;
 pub mod privacy;
 pub mod storage;

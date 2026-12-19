@@ -139,6 +139,15 @@ fn work(state: &Value, p: &Value) -> Result<Value> {
 }
 fn files(snapshot: &Value, p: &Value) -> Result<Value> {
     let selected = rows(&p["files"]);
+    let purpose = match p.get("purpose") {
+        None => None,
+        Some(v) => Some(match v.as_str() {
+            Some("trace") => ("trace", "查明用途"),
+            Some("archive") => ("archive", "整理归档"),
+            Some("discard") => ("discard", "申请删除"),
+            _ => anyhow::bail!("文档处理要求无效"),
+        }),
+    };
     let at =
         chrono::DateTime::parse_from_rfc3339(field(p, "checked_at")).context("盘点批次无效")?;
     ensure!(
@@ -153,6 +162,7 @@ fn files(snapshot: &Value, p: &Value) -> Result<Value> {
     let mut targets = vec![];
     let mut sources = BTreeSet::new();
     let mut stamps = BTreeSet::new();
+    let mut revisions = BTreeSet::new();
     for r in selected {
         let id = field(r, "id");
         ensure!(ids.insert(id), "不能重复选择文件");
@@ -166,6 +176,20 @@ fn files(snapshot: &Value, p: &Value) -> Result<Value> {
                 && supported(field(f, "owner")),
             "来源、占用、保留条件或文件已变化，请重新盘点"
         );
+        if let Some((action, _)) = purpose {
+            let doc = &f["document"];
+            ensure!(
+                doc["revision"].is_string()
+                    && r["revision"] == doc["revision"]
+                    && trellis_local::documents::extension(field(f, "name")).is_some(),
+                "版本或关联任务发生变化，请重新盘点"
+            );
+            ensure!(
+                action == "trace" || doc["guard"] == "",
+                "该文件需要保留，目前只能请原端核对用途"
+            );
+            revisions.insert(field(doc, "revision"));
+        }
         sources.insert((
             field(f, "owner"),
             field(f, "thread"),
@@ -179,11 +203,15 @@ fn files(snapshot: &Value, p: &Value) -> Result<Value> {
     let (agent, thread, scope, group) = sources.into_iter().next().unwrap();
     targets.sort_by(|a, b| field(a, "id").cmp(field(b, "id")));
     let entry = hash(json!(["artifacts", agent, group, ids]));
-    Ok(
-        json!({"agent":agent,"thread":thread,"name":format!("核对 {} 份产物",targets.len()),"scope":scope,
+    let mut target = json!({"agent":agent,"thread":thread,"name":format!("核对 {} 份产物",targets.len()),"scope":scope,
         "entry":entry,"fingerprint":hash(json!([entry,stamps])),
-        "goal":{"kind":"artifacts","checked_at":p["checked_at"],"files":targets}}),
-    )
+        "goal":{"kind":"artifacts","checked_at":p["checked_at"],"files":targets}});
+    if let Some((action, label)) = purpose {
+        target["name"] = json!(format!("文档版本 · {label} · {} 份", targets.len()));
+        target["goal"]["purpose"] = json!(action);
+        target["fingerprint"] = json!(hash(json!([entry, stamps, action, revisions])));
+    }
+    Ok(target)
 }
 
 pub(crate) fn delegate(app: &App, op: &str, p: &Value) -> Result<Value> {
@@ -213,4 +241,46 @@ pub(crate) fn navigate(app: &App, order: &Value) -> Result<Value> {
     }
     let mode = crate::navigate::open_order(agent, field(order, "prompt")).unwrap_or("manual");
     Ok(json!({"mode":mode}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_order_enforces_current_retention_and_only_the_recorded_origin() {
+        let file = |id: &str, owner: &str| {
+            json!({"id":id,"name":"材料-v2.pptx","owner":owner,
+           "size":7,"thread":"thread","group_ref":"scope","project":"project","path":"never-send",
+           "dispatchable":true,"stamp":"s","policy":"keep","document":{"revision":"d","guard":""}})
+        };
+        let mut snapshot = json!({"items":[file("a","codex"),file("b","workbuddy")]});
+        let pick = |id: &str| json!({"id":id,"stamp":"s","revision":"d"});
+        let mut p = json!({"purpose":"discard","checked_at":chrono::Utc::now().to_rfc3339(),"files":[pick("a")]});
+        let target = files(&snapshot, &p).unwrap();
+        assert_eq!(target["goal"]["purpose"], "discard");
+        assert_eq!(target["agent"], "codex");
+        assert!(!target.to_string().contains("never-send"));
+        p["files"] = json!([pick("a"), pick("b")]);
+        assert!(files(&snapshot, &p).is_err());
+        p["files"] = json!([pick("a")]);
+        p["purpose"] = json!("remove-now");
+        assert!(files(&snapshot, &p).is_err());
+        for reason in ["active", "kept", "shared", "reserved", "incomplete"] {
+            snapshot["items"][0]["document"]["guard"] = json!(reason);
+            for action in ["archive", "discard"] {
+                p["purpose"] = json!(action);
+                assert!(files(&snapshot, &p).is_err());
+            }
+            p["purpose"] = json!("trace");
+            assert!(files(&snapshot, &p).is_ok());
+        }
+        snapshot["items"][0]["document"]["revision"] = json!("changed");
+        assert!(files(&snapshot, &p).is_err());
+        snapshot["items"][0] = file("a", "");
+        assert!(files(&snapshot, &p).is_err());
+        snapshot["items"][0] = file("a", "codex");
+        snapshot["items"][0]["dispatchable"] = json!(false);
+        assert!(files(&snapshot, &p).is_err());
+    }
 }

@@ -159,7 +159,7 @@ def screen(name, data):
     check(path.parts[0] in (".github", "crates", "scripts", "docs") or
           (len(path.parts) == 1 and name in (".gitattributes", ".gitignore", "Cargo.toml", "Cargo.lock",
                                            "LICENSE", "run.ps1", "release.cmd", "试用新版.cmd", "README.md", "README.en.md",
-                                           "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md")),
+                                           "AGENTS.md", "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md")),
           f"不在发布源码范围内，已停止  {name}")
     check(not re.search(r"(?i)(^|/)(data|target|node_modules|\.env[^/]*|\.codex|\.git|\.tools)(/|$)"
                         r"|\.(?:sqlite\w*|db|log|jsonl|pem|key|pfx|zip|exe|dll|lnk)$", name)
@@ -247,7 +247,7 @@ def build_windows(version, folder):
     python = (sys.executable, "-X", "utf8")
     run(*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py", env=env)
     for suite in ("desk", "upkeep", "upgrade", "mcp", "clients", "codex", "office", "manager",
-                  "focus", "projects", "capabilities", "delegation", "windows"):
+                  "focus", "projects", "capabilities", "work_methods", "versions", "delegation", "windows"):
         run(*python, f"scripts/smoke_{suite}.py", "--bin-dir", str(binaries), env=env)
     run(*python, "scripts/package_windows.py", "--bin-dir", str(binaries), "--output-dir", str(folder), env=env)
     digests = [verify_archive(archive, version, "windows-x64", bin_dir=binaries)]

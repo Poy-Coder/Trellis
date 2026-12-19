@@ -185,6 +185,8 @@ pub struct Store {
 
 #[path = "access.rs"]
 mod access;
+#[path = "work_methods.rs"]
+mod work_methods;
 #[path = "memory_policy.rs"]
 mod memory_policy;
 #[path = "memory_pool.rs"]
@@ -1753,9 +1755,9 @@ impl Store {
         Ok(task)
     }
 
-    pub fn report_progress(&self, agent: &Agent, args: &Value) -> Result<Task> {
+    pub fn report_progress(&self, agent: &Agent, args: &Value) -> Result<(Task, Option<Value>)> {
         let mut guard = self.lock();
-        let conn = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut conn = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let task_id = arg_str(args, "task_id").ok_or_else(|| anyhow!("task_id 是必填项"))?;
         access::require(&conn, agent, &task_id, Need::Owner)?;
         let current = load_task_conn(&conn, &task_id)?;
@@ -1903,8 +1905,22 @@ impl Store {
         )?;
         let mut task = load_task_conn(&conn, &task_id)?;
         task.provenance = None;
+        // Keep trial data out of task history. Roll back only this optional
+        // part on bad data, so ordinary progress never needs resubmission.
+        let outcome = if let Some(sample) = args.get("work_method") {
+            let sp = conn.savepoint()?;
+            Some(match work_methods::record(&sp, &task, agent, sample) {
+                Ok(v) => {
+                    sp.commit()?;
+                    v
+                }
+                Err(err) => serde_json::json!({"recorded":false, "reason":err.to_string()}),
+            })
+        } else {
+            None
+        };
         conn.commit()?;
-        Ok(task)
+        Ok((task, outcome))
     }
 
     pub fn submit_memory(&self, agent: &Agent, args: &Value) -> Result<InboxItem> {

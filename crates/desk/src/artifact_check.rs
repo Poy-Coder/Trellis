@@ -7,24 +7,24 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[cfg(windows)]
-fn identity(path: &str) -> Option<(String, bool)> {
-    use std::{
-        fs::OpenOptions,
-        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
-    };
-    use windows::Win32::{
-        Foundation::HANDLE,
-        Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_READ_ATTRIBUTES,
-        },
-    };
+pub(super) fn identity(path: &str) -> Option<(String, bool)> {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES.0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .share_mode(7)
         .open(path)
         .ok()?;
+    opened_identity(&file)
+}
+#[cfg(windows)]
+pub(super) fn opened_identity(file: &std::fs::File) -> Option<(String, bool)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
+    };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
     if info.dwFileAttributes & (0x400 | 0x1000 | 0x40000 | 0x400000) != 0
@@ -41,7 +41,7 @@ fn identity(path: &str) -> Option<(String, bool)> {
     ))
 }
 #[cfg(target_os = "macos")]
-fn identity(path: &str) -> Option<(String, bool)> {
+pub(super) fn identity(path: &str) -> Option<(String, bool)> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::symlink_metadata(path).ok()?;
     if !m.is_file() {
@@ -49,8 +49,19 @@ fn identity(path: &str) -> Option<(String, bool)> {
     }
     Some((format!("{}:{}", m.dev(), m.ino()), m.nlink() > 1))
 }
+#[cfg(target_os = "macos")]
+pub(super) fn opened_identity(file: &std::fs::File) -> Option<(String, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata().ok()?;
+    m.is_file()
+        .then(|| (format!("{}:{}", m.dev(), m.ino()), m.nlink() > 1))
+}
 #[cfg(not(any(windows, target_os = "macos")))]
-fn identity(_: &str) -> Option<(String, bool)> {
+pub(super) fn identity(_: &str) -> Option<(String, bool)> {
+    None
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(super) fn opened_identity(_: &std::fs::File) -> Option<(String, bool)> {
     None
 }
 
@@ -85,6 +96,34 @@ fn enrich_with(
     let mut protected = HashSet::new();
     let mut keep_sessions = HashSet::new();
     let mut keep_roots = HashSet::new();
+    // An idle client is not evidence that a particular document was accepted.
+    // Keep explicit completion separate from the ordinary file retention policy.
+    let mut finished = HashSet::new();
+    for task in rows(&state["hub"]["tasks"])
+        .iter()
+        .filter(|t| t["status"] == "done")
+    {
+        finished.insert(field(task, "id").to_owned());
+    }
+    for (list, reviewed) in [
+        (&state["review"]["items"], true),
+        (&state["extracted"], false),
+    ] {
+        for t in rows(list) {
+            let session = if reviewed { "" } else { field(t, "session") };
+            let id = format!("auto:{}", json!([t["agent"], session, t["key"]]));
+            let status = state["local"]["flags"][&id]
+                .as_str()
+                .filter(|s| *s != "hidden")
+                .unwrap_or_else(|| field(t, "status"));
+            if status == "done" {
+                finished.insert(id);
+            } else if !field(t, "session").is_empty() {
+                keep_sessions.insert((field(t, "agent"), field(t, "session")));
+            }
+        }
+    }
+    finished.remove("");
     for item in rows(&state["local"]["upkeep"])
         .iter()
         .filter(|x| matches!(field(x, "state"), "active" | "paused"))
@@ -116,24 +155,10 @@ fn enrich_with(
             keep_sessions.insert((field(link, "agent"), field(link, "session")));
         }
     }
-    for t in rows(&state["review"]["items"])
-        .iter()
-        .filter(|t| t["status"] != "done")
-    {
-        if !field(t, "session").is_empty() {
-            keep_sessions.insert((field(t, "agent"), field(t, "session")));
-        }
-    }
     for t in state["local"]["pauses"]
         .as_object()
         .into_iter()
         .flat_map(|m| m.values())
-    {
-        keep_sessions.insert((field(t, "agent"), field(t, "session")));
-    }
-    for t in rows(&state["extracted"])
-        .iter()
-        .filter(|t| t["status"] != "done")
     {
         keep_sessions.insert((field(t, "agent"), field(t, "session")));
     }
@@ -306,9 +331,53 @@ fn enrich_with(
             && !incomplete
             && share_name
             && f["modified_at"].is_string();
-        let extra = json!({"owner":owner,"thread":thread_id,"group_ref":group,"project":project,"disk":disk,
+        let mut extra = json!({"owner":owner,"thread":thread_id,"group_ref":group,"project":project,"disk":disk,
             "kept":kept,"system":!system.is_empty() && disk.eq_ignore_ascii_case(&system),"policy":policy,"candidate":policy=="candidate",
             "assessment":reason,"shared":shared,"share_name":share_name,"dispatchable":allowed,"stamp":stamp});
+        if let Some(ext) = trellis_local::documents::extension(field(&f, "name")) {
+            let mut tasks = sources
+                .iter()
+                .map(|s| field(s, "task"))
+                .filter(|s| !s.is_empty())
+                .peekable();
+            let completed = tasks.peek().is_some() && tasks.all(|t| finished.contains(t));
+            let state = if protected {
+                "active"
+            } else if completed {
+                "completed"
+            } else if session.is_some_and(|s| s["state"] == "done") {
+                "ended"
+            } else {
+                "unknown"
+            };
+            let reserved = [
+                "/shared/",
+                "/共享/",
+                "/node_modules/",
+                "/toolchains/",
+                "/.git/",
+                "/交付/",
+                "/客户/",
+                "/恢复点/",
+            ]
+            .iter()
+            .any(|s| lower.contains(s));
+            let guard = if kept {
+                "kept"
+            } else if shared {
+                "shared"
+            } else if protected {
+                "active"
+            } else if incomplete || identity.is_none() || !f["modified_at"].is_string() {
+                "incomplete"
+            } else if reserved {
+                "reserved"
+            } else {
+                ""
+            };
+            let revision = hash(json!([stamp, state, guard, ext, owner, allowed]));
+            extra["document"] = json!({"ext":ext,"state":state,"guard":guard,"revision":revision});
+        }
         f.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
@@ -321,6 +390,41 @@ fn enrich_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn document_completion_requires_a_link_and_yields_to_current_use() {
+        let task = format!("auto:{}", json!(["codex", "s", "receipt"]));
+        let item = json!({"id":"doc","name":"旧稿.docx","path":"旧稿.docx",
+            "kind":"output","size":11,"modified_at":"2026-12-10T10:00:00Z",
+            "sources":[{"agent":"codex","id":task,"task":task,"session":"s"}]});
+        let mut state = json!({"sessions":[{"agent":"codex","id":"s","state":"done"}],
+            "extracted":[{"agent":"codex","session":"s","key":"receipt","status":"doing"}]});
+        let get = |state: &Value, item: &Value| {
+            let mut snap = json!({"items":[item]});
+            enrich_with(&mut snap, state, |_| Some(("fileid".into(), false)));
+            snap["items"][0]["document"].clone()
+        };
+        let active = get(&state, &item);
+        assert_eq!(active["guard"], "active");
+        state["local"]["flags"][&task] = json!("done");
+        let done = get(&state, &item);
+        assert_eq!(done["state"], "completed");
+        assert_eq!(done["guard"], "");
+        assert_ne!(done["revision"], active["revision"]);
+        let mut no_link = item.clone();
+        no_link["sources"][0]["task"] = json!("");
+        assert_eq!(get(&state, &no_link)["state"], "ended");
+        state["sessions"][0]["state"] = json!("running");
+        assert_eq!(get(&state, &item)["guard"], "active");
+        state["local"]["kept_files"] = json!([pin_ref("旧稿.docx")]);
+        let held = get(&state, &item);
+        assert_eq!(held["guard"], "kept");
+        assert_ne!(held["revision"], done["revision"]);
+        state["local"]["kept_files"] = json!([]);
+        state["sessions"][0]["state"] = json!("done");
+        state["local"]["upkeep"] =
+            json!([{"state":"paused","refs":[{"kind":"session","agent":"codex","id":"s"}]}]);
+        assert_eq!(get(&state, &item)["state"], "active");
+    }
     #[test]
     fn identity_shared_maintenance_unreadable_and_keep_reasons() {
         let item = |name: &str, sid: &str| {

@@ -21,7 +21,12 @@ export type WorkOrder = Omit<Order, 'target' | 'restores'> & {
     fingerprint: string
     goal:
       | { kind: 'followup'; stage: string; difference: string; constraints: string[] }
-      | { kind: 'artifacts'; files: ReportFile[]; checked_at: string }
+      | {
+          kind: 'artifacts'
+          files: ReportFile[]
+          checked_at: string
+          purpose?: import('./documentVersions').Purpose
+        }
   }
   outcomes: { id: string; result: 'handled' | 'kept' | 'failed' | 'unknown'; note: string }[]
 }

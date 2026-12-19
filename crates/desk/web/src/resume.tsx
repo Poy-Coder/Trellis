@@ -56,6 +56,14 @@ export function FollowTools({ t }: { t: Task }) {
         <FileSearch size={15} />
         找产物
       </button>
+      {t.status === 'done' && (
+        <button
+          className="btn"
+          onClick={() => go('artifacts', '', { ...fileFilter(t), versions: true })}
+        >
+          核对文档版本
+        </button>
+      )}
       <button
         className="btn"
         onClick={() =>

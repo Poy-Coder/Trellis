@@ -1,5 +1,5 @@
-//! Local, on-demand evidence index. We never enumerate workspaces, read
-//! candidate files, persist results, or accept a path from a reveal request.
+//! The index reads metadata only. A separate explicit comparison can check
+//! verified local documents by reference. No file contents leave this module.
 use crate::{discovery::private, handoff, App};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -13,6 +13,8 @@ use std::{
 
 #[path = "artifact_check.rs"]
 mod check;
+#[path = "artifact_compare.rs"]
+mod compare;
 #[path = "artifact_roots.rs"]
 mod roots;
 const PATH_LIMIT: usize = 2048;
@@ -187,6 +189,9 @@ fn kind(name: &str) -> (&'static str, &'static str) {
         ),
         "tmp" | "temp" | "part" | "crdownload" => {
             ("temp", "临时或未完成下载的文件，请先确认没有程序在使用。")
+        }
+        _ if trellis_local::documents::extension(name).is_some() => {
+            ("output", "文档或备份，请按版本核对用途。")
         }
         _ => ("other", "有明确的文件引用，用途尚未确定。"),
     }
@@ -789,9 +794,27 @@ fn show_parent(path: &str) -> Result<()> {
 
 impl App {
     pub fn artifacts(&self, op: &str, p: &Value) -> Result<Value> {
+        let folder = p.get("folder");
+        let lookup = || match folder {
+            Some(anchor) => json!({"folder":anchor}),
+            None => json!({}),
+        };
+        if matches!(op, "artifact-compare" | "artifact-diff") {
+            ensure!(!self.preview || self.demo, "预览模式不读取真实文件");
+            let verified = self.artifacts("artifacts", &lookup())?;
+            let mut input = p.clone();
+            if let Some(obj) = input.as_object_mut() {
+                obj.remove("folder");
+            }
+            return if op == "artifact-diff" {
+                compare::difference(&verified, &input)
+            } else {
+                compare::documents(&verified, &input)
+            };
+        }
         if op == "artifact-keep" {
             ensure!(!self.preview || self.demo, "预览模式不更改真实保留项");
-            let verified = self.artifacts("artifacts", &json!({}))?;
+            let verified = self.artifacts("artifacts", &lookup())?;
             let mut files = rows(&verified["items"])
                 .iter()
                 .filter(|f| f["id"] == p["id"]);
@@ -825,7 +848,8 @@ impl App {
             ensure!(
                 id.strip_prefix("file-")
                     .is_some_and(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-                    && p.as_object().is_some_and(|v| v.len() == 1),
+                    && p.as_object()
+                        .is_some_and(|v| v.len() == 1 + usize::from(folder.is_some())),
                 "文件标识无效"
             );
         }
@@ -843,8 +867,14 @@ impl App {
             index.partial.insert("项目目录配置");
         }
         let mut snapshot = index.snapshot(metadata);
-        if !reveal {
+        if !reveal || folder.is_some() {
             check::enrich(&mut snapshot, &state);
+        }
+        if let Some(anchor) = folder {
+            ensure!(!self.preview || self.demo, "预览模式不补查真实目录");
+            roots::supplement(&mut snapshot, &state, anchor, demo)?;
+        }
+        if !reveal {
             return Ok(snapshot);
         }
         let mut found = rows(&snapshot["items"]).iter().filter(|v| v["id"] == id);

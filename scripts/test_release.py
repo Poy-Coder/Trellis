@@ -97,6 +97,12 @@ class ReleasePlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.screen("README.md", str(Path.home()).encode())
 
+    def test_agent_brief_uses_the_same_filters_as_readme(self):
+        release.screen("AGENTS.md", b"Project overview")
+        for name, body in [("AGENTS.md", str(Path.home()).encode()), ("AGENTS.local.md", b"private")]:
+            with self.assertRaises(ValueError):
+                release.screen(name, body)
+
     def test_local_receipts_separate_candidates_publication_and_lookup(self):
         commit = "d" * 40
         path = self.checkout / "data" / "release-evidence.json"

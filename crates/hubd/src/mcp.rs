@@ -102,7 +102,7 @@ fn handle_request(ctx: &AppCtx, agent: &Agent, request: &Value) -> Option<Value>
             rpc_ok(id, result)
         }
         "ping" => rpc_ok(id, json!({})),
-        "tools/list" => rpc_ok(id, json!({ "tools": tool_definitions() })),
+        "tools/list" => rpc_ok(id, json!({ "tools": tool_definitions(ctx.store.methods_enabled()) })),
         "tools/call" => match handle_tool_call(ctx, agent, request) {
             Ok(result) => rpc_ok(id, tool_ok(result)),
             Err(error) => rpc_ok(id, tool_error(error)),
@@ -182,6 +182,9 @@ pub(crate) fn handle_tool_call(
                 .agent_state(&ctx.server,agent)
                 .map_err(|error| error.to_string())?;
             let mut context = context_value(&state, agent);
+            if !state.tasks.is_empty() && ctx.store.methods_enabled() {
+                context["workflow"]["work_methods"]=json!("工作方法实验已开启。按任务读取 get_resume_packet 的可选 work_method。仅在有可比实测时随交付回报结果，或提议不含私人信息的新方法。无需追问或补造数据。");
+            }
             let after = match args.get("order_after") {
                 Some(value)=>Some(value.as_str().filter(|s| (1..=80).contains(&s.len())).ok_or("工单分页编号无效")?),
                 None=>None,
@@ -208,7 +211,11 @@ pub(crate) fn handle_tool_call(
                 .store
                 .agent_state(&ctx.server,agent)
                 .map_err(|error| error.to_string())?;
-            Ok(resume_packet_value(&state, &task_id, args["compact"] == true))
+            let mut packet = resume_packet_value(&state, &task_id, args["compact"] == true);
+            if packet["ok"] == true {
+                attach_work_method(ctx,agent,&task_id,&mut packet);
+            }
+            Ok(packet)
         }
         "claim_task" => {
             let task_id = required_arg(&args, "task_id")?;
@@ -217,11 +224,13 @@ pub(crate) fn handle_tool_call(
                 .store
                 .claim_task(agent, &task_id, session_ref)
                 .map_err(|error| error.to_string())?;
-            Ok(json!({
+            let mut result = json!({
                 "ok": true,
                 "message": format!("{} 已认领任务，可以开始工作。", agent.name),
                 "task": task
-            }))
+            });
+            attach_work_method(ctx,agent,&task_id,&mut result);
+            Ok(result)
         }
         "release_task" => {
             let task_id = required_arg(&args, "task_id")?;
@@ -236,11 +245,11 @@ pub(crate) fn handle_tool_call(
             }))
         }
         "report_progress" => {
-            let task = ctx
+            let (task, outcome) = ctx
                 .store
                 .report_progress(agent, &args)
                 .map_err(|error| error.to_string())?;
-            Ok(json!({
+            let mut result = json!({
                 "ok": true,
                 "message": if task.status == TaskStatus::Review {
                     "进度已记录。任务进入待验收，等待用户确认。"
@@ -248,7 +257,11 @@ pub(crate) fn handle_tool_call(
                     "进度已记录。"
                 },
                 "task": task
-            }))
+            });
+            if let Some(outcome) = outcome {
+                result["work_method"]=outcome;
+            }
+            Ok(result)
         }
         "submit_memory" => {
             let item = ctx
@@ -683,8 +696,16 @@ pub(crate) fn memory_search_value(state: &AppState, args: &Value) -> Value {
     })
 }
 
-fn tool_definitions() -> Vec<Value> {
-    vec![
+fn attach_work_method(ctx:&AppCtx, agent:&Agent, id:&str, packet:&mut Value){
+    // A stale grant or an unavailable experiment should omit the optional
+    // hint, never fail the underlying task or retry a successful claim.
+    if let Ok(Some(method))=ctx.store.method_for(agent,id) {
+        packet["work_method"]=method;
+    }
+}
+
+fn tool_definitions(methods:bool) -> Vec<Value> {
+    let mut tools = vec![
         json!({
             "name": "get_context",
             "description": "读取 Trellis 当前任务上下文：项目、工作线、活跃任务、Agent 状态和收件箱概览。开始新会话或需要确定下一步做什么时先调用它。",
@@ -823,5 +844,28 @@ fn tool_definitions() -> Vec<Value> {
                 "required": ["doc_id"]
             }
         }),
-    ]
+    ];
+    if methods {
+        if let Some(tool)=tools.iter_mut().find(|v|v["name"]=="report_progress"){
+            tool["inputSchema"]["properties"]["work_method"]=json!({
+                "type":"object","additionalProperties":false,
+                "description":"实验，普通任务交付时用 id 和 round 回报已有方法，或用 proposal 提议新方法。只填同一工作范围的实测对照和自检结果，不估算，不附聊天、客户资料、路径或指令。没有可比数据可省略。验证失败可在执行中提前报编号、轮次及 checked=false，无需提交验收。",
+                "properties":{
+                    "id":{"type":"string"},"round":{"type":"integer","minimum":1},
+                    "proposal":{"type":"object","additionalProperties":false,"properties":{
+                        "title":{"type":"string","maxLength":40},
+                        "keyword":{"type":"string","maxLength":24,"description":"标题中具体的任务词或完整标签"},
+                        "steps":{"type":"string","maxLength":160},
+                        "verify":{"type":"string","maxLength":90,"description":"如何核验"},
+                        "avoid":{"type":"string","maxLength":90,"description":"不适用的条件"},
+                        "metric":{"type":"string","enum":["seconds","rework"],"description":"耗时秒数或返工次数"}
+                    },"required":["title","keyword","steps","verify","avoid","metric"]},
+                    "baseline":{"type":"integer","minimum":0,"description":"原方法"},
+                    "actual":{"type":"integer","minimum":0,"description":"本次采用新方法"},
+                    "checked":{"type":"boolean","description":"按方法要求验证结果是否通过"}
+                },"required":["checked"]
+            });
+        }
+    }
+    tools
 }

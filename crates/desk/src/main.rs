@@ -156,7 +156,8 @@ impl App {
             | "capability-open"
             | "capability-copy"
             | "capability-restore" => capabilities::command(self, op, &p),
-            "artifacts" | "artifact-reveal" | "artifact-keep" => self.artifacts(op, &p),
+            "artifacts" | "artifact-reveal" | "artifact-keep" | "artifact-compare"
+            | "artifact-diff" => self.artifacts(op, &p),
             "pause" => local::pause(&self.local.lock().unwrap(), &p),
             "attention" => local::attention(&mut self.local.lock().unwrap(), &p),
             "review-rescan" => review::rescan(self, &p),
@@ -209,6 +210,9 @@ impl App {
                 Ok(t)
             }
             "new-project" => self.hub_request("projects", Some(&p)),
+            "work-methods" if !self.preview || self.demo => {
+                self.hub_request("work-methods", Some(&p))
+            }
             "edit-task" if valid_id => self.hub_request(&format!("tasks/{id}"), Some(&p)),
             "mcp-access" if valid_id && (!self.preview || self.demo) => {
                 self.hub_request(&format!("tasks/{id}/access"), Some(&p))

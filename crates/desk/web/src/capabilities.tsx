@@ -37,6 +37,7 @@ import {
 import { SourceSettings } from './capabilitySettings'
 import { Dispatch, OrderHistory } from './capabilityOrders'
 import { ContextImpact, EventList } from './capabilityUsage'
+import { WorkMethods } from './workMethods'
 import './capabilities.css'
 
 const icons = { skill: Layers3, plugin: Boxes, mcp: Plug, rule: BookOpenText, hook: Workflow }
@@ -298,30 +299,44 @@ export function CapabilitiesPage() {
     <div className="capPage">
       <Title
         title="技能与插件"
-        sub={at ? '上次核对 ' + time(at) + ' · 本机记录' : '正在等待首次本机盘点'}
+        sub={
+          view === 'methods'
+            ? '工作方法 · 仅限接入本机中枢的 Agent'
+            : at
+              ? '上次核对 ' + time(at) + ' · 本机记录'
+              : '正在等待首次本机盘点'
+        }
       >
-        <select
-          aria-label="按 Agent 查看能力"
-          value={agent}
-          onChange={(e) => setAgent(e.target.value)}
-        >
-          <option value="">全部 Agent</option>
-          {ids.map((id) => (
-            <option key={id} value={id}>
-              {d.agentName(id)}
-            </option>
-          ))}
-        </select>
-        <button
-          className="btn"
-          disabled={d.busy}
-          onClick={() =>
-            d.save('capability-scan', {}, d.h.server.demo ? '演示数据已刷新' : '已重新核对本机来源')
-          }
-        >
-          <RefreshCw size={15} className={d.busy ? 'spin' : ''} />
-          重新盘点
-        </button>
+        {view !== 'methods' && (
+          <>
+            <select
+              aria-label="按 Agent 查看能力"
+              value={agent}
+              onChange={(e) => setAgent(e.target.value)}
+            >
+              <option value="">全部 Agent</option>
+              {ids.map((id) => (
+                <option key={id} value={id}>
+                  {d.agentName(id)}
+                </option>
+              ))}
+            </select>
+            <button
+              className="btn"
+              disabled={d.busy}
+              onClick={() =>
+                d.save(
+                  'capability-scan',
+                  {},
+                  d.h.server.demo ? '演示数据已刷新' : '已重新核对本机来源',
+                )
+              }
+            >
+              <RefreshCw size={15} className={d.busy ? 'spin' : ''} />
+              重新盘点
+            </button>
+          </>
+        )}
       </Title>
       <div className="capViews">
         <Tabs
@@ -329,12 +344,13 @@ export function CapabilitiesPage() {
             list: '能力清单',
             usage: '上下文影响',
             orders: '处理记录' + (pending ? ' · ' + pending : ''),
+            methods: '工作方法 · 实验',
             settings: '读取来源',
           }}
           active={view}
           set={setView}
         />
-        {!!errors.length && (
+        {view !== 'methods' && !!errors.length && (
           <button
             className="warning"
             onClick={() => {
@@ -353,6 +369,8 @@ export function CapabilitiesPage() {
         <ContextImpact key={agent} agent={agent} />
       ) : view === 'orders' ? (
         <OrderHistory agent={agent} />
+      ) : view === 'methods' ? (
+        <WorkMethods />
       ) : (
         <SourceSettings agent={agent} />
       )}
