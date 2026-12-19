@@ -56,6 +56,8 @@ Trellis is still growing. Today it can surface tools used in the past and tell a
 
 **Privacy**　The desktop reads supported local session indexes and selected conversation fragments. Automatic Hub memory collection is off by default. Collected snapshots are filtered, but old snapshots and backups can contain original text. Keep `data/` private. Exact duplicates share storage, and consecutive identical versions of the same document are compacted by default. Deleting distinct older versions is opt-in.
 
+Other local agents that support Streamable HTTP and custom headers can [register a separate MCP identity](docs/INTEGRATION.md#注册自定义-mcp-客户端) in 接入设置 → 接入 Agent, claim authorized tasks, and report progress. During long runs, send `report_session` with the same session ID every five minutes. Activity expires after 15 minutes without a new signal.
+
 Keep the desktop and Hub together when upgrading. The desktop verifies the local Hub before sending data. Each MCP client needs a separate token and explicit task access. Local queries need no model. Re-enter the key for legacy shared model settings and approve the service in 管理助手 → 模型配置. After approval, questions and scoped results can be sent to that model. Prior chat is opt-in. Task edits require confirmation.
 
 <details>

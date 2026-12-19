@@ -221,7 +221,11 @@ fn apply_turn(session: &mut Session, turn: Turn, now: DateTime<Utc>) {
         "stopped" | "interrupted" => ("idle", "最近一轮已中断"),
         "error" if now - at <= Duration::hours(24) => ("failed", "最近一轮出现错误"),
         "error" => ("idle", "上次执行有错误，已超过一天"),
-        "running" if now - at <= Duration::minutes(2) => ("active", "本轮执行中"),
+        "running"
+            if trellis_local::recent_activity(now.timestamp_millis(), at.timestamp_millis()) =>
+        {
+            ("active", "本轮执行中")
+        }
         "running" => ("unknown", "近期未收到执行事件"),
         _ => return,
     };
@@ -304,7 +308,15 @@ pub(crate) fn parse(index: &str, tasks: &str, goals: &str) -> Result<Vec<Session
                 "canceled" | "cancelled" => ("idle", "会话目标已取消"),
                 "failed" => ("failed", "会话目标执行失败"),
                 "waiting_for_user" => ("waiting", "会话目标等待确认"),
-                "running" => ("active", "会话目标执行中"),
+                "running"
+                    if trellis_local::recent_activity(
+                        Utc::now().timestamp_millis(),
+                        updated.timestamp_millis(),
+                    ) =>
+                {
+                    ("active", "会话目标执行中")
+                }
+                "running" => ("unknown", "目标仍在执行，近期未收到更新"),
                 _ => ("unknown", "已设置会话目标"),
             };
         }
@@ -395,6 +407,12 @@ mod tests {
             event("running"),
             now + chrono::Duration::minutes(5),
         );
+        assert_eq!(session.state, "active");
+        apply_turn(
+            &mut session,
+            event("running"),
+            now + chrono::Duration::minutes(16),
+        );
         assert_eq!(session.state, "unknown");
         apply_turn(
             &mut session,
@@ -472,5 +490,9 @@ mod tests {
         let goals =
             r#"{"goals":[{"sessionId":"s","status":"failed","updatedAt":"2025-01-01T00:00:02Z"}]}"#;
         assert_eq!(parse(rows, tasks, goals).unwrap()[0].state, "failed");
+        let stale = goals.replace("failed", "running");
+        assert_eq!(parse(rows, tasks, &stale).unwrap()[0].state, "unknown");
+        let recent = stale.replace("2025-01-01T00:00:02Z", &Utc::now().to_rfc3339());
+        assert_eq!(parse(rows, tasks, &recent).unwrap()[0].state, "active");
     }
 }

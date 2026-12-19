@@ -209,9 +209,9 @@ function App() {
       expected: state,
     })
   }
-  const [artifactFilter, setArtifactFilter] = useState<Desk['artifactFilter']>()
+  const [pageFilter, setPageFilter] = useState<Parameters<Desk['go']>[2]>()
   const go: Desk['go'] = (dest, id = '', filter) => {
-    setArtifactFilter(filter)
+    setPageFilter(filter)
     setPage(dest)
     setScope(id)
     setStack([])
@@ -383,7 +383,8 @@ function App() {
         synced,
         failure: failure || scanFailure,
         toast,
-        artifactFilter,
+        artifactFilter: typeof pageFilter === 'object' ? pageFilter : undefined,
+        initialSessionState: pageFilter === 'active' ? pageFilter : undefined,
       }}
     >
       <div className={'app ' + (small ? 'small' : '')} inert={!!panel}>
@@ -508,7 +509,7 @@ function App() {
               <div className="manageMount" hidden={page !== 'assistant'}>
                 <Manager />
               </div>
-              {PageView && <PageView key={page + scope + JSON.stringify(artifactFilter)} />}
+              {PageView && <PageView key={page + scope + JSON.stringify(pageFilter)} />}
             </main>
           </div>
         </div>

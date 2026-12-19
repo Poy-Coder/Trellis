@@ -52,7 +52,10 @@ test('desktop clients have platform-specific discovery hints and independent cap
   }
   assert.equal(supportsMcp('workbuddy'), true)
   assert.equal(supportsMcp('doubao'), false)
-  assert.equal(supportsMcp('custom'), true)
+  assert.equal(supportsMcp('custom'), false)
+  assert.equal(supportsMcp('mapped-2'), false)
+  assert.equal(supportsMcp('mcp-invalid'), false)
+  assert.equal(supportsMcp('mcp-0123456789abcdef0123456789abcdef'), true)
   assert.equal(clients.get('dsh').locate.by, 'id')
   assert.equal(clients.has('mapped-2'), false)
 })

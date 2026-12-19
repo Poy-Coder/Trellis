@@ -361,7 +361,7 @@ fn endpoint_card(app: &mut TrellisApp, ui: &mut Ui, state: &AppState) {
         ui.horizontal_wrapped(|ui| {
             dark_pill(ui, if demo { "127.0.0.1 · 示例" } else { "127.0.0.1 only" });
             dark_pill(ui, "Streamable HTTP");
-            dark_pill(ui, "9 个工具");
+            dark_pill(ui, "10 个工具");
         });
         ui.add_space(12.0);
         if widgets::pill_button(ui, "复制 MCP 端点", ButtonKind::OnDarkGhost, Some(Icon::Copy))

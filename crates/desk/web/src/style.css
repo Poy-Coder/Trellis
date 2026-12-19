@@ -613,6 +613,7 @@ h2 {
   margin-bottom: 21px;
 }
 .agentCard {
+  container-type: inline-size;
   padding: 20px 22px 18px;
   --chart: #7061ef;
   transition: box-shadow 0.18s;
@@ -644,14 +645,62 @@ h2 {
   --chart: #536cdb;
 }
 .agentHead {
+  position: relative;
   width: 100%;
   gap: 13px;
 }
+.agentHeading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .agentHead h2 {
+  min-width: 0;
   font-size: 17px;
   letter-spacing: -0.3px;
 }
-.agentHead:hover h2,
+.agentHead h2 button {
+  max-width: 100%;
+}
+/* A filter on press would shrink the stretched hit area to the title. */
+.agentHead h2 button:active {
+  filter: none;
+}
+.agentHead h2 button::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+.agentRunning {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 12px;
+  color: #667085;
+  background: #f1f3f7;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.agentRunning.live {
+  color: #087556;
+  background: #e5f7ef;
+}
+.agentRunning.live::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #10986d;
+}
+.agentRunning:hover {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.agentHead h2 button:hover,
 .metrics button:hover strong {
   color: var(--accent);
 }
@@ -667,12 +716,41 @@ h2 {
   color: #a0a7b6;
 }
 .spark {
-  width: 37%;
+  width: clamp(48px, 100cqw - 245px, 28%);
   max-width: 138px;
   height: 47px;
   color: var(--chart);
   overflow: visible;
   flex-shrink: 1;
+}
+@container (max-width: 300px) {
+  .agentHead .grow {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 3px 7px;
+  }
+  .agentHeading {
+    display: contents;
+  }
+  .agentHead h2 {
+    grid-column: 1 / -1;
+  }
+  .agentHead .sub {
+    margin: 0;
+  }
+  .agentRunning {
+    font-size: 11px;
+    padding: 2px 6px;
+  }
+  .agentHead .spark {
+    width: 21%;
+  }
+}
+@media (max-width: 990px) {
+  .agentGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 .metrics {
   display: grid;
@@ -1729,9 +1807,6 @@ footer .btn {
   .agentHead h2 {
     font-size: 15px;
   }
-  .spark {
-    width: 33%;
-  }
   .sessionBox .section {
     padding: 0 16px;
     gap: 6px;
@@ -1834,9 +1909,6 @@ footer .btn {
   }
   .brand {
     padding: 0 15px;
-  }
-  .agentHead .spark {
-    width: 28%;
   }
   .metrics button span {
     font-size: 11px;

@@ -3,7 +3,7 @@ import { mac } from './platform'
 import { DesktopOptions } from './desktopOptions'
 import { NextUp, Returns, SignalRow } from './focus'
 import { needsDecision, scopedSignals } from './attention'
-import { clients, supportsMcp } from './clients'
+import { clients, customMcp, supportsMcp } from './clients'
 import { useEffect, useState } from 'react'
 import { UpkeepAction, UpkeepOverview } from './upkeep'
 import { TaskStatus } from './taskStatus'
@@ -109,6 +109,7 @@ function AgentCard({ a, days }: { a: Agent; days: number }) {
   const { sessions, docs, recent, go, inAgent, data } = useDesk()
   const items = sessions.filter((s) => s.agent === a.id),
     err = data.errors.find((e) => e.id === a.id)
+  const running = items.filter((s) => s.state === 'active').length
   const counts: [Page, string, number][] = [
     ['sessions', '会话', items.length],
     [
@@ -120,16 +121,30 @@ function AgentCard({ a, days }: { a: Agent; days: number }) {
   ]
   return (
     <article className={'agentCard box ac-' + a.id}>
-      <button className="agentHead" onClick={() => go('sessions', a.id)}>
+      <div className="agentHead">
         <Logo id={a.id} size={39} />
         <div className="grow">
-          <h2 className="ellipsis">{a.name}</h2>
+          <div className="agentHeading">
+            <h2>
+              <button className="ellipsis" title={a.name} onClick={() => go('sessions', a.id)}>
+                {a.name}
+              </button>
+            </h2>
+            <button
+              className={'agentRunning' + (running ? ' live' : '')}
+              aria-label={a.name + ' 执行中 ' + running + ' 个会话'}
+              title={'查看 ' + a.name + ' 执行中的会话'}
+              onClick={() => go('sessions', a.id, 'active')}
+            >
+              执行中 {running}
+            </button>
+          </div>
           <div className="sub ellipsis">
             {err ? '索引异常' : items.length ? age(items[0].updated_at) + '更新' : '暂无会话'}
           </div>
         </div>
         <Trend agent={a.id} days={days} items={items} />
-      </button>
+      </div>
       <div className="metrics">
         {counts.map(([page, label, count]) => (
           <button key={page} onClick={() => go(page, a.id)}>
@@ -314,9 +329,9 @@ function AgentNav() {
   )
 }
 export function AllSessions() {
-  const { scope, sessions, pinned, sessionMatch, agentName } = useDesk()
+  const { scope, sessions, pinned, sessionMatch, agentName, initialSessionState } = useDesk()
   const [q, setQ] = useState(''),
-    [state, setState] = useState('all'),
+    [state, setState] = useState<string>(initialSessionState ?? 'all'),
     [tab, setTab] = useState('all')
   const items = sessions.filter(
     (s) =>
@@ -347,7 +362,15 @@ export function AllSessions() {
           </select>
         </div>
         <Sessions key={q + tab + state + scope} items={items} />
-        {!items.length && <Empty title="没有符合条件的会话" />}
+        {!items.length && (
+          <Empty
+            title={
+              state === 'active' && !q && tab === 'all'
+                ? '暂无会话报告执行中'
+                : '没有符合条件的会话'
+            }
+          />
+        )}
       </section>
     </>
   )
@@ -985,7 +1008,8 @@ export function Settings() {
           const native = clients.get(a.id)
           const threads = sessions.filter((s) => s.agent === a.id).length
           const memories = docs.filter((d) => d.source_id === a.id).length
-          const empty = native && !threads && !memories && !a.last_seen
+          const custom = customMcp(a.id)
+          const empty = (native || custom) && !threads && !memories && !a.last_seen
           return (
             <div className="configRow" key={a.id}>
               <Logo id={a.id} size={34} />
@@ -999,7 +1023,9 @@ export function Settings() {
                         ? '本地 JSON 文件'
                         : h.server.demo
                           ? '演示数据'
-                          : native?.summary || '本地来源')}
+                          : custom
+                            ? '自定义 MCP · ' + a.id
+                            : native?.summary || '本地来源')}
                 </p>
               </div>
               <span>{threads} 个会话</span>
@@ -1008,7 +1034,7 @@ export function Settings() {
                 state={error ? 'failed' : empty ? 'unknown' : 'done'}
                 label={error ? '读取异常' : empty ? '暂无记录' : '可读取'}
               />
-              {native && (
+              {(native || custom) && (
                 <button
                   className="btn"
                   aria-label={a.name + ' 接入说明'}

@@ -57,7 +57,7 @@ fn state(status: &str, updated: i64) -> (&'static str, &'static str) {
         "cancelled" | "canceled" | "interrupted" | "stopped" => ("idle", "本轮已中断"),
         "waiting" | "waiting_for_user" => ("waiting", "等待用户回复"),
         "active" | "running" | "in_progress"
-            if (0..=300_000).contains(&Utc::now().timestamp_millis().saturating_sub(updated)) =>
+            if trellis_local::recent_activity(Utc::now().timestamp_millis(), updated) =>
         {
             ("active", "本轮有近期活动")
         }
@@ -570,6 +570,10 @@ mod tests {
             ]
         );
         assert_eq!(state("active", 1).0, "unknown");
+        assert_eq!(
+            state("running", Utc::now().timestamp_millis() - 600_000).0,
+            "active"
+        );
         assert_eq!(state("active", Utc::now().timestamp_millis()).0, "active");
     }
 

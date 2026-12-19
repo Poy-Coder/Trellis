@@ -4,7 +4,7 @@ import { Handoff } from './handoff'
 import { CapabilityDetail, TaskCapabilities } from './capabilities'
 import { Checkpoint } from './focus'
 import { ReplyDraft } from './reply'
-import { clients, manualLookup, resumeCommand } from './clients'
+import { clients, customMcp, manualLookup, resumeCommand } from './clients'
 import { Discover } from './discover'
 import { PausePanel, FollowTools } from './resume'
 import { TaskProject, SessionProjects, ThreadView, TrackEditor } from './projects'
@@ -1453,10 +1453,39 @@ function InboxDetail({ p }: { p: Panel }) {
   )
 }
 function Connect({ initial }: { initial?: string }) {
-  const { h, data, toast, open } = useDesk()
-  const [id, setId] = useState(initial && clients.has(initial) ? initial : 'claude-code')
+  const { h, data, toast, open, sync } = useDesk()
+  const registered = h.agents.filter((a) => customMcp(a.id))
+  const [id, setId] = useState(initial || 'claude-code')
   const [copying, setCopying] = useState(false)
-  const client = clients.get(id)!
+  const [name, setName] = useState('')
+  const [error, setError] = useState('')
+  const custom = registered.find((a) => a.id === id)
+  const client: NonNullable<ReturnType<typeof clients.get>> = clients.get(id) || {
+    summary: '',
+    location: '',
+    logo: '',
+    name: custom?.name || id,
+    setup: '选择 Streamable HTTP，将配置中的 URL 和 Authorization 请求头填入本机客户端。',
+  }
+  const register = async () => {
+    if (!name.trim() || copying) return
+    setCopying(true)
+    setError('')
+    try {
+      const created = await request<{ id: string }>('agent-register', {
+        name: name.trim(),
+      })
+      setConfirmSetup(undefined)
+      setName('')
+      setId(created.id)
+      await sync()
+      toast('已注册，请复制该 Agent 的私密 MCP 配置')
+    } catch (e) {
+      setError((e as Error).message || '注册失败，请检查 Hub 版本')
+    } finally {
+      setCopying(false)
+    }
+  }
   const hasSetup = !!client.setup && !h.server.demo && h.agents.some((a) => a.id === id)
   const [confirmSetup, setConfirmSetup] = useState<'rotate' | 'revoke'>()
   const copySetup = async (action: 'issue' | 'rotate' | 'revoke') => {
@@ -1475,6 +1504,7 @@ function Connect({ initial }: { initial?: string }) {
       }
       setConfirmSetup(undefined)
       if (cfg.revoked) {
+        await sync()
         toast('已撤销 ' + client.name + ' 的接入和待交接授权')
         return
       }
@@ -1514,17 +1544,89 @@ function Connect({ initial }: { initial?: string }) {
           </button>
         ))}
       </div>
+      {!h.server.demo && (
+        <div className="clientSetup">
+          <strong>自定义 MCP 客户端</strong>
+          <p>适用于支持本机 Streamable HTTP 和自定义请求头的 Agent。注册后默认没有任务权限。</p>
+          {!!registered.length && (
+            <select
+              aria-label="已注册的 Agent"
+              value={custom?.id || ''}
+              disabled={copying}
+              onChange={(e) => {
+                setConfirmSetup(undefined)
+                setId(e.target.value)
+              }}
+            >
+              <option value="" disabled>
+                选择已注册的 Agent
+              </option>
+              {registered.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
+          )}
+          <form
+            className="line"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void register()
+            }}
+          >
+            <input
+              aria-label="新 Agent 名称"
+              placeholder="输入新 Agent 名称"
+              value={name}
+              maxLength={48}
+              onChange={(e) => {
+                setName(e.target.value)
+                setError('')
+              }}
+              disabled={copying}
+            />
+            <button className="btn" disabled={copying || !name.trim()}>
+              <Plus size={15} />
+              注册 Agent
+            </button>
+          </form>
+          {error && (
+            <p role="alert" className="dangerText">
+              {error}
+            </p>
+          )}
+        </div>
+      )}
       <div className="clientSetup">
-        <strong>本地自动识别</strong>
-        <p>{client.summary}。在客户端开始会话后，回到 Trellis 点同步即可。无需配置模型或 MCP。</p>
-        <code>{client.location}</code>
-        {client.alternateLocation && <code>{client.alternateLocation}</code>}
-        {client.scanHint && <p>{client.scanHint}</p>}
-        {client.locate?.guide && <p>{client.locate.guide}</p>}
-        {client.resume && <p>在会话详情点「打开原会话」，可复制对应的终端恢复命令。</p>}
+        {customMcp(id) ? (
+          <>
+            <strong>{client.name} · 自定义 MCP</strong>
+            <code>{id}</code>
+            <p>
+              在任务的「生成交接工单」中选择这个身份，单独授权查看或认领。需要汇总本机历史时可另用接入助手。
+            </p>
+          </>
+        ) : (
+          <>
+            <strong>本地自动识别</strong>
+            <p>
+              {client.summary}。在客户端开始会话后，回到 Trellis 点同步即可。无需配置模型或 MCP。
+            </p>
+            <code>{client.location}</code>
+            {client.alternateLocation && <code>{client.alternateLocation}</code>}
+            {client.scanHint && <p>{client.scanHint}</p>}
+            {client.locate?.guide && <p>{client.locate.guide}</p>}
+            {client.resume && <p>在会话详情点「打开原会话」，可复制对应的终端恢复命令。</p>}
+          </>
+        )}
         {client.setup ? (
           <>
-            <strong>接入 MCP · 可选</strong>
+            <strong>接入 MCP · {client.name}</strong>
+            <p>
+              长任务可每 5 分钟调用 report_session，传入同一 session_ref 和 active 状态。15
+              分钟无新信号后保活失效。
+            </p>
             <p>如需 Agent 主动上报进度或提交记忆，可单独启用 MCP。{client.setup}</p>
             {hasSetup ? (
               <>

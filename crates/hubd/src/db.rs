@@ -185,14 +185,16 @@ pub struct Store {
 
 #[path = "access.rs"]
 mod access;
-#[path = "work_methods.rs"]
-mod work_methods;
+#[path = "activity.rs"]
+mod activity;
 #[path = "memory_policy.rs"]
 mod memory_policy;
 #[path = "memory_pool.rs"]
 mod memory_pool;
 #[path = "profiles.rs"]
 mod profiles;
+#[path = "work_methods.rs"]
+mod work_methods;
 use crate::memory::map_memory_doc;
 use access::Need;
 use trellis_local::storage;
@@ -394,6 +396,7 @@ impl Store {
         storage::migrate(&conn, steps)?;
         capability_orders::maintain(&conn)?;
         ensure_agents(&conn)?;
+        activity::init(&conn)?;
         crate::memory::ensure_sources(&conn)?;
         if !demo {
             ensure_live_workspace(&conn)?;
@@ -658,13 +661,58 @@ impl Store {
         Ok(updated)
     }
 
+    pub fn register_agent(&self, name: &str) -> Result<Value> {
+        anyhow::ensure!(!self.demo, "演示模式不注册客户端");
+        let name = name.trim();
+        anyhow::ensure!(
+            (1..=48).contains(&name.chars().count())
+                && !name.chars().any(|c| c.is_control()
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+            "请输入 1 至 48 个字符的客户端名称"
+        );
+        let mut guard = self.lock();
+        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let agents = query_agents(&tx)?;
+        anyhow::ensure!(
+            !agents
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case(name) || a.id.eq_ignore_ascii_case(name)),
+            "客户端名称已存在，请选择已有客户端或更换名称"
+        );
+        let count = agents
+            .iter()
+            .filter(|a| trellis_local::custom_mcp(&a.id))
+            .count();
+        anyhow::ensure!(count < 64, "最多注册 64 个自定义客户端");
+        let id = format!("mcp-{}", uuid::Uuid::new_v4().simple());
+        insert_agent_if_missing(
+            &tx,
+            &AgentSeed {
+                id: &id,
+                name,
+                kind: &id,
+                tagline: "自定义 MCP 客户端",
+                description: "通过本机 MCP 上报会话并处理授权任务",
+                accent: "#398675",
+                capabilities: &["会话状态", "授权任务"],
+                model_hint: "自定义",
+                transport: "HTTP MCP",
+                ord: 100 + count as i64,
+            },
+        )?;
+        crate::memory::ensure_sources(&tx)?;
+        tx.commit()?;
+        Ok(serde_json::json!({"id":id,"name":name}))
+    }
+
     pub fn issue_setup(
         &self,
         agent_id: &str,
         endpoint: &str,
         rotate: bool,
     ) -> Result<Option<AgentSetup>> {
-        let conn = self.lock();
+        let mut guard = self.lock();
+        let conn = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let row: Option<(String, String, String)> = conn
             .query_row(
                 "SELECT name, kind, token FROM agents WHERE id = ?1",
@@ -770,10 +818,20 @@ impl Store {
                     "仅添加 trellis 条目，保留其他设置。配置含本机专用凭据，请勿上传或发到聊天中。".into(),
                 ])
             }
+            id if trellis_local::custom_mcp(id) => (
+                "json",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mcpServers":{"trellis":{"type":"http","url":endpoint,
+                        "headers":{"Authorization":format!("Bearer {token}")}}}
+                }))?,
+                vec!["按客户端格式配置 Streamable HTTP 地址和 Authorization 请求头。请勿分享令牌。".into()],
+            ),
             other => bail!("unsupported agent kind: {other}"),
         };
         anyhow::ensure!(conn.execute("UPDATE agents SET token=?1,status='pending',last_seen=NULL WHERE id=?2 AND token=?3",
             params![access::digest(&token),agent_id,previous])?==1,"接入已变更，请刷新");
+        activity::clear(&conn, agent_id)?;
+        conn.commit()?;
         Ok(Some(AgentSetup {
             agent_id: agent_id.to_string(),
             display_name: name,
@@ -1712,6 +1770,7 @@ impl Store {
             Some(&format!("{} 认领任务", agent.name)),
         )?;
         let mut task = load_task_conn(&conn, task_id)?;
+        activity::task_signal(&conn, &task)?;
         task.provenance = None;
         conn.commit()?;
         Ok(task)
@@ -1904,6 +1963,7 @@ impl Store {
             Some(&detail.to_string()),
         )?;
         let mut task = load_task_conn(&conn, &task_id)?;
+        activity::task_signal(&conn, &task)?;
         task.provenance = None;
         // Keep trial data out of task history. Roll back only this optional
         // part on bad data, so ordinary progress never needs resubmission.
@@ -2725,6 +2785,116 @@ mod tests {
         db.revoke_agent(&b.id)?;
         assert!(db.claim_task(b, &task.id, None).is_err());
         assert_eq!(db.get_state(&server)?.tasks.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn registered_identity_survives_restart_but_heartbeats_do_not() -> Result<()> {
+        let (db, dir) = test_store();
+        let identity = db.register_agent("Runner")?;
+        let id = identity["id"].as_str().unwrap();
+        let cfg = db
+            .issue_setup(id, "http://127.0.0.1:1/mcp", false)?
+            .unwrap();
+        let config: Value = serde_json::from_str(&cfg.snippet)?;
+        let token = config["mcpServers"]["trellis"]["headers"]["Authorization"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Bearer ")
+            .unwrap();
+        let agent = db.authenticate(token)?;
+        assert!(db.session_activity()?.is_empty());
+        for i in 0..65 {
+            db.report_session(
+                &agent,
+                &json!({"session_ref":format!("s{i}"),"state":"active"}),
+            )?;
+        }
+        assert_eq!(db.session_activity()?.len(), 64);
+        db.lock()
+            .execute("UPDATE session_activity SET seen=0 WHERE session='s64'", [])?;
+        assert_eq!(db.session_activity()?.len(), 63);
+        drop(db);
+        let db = Store::open(&dir.join("hub.db"), false)?;
+        assert_eq!(db.authenticate(token)?.id, id);
+        assert!(db.session_activity()?.is_empty());
+        cleanup(db, dir);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_agent_registration_grants_and_activity_are_isolated() -> Result<()> {
+        let db = Store::open(Path::new(":memory:"), false)?;
+        for bad in ["", "codex", "DSH", "x\ny"] {
+            assert!(db.register_agent(bad).is_err());
+        }
+        let endpoint = "http://127.0.0.1:1/mcp";
+        let register = |name: &str| -> Result<(Agent, String)> {
+            let reg = db.register_agent(name)?;
+            let id = reg["id"].as_str().unwrap();
+            assert!(trellis_local::custom_mcp(id));
+            let snippet = db.issue_setup(id, endpoint, false)?.unwrap().snippet;
+            assert!(db.issue_setup(id, endpoint, false)?.is_none());
+            let config: Value = serde_json::from_str(&snippet)?;
+            let token = config["mcpServers"]["trellis"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("Bearer ")
+                .unwrap();
+            Ok((db.authenticate(token)?, token.into()))
+        };
+        let (a, token) = register("测试助手")?;
+        let (b, other) = register("另一助手")?;
+        assert!(db.register_agent(" 测试助手 ").is_err());
+        assert_ne!(a.id, b.id);
+        let task = db.create_task(&CreateTaskRequest {
+            title: "授权任务".into(),
+            ..Default::default()
+        })?;
+        assert!(db.agent_state(&test_server(), &a)?.tasks.is_empty());
+        assert!(db.claim_task(&a, &task.id, None).is_err());
+        grant(&db, &task.id, &a.id, "read");
+        assert!(db.claim_task(&a, &task.id, None).is_err());
+        grant(&db, &task.id, &a.id, "claim");
+        db.claim_task(&a, &task.id, Some("same".into()))?;
+        assert_eq!(db.session_activity()?[0]["task"], task.id);
+        let args = json!({"task_id":task.id,"status":"doing","progress":36});
+        assert!(db.report_progress(&b, &args).is_err());
+        db.report_progress(&a, &args)?;
+        let item = db.submit_memory(&a, &json!({"summary":"验收信息","task_id":task.id}))?;
+        db.resolve_inbox(&item.id, true, None)?;
+        assert_eq!(db.agent_state(&test_server(), &a)?.memory_docs.len(), 1);
+        assert!(db.agent_state(&test_server(), &b)?.memory_docs.is_empty());
+        let (review, _) = db.report_progress(&a, &json!({"task_id":task.id,"status":"done"}))?;
+        assert_eq!(review.status, TaskStatus::Review);
+        assert!(db.session_activity()?.is_empty());
+        let pulse = json!({"session_ref":"same","state":"active"});
+        assert!(db
+            .report_session(
+                &a,
+                &json!({"session_ref":"same","state":"active","agent":b.id})
+            )
+            .is_err());
+        assert!(db
+            .report_session(&a, &json!({"session_ref":"same","state":"doing"}))
+            .is_err());
+        db.report_session(&a, &pulse)?;
+        db.report_session(&b, &pulse)?;
+        db.report_session(&a, &json!({"session_ref":"same","state":"waiting"}))?;
+        let rows = db.session_activity()?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .any(|r| r["agent"] == a.id && r["state"] == "waiting"));
+        db.issue_setup(&a.id, endpoint, true)?;
+        assert!(db.authenticate(&token).is_err());
+        assert_eq!(db.session_activity()?.len(), 1);
+        db.revoke_agent(&b.id)?;
+        assert!(db.authenticate(&other).is_err());
+        assert!(db.session_activity()?.is_empty());
+        assert!(Store::open(Path::new(":memory:"), true)?
+            .register_agent("demo")
+            .is_err());
         Ok(())
     }
 

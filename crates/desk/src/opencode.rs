@@ -47,7 +47,7 @@ fn stamp(ms: i64) -> Option<String> {
 
 fn execution(busy: Option<i64>, idle: Option<i64>, outcome: &str) -> (&'static str, &'static str) {
     if let Some(start) = busy.filter(|b| idle.is_none_or(|i| *b > i)) {
-        if (0..=300_000).contains(&Utc::now().timestamp_millis().saturating_sub(start)) {
+        if trellis_local::recent_activity(Utc::now().timestamp_millis(), start) {
             return ("active", "本轮已启动");
         }
         return ("unknown", "未收到近期执行状态");
@@ -319,6 +319,16 @@ impl Tasks<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn busy_expires_unless_finished_first() {
+        let now = chrono::Utc::now().timestamp_millis();
+        assert_eq!(super::execution(Some(now - 600_000), None, "").0, "active");
+        assert_eq!(super::execution(Some(now - 960_000), None, "").0, "unknown");
+        assert_eq!(
+            super::execution(Some(now - 600_000), Some(now), "succeeded").0,
+            "done"
+        );
+    }
     use super::*;
     use std::fs;
 

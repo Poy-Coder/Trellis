@@ -133,8 +133,9 @@ export const clients = new Map<string, Client>([
   ],
 ])
 
-// Custom targets may already use the Hub. Known local-only clients need text handoffs.
-export const supportsMcp = (id: string) => !clients.has(id) || !!clients.get(id)?.setup
+// Feed IDs, local mappings and free-form handoff names do not grant MCP access.
+export const customMcp = (id: string) => /^mcp-[a-f0-9]{32}$/.test(id)
+export const supportsMcp = (id: string) => customMcp(id) || !!clients.get(id)?.setup
 
 export function manualLookup(
   session: Pick<Session, 'agent' | 'id' | 'title'>,

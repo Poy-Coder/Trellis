@@ -52,7 +52,7 @@ struct Memory {
 
 fn decode_feed(id: &str, bytes: &[u8]) -> Result<External> {
     ensure!(
-        !crate::cli::is_native(id),
+        !crate::cli::is_native(id) && !trellis_local::custom_mcp(id),
         "该标识已用于内置来源，请为 JSON 上报使用其他文件名"
     );
     ensure!(
@@ -102,6 +102,9 @@ fn decode_feed(id: &str, bytes: &[u8]) -> Result<External> {
             );
         }
         s.agent = id.to_owned();
+    }
+    for s in &mut data.sessions {
+        s.expire_activity();
     }
     let mut mem_ids = HashSet::new();
     for t in &mut data.tasks {
@@ -253,7 +256,91 @@ pub fn scan(
             .into(),
         });
     }
+    if !demo {
+        merge_activity(&mut sessions, hub, chrono::Utc::now().timestamp_millis());
+    }
     json!({"sessions":sessions,"extracted":extracted,"jobs":jobs,"feed_docs":extras,"feeds":feeds,"errors":errors,"directory":path})
+}
+
+impl Session {
+    pub(crate) fn expire_activity(&mut self) {
+        if self.state == "active"
+            && !DateTime::parse_from_rfc3339(&self.updated_at).is_ok_and(|at| {
+                trellis_local::recent_activity(
+                    chrono::Utc::now().timestamp_millis(),
+                    at.timestamp_millis(),
+                )
+            })
+        {
+            self.state = "unknown".into();
+            self.detail = format!("近期未收到执行信号 · {}", self.detail);
+        }
+    }
+}
+
+fn merge_activity(sessions: &mut Vec<Session>, hub: &Value, now: i64) {
+    if hub["session_activity"].as_array().is_none_or(Vec::is_empty) {
+        return;
+    }
+    let mut index: std::collections::HashMap<_, _> = sessions
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ((s.agent.clone(), s.id.clone()), i))
+        .collect();
+    for pulse in hub["session_activity"].as_array().into_iter().flatten() {
+        let (Some(agent), Some(id), Some(state), Some(seen)) = (
+            pulse["agent"].as_str(),
+            pulse["id"].as_str(),
+            pulse["state"].as_str(),
+            pulse["seen"].as_i64(),
+        ) else {
+            continue;
+        };
+        if !trellis_local::recent_activity(now, seen) {
+            continue;
+        }
+        let Some(at) = DateTime::from_timestamp_millis(seen) else {
+            continue;
+        };
+        let updated_at = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let detail = if pulse["task"].is_string() {
+            "MCP 任务执行信号"
+        } else {
+            "MCP 会话上报"
+        };
+        let key = (agent.to_owned(), id.to_owned());
+        if let Some(&i) = index.get(&key) {
+            let s = &mut sessions[i];
+            // Don't obscure pending questions or a newer native outcome.
+            if s.state == "waiting"
+                || (s.state != "unknown"
+                    && DateTime::parse_from_rfc3339(&s.updated_at)
+                        .is_ok_and(|t| t.timestamp_millis() >= seen))
+            {
+                continue;
+            }
+            s.state = state.into();
+            if DateTime::parse_from_rfc3339(&s.updated_at)
+                .is_ok_and(|t| t.timestamp_millis() < seen)
+            {
+                s.updated_at = updated_at;
+            }
+            s.detail = detail.into();
+        } else {
+            index.insert(key, sessions.len());
+            sessions.push(Session {
+                agent: agent.into(),
+                id: id.into(),
+                title: format!("MCP 会话 · {}", id.chars().take(48).collect::<String>()),
+                updated_at,
+                workspace: String::new(),
+                messages: None,
+                hints: Default::default(),
+                state: state.into(),
+                detail: detail.into(),
+            });
+        }
+    }
 }
 
 fn not_installed(e: &anyhow::Error) -> bool {
@@ -284,6 +371,30 @@ mod tests {
     }
 
     #[test]
+    fn session_heartbeats_expire_without_overriding_native_outcomes() {
+        let now = 1_800_000_000_000_i64;
+        let mut sessions = vec![];
+        let hub = json!({"session_activity":[
+            {"agent":"dsh","id":"s","seen":now-600_000,"state":"active"},
+            {"agent":"codex","id":"s","seen":now-500,"state":"active"},
+            {"agent":"codex","id":"old","seen":now-900_001,"state":"active"},
+            {"agent":"codex","id":"future","seen":now+1,"state":"active"}
+        ]});
+        merge_activity(&mut sessions, &hub, now);
+        assert_eq!(sessions.len(), 2);
+        sessions[0].state = "waiting".into();
+        sessions[1].state = "done".into();
+        sessions[1].updated_at = DateTime::from_timestamp_millis(now).unwrap().to_rfc3339();
+        merge_activity(&mut sessions, &hub, now);
+        assert_eq!(sessions[0].state, "waiting");
+        assert_eq!(sessions[1].state, "done");
+        sessions[1].state = "unknown".into();
+        merge_activity(&mut sessions, &hub, now);
+        assert_eq!(sessions[1].state, "active");
+        assert_eq!(sessions.len(), 2);
+    }
+
+    #[test]
     fn external_keys_are_isolated() {
         let data=br#"{"name":"Example","sessions":[{"id":"s","agent":"dsh","title":"demo","state":"waiting","updated_at":"2026-10-17T10:00:00Z"}]}"#;
         assert_eq!(
@@ -291,6 +402,12 @@ mod tests {
             "new-agent"
         );
         assert!(decode_feed("dsh", data).is_err());
+        assert!(decode_feed("mcp-0123456789abcdef0123456789abcdef", data).is_err());
+        let stale=br#"{"name":"Test","sessions":[{"id":"1","title":"task","state":"active","updated_at":"2001-01-01T00:00:00Z"}]}"#;
+        assert_eq!(
+            decode_feed("writer", stale).unwrap().sessions[0].state,
+            "unknown"
+        );
         for (id, _, _) in crate::cli::CLIENTS {
             assert!(decode_feed(id, data).is_err());
         }

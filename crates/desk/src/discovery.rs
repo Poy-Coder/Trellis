@@ -969,6 +969,7 @@ impl Profile {
                 messages: None,
                 hints: Default::default(),
             };
+            s.expire_activity();
             if let Some(prev) = map.get_mut(&sid) {
                 let count = prev.messages.unwrap_or(1) + 1;
                 if s.updated_at >= prev.updated_at {

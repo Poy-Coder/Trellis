@@ -53,6 +53,7 @@ pub fn router(ctx: AppCtx) -> Router {
             delete(remove_task_dependency),
         )
         .route("/api/inbox/{id}/resolve", post(resolve_inbox))
+        .route("/api/agents/register", post(register_agent))
         .route("/api/agents/{id}/setup", post(agent_setup))
         .route("/api/tasks/{id}/access", post(task_access))
         .route("/api/memory/scan", post(scan_memory))
@@ -98,6 +99,7 @@ struct StateOptions {
 struct StateResponse {
     #[serde(flatten)]
     state: AppState,
+    session_activity: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capability_orders: Option<Vec<crate::db::capability_orders::Order>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -118,6 +120,7 @@ async fn get_state(
         .unzip();
     Ok(Json(StateResponse {
         state,
+        session_activity: ctx.store.session_activity().map_err(api_error)?,
         capability_orders,
         work_orders,
     }))
@@ -347,6 +350,13 @@ async fn resolve_inbox(
         .resolve_inbox(&inbox_id, request.accepted, request.project_id.as_deref())
         .map_err(api_error)?;
     Ok(Json(item))
+}
+
+async fn register_agent(State(ctx): State<AppCtx>, Json(body): Json<Value>) -> ApiResult<Value> {
+    ctx.store
+        .register_agent(body["name"].as_str().unwrap_or_default())
+        .map(Json)
+        .map_err(api_error)
 }
 
 async fn agent_setup(

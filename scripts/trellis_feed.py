@@ -180,6 +180,7 @@ def main():
     parser.add_argument("--demo", action="store_true", help="改写入演示目录 demo-feeds")
     args = parser.parse_args()
     if (not re.fullmatch(r"[a-z0-9_-]{1,48}", args.agent) or args.agent in RESERVED
+            or re.fullmatch(r"mcp-[0-9a-f]{32}", args.agent)
             or re.fullmatch(r"con|prn|aux|nul|(?:com|lpt)[1-9]", args.agent)):
         parser.error("来源 ID 无效或已保留，请使用 1 至 48 个小写英文字母、数字、下划线或短横线")
     if not args.session or args.session != args.session.strip() or len(args.session.encode()) > 1024:

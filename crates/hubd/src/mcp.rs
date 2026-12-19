@@ -217,6 +217,7 @@ pub(crate) fn handle_tool_call(
             }
             Ok(packet)
         }
+        "report_session" => ctx.store.report_session(agent, &args).map_err(|error| error.to_string()),
         "claim_task" => {
             let task_id = required_arg(&args, "task_id")?;
             let session_ref = string_arg(&args, "session_ref");
@@ -320,7 +321,7 @@ pub(crate) fn handle_tool_call(
             }
         }
         other => Err(format!(
-            "未知工具：{other}。可用工具：get_context, get_resume_packet, claim_task, release_task, report_progress, submit_memory, propose_task, memory_search, memory_read"
+            "未知工具：{other}。可用工具：get_context, get_resume_packet, claim_task, release_task, report_progress, report_session, submit_memory, propose_task, memory_search, memory_read"
         )),
     }
 }
@@ -725,6 +726,18 @@ fn tool_definitions(methods:bool) -> Vec<Value> {
                     "compact": { "type": "boolean", "description": "先看当前任务、未完成依赖、进度摘要和已采纳记忆，省略完整日志与建议正文。默认 false" }
                 },
                 "required": ["task_id"]
+            }
+        }),
+        json!({
+            "name": "report_session",
+            "description": "仅上报本客户端的当前会话状态，不修改任务。使用稳定的会话编号。长任务可由客户端每 5 分钟续报 active，15 分钟无信号即过期。等待或结束时及时更新。不要发送聊天内容。",
+            "inputSchema": {
+                "type":"object",
+                "properties":{
+                    "session_ref":{"type":"string","minLength":1,"maxLength":256,"description":"客户端的原始会话 ID，与 claim_task 一致，最多 256 字节"},
+                    "state":{"type":"string","enum":["active","waiting","done","failed","idle"]}
+                },
+                "required":["session_ref","state"],"additionalProperties":false
             }
         }),
         json!({

@@ -985,7 +985,8 @@ export type Desk = ReturnType<typeof index> & {
   scope: string
   page: Page
   artifactFilter?: ArtifactFilter
-  go: (page: Page, agent?: string, filter?: ArtifactFilter) => void
+  initialSessionState?: 'active'
+  go: (page: Page, agent?: string, filter?: ArtifactFilter | 'active') => void
   open: (p: Panel) => void
   close: () => void
   back: () => void

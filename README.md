@@ -86,7 +86,7 @@ v0.12.0 及更早版本的 Windows 下载只提供 ZIP。手动升级请退出�
 
 ## 支持哪些 Agent
 
-MyAgents、DeepSeek Harness（DSH）、Codex、Claude Code、Gemini CLI、OpenCode、WorkBuddy 和豆包工作均可只读接入。查看本机记录无需 MCP。其他客户端可以[映射本地文件](docs/DESKTOP.md#用接入助手添加其他客户端)或用 [JSON 上报](docs/SESSION_FEED.md)。
+MyAgents、DeepSeek Harness（DSH）、Codex、Claude Code、Gemini CLI、OpenCode、WorkBuddy 和豆包工作均可只读接入。查看本机记录无需 MCP。其他客户端可以[映射本地文件](docs/DESKTOP.md#用接入助手添加其他客户端)或用 [JSON 上报](docs/SESSION_FEED.md)。支持本机 Streamable HTTP 的客户端还可以[注册独立 MCP 身份](docs/INTEGRATION.md#注册自定义-mcp-客户端)，认领授权任务、上报进度并为长任务续报会话状态。
 
 <details>
 <summary>每个客户端能读什么、怎么回到原会话</summary>

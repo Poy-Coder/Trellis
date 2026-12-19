@@ -188,6 +188,9 @@ impl App {
             #[cfg(any(windows, target_os = "macos"))]
             "navigate" if !self.demo && !self.preview => navigate::jump(&p),
             "state" => self.state(&p),
+            "agent-register" if !self.demo && !self.preview => {
+                self.hub_request("agents/register", Some(&json!({"name":p["name"]})))
+            }
             // Setup includes the per-client MCP credential. Only a deliberate
             // copy action in the native UI may request it, never a state poll.
             "agent-setup" if !self.demo && !self.preview && trellis_local::supports_mcp(id) => self

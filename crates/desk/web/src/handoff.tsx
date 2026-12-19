@@ -516,7 +516,8 @@ function Access({ id, target }: { id: string; target: string }) {
   const [access, setAccess] = useState<TaskAccess>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(false)
-  const label = (id: string) => clients.get(id)?.name || id
+  const { agentName } = useDesk()
+  const label = (id: string) => agentName(id) || id
   const change = async (action: 'query' | 'read' | 'claim' | 'revoke') => {
     if (busy) return
     setBusy(true)
@@ -689,7 +690,7 @@ function Composer({ source: f, initial }: { source: Facts; initial?: string }) {
           </strong>
           <small className="ellipsis">{[f.agent, f.status].filter(Boolean).join(' · ')}</small>
         </div>
-        {f.mcp && supportsMcp(target) && (
+        {f.mcp && (!target || supportsMcp(target)) && (
           <div className="tabs">
             <button
               disabled={locked}

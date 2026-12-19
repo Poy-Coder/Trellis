@@ -370,7 +370,11 @@ fn parse_with_review(
                         (Some(true), _) => ("failed", "本轮请求失败"),
                         (_, Some("end_turn" | "stop_sequence")) => ("done", "本轮已结束"),
                         (_, Some("tool_use"))
-                            if event_time.is_some() && now - at <= chrono::Duration::minutes(2) =>
+                            if event_time.is_some()
+                                && trellis_local::recent_activity(
+                                    now.timestamp_millis(),
+                                    at.timestamp_millis(),
+                                ) =>
                         {
                             ("active", "本轮有工具活动")
                         }
@@ -585,6 +589,8 @@ mod tests {
         };
         assert_eq!(check(&reply), "unknown");
         reply["timestamp"] = json!(Utc::now() - chrono::Duration::minutes(10));
+        assert_eq!(check(&reply), "active");
+        reply["timestamp"] = json!(Utc::now() - chrono::Duration::minutes(16));
         assert_eq!(check(&reply), "unknown");
         reply["timestamp"] = json!(Utc::now());
         assert_eq!(check(&reply), "active");

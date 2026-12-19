@@ -98,7 +98,15 @@ def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
     request, rpc, call = demo_session(base, agent)
     status, listed = rpc("tools/list", request_id=3)
     tools = [tool["name"] for tool in listed["result"]["tools"]]
-    assert len(tools) == 9, tools
+    assert len(tools) == 10 and "report_session" in tools, tools
+    for state in ("active", "waiting", "done"):
+        pulse = call("report_session", {"session_ref": "smoke-session", "state": state})
+        assert pulse["state"] == state and pulse["expires_in_seconds"] == 900
+        status, snapshot = request("GET", "/api/state")
+        assert status == 200
+        rows = [r for r in snapshot["session_activity"]
+                if r["agent"] == agent and r["id"] == "smoke-session"]
+        assert len(rows) == 1 and rows[0]["state"] == state
     print("tools ->", ", ".join(tools))
 
     def grant(task_id, action):

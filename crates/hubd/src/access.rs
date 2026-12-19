@@ -184,6 +184,7 @@ impl Store {
         let mut guard = self.lock();
         let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ensure!(tx.execute("UPDATE agents SET token=?1,status='pending',last_seen=NULL WHERE id=?2 AND kind!='doubao'",params![disabled(),id])?==1,"不支持该客户端");
+        activity::clear(&tx, id)?;
         tx.execute("DELETE FROM mcp_task_access WHERE agent_id=?1", [id])?;
         tx.commit()?;
         Ok(json!({"revoked":true}))

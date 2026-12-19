@@ -13,7 +13,7 @@ from smoke_desk import BIN
 def schema(sample):
     status, response = sample.rpc("tools/list")
     tools = response["result"]["tools"]
-    assert status == 200 and len(tools) == 9
+    assert status == 200 and len(tools) == 10
     return next(t for t in tools if t["name"] == "report_progress")["inputSchema"][
         "properties"
     ]

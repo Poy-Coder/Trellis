@@ -16,8 +16,23 @@ pub const MCP_CLIENTS: &[&str] = &[
     "opencode",
 ];
 
+pub const ACTIVITY_WINDOW_MS: i64 = 15 * 60 * 1000;
+
+pub fn recent_activity(now: i64, at: i64) -> bool {
+    (0..=ACTIVITY_WINDOW_MS).contains(&now.saturating_sub(at))
+}
+
+// Only the Hub generates these IDs. A matching ID is never authentication.
+pub fn custom_mcp(id: &str) -> bool {
+    id.strip_prefix("mcp-").is_some_and(|s| {
+        s.len() == 32
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 pub fn supports_mcp(id: &str) -> bool {
-    MCP_CLIENTS.contains(&id)
+    MCP_CLIENTS.contains(&id) || custom_mcp(id)
 }
 
 pub fn supports_handoff(id: &str) -> bool {

@@ -160,6 +160,31 @@ struct LastTurn {
 }
 
 impl Rows {
+    fn current_goal(&self) -> Option<&extraction::Current> {
+        self.goal
+            .val
+            .as_ref()
+            .filter(|g| g.failure.is_none())
+            .and_then(|g| g.current.as_ref())
+    }
+
+    // Context refreshes and goal updates can continue between visible messages.
+    // Only trust them on an open turn. A cache rewrite alone is not activity.
+    fn open_activity(&self, now: i64) -> Option<i64> {
+        let time = self.time_context.val.as_ref().unwrap_or(&Value::Null);
+        [
+            time["lastInjectionTime"].as_i64(),
+            time["lastTurnInjectionTime"].as_i64(),
+            self.current_goal()
+                .filter(|current| current.goal.phase == "active")
+                .map(|current| current.updated_at),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&at| at > 0 && at <= now)
+        .max()
+    }
+
     fn last_turn(&self) -> Option<LastTurn> {
         let boundary = self.turn_boundary.val.as_ref()?;
         if boundary.get("openTurnStartSeq") != Some(&Value::Null)
@@ -296,7 +321,13 @@ impl Record {
             .val
             .as_ref()
             .and_then(|t| t["lastMessageTime"].as_i64());
-        let latest = message.max(prompt).or(self.identity.created_at)?;
+        let boundary = rows.turn_boundary.val.as_ref().unwrap_or(&Value::Null);
+        let open = boundary["openTurnStartSeq"].is_u64();
+        let mut latest = message.max(prompt).or(self.identity.created_at);
+        if open {
+            latest = latest.max(rows.open_activity(now));
+        }
+        let latest = latest?;
         let updated_at = DateTime::<Utc>::from_timestamp_millis(latest)?
             .to_rfc3339_opts(SecondsFormat::Millis, true);
         let sub = rows.subagent.val.as_ref().unwrap_or(&Value::Null);
@@ -326,32 +357,25 @@ impl Record {
         if child {
             parts.push("子 Agent".to_owned());
         }
-        let boundary = rows.turn_boundary.val.as_ref().unwrap_or(&Value::Null);
         let questions = rows
             .user_questions
             .val
             .as_ref()
             .and_then(|q| q.questions.as_ref())
             .map_or(0, |q| q.active.len());
-        let complete = rows
-            .goal
-            .val
-            .as_ref()
-            .filter(|g| g.failure.is_none())
-            .and_then(|g| g.current.as_ref())
-            .is_some_and(|g| {
-                g.goal.phase == "complete" && prompt.is_some_and(|t| g.updated_at >= t)
-            });
+        let complete = rows.current_goal().is_some_and(|g| {
+            g.goal.phase == "complete" && prompt.is_some_and(|t| g.updated_at >= t)
+        });
         // An open turn is independent evidence of work, but an abandoned
         // projection must not leave the session running indefinitely.
         let state = if questions > 0 {
             parts.push(format!("{questions} 个问题待回答"));
             "waiting"
-        } else if boundary["openTurnStartSeq"].is_u64() {
-            if (0..=900_000).contains(&now.saturating_sub(latest)) {
+        } else if open {
+            if trellis_local::recent_activity(now, latest) {
                 "active"
             } else {
-                parts.push("本轮未关闭，暂无新记录".to_owned());
+                parts.push("本轮未结束，近 15 分钟未检测到活动".to_owned());
                 "unknown"
             }
         } else if boundary.get("openTurnStartSeq") == Some(&Value::Null) {
@@ -529,6 +553,73 @@ mod tests {
         assert_eq!(read(r.clone(), 7100).unwrap().state, "done");
         r["goal"]["val"]["failure"] = json!("failed projection");
         assert_eq!(read(r, 7100).unwrap().state, "idle");
+    }
+
+    #[test]
+    fn long_turn_uses_recent_activity_without_reopening_closed_sessions() {
+        let mut r = rows();
+        r["turnBoundary"]["val"]["openTurnStartSeq"] = json!(8);
+        r["timeContext"]["val"]["lastInjectionTime"] = json!(990_000);
+        let active = read(r.clone(), 1_000_000).unwrap();
+        assert_eq!(active.state, "active");
+        assert_eq!(active.updated_at, "1970-01-01T00:16:30.000Z");
+        assert_eq!(read(r.clone(), 1_890_001).unwrap().state, "unknown");
+        r["userQuestions"] = json!({"val":{"questions":{"active":[{}]}}});
+        assert_eq!(read(r.clone(), 1_000_000).unwrap().state, "waiting");
+        r["userQuestions"] = json!({"val":null});
+        r["turnBoundary"]["val"]["openTurnStartSeq"] = Value::Null;
+        let closed = read(r, 1_000_000).unwrap();
+        assert_eq!(closed.state, "idle");
+        assert_eq!(closed.updated_at, "1970-01-01T00:00:07.000Z");
+    }
+
+    #[test]
+    fn refresh_observes_long_turn_progress_and_end_without_a_new_message() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("session-example.json");
+        let scan = |rows: &Value| {
+            let projection = json!({"record":{"identity":{}, "rows":rows}});
+            fs::write(&path, projection.to_string()).unwrap();
+            let (sessions, tasks) = scan_dir(&dir, Some(&json!({}))).unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].status, "doing");
+            sessions[0].state.clone()
+        };
+        let mut r = rows();
+        r["todos"] = json!({"val":[{"content":"核对项目清单","status":"in_progress"}]});
+        r["turnBoundary"]["val"]["openTurnStartSeq"] = json!(8);
+        assert_eq!(scan(&r), "unknown");
+        r["timeContext"]["val"]["lastInjectionTime"] = json!(Utc::now().timestamp_millis());
+        assert_eq!(scan(&r), "active");
+        r["turnBoundary"]["val"]["openTurnStartSeq"] = Value::Null;
+        assert_eq!(scan(&r), "idle");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn only_current_activity_counts_and_future_ticks_do_not_mask_it() {
+        let mut r = rows();
+        r["turnBoundary"]["val"]["openTurnStartSeq"] = json!(8);
+        r["timeContext"]["val"]["lastInjectionTime"] = json!(i64::MAX);
+        r["timeContext"]["val"]["lastTurnInjectionTime"] = json!(900_000);
+        assert_eq!(read(r.clone(), 1_000_000).unwrap().state, "active");
+        r["timeContext"]["val"]["lastTurnInjectionTime"] = Value::Null;
+        r["goal"] = json!({"val":{"current":{"updatedAt":990_000,"goal":{"phase":"active"}}}});
+        let running = read(r.clone(), 1_000_000).unwrap();
+        assert_eq!(running.state, "active");
+        assert_eq!(running.updated_at, "1970-01-01T00:16:30.000Z");
+        r["goal"]["val"]["failure"] = json!("projection failed");
+        assert_eq!(read(r.clone(), 1_000_000).unwrap().state, "unknown");
+        r["goal"]["val"]["failure"] = Value::Null;
+        for phase in ["paused", "complete", "blocked"] {
+            r["goal"]["val"]["current"]["goal"]["phase"] = json!(phase);
+            let session = read(r.clone(), 1_000_000).unwrap();
+            assert_eq!(session.state, "unknown");
+            assert!(session.detail.contains("15 分钟"));
+        }
     }
 
     #[test]

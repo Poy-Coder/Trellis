@@ -335,7 +335,10 @@ fn latest_turn<'a>(id: &str, bytes: &'a [u8], now: DateTime<Utc>) -> Option<Turn
         {
             continue;
         }
-        let recent = now - event.timestamp <= chrono::Duration::minutes(2);
+        let recent = trellis_local::recent_activity(
+            now.timestamp_millis(),
+            event.timestamp.timestamp_millis(),
+        );
         let (state, detail) = match event.payload.kind {
             "task_complete" | "turn_complete" => ("done", "本轮已结束"),
             "turn_aborted" => ("idle", "本轮已中断"),
@@ -436,7 +439,9 @@ mod tests {
         let activity = br#"{"timestamp":"2026-01-01T12:00:00Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"x","item":{"type":"task_complete"}}}"#;
         apply_events(&mut s, activity, now);
         assert_eq!(s.state, "active");
-        apply_events(&mut s, activity, now + chrono::Duration::minutes(3));
+        apply_events(&mut s, activity, now + chrono::Duration::minutes(10));
+        assert_eq!(s.state, "active");
+        apply_events(&mut s, activity, now + chrono::Duration::minutes(16));
         assert_eq!(s.state, "unknown");
         let done = br#"{"timestamp":"2026-01-01T12:00:01Z","ordinal":1,"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"private"}}"#;
         let bytes = [activity.as_slice(), b"\n", done, b"\npartial"].concat();

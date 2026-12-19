@@ -150,10 +150,21 @@ pub fn import_pack(db: &mut Connection, pack: &MemoryPack) -> Result<ImportSumma
     })
 }
 
+fn registered_sources(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT id FROM agents WHERE kind=id")?;
+    let ids = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids
+        .into_iter()
+        .filter(|id| trellis_local::supports_mcp(id))
+        .collect())
+}
+
 pub(crate) fn refresh_counts(conn: &Connection) -> Result<()> {
-    for source_id in trellis_local::MCP_CLIENTS
+    for source_id in registered_sources(conn)?
         .iter()
-        .copied()
+        .map(String::as_str)
         .chain(["assistant"])
     {
         let count = latest_count(conn, source_id)?;
@@ -273,7 +284,7 @@ pub fn ensure_sources(conn: &Connection) -> Result<()> {
             params![id, name, kind, workspace, accent, note, ord],
         )?;
     }
-    for id in trellis_local::MCP_CLIENTS {
+    for id in registered_sources(conn)? {
         conn.execute(
             "INSERT OR IGNORE INTO memory_sources (id, name, kind, workspace, accent, snapshot_count, note, ord)
              SELECT id, name, 'MCP 提交', 'Hub 收件箱', accent, 0, '采纳后保存记忆快照', ord + 1
