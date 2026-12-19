@@ -1,4 +1,6 @@
-# Trellis
+<p align="center"><img src="crates/desk/icon.png" width="72" height="72" alt="Trellis logo"></p>
+
+<h1 align="center">Trellis</h1>
 
 **Keep work moving across AI tools, even a month later.**
 

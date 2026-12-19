@@ -10,7 +10,7 @@
 bash scripts/build-macos.sh --test
 ```
 
-脚本从锁文件安装前端依赖，编译内嵌资源、桌面程序和 Hub，运行单元测试，制作图标和第三方许可，用本地签名打包并在临时用户目录测试演示服务。输出文件在 `target/macos/`。如只需打包，省略 `--test`。生成的应用未使用 Developer ID 证书，未经 Apple 公证。
+脚本从锁文件安装前端依赖，编译内嵌资源、桌面程序和 Hub，运行单元测试，复制应用图标并生成第三方许可，用本地签名打包并在临时用户目录测试演示服务。输出文件在 `target/macos/`。如只需打包，省略 `--test`。生成的应用未使用 Developer ID 证书，未经 Apple 公证。
 
 [macOS 构建流程](../.github/workflows/macos.yml) 在 Apple 芯片和 Intel 两类 Mac 上分别构建。自动测试会在原生启动后再次运行同一个应用，验证单实例唤回。发布前还应手动检查程序坞恢复、编辑菜单、钥匙串权限、访达定位和第三方客户端跳转。
 
@@ -121,7 +121,9 @@ Windows 上可以用 `python -X utf8 scripts/preview_methods.py --bin-dir Trelli
 
 运行 `python -X utf8 scripts/preview_versions.py --bin-dir Trellis` 可在临时演示库试用[文档版本](DESKTOP.md#核对文档版本)与工作方法。按回车结束。演示仅使用临时样本，不接入真实 Agent。安装了 `python-docx`、`python-pptx` 和 `openpyxl` 时，脚本会生成完整的 Office 示例，否则使用最小测试组件。追加 `--check` 只核对演示环境。
 
-Windows 构建将 `crates/desk/icon.png` 编入桌面程序的九档图标资源。MSVC 和 GNU LLVM 链接器直接使用生成的 `.res`，使用传统 MinGW 时需要 `windres`。Windows 专项测试检查图标提取、临时 Hub 被强制结束后的记录、首次快捷方式选项和预览隔离。Rust 测试在临时目录中创建和读回原生快捷方式。
+桌面界面和中英文 README 共用 `crates/desk/icon.png`。Windows 构建用它生成九档图标中的大尺寸，32 像素及以下使用 `icon-small.png`，安装程序从桌面程序提取图标。macOS 构建将同目录的 `Trellis.icns` 复制到应用资源目录。更新图标时请同步同名 SVG 源文件和导出文件，macOS 使用 `icon-macos.svg` 与 `icon-macos-small.svg`。
+
+MSVC 和 GNU LLVM 链接器直接使用生成的 `.res`，使用传统 MinGW 时需要 `windres`。Windows 专项测试检查图标提取、临时 Hub 被强制结束后的记录、首次快捷方式选项和预览隔离。Rust 测试在临时目录中创建和读回原生快捷方式。
 
 界面测试覆盖任务、会话、交接、日常办公、长期维护、管理助手、专注切换和提醒。运行 `python -X utf8 scripts/preview_focus.py --bin-dir Trellis` 可在浏览器中[试用专注工作流](FOCUS.md)，按回车清理临时演示目录。在真实桌面上仍需单独检查系统托盘、单实例唤回、资源管理器定位和第三方 Agent 跳转。
 

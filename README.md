@@ -1,4 +1,4 @@
-<p align="center"><img src="crates/desk/icon.png" width="72" alt=""></p>
+<p align="center"><img src="crates/desk/icon.png" width="72" height="72" alt="Trellis 标志"></p>
 
 <h1 align="center">Trellis</h1>
 

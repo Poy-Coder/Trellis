@@ -366,7 +366,8 @@ def exercise(page, folder, screenshots=False):
     question = page.locator('textarea[aria-label="询问管理助手"]')
     if screenshots:
         expect(question).to_be_visible()
-        expect(page.locator(".toast")).to_have_count(0)
+        # Undo notices stay visible for eight seconds.
+        expect(page.locator(".toast")).to_have_count(0, timeout=12000)
         page.screenshot(path=ROOT / "docs/screenshots/desk-manager.png", animations="disabled")
     question.fill("哪些任务在进行中")
     question.press("Enter")
@@ -581,7 +582,7 @@ def exercise(page, folder, screenshots=False):
     draft = ticket.input_value()
     assert "新接手团队" in draft and "交付核对表和差异说明" in draft
     if screenshots:
-        expect(page.locator(".toast")).to_have_count(0)
+        expect(page.locator(".toast")).to_have_count(0, timeout=12000)
         dialog.screenshot(path=ROOT / "docs/screenshots/desk-handoff.png", animations="disabled")
     ticket.fill("password=synthetic-example")
     expect(dialog.get_by_role("button", name="复制工单")).to_be_disabled()

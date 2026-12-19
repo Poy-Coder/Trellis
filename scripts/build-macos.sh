@@ -63,13 +63,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist"
-icons="$stage/Trellis.iconset"
-mkdir "$icons"
-for n in 16 32 128 256 512; do
-  sips -z "$n" "$n" crates/desk/icon.png --out "$icons/icon_${n}x${n}.png" >/dev/null
-  sips -z "$((2*n))" "$((2*n))" crates/desk/icon.png --out "$icons/icon_${n}x${n}@2x.png" >/dev/null
-done
-iconutil -c icns "$icons" -o "$res/Trellis.icns"
+cp crates/desk/Trellis.icns "$res/Trellis.icns"
 cp LICENSE "$res/"
 cargo fetch --locked --target "$target"
 python3 scripts/third_party.py --target "$target" --output "$res/THIRD_PARTY_LICENSES.txt"

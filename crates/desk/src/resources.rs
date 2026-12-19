@@ -2,6 +2,7 @@
 //! Windows linker accept these, including on machines without the Windows SDK.
 fn main() {
     println!("cargo:rerun-if-changed=icon.png");
+    println!("cargo:rerun-if-changed=icon-small.png");
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_icon();
@@ -31,13 +32,17 @@ fn embed_icon() {
     let original = image::open("icon.png")
         .expect("read desktop icon")
         .into_rgba8();
+    let small = image::open("icon-small.png")
+        .expect("read small desktop icon")
+        .into_rgba8();
     let mut res = Vec::new();
     resource(&mut res, 0, 0, &[]); // .res signature
     let mut group = vec![0, 0, 1, 0];
     group.extend((SIZES.len() as u16).to_le_bytes());
     for (i, size) in SIZES.into_iter().enumerate() {
         let id = (i + 1) as u16;
-        let icon = image::imageops::resize(&original, size, size, FilterType::Lanczos3);
+        let source = if size <= 32 { &small } else { &original };
+        let icon = image::imageops::resize(source, size, size, FilterType::Lanczos3);
         let mut png = Cursor::new(Vec::new());
         icon.write_to(&mut png, ImageFormat::Png)
             .expect("encode desktop icon");
