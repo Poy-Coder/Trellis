@@ -83,6 +83,35 @@ def exercise(page, sample, url, shots):
     assert card()["recipe"] == RECIPE
     print("PASS default off, optional schema, manual creation, private detail rejected")
 
+    def add_trial(keyword):
+        click("添加方法")
+        form.get_by_label("中枢项目").select_option(sample.project)
+        form.get_by_label("试用客户端").select_option("codex")
+        for key, value in {**RECIPE, "keyword": keyword}.items():
+            if key != "metric":
+                form.locator(f'[name="{key}"]').fill(value)
+
+    add_trial(RECIPE["keyword"])
+    click("保存试用")
+    expect(panel.get_by_role("alert")).to_contain_text("已有这个任务词")
+    assert len(sample.manage()["items"]) == 1
+    click("取消")
+    expect(panel.get_by_role("alert")).to_have_count(0)
+    add_trial(RECIPE["keyword"])
+    expect(panel.get_by_role("alert")).to_have_count(0)
+    expect(page.get_by_text("已有这个任务词", exact=False)).to_have_count(0)
+    click("保存试用")
+    expect(form.get_by_role("alert")).to_contain_text("已有这个任务词")
+    form.get_by_label("任务词或标签").fill("复核付款")
+    expect(form.get_by_role("alert")).to_have_count(0)
+    click("保存试用")
+    expect(row).to_have_count(2)
+    extra = row.filter(has_text="复核付款")
+    extra.get_by_role("button", name="移除", exact=True).click()
+    click("确认移除")
+    expect(row).to_have_count(1)
+    print("PASS duplicate blocked, cancellation clears feedback and a fresh form saves")
+
     task = sample.task("一季度")
     next_task = sample.task("新一季", "workbuddy")
     assert "work_method" not in sample.packet(next_task)

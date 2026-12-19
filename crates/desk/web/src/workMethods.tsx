@@ -47,7 +47,11 @@ type State = {
   reviews?: Review[]
   policy: { days: number; required: number; seconds: number; percent: number }
 }
-export type Run = (args: Record<string, unknown>, success?: string) => Promise<boolean>
+export type Run = (
+  args: Record<string, unknown>,
+  success?: string,
+  onError?: (message: string) => void,
+) => Promise<boolean>
 
 const example: Recipe = {
   title: '先分币种核小计，再核汇率',
@@ -98,14 +102,17 @@ function TrialForm({
   run: Run
   busy: boolean
 }) {
+  const [formError, setFormError] = useState('')
   const d = useDesk()
   const agents = d.h.agents.filter((a) => supportsMcp(a.id) && a.id === a.kind)
   const initial = source?.recipe ?? review?.response?.proposal ?? (seed ? example : undefined)
   return (
     <form
       className="box wmBlock wmForm"
+      onInput={() => setFormError('')}
       onSubmit={async (e) => {
         e.preventDefault()
+        setFormError('')
         const values = new FormData(e.currentTarget)
         const read = (name: string) => String(values.get(name) ?? '').trim()
         const recipe = Object.fromEntries([
@@ -124,6 +131,7 @@ function TrialForm({
                 }
               : { action: 'create', project: read('project'), owner: read('owner'), recipe },
             '已保存，仅试用端可见',
+            setFormError,
           )
         )
           cancel?.()
@@ -197,6 +205,11 @@ function TrialForm({
           </select>
         </label>
       </div>
+      {formError && (
+        <div className="wmError" role="alert">
+          {formError}
+        </div>
+      )}
       <div className="capFlex">
         <button className="btn primary" disabled={busy}>
           保存试用
@@ -507,7 +520,7 @@ export function WorkMethods() {
       document.removeEventListener('visibilitychange', sync)
     }
   }, [state?.enabled, busy, form])
-  const run: Run = async (args, success) => {
+  const run: Run = async (args, success, onError) => {
     if (busy) return false
     revision.current++
     setBusy(true)
@@ -527,8 +540,11 @@ export function WorkMethods() {
       return true
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
-      setError(message)
-      d.toast(message)
+      if (onError) onError(message)
+      else {
+        setError(message)
+        d.toast(message)
+      }
       return false
     } finally {
       setBusy(false)
