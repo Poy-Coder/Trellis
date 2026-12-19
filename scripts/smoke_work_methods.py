@@ -80,6 +80,8 @@ def exercise(page, sample, url, shots):
     responsive()
     click("保存试用")
     expect(row).to_contain_text("仅试用端可见")
+    # Start with a fresh desk snapshot, then add the tasks before its next scheduled sync.
+    open_tab()
     assert card()["recipe"] == RECIPE
     print("PASS default off, optional schema, manual creation, private detail rejected")
 
@@ -111,12 +113,30 @@ def exercise(page, sample, url, shots):
     expect(row).not_to_contain_text("复核后共享")
     sample.accept(second)
     assert "work_method" not in sample.packet(next_task)
-    open_tab()
+    click("刷新记录")
     expect(row).to_contain_text("待你复核")
     capture("ready")
+    # Fail the first task sync so we can check the review while the task list is stale.
+    page.route(
+        "**/desk/state",
+        lambda route: route.fulfill(status=503, json={"error": "演示任务同步暂时不可用"}),
+        times=1,
+    )
     click("复核后共享")
     expect(row).to_contain_text("确认共享给")
     expect(row.locator(".wmResult")).to_have_count(2)
+    expect(row).not_to_contain_text("任务不在当前列表")
+    expect(row.get_by_role("button", name="确认共享", exact=True)).to_be_disabled()
+    expect(page.locator(".warning")).to_contain_text("演示任务同步暂时不可用")
+    click("重新同步任务信息")
+    for label in ("一季度", "二季度"):
+        name = "核对预算 · " + label
+        row.get_by_role("button", name=name, exact=True).click(timeout=4000)
+        expect(page.get_by_role("dialog")).to_contain_text(name)
+        page.keyboard.press("Escape")
+        expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(row.get_by_role("button", name="确认共享", exact=True)).to_be_enabled()
+    print("PASS missing task sync, retry, both source links and guarded approval")
     assert "work_method" not in sample.packet(next_task)
     responsive()
     capture("review")

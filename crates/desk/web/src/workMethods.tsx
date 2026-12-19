@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowRight, CheckCircle2, FlaskConical, Plus, RefreshCw, ShieldCheck } from 'lucide-react'
-import { request, time, useDesk } from './store'
+import { request, time, useDesk, type Task } from './store'
 import { supportsMcp } from './clients'
 import { ReviewForm, ReviewRecord, type Review } from './methodReviews'
 import './workMethods.css'
@@ -219,14 +219,15 @@ function sampleLabel(s: Sample) {
   return '验收通过'
 }
 
-function Results({ card }: { card: Card }) {
+type ResultRow = { sample: Sample; task?: Task }
+
+function Results({ rows, metric }: { rows: ResultRow[]; metric: Recipe['metric'] }) {
   const d = useDesk()
-  const unit = card.recipe.metric === 'seconds' ? '秒' : '次'
+  const unit = metric === 'seconds' ? '秒' : '次'
   return (
     <div className="wmResults">
       <p>旧方法 → 新方法 · 数值由 Agent 回报，请核对两次工作的范围是否一致</p>
-      {card.samples.map((s) => {
-        const task = d.h.tasks.find((t) => t.id === s.task)
+      {rows.map(({ sample: s, task }) => {
         return (
           <div key={s.task} className="wmResult">
             <div>
@@ -235,7 +236,7 @@ function Results({ card }: { card: Card }) {
                   {task.title}
                 </button>
               ) : (
-                '任务不在当前列表'
+                '任务信息待同步'
               )}
               <small>
                 {d.agentName(s.actor)} · {time(new Date(s.at * 1000).toISOString())}
@@ -288,6 +289,28 @@ function Method({
   useEffect(() => {
     if (confirm) confirmArea.current?.scrollIntoView({ block: 'nearest' })
   }, [confirm])
+  const rows = c.samples.map((sample) => ({
+    sample,
+    task: d.h.tasks.find((t) => t.id === sample.task),
+  }))
+  const [expanded, setExpanded] = useState(false)
+  const [syncing, setSyncing] = useState(false)
+  const missing = rows.some((row) => !row.task)
+  const needsSync = missing && (expanded || confirm === 'share')
+  const { sync } = d
+  const syncTasks = useCallback(async () => {
+    setSyncing(true)
+    try {
+      await sync()
+    } finally {
+      setSyncing(false)
+    }
+  }, [sync])
+  // Method records can arrive before the desk snapshot. Sync once per open review,
+  // not once per missing row or on every refresh while the service is unavailable.
+  useEffect(() => {
+    if (needsSync) void syncTasks()
+  }, [needsSync, syncTasks])
   const project = d.h.projects.find((p) => p.id === c.project)?.name || '原项目'
   const canShare = c.mode === 'trial' && c.ready
   const retry = c.mode === 'paused' || (c.mode === 'shared' && !c.ready)
@@ -324,12 +347,28 @@ function Method({
         </details>
       )}
       {c.samples.length > 0 && (
-        <details className="wmEvidence" open={confirm === 'share' || undefined}>
+        <details
+          className="wmEvidence"
+          open={confirm === 'share' || undefined}
+          onToggle={(e) => setExpanded(e.currentTarget.open)}
+        >
           <summary>
             查看 {c.samples.length} 条对照记录{pending > 0 ? ' · ' + pending + ' 项待验收' : ''}
           </summary>
-          <Results card={c} />
+          <Results rows={rows} metric={c.recipe.metric} />
         </details>
+      )}
+      {needsSync && (
+        <div className="capFlex">
+          <span role="status">
+            {syncing ? '正在同步任务信息…' : '任务信息尚未到齐，请同步后再核对。'}
+          </span>
+          {!syncing && (
+            <button className="btn" onClick={syncTasks}>
+              重新同步任务信息
+            </button>
+          )}
+        </div>
       )}
       {!confirm &&
         (retry ? (
@@ -359,7 +398,7 @@ function Method({
               </p>
               <button
                 className="btn primary"
-                disabled={busy}
+                disabled={busy || missing}
                 onClick={() => act('share', '已共享给同项目的匹配任务')}
               >
                 确认共享
