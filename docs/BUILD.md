@@ -61,7 +61,9 @@ python -X utf8 scripts/smoke_setup.py --folder target\windows-release
 
 ## 从 Windows 发布桌面版
 
-维护者使用 Git、GitHub CLI、curl 和 Python 协调跨平台发布。先按仓库的分支保护要求完成代码审查。检查版本、分支、差异、更新说明和隐私扫描结果。常规入口以 `main` 为准，默认只预览。
+维护者使用 Git、GitHub CLI、curl 和 Python 协调跨平台发布。仓库所有者明确要求发布本人维护的改动时，核对当前账号、远端和分支，在现有权限允许时从 `main` 直接发布，无需另开 PR。其他贡献按[贡献指南](../CONTRIBUTING.md)提交。保留仓库保护规则。
+
+检查版本、分支、差异、更新说明和隐私扫描结果。以下命令默认只预览，正式包须通过 Windows 和两种 Mac 架构的测试。
 
 ```powershell
 python -X utf8 scripts/release.py 0.19.0 -m "本次更新说明"

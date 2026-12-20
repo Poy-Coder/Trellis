@@ -3,31 +3,35 @@
 pub const HIDDEN: &str = "〔已隐藏敏感内容〕";
 pub const CODE: &str = "〔已省略代码块〕";
 
+/// Both the local filter and the stricter handoff preview pass lowercase words.
+/// Match the token family as a pattern. Adjacent prefix literals in Mach-O
+/// otherwise look like a credential to the release scanner.
+pub fn github_token_prefix(lower: &str) -> bool {
+    lower.starts_with("github_pat_")
+        || matches!(
+            lower.as_bytes(),
+            [b'g', b'h', b'p' | b'o' | b'u' | b's' | b'r', b'_', ..]
+        )
+}
+
 fn token(word: &str) -> bool {
     let s = word.trim_matches('/');
     if s.len() < 8 {
         return false;
     }
     let lower = s.to_ascii_lowercase();
-    if [
-        "sk-",
-        "sk_",
-        "ghp_",
-        "github_pat_",
-        "gho_",
-        "ghs_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-        "aiza",
-        "akia",
-        "asia",
-        "th_",
-        "hf_",
-        "eyj",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix) && (s.len() > 12 || *prefix == "sk-"))
+    if lower.starts_with("sk-") {
+        return true;
+    }
+    if s.len() <= 12 {
+        return false;
+    }
+    if github_token_prefix(&lower)
+        || [
+            "sk_", "glpat-", "xoxb-", "xoxp-", "aiza", "akia", "asia", "th_", "hf_", "eyj",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
     {
         return true;
     }
@@ -208,6 +212,24 @@ mod tests {
             "a\u{2028}b",
         ] {
             assert!(!order_field(name, 120));
+        }
+    }
+
+    #[test]
+    fn github_prefixes_cover_personal_app_and_refresh_tokens() {
+        for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
+            assert!(!safe_text(&format!("example {prefix}onlyAnExample")));
+            assert!(!safe_text(&format!(
+                "{}onlyanexample",
+                prefix.to_uppercase()
+            )));
+        }
+        for example in [
+            "github_path_example",
+            "example_ghp_local",
+            "ghx_onlyanexample",
+        ] {
+            assert!(safe_text(example));
         }
     }
 

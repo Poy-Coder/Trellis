@@ -59,6 +59,13 @@ class ReleaseVerifyTests(unittest.TestCase):
                 self.mac(**{name: data})
                 verify.verify_archive(self.archive, self.version, "macos-arm64")
 
+    def test_mac_binary_rejects_embedded_github_credentials(self):
+        header = struct.pack("<IIII16x", 0xFEEDFACF, 0x0100000C, 0, 2)
+        for prefix in (b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_"):
+            with self.subTest(prefix=prefix), self.assertRaisesRegex(ValueError, "Potential private data"):
+                self.mac(**{"MacOS/hubd": header + prefix + b"x" * 40})
+                verify.verify_archive(self.archive, self.version, "macos-arm64")
+
     def test_windows_intro_requires_exact_version(self):
         with self.assertRaises(ValueError):
             verify._windows_file("START-HERE.txt", b"Trellis 1.2.30", self.version, None)

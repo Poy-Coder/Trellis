@@ -156,7 +156,7 @@ impl PublicText for Snippets {
                 })
                 .any(|s| {
                     s.len() >= 28
-                        || s.starts_with("ghp_")
+                        || trellis_local::privacy::github_token_prefix(s)
                         || s.starts_with("sk-")
                         || s.starts_with("akia")
                 })
@@ -1037,6 +1037,8 @@ mod tests {
             "bearer abc",
             "联系 nobody@example.org",
             "电话 123 4567 8901",
+            "片段 ghu_test",
+            "片段 GhP_test",
             "系统提示内容",
         ] {
             out.add(User, s);
