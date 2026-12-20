@@ -600,7 +600,7 @@ impl<'a> Index<'a> {
                 .iter()
                 .filter(|s| {
                     matches!(field(s, "agent"), "workbuddy" | "doubao")
-                        && !field(s, "detail").starts_with("来自 MCP 任务引用")
+                        && !crate::records::is_task_reference(s)
                 })
                 .collect();
             office.sort_by_key(|s| std::cmp::Reverse(field(s, "updated_at")));
@@ -626,7 +626,7 @@ impl<'a> Index<'a> {
                 .iter()
                 .filter(|s| {
                     matches!(field(s, "agent"), "codex" | "dsh" | "myagents")
-                        && !field(s, "detail").starts_with("来自 MCP 任务引用")
+                        && !crate::records::is_task_reference(s)
                         && !field(s, "title").starts_with("子 Agent · ")
                 })
                 .collect();

@@ -268,14 +268,17 @@ pub fn scan(
             hints: Default::default(),
             state: "unknown".into(),
             detail: if demo {
-                "演示会话 · 来自示例任务"
+                "演示会话 · 来自示例任务".into()
             } else {
-                "来自 MCP 任务引用 · 时间为任务更新时间"
-            }
-            .into(),
+                format!("{} · 时间为任务更新时间", crate::records::MCP_REFERENCE)
+            },
         });
     }
-    let indexed = if demo { &sessions[..] } else { &sessions[..local_count] };
+    let indexed = if demo {
+        &sessions[..]
+    } else {
+        &sessions[..local_count]
+    };
     let client_roots = crate::client_dirs::status(indexed, demo);
     if !demo {
         merge_activity(&mut sessions, hub, chrono::Utc::now().timestamp_millis());

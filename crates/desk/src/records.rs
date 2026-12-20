@@ -13,3 +13,9 @@ pub(crate) fn text(v: &Value) -> &str {
 pub(crate) fn field<'a>(v: &'a Value, key: &str) -> &'a str {
     text(&v[key])
 }
+
+pub(crate) const MCP_REFERENCE: &str = "来自 MCP 任务引用";
+
+pub(crate) fn is_task_reference(session: &Value) -> bool {
+    field(session, "detail").starts_with(MCP_REFERENCE)
+}

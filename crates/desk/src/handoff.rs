@@ -829,9 +829,7 @@ pub(crate) fn artifact_paths(
             || !id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            || session["detail"]
-                .as_str()
-                .is_some_and(|v| v.starts_with("来自 MCP 任务引用"))
+            || crate::records::is_task_reference(session)
         {
             continue;
         }

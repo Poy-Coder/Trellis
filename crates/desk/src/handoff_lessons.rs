@@ -385,7 +385,7 @@ pub(crate) fn collect(d: &Value, scopes: &[Value], blocked: &HashSet<(&str, &str
                 && id
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-                && !text(&s["detail"]).starts_with("来自 MCP 任务引用")
+                && !crate::records::is_task_reference(s)
         })
         .collect();
     sessions.sort_by_cached_key(|s| std::cmp::Reverse(stamp(&s["updated_at"])));

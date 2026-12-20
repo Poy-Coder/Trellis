@@ -457,6 +457,20 @@ struct Batch<'a> {
     roots: BTreeMap<String, String>,
 }
 
+fn task_source(t: &Value) -> (String, &str, &str) {
+    let (agent, session, key) = if t["key"].is_string() {
+        (field(t, "agent"), field(t, "session"), field(t, "key"))
+    } else {
+        (
+            field(t, "driver_agent"),
+            field(t, "session_ref"),
+            field(t, "id"),
+        )
+    };
+    let k = json!(["task", agent, session, key]).to_string();
+    (k, agent, session)
+}
+
 impl Batch<'_> {
     fn observe(
         &mut self,
@@ -617,8 +631,7 @@ impl Batch<'_> {
             if field(s, "title").contains("Trellis 增量复盘") {
                 continue;
             }
-            if field(s, "title").starts_with("子 Agent · ")
-                || field(s, "detail").starts_with("来自 MCP 任务引用")
+            if field(s, "title").starts_with("子 Agent · ") || crate::records::is_task_reference(s)
             {
                 continue;
             }
@@ -709,16 +722,7 @@ impl Batch<'_> {
         }
         for tasks in [&state["extracted"], &state["hub"]["tasks"]] {
             for t in rows(tasks) {
-                let (agent, session, key) = if t["key"].is_string() {
-                    (field(t, "agent"), field(t, "session"), field(t, "key"))
-                } else {
-                    (
-                        field(t, "driver_agent"),
-                        field(t, "session_ref"),
-                        field(t, "id"),
-                    )
-                };
-                let k = json!(["task", agent, session, key]).to_string();
+                let (k, agent, session) = task_source(t);
                 self.observe(
                     k,
                     identity::text(&t.to_string()).to_string(),
@@ -748,17 +752,50 @@ impl Batch<'_> {
         }
     }
 
-    // Rebuildable observations only. Never move flags or links across
-    // clients, and let a separately verified Desktop index keep its row.
-    fn retire_sdk_copies(&mut self, excluded: &HashSet<String>) {
-        for id in excluded {
-            let key = json!(["session", "claude-code", id]).to_string();
-            if !self.touched.contains(&key) && self.db.sources.remove(&key).is_some() {
-                self.db.missing_since.remove(&key);
-                self.db.changes.remove(&key);
-                self.index.retire.insert(identity::source(&key));
-            }
+    // Clear confirmed copies *before* observe's temporary-read safeguard.
+    // An independent Desktop header may reuse the ID but has no right to
+    // keep an earlier SDK body. Repeated scans retain its empty checkpoint.
+    fn retire_sdk_copies(&mut self, excluded: &HashSet<String>, state: &Value) {
+        if excluded.is_empty() {
+            return;
         }
+        let headers: HashSet<_> = rows(&state["sessions"])
+            .iter()
+            .filter(|s| s["agent"] == "claude-code" && !crate::records::is_task_reference(s))
+            .map(|s| field(s, "id"))
+            .collect();
+        // A native checklist item and a user-created Hub task can point at
+        // the same session. Keep every explicit task, including closed ones.
+        let pinned: HashSet<_> = rows(&state["hub"]["tasks"])
+            .iter()
+            .filter(|t| t["driver_agent"] == "claude-code")
+            .map(|t| task_source(t).0)
+            .collect();
+        self.db.sources.retain(|key, cursor| {
+            if !(key.starts_with("[\"session\",\"claude-code\",")
+                || key.starts_with("[\"task\",\"claude-code\","))
+            {
+                return true;
+            }
+            let Ok(parts) = serde_json::from_str::<Vec<String>>(key) else {
+                return true;
+            };
+            let Some(id) = parts.get(2).filter(|id| excluded.contains(*id)) else {
+                return true;
+            };
+            if pinned.contains(key)
+                || (parts[0] == "session"
+                    && headers.contains(id.as_str())
+                    && cursor.partial
+                    && cursor.hashes.is_empty())
+            {
+                return true;
+            }
+            self.db.missing_since.remove(key);
+            self.db.changes.remove(key);
+            self.index.retire.insert(identity::source(key));
+            false
+        });
     }
 
     fn retire_missing(&mut self, today: &str, disk_partial: bool, errors: &[Value]) {
@@ -1138,14 +1175,15 @@ fn review(app: &App, requested: HashSet<String>) -> Result<()> {
     let mut batch = cache.begin(now.clone(), sweep);
     batch.requested = requested;
     batch.paths.extend(outputs);
-    batch.state(&state);
     batch.retire_sdk_copies(
         &app.cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .cli
             .sdk_exclusions,
+        &state,
     );
+    batch.state(&state);
     // A busy or incompatible historical index must not discard the latest
     // human messages and memory changes from the other sources.
     if batch.extend_codex(app, &state).is_err() {
@@ -1336,20 +1374,46 @@ mod tests {
         let mirror = json!(["session", "claude-code", "a"]).to_string();
         let desktop = json!(["session", "claude-code", "b"]).to_string();
         let unknown = json!(["session", "claude-code", "other"]).to_string();
-        for key in [&own, &mirror, &desktop, &unknown] {
+        let stale_task = json!(["task", "claude-code", "a", "task-1"]).to_string();
+        let linked = json!({"driver_agent":"claude-code","session_ref":"a","id":"t-kept"});
+        let kept = task_source(&linked).0;
+        for key in [&own, &mirror, &desktop, &unknown, &stale_task, &kept] {
             cache.sources.insert(key.clone(), Cursor::default());
         }
+        cache.sources.insert(
+            desktop.clone(),
+            Cursor {
+                stamp: "old".into(),
+                hashes: vec![42],
+                indexed: true,
+                partial: false,
+            },
+        );
+        let state = json!({"hub":{"tasks":[linked]},"sessions":[{"agent":"claude-code","id":"b","title":"核对月报","updated_at":TIME,"state":"unknown","detail":"Claude 桌面版 · 仅会话索引"}]});
+        let excluded = HashSet::from(["a".to_owned(), "b".to_owned()]);
         let mut batch = cache.begin(TIME.into(), false);
-        batch.touched.insert(desktop.clone());
-        batch.retire_sdk_copies(&HashSet::from(["a".to_owned(), "b".to_owned()]));
+        batch.retire_sdk_copies(&excluded, &state);
+        batch.state(&state);
         assert_eq!(
             batch.index.retire,
-            HashSet::from([identity::source(&mirror)])
+            HashSet::from([
+                identity::source(&mirror),
+                identity::source(&desktop),
+                identity::source(&stale_task)
+            ])
         );
         assert!(!batch.db.sources.contains_key(&mirror));
-        for k in [own, desktop, unknown] {
+        let header = &batch.db.sources[&desktop];
+        assert!(header.indexed && header.partial && header.hashes.is_empty());
+        assert_eq!(batch.db.coverage.unreadable, 0);
+        for k in [own, unknown, kept] {
             assert!(batch.db.sources.contains_key(&k));
         }
+        let mut again = cache.begin(TIME.into(), false);
+        again.retire_sdk_copies(&excluded, &state);
+        again.state(&state);
+        assert!(again.index.retire.is_empty());
+        assert!(again.index.snapshots.is_empty());
     }
 
     #[test]

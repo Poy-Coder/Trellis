@@ -331,10 +331,7 @@ impl Batch<'_> {
         let mut queue = Vec::new();
         let visible: HashSet<_> = rows(&state["sessions"])
             .iter()
-            .filter(|s| {
-                s["agent"] == "codex"
-                    && !field(s, "detail").starts_with("来自 MCP 任务引用")
-            })
+            .filter(|s| s["agent"] == "codex" && !crate::records::is_task_reference(s))
             .map(|s| field(s, "id"))
             .collect();
         for (s, path) in records {
