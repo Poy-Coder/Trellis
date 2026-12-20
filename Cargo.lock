@@ -2973,11 +2973,12 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trellis"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "anyhow",
  "chrono",
  "eframe",
+ "hub-core",
  "http-body-util",
  "hyper",
  "hyper-util",

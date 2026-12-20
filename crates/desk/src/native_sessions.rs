@@ -44,6 +44,8 @@ fn in_tab(snapshot: &Snapshot, row: &SessionRow, tab: usize) -> bool {
         1 => follow::is_active(&snapshot.data["sessions"][row.index]),
         2 => linked(&snapshot.data, row).next().is_some(),
         3 => row.pinned,
+        4 => row.routine,
+        5 => follow::needs_reply(&snapshot.data["sessions"][row.index]),
         _ => true,
     }
 }
@@ -54,22 +56,31 @@ pub(in crate::window) fn recent(
     tab: usize,
 ) -> impl Iterator<Item = &SessionRow> {
     let rows = &snapshot.report.sessions;
-    let hide_children = tab == 0 && rows.iter().any(|r| !r.background);
+    let hide_children = tab == 0 && rows.iter().any(|r| !r.routine && !r.background);
     snapshot
         .report
         .recent
         .iter()
         .map(|&i| &rows[i])
-        .filter(move |r| (!hide_children || !r.background) && in_tab(snapshot, r, tab))
+        .filter(move |r| {
+            !r.routine
+                && r.forwards != Some(0)
+                && (!hide_children || !r.background)
+                && in_tab(snapshot, r, tab)
+        })
 }
 impl Route {
     fn child_count(&self, snapshot: &Snapshot, q: &str) -> usize {
-        if self.session_tab != 0 || !self.source_filter.is_empty() || !q.is_empty() {
+        if self.session_tab != 0
+            || self.forward_group.is_some()
+            || !self.source_filter.is_empty()
+            || !q.is_empty()
+        {
             return 0;
         }
         let rows = &snapshot.report.sessions;
         let n = rows.iter().filter(|r| r.background).count();
-        if n < rows.len() {
+        if n < rows.iter().filter(|row| !row.routine).count() {
             n
         } else {
             0
@@ -91,7 +102,20 @@ impl Route {
                 return s["agent"] == *client && s["id"] == *id;
             }
             let agent = text(&s["agent"]);
+            if let Some((source, area)) = &self.forward_group {
+                if row.forwards.is_none() || agent != source || s["workspace"] != *area {
+                    return false;
+                }
+            } else if q.is_empty() && row.forwards == Some(0) {
+                return false;
+            }
             !(hidden && row.background)
+                && (!row.routine || self.session_tab == 4 || self.session_tab == 0 && !q.is_empty())
+                && (self.session_tab != 4
+                    || self
+                        .routine_group
+                        .as_ref()
+                        .is_none_or(|(agent, key)| s["agent"] == *agent && s["routine"] == *key))
                 && (self.source_filter.is_empty() || self.source_filter == agent)
                 && in_tab(snapshot, row, self.session_tab)
                 && match_query(
@@ -101,6 +125,11 @@ impl Route {
                         client_name(&d["hub"], agent),
                         text(&s["workspace"]),
                         text(&s["title"]),
+                        if row.routine && !q.is_empty() {
+                            crate::routines::label(d, agent, text(&s["routine"]))
+                        } else {
+                            ""
+                        },
                     ],
                 )
         })
@@ -112,11 +141,12 @@ impl Screen {
         let r = ui.allocate_space(vec2(ui.available_width(), 36.)).1;
         if tabs(
             ui,
-            Rect::from_min_size(r.min, vec2(328., 35.)),
+            Rect::from_min_size(r.min, vec2((r.width() - 214.).min(492.), 35.)),
             "sessions-view",
-            &["全部", "执行中", "关联任务", "已关注"],
+            &["全部", "执行中", "关联任务", "已关注", "自动运行", "待回复"],
             &mut self.route.session_tab,
         ) {
+            self.route.routine_group = None;
             self.filter_changed();
         }
         let menu = Rect::from_center_size(r.right_center() - vec2(103., 0.), vec2(206., 34.));
@@ -171,6 +201,7 @@ impl Screen {
                         .selectable_label(self.route.source_filter.is_empty(), "全部来源")
                         .clicked()
                     {
+                        self.route.routine_group = None;
                         self.route.source_filter.clear();
                         self.filter_changed();
                         ui.close();
@@ -202,6 +233,7 @@ impl Screen {
                             );
                         }
                         if item.clicked() {
+                            self.route.routine_group = None;
                             self.route.source_filter = id.into();
                             self.filter_changed();
                             ui.close();
@@ -226,7 +258,16 @@ impl Screen {
         let s = &d["sessions"][row.index];
         let (agent, id) = (text(&s["agent"]), text(&s["id"]));
         let task = linked(d, row).next();
-        let title = session_title(s);
+        let batch = row.forwards.filter(|&n| {
+            n > 1 && self.route.forward_group.is_none() && self.route.query.trim().is_empty()
+        });
+        let summary;
+        let title = if let Some(n) = batch {
+            summary = format!("{n} 条转发 · 最新一条为「{}」", session_title(s));
+            summary.as_str()
+        } else {
+            session_title(s)
+        };
         let c = colors(ui);
         let y = r.center().y;
         let wide = r.width() >= 635.;
@@ -244,19 +285,27 @@ impl Screen {
         };
         let touch = Rect::from_min_max(r.min + vec2(7., 3.), pos2(edge, r.bottom() - 3.));
         let body = hit(ui, touch, ("session", agent, id), title);
-        let star = hit(
-            ui,
-            pin,
-            ("pin", agent, id),
-            if row.pinned { "取消关注" } else { "关注" },
-        );
+        let pin_label = if batch.is_some() {
+            "关注最新一条"
+        } else if row.pinned {
+            "取消关注"
+        } else {
+            "关注"
+        };
+        let star = hit(ui, pin, ("pin", agent, id), pin_label);
         let show = ui.rect_contains_pointer(r) || body.has_focus() || star.has_focus();
         if show {
             ui.painter()
                 .rect_filled(r.shrink2(vec2(7., 3.)), 10, c.hover);
         }
         if body.clicked() {
-            self.open_session(agent, id, send);
+            if batch.is_some() {
+                self.enter_detail(2, send);
+                self.route.forward_group = Some((agent.into(), text(&s["workspace"]).into()));
+                self.filter_changed();
+            } else {
+                self.open_session(agent, id, send);
+            }
         }
         if star.clicked() {
             *send = Some(pin_session(s, !row.pinned));
@@ -276,7 +325,7 @@ impl Screen {
                 },
             );
         }
-        star.on_hover_text(if row.pinned { "取消关注" } else { "关注" });
+        star.on_hover_text(pin_label);
         if let Some(t) = offer {
             let active = Self::dispatched(h, text(&t["desk_ref"]));
             let caption = if active { "查看工单" } else { "派单" };
@@ -353,6 +402,9 @@ impl Screen {
             icon(ui, pos2(x + w + 13., y - 11.), Glyph::Link, 14., c.soft);
         }
         let mut desc = client_name(h, agent).to_owned();
+        if batch.is_some() {
+            desc.push_str("  ·  展开同一工作区的转发");
+        }
         let detail = if let Some(t) = &task {
             if let Some(n) = t.progress() {
                 desc.push_str(&format!("  ·  {n}%"));
@@ -384,7 +436,9 @@ impl Screen {
         send: &mut Option<Action>,
     ) {
         let d = &snapshot.data;
-        if self.route.session_focus.is_some() && self.leave_detail(ui) {
+        if (self.route.session_focus.is_some() || self.route.forward_group.is_some())
+            && self.leave_detail(ui)
+        {
             fits();
             return;
         }
@@ -397,6 +451,94 @@ impl Screen {
                 ui.label("会话暂不可用");
             }
             return;
+        }
+        if self.route.forward_group.is_some() {
+            title(ui, "同一工作区的单条转发");
+        }
+        if self.route.session_tab == 4 {
+            if self.route.routine_group.is_none() {
+                let filtered;
+                let groups = if q.is_empty() {
+                    &snapshot.report.routines
+                } else {
+                    filtered = follow::group_runs(
+                        items(&d["sessions"]),
+                        self.route.sessions(snapshot, q).map(|r| r.index),
+                    );
+                    &filtered
+                };
+                for g in groups {
+                    if !self.route.source_filter.is_empty() && self.route.source_filter != g.agent {
+                        continue;
+                    }
+                    if !fits() {
+                        continue;
+                    }
+                    let label = crate::routines::label(d, &g.agent, &g.kind);
+                    let latest = &d["sessions"][g.latest];
+                    ui.push_id((&g.agent, &g.kind), |ui| {
+                        card(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let center = ui.allocate_space(vec2(24., 24.)).1.center();
+                                logo(ui, center, 20., &g.agent);
+                                ui.scope(|ui| {
+                                    ui.set_max_width((ui.available_width() - 270.).max(90.));
+                                    ui.add(egui::Label::new(strong(ui, label, 15.)).truncate())
+                                        .on_hover_text(label);
+                                });
+                                ui.label(format!("{} 次", g.count));
+                                if g.failures > 0 {
+                                    ui.colored_label(
+                                        colors(ui).warn,
+                                        format!("{} 次失败", g.failures),
+                                    );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("展开记录").clicked() {
+                                            self.route.routine_group =
+                                                Some((g.agent.clone(), g.kind.clone()));
+                                            self.filter_changed();
+                                        }
+                                    },
+                                );
+                            });
+                            meta(
+                                ui,
+                                &[
+                                    client_name(&d["hub"], &g.agent),
+                                    &format!("最近 {}", time(g.last)),
+                                    crate::window::label(text(&latest["state"])),
+                                    text(&latest["detail"]),
+                                ],
+                            );
+                        })
+                    });
+                }
+                return;
+            }
+            if self.route.routine_group.is_some() && back(ui, "返回自动运行") {
+                self.route.routine_group = None;
+                self.filter_changed();
+            }
+        }
+        if self.route.session_tab == 0 && !q.is_empty() {
+            let n = self
+                .route
+                .sessions(snapshot, q)
+                .filter(|r| r.routine)
+                .count();
+            if n > 0 && fits() && ui.link(format!("另有 {n} 次自动运行 · 按组查看")).clicked()
+            {
+                let query = self.route.query.clone();
+                let source = self.route.source_filter.clone();
+                self.visit(2, send);
+                self.route.query = query;
+                self.route.source_filter = source;
+                self.route.session_tab = 4;
+                return;
+            }
         }
         let children = self.route.child_count(snapshot, q);
         if children > 0
@@ -417,6 +559,7 @@ impl Screen {
         let matched: Vec<_> = self
             .route
             .sessions(snapshot, q)
+            .filter(|row| !row.routine || self.route.session_tab == 4)
             .filter(|_| fits())
             .collect();
         if matched.is_empty() {

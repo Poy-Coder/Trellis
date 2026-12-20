@@ -219,10 +219,9 @@ fn read_codex(id: &str, out: &mut impl PublicText) -> Option<()> {
         return None;
     }
     let index = codex::database(&home, "state_").ok()??;
-    let (_, path) = codex::from_db(&index)
-        .ok()?
-        .into_iter()
-        .find(|(s, _)| s.agent == "codex" && s.id == id && !s.title.starts_with("子 Agent · "))?;
+    let (_, path) = codex::from_db(&index).ok()?.into_iter().find(|(s, _)| {
+        s.agent == "codex" && s.id == id && !s.hints.child && s.hints.routine.is_none()
+    })?;
     drop(index);
     let data = codex::rollout_tail(&sessions, &path, id, TAIL)?;
     codex_events(&data, id, out);
@@ -255,7 +254,9 @@ fn plain(raw: Option<&RawValue>) -> Option<String> {
     if s.len() > MAX_TEXT || !s.starts_with('"') {
         return None;
     }
-    serde_json::from_str(s).ok()
+    serde_json::from_str::<String>(s)
+        .ok()
+        .filter(|s| !crate::routines::envelope(s))
 }
 
 fn codex_events(data: &[u8], id: &str, out: &mut impl PublicText) {
@@ -515,7 +516,7 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
                         let Some(text) = plain(msg.content) else {
                             continue;
                         };
-                        messages.insert(msg.id, User);
+                        messages.insert(msg.id, (User, pieces.len(), msg.timestamp));
                         pieces.push(Piece {
                             message: msg.id,
                             block: None,
@@ -525,7 +526,7 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
                         });
                     }
                     "assistant" => {
-                        messages.insert(msg.id, Assistant);
+                        messages.insert(msg.id, (Assistant, pieces.len(), msg.timestamp));
                     }
                     _ => {}
                 }
@@ -534,7 +535,7 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
             let Some(id) = op.message_id else {
                 continue;
             };
-            let Some(&who) = messages.get(id) else {
+            let Some(&(who, _, _)) = messages.get(id) else {
                 continue;
             };
             if who == Assistant && op.kind == "block-upsert" {
@@ -609,7 +610,13 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
         {
             continue;
         }
-        if let Some(&who) = messages.get(p.message) {
+        if let Some(&(who, start, time)) = messages.get(p.message) {
+            // A removed and recreated message id must not date or restore an old piece.
+            if i < start {
+                continue;
+            }
+            let at = time.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            out.timestamp(at.as_deref());
             out.identified(p.message, who, &p.text);
         }
     }
@@ -647,6 +654,13 @@ impl PublicText for ReviewText {
         if let Some((_, line)) = safe.0.pop() {
             // Screen the whole message first. Keep a prompt as one turn,
             // then allow separate short receipts within a public answer.
+            if who == User
+                && text.trim().contains(['\n', '\r'])
+                && crate::lifecycle::directive(&line).is_some()
+            {
+                // Whitespace folding a pasted list must not manufacture a command.
+                return;
+            }
             if who == User || !text.contains('\n') {
                 if !line.contains("```") && !line.contains("~~~") {
                     self.rows.push((who == User, line, self.at.clone()));
@@ -715,21 +729,23 @@ pub(crate) fn review_lines(
             "dsh" => {
                 read_dsh(id, &mut out);
             }
-            "workbuddy" | "doubao" | "claude-code" => {
-                let rows = match agent {
-                    "workbuddy" => crate::workbuddy::snippets(id),
-                    "doubao" => {
-                        let (messages, paths) = crate::doubao::review(id);
-                        out.files.extend(paths);
-                        messages
-                    }
-                    _ => crate::claude::review_lines(id),
+            "workbuddy" | "claude-code" => {
+                let rows = if agent == "workbuddy" {
+                    out.files.extend(crate::workbuddy::artifacts(id));
+                    crate::workbuddy::review_lines(id)
+                } else {
+                    crate::claude::review_lines(id)
                 };
-                for (user, text) in rows {
+                for (user, text, at) in rows {
+                    out.timestamp(at.as_deref());
                     out.add(if user { User } else { Assistant }, &text);
                 }
-                if agent == "workbuddy" {
-                    out.files.extend(crate::workbuddy::artifacts(id));
+            }
+            "doubao" => {
+                let (messages, paths) = crate::doubao::review(id);
+                out.files.extend(paths);
+                for (user, text) in messages {
+                    out.add(if user { User } else { Assistant }, &text);
                 }
             }
             _ => {}
@@ -795,7 +811,7 @@ pub(crate) fn artifact_paths(
         let paths: HashMap<_, _> = codex::from_db(&db)
             .ok()?
             .into_iter()
-            .filter(|(s, _)| !s.title.starts_with("子 Agent · "))
+            .filter(|(s, _)| !s.hints.child && s.hints.routine.is_none())
             .map(|(s, path)| (s.id, path))
             .collect();
         Some((root, paths))
@@ -1001,6 +1017,28 @@ mod tests {
         assert_eq!(idx.access("other"), Access::Unknown);
     }
 
+    #[test]
+    fn dated_desktop_commands_survive_confirmation_not_deletion_or_whitespace_folding() {
+        let data = json!({"batch":{"operations":[
+            {"kind":"message-create","message":{"id":"u","role":"user","content":"放弃：未确定事项"}},
+            {"kind":"messages-remove","messageIds":["u"]},
+            {"kind":"message-create","message":{"id":"u","role":"user","metadata":{"source":"desktop"},"timestamp":"2026-10-02T13:15:00+08:00","content":""}},
+            {"kind":"content-confirm","messageId":"u","content":"搁置：核对交付物"},
+            {"kind":"message-create","message":{"id":"q","role":"user","content":"暂停\n另一个事项"}},
+            {"kind":"message-create","message":{"id":"r","role":"user","content":"继续推进：核对交付物"}}
+        ]}});
+        let mut out = ReviewText::default();
+        myagent_events(data.to_string().as_bytes(), &mut out);
+        let commands = out
+            .rows
+            .iter()
+            .filter(|(user, msg, _)| *user && crate::lifecycle::directive(msg).is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].1, "搁置：核对交付物");
+        assert_eq!(commands[0].2.as_deref(), Some("2026-10-02T05:15:00.000Z"));
+        assert_eq!(commands[1].2, None);
+    }
     #[test]
     fn myagents_requires_complete_plain_text_and_respects_removal() {
         let data = json!({"batch":{"operations":[

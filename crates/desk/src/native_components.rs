@@ -118,6 +118,16 @@ pub(in crate::window) fn inset(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
 }
 
 pub(in crate::window) fn record_header(ui: &mut Ui, agent: &str, name: &str, state: &str) {
+    record_status(ui, agent, name, label(state), state);
+}
+
+pub(in crate::window) fn record_status(
+    ui: &mut Ui,
+    agent: &str,
+    name: &str,
+    caption: &str,
+    state: &str,
+) {
     let c = colors(ui);
     let r = ui.allocate_space(vec2(ui.available_width(), 32.)).1;
     logo(ui, r.left_center() + vec2(15., 0.), 28., agent);
@@ -130,7 +140,7 @@ pub(in crate::window) fn record_header(ui: &mut Ui, agent: &str, name: &str, sta
         c.body,
     );
     if !matches!(state, "" | "unknown") {
-        pill(ui, r.right_center() - vec2(48., 0.), label(state), state);
+        pill(ui, r.right_center() - vec2(48., 0.), caption, state);
     }
 }
 

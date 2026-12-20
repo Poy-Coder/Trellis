@@ -32,6 +32,12 @@ pub struct SessionHints {
     // this cleared below, but cached native sessions must round-trip the flag.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub child: bool,
+    /// Structured native scheduling metadata. Never inferred from the caption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine: Option<String>,
+    /// The native session_send surface identifies a relay, not a scheduled job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forwarded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +101,8 @@ fn decode_feed(id: &str, bytes: &[u8]) -> Result<External> {
         // Only a native adapter can attest to a shared SDK session.
         s.hints.shared_sdk = None;
         s.hints.child = false;
+        s.hints.routine = None;
+        s.hints.forwarded = false;
         if let Some(key) = &s.hints.question_id {
             ensure!(
                 (1..=128).contains(&key.len())
@@ -123,7 +131,7 @@ fn decode_feed(id: &str, bytes: &[u8]) -> Result<External> {
         ensure!(
             !t.title.trim().is_empty()
                 && !t.key.trim().is_empty()
-                && matches!(t.status.as_str(), "" | "todo" | "doing" | "review" | "done"),
+                && (t.status.is_empty() || hub_core::TaskStatus::canonical(&t.status).is_some()),
             "会话任务的标题、编号或状态无效"
         );
         t.agent = id.into();
@@ -281,6 +289,12 @@ pub fn scan(
     };
     let client_roots = crate::client_dirs::status(indexed, demo);
     if !demo {
+        // Only shorten the local display copy, after extracting work.
+        for session in &mut sessions[..local_count] {
+            if let Some(caption) = trellis_local::experience::invite_caption(&session.title) {
+                session.title = caption;
+            }
+        }
         merge_activity(&mut sessions, hub, chrono::Utc::now().timestamp_millis());
     }
     json!({"sessions":sessions,"client_roots":client_roots,"work_signals":work_signals,"extracted":extracted,"jobs":jobs,"feed_docs":extras,"feeds":feeds,"errors":errors,"directory":path})
@@ -413,7 +427,7 @@ mod tests {
         let input = |question: &str| {
             serde_json::to_vec(&json!({
                 "name":"Example", "sessions":[{
-                    "id":"s", "title":"demo", "state":"waiting", "shared_sdk":true, "child":true,
+                    "id":"s", "title":"demo", "state":"waiting", "shared_sdk":true, "child":true, "routine":"heartbeat", "forwarded":true,
                     "question_id":question, "updated_at":"2026-10-17T10:00:00Z"
                 }]
             }))
@@ -423,7 +437,8 @@ mod tests {
         let hints = &feed.sessions[0].hints;
         assert_eq!(hints.question_id.as_deref(), Some("turn_1.r:2"));
         assert!(hints.shared_sdk.is_none());
-        assert!(!hints.child);
+        assert!(!hints.child && !hints.forwarded);
+        assert!(hints.routine.is_none());
         assert!(decode_feed("new-agent", &input("a\nb")).is_err());
         assert!(decode_feed("new-agent", &input(&"x".repeat(129))).is_err());
     }

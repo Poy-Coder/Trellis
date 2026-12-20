@@ -6,7 +6,7 @@ mod desktop;
 pub(crate) mod origin;
 
 use crate::{
-    extract::{ordinary_request, request_label as label, request_titles, safe_text},
+    extract::{public_message, request_label as label, request_titles, safe_text},
     myagents::regular_path,
     transcripts::{self, sample},
     Extracted, Session,
@@ -188,7 +188,7 @@ fn user_text(raw: &RawValue) -> Option<String> {
             .join("\n")
     };
     if text.len() <= 4096
-        && !ordinary_request(&text)
+        && !public_message(&text)
         && safe_text(&text)
         && !text.trim_start().starts_with(['<', '{', '['])
         && (text.contains("://")
@@ -201,7 +201,7 @@ fn user_text(raw: &RawValue) -> Option<String> {
         return Some(String::new());
     }
     (text.len() <= 4096
-        && ordinary_request(&text)
+        && public_message(&text)
         && ![
             "<command-",
             "<local-command-",
@@ -228,7 +228,7 @@ fn parse(
     parse_with_review(id, data, gap, modified, origin::Policy::default(), None)
 }
 
-pub(crate) fn review_lines(id: &str) -> Vec<(bool, String)> {
+pub(crate) fn review_lines(id: &str) -> Vec<crate::handoff::ReviewLine> {
     let mut lines = vec![];
     if uuid::Uuid::try_parse(id).is_err() {
         return lines;
@@ -273,7 +273,7 @@ fn parse_with_review(
     gap: Option<usize>,
     modified: DateTime<Utc>,
     policy: origin::Policy<'_>,
-    mut review: Option<&mut Vec<(bool, String)>>,
+    mut review: Option<&mut Vec<crate::handoff::ReviewLine>>,
 ) -> Option<(Session, Vec<Extracted>)> {
     let mut custom = None;
     let mut generated = None;
@@ -289,7 +289,7 @@ fn parse_with_review(
     for bytes in [&data[..split], &data[split..]] {
         if gap.is_some() {
             if let Some(rows) = review.as_mut() {
-                rows.push((true, String::new()));
+                rows.push((true, String::new(), None));
             }
         }
         let mut records = vec![];
@@ -352,7 +352,7 @@ fn parse_with_review(
                 "user" => {
                     let Some(text) = m.content.and_then(user_text) else {
                         if let Some(rows) = review.as_mut() {
-                            rows.push((true, String::new()));
+                            rows.push((true, String::new(), None));
                         }
                         continue;
                     };
@@ -360,7 +360,7 @@ fn parse_with_review(
                         generic = true;
                     }
                     if let Some(rows) = review.as_mut() {
-                        rows.push((true, text.clone()));
+                        rows.push((true, text.clone(), event_time.map(stamp)));
                     }
                     if first.is_none() {
                         first = label(&text);
@@ -383,7 +383,7 @@ fn parse_with_review(
                             && matches!(m.stop_reason, Some("end_turn" | "stop_sequence"))
                         {
                             if let Some(text) = m.content.and_then(user_text) {
-                                rows.push((false, text));
+                                rows.push((false, text, event_time.map(stamp)));
                             }
                         }
                     }
@@ -561,6 +561,31 @@ mod tests {
     }
 
     #[test]
+    fn a_dated_stop_is_evidence_and_does_not_become_an_extra_task() {
+        let mut u = user("搁置：核对年度预算");
+        u["timestamp"] = json!("2026-02-18T10:00:00+08:00");
+        let mut review = vec![];
+        let (_, tasks) = parse_with_review(
+            ID,
+            &log(&[user("请核对年度预算"), u]),
+            None,
+            Utc::now(),
+            origin::Policy::default(),
+            Some(&mut review),
+        )
+        .unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(
+            review[1],
+            (
+                true,
+                "搁置：核对年度预算".into(),
+                Some("2026-02-18T02:00:00.000Z".into())
+            )
+        );
+    }
+
+    #[test]
     fn sdk_rows_require_an_owner_and_do_not_leak_between_clients() {
         let mut sdk = user("检查后台任务的执行日志");
         sdk["entrypoint"] = json!("sdk-ts");
@@ -582,7 +607,7 @@ mod tests {
         .unwrap();
         assert_eq!(s.title, "请整理季度工作简报");
         assert_eq!(s.messages, Some(1));
-        assert_eq!(lines, vec![(true, s.title.clone())]);
+        assert_eq!(lines, vec![(true, s.title.clone(), None)]);
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].title, s.title);
         for entry in ["sdk-ts", "sdk-py", "sdk", "myagents"] {

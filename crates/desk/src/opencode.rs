@@ -440,7 +440,7 @@ mod tests {
         db.execute_batch("INSERT INTO todo VALUES ('ses_1','异常条目',NULL,9,900);
             INSERT INTO message VALUES ('m5','ses_1',NULL,'{\"role\":\"user\"}');
             INSERT INTO part VALUES ('p11','ses_1','m5','{\"type\":\"text\",\"text\":\"无效日期\"}');").unwrap();
-        assert_eq!(read(&db).unwrap().1.len(), 2);
+        assert_eq!(read(&db).unwrap().1.len(), 3);
         db.execute_batch(V2).unwrap();
         db.execute("UPDATE session_v2 SET revert=?1", [r#"{"messageId":"m8"}"#])
             .unwrap();
@@ -461,7 +461,9 @@ mod tests {
         let (sessions, tasks) = read(&db).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title, "采购讨论");
-        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[2].title, "取消操作");
+        assert_eq!(tasks[2].status, "abandoned");
         assert_eq!(tasks[0].title, "部署公司主页");
         assert!(tasks[0].status.is_empty());
         assert!(tasks[0].topic_order > tasks[1].topic_order);

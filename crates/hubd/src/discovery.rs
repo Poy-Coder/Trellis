@@ -369,7 +369,18 @@ impl Store {
         tx.commit()?;
         Ok(result)
     }
+    #[cfg(test)]
     pub(crate) fn discover(&self, a: &Agent, p: &Value, handoff: bool) -> Result<Value> {
+        self.discover_verified(a, p, handoff, "")
+    }
+
+    pub(crate) fn discover_verified(
+        &self,
+        a: &Agent,
+        p: &Value,
+        handoff: bool,
+        stamp: &str,
+    ) -> Result<Value> {
         let mut guard = self.lock();
         let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now().timestamp();
@@ -457,6 +468,7 @@ impl Store {
                     }
                 }
             }
+            hits.extend(super::experience::matches(&tx, a, stamp, &word, now)?);
             let mut stmt=tx.prepare("SELECT entry,kind,source,day,facts FROM search_rows
                 WHERE (?1='shared' OR (?1='own' AND source=?2)) AND (?4 OR kind!='experience') AND (?5 OR kind!='lesson')
                 AND (instr(lower(caption),?3)>0 OR CASE WHEN kind='lesson' AND ?5 THEN

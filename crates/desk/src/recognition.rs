@@ -6,17 +6,12 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
 use trellis_local::evidence::{shortlist, Prior, Probe, Vote};
 // Matches watchId in projectLinks.ts (UTF-16, including non-BMP names).
-fn manually_tracked(d: &Value, id: &str) -> bool {
+pub(crate) fn manually_tracked(d: &Value, id: &str) -> bool {
     let rules = rows(&d["local"]["tracking"]["rules"]);
     if rules.is_empty() {
         return false;
     }
-    let (mut a, mut b) = (2166136261u32, 5381u32);
-    for u in json!(["task", id]).to_string().encode_utf16() {
-        a = (a ^ u as u32).wrapping_mul(16777619);
-        b = b.wrapping_mul(33) ^ u as u32;
-    }
-    let key = format!("hint:{a:08x}{b:08x}");
+    let key = crate::identity::hint(&["task", id]);
     rules
         .iter()
         .any(|r| r["id"] == key && (!text(&r["target"]).is_empty() || r["state"] != "auto"))
@@ -27,7 +22,7 @@ fn blocked(d: &Value) -> HashSet<&str> {
         .filter(|t| {
             let k = crate::identity::auto_id(t);
             t["agent"] == "codex"
-                && (t["status"] == "hidden"
+                && (matches!(text(&t["status"]), "hidden" | "shelved" | "abandoned")
                     || t["blocked"] == true
                     || t["missing"] == true
                     || !t["continuation"].is_null()
@@ -58,6 +53,7 @@ fn project(d: &Value, sid: &str) -> Result<Option<String>, ()> {
             .any(|l| l["agent"] == "codex" && l["session"] == sid && l["task"] == t["id"]);
         if linked || (t["driver_agent"] == "codex" && t["session_ref"] == sid) {
             if t["blocked"] == true
+                || matches!(text(&t["status"]), "shelved" | "abandoned")
                 || manually_tracked(d, text(&t["id"]))
                 || !d["local"]["flags"][text(&t["id"])].is_null()
                 || !d["local"]["pauses"][text(&t["id"])].is_null()
@@ -103,6 +99,7 @@ fn history(d: &Value, since: i64) -> Option<Vec<Turn>> {
         .into_iter()
         .filter(|(s, _)| {
             !s.hints.child
+                && s.hints.routine.is_none()
                 && !s.workspace.is_empty()
                 && !blocked.contains(s.id.as_str())
                 && rows(&d["sessions"]).iter().any(|v| {

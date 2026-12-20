@@ -232,7 +232,13 @@ mod tests {
         for s in ["in_progress", "in-progress", "inProgress"] {
             assert_eq!(checklist_status(s), Some("doing"));
         }
-        for s in ["cancelled", "canceled", "failed", "blocked", "unknown", ""] {
+        for s in ["cancelled", "canceled", "abandoned", "已放弃"] {
+            assert_eq!(checklist_status(s), Some("abandoned"));
+        }
+        for s in ["paused", "shelved", "已搁置"] {
+            assert_eq!(checklist_status(s), Some("shelved"));
+        }
+        for s in ["failed", "blocked", "unknown", "deleted", ""] {
             assert_eq!(checklist_status(s), None);
         }
     }

@@ -60,7 +60,7 @@ def pending(state, history, protected, raw):
         "changes": [src for src, at in state.get("changes", {}).items() if since < at],
         "signals": [e for e in state["events"] if e["seen"] > since],
         "open": [{k: item[k] for k in ("agent", "key", "title", "day", "status")}
-                 for item in history["items"] if item["status"] != "done"
+                 for item in history["items"] if item["status"] not in ("done", "shelved", "abandoned")
                  and task_id(item) not in protected]
     }
 
@@ -98,7 +98,7 @@ def merge(history, patch, state, protected):
             raise ValueError("该任务有手动决定或较新证据")
         if not re.fullmatch(r"review-[a-zA-Z0-9_-]{1,100}", row["key"]) and not old:
             raise ValueError("新事项需要稳定的 review- 标识")
-        if (row["status"] not in ("todo", "done", "unsure")
+        if (row["status"] not in ("todo", "done", "unsure", "shelved", "abandoned")
                 or datetime.date.fromisoformat(row["day"]).isoformat() != row["day"] or row["day"] > day):
             raise ValueError("状态或日期无效")
         for field in ("path", "workspace", "session"):

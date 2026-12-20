@@ -15,7 +15,7 @@ pub(super) const fn rgb(v: u32) -> Color32 {
 }
 #[path = "native_palette.rs"]
 mod palette;
-pub(super) use palette::colors;
+pub(super) use palette::{colors, palette};
 fn bold() -> FontFamily {
     FontFamily::Name("Trellis Semibold".into())
 }
@@ -294,7 +294,9 @@ pub(super) fn meta(ui: &mut Ui, parts: &[&str]) {
 }
 pub(super) fn tint(ui: &Ui, state: &str) -> (Color32, Color32) {
     match state {
-        "waiting" | "review" | "paused" | "unsure" => (colors(ui).warn, colors(ui).warn_bg),
+        "waiting" | "review" | "paused" | "shelved" | "unsure" => {
+            (colors(ui).warn, colors(ui).warn_bg)
+        }
         "doing" | "active" => (colors(ui).accent, colors(ui).tint),
         "failed" | "blocked" => (colors(ui).danger, colors(ui).danger_bg),
         "done" | "ready" => (colors(ui).success, colors(ui).success_bg),

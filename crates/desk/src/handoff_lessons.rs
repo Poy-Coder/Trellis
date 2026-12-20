@@ -460,7 +460,12 @@ pub(crate) fn collect(d: &Value, scopes: &[Value], blocked: &HashSet<(&str, &str
             }
             "claude-code" => {
                 *n += 1;
-                turns.adjacent(crate::claude::review_lines(id));
+                turns.adjacent(
+                    crate::claude::review_lines(id)
+                        .into_iter()
+                        .map(|(u, t, _)| (u, t))
+                        .collect(),
+                );
             }
             "workbuddy" => {
                 *n += 1;

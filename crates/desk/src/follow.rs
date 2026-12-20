@@ -122,6 +122,11 @@ impl Round {
                 .receipt()
                 .is_some_and(|a| has(a, self.intent) && has(a, "verified") && !has(a, "gap"))
     }
+    /// A reusable check needs an explicit request and a matching, complete
+    /// verification receipt. It remains separate from human acceptance.
+    pub fn evidenced_checks(&self) -> bool {
+        !self.muted && self.verified() && !self.checks.is_empty() && self.gaps().is_empty()
+    }
     pub fn gaps(&self) -> Vec<&'static str> {
         let mut out = vec![];
         if self.turn.is_empty()
@@ -296,6 +301,10 @@ pub struct SessionRow {
     pub pinned: bool,
     pub updated: i64,
     pub background: bool,
+    pub routine: bool,
+    /// Same-workspace single-message forwards are a display group only.
+    /// None is an ordinary row, zero a member, and the newest row has the size.
+    pub forwards: Option<usize>,
     pub candidates: Vec<usize>,
     /// Hub task indices for this exact client and session, including manual links.
     pub linked: Vec<usize>,
@@ -308,7 +317,17 @@ pub struct Activity {
     pub last: i64,
 }
 #[derive(Debug, Default, PartialEq)]
+pub struct RunGroup {
+    pub agent: String,
+    pub kind: String,
+    pub count: usize,
+    pub failures: usize,
+    pub latest: usize,
+    pub last: i64,
+}
+#[derive(Debug, Default, PartialEq)]
 pub struct Report {
+    pub routines: Vec<RunGroup>,
     /// Indices into sessions, newest first regardless of pinning.
     pub recent: Vec<usize>,
     pub week: Vec<Activity>,
@@ -316,8 +335,44 @@ pub struct Report {
     pub rounds: Vec<Round>,
     pub groups: Vec<Group>,
 }
+pub fn needs_reply(s: &Value) -> bool {
+    matches!(
+        text(&s["state"]),
+        "waiting" | "blocked" | "waiting_for_user"
+    ) || !text(&s["question_id"]).is_empty()
+}
 pub fn is_active(s: &Value) -> bool {
     matches!(text(&s["state"]), "active" | "doing")
+}
+pub(crate) fn group_runs(
+    sessions: &[Value],
+    indices: impl IntoIterator<Item = usize>,
+) -> Vec<RunGroup> {
+    let mut routines = std::collections::BTreeMap::<(&str, &str), RunGroup>::new();
+    for i in indices {
+        let s = &sessions[i];
+        let (agent, key) = (text(&s["agent"]), text(&s["routine"]));
+        if key.is_empty() {
+            continue;
+        }
+        let updated = stamp(&s["updated_at"]);
+        let g = routines.entry((agent, key)).or_insert_with(|| RunGroup {
+            agent: agent.to_owned(),
+            kind: key.to_owned(),
+            latest: i,
+            last: updated,
+            ..Default::default()
+        });
+        g.count += 1;
+        g.failures += usize::from(s["state"] == "failed");
+        if updated > g.last || updated == g.last && s["state"] == "failed" {
+            g.latest = i;
+            g.last = updated;
+        }
+    }
+    let mut routines: Vec<_> = routines.into_values().collect();
+    routines.sort_by_key(|r| std::cmp::Reverse((sessions[r.latest]["state"] == "failed", r.last)));
+    routines
 }
 pub fn analyze(data: &Value, now: i64) -> Report {
     let sessions = items(&data["sessions"]);
@@ -351,6 +406,7 @@ pub fn analyze(data: &Value, now: i64) -> Report {
         }
     }
     let mut display = Vec::with_capacity(sessions.len());
+    let mut forwards = HashMap::<(&str, &str), Vec<usize>>::new();
     let mut clients = std::collections::BTreeMap::new();
     let mut by_session = HashMap::new();
     for (index, task) in items(&data["extracted"]).iter().enumerate() {
@@ -361,16 +417,47 @@ pub fn analyze(data: &Value, now: i64) -> Report {
     }
     for (i, s) in sessions.iter().enumerate() {
         let (agent, id) = (text(&s["agent"]), text(&s["id"]));
-        if agent == "codex" {
+        let key = text(&s["routine"]);
+        let pin = pinned.contains(&(agent, id));
+        // Explicit attention and human links take precedence. Failure counts
+        // remain visible on the group's summary even when a job runs hourly.
+        let area = text(&s["workspace"]);
+        let one_way = s["forwarded"] == true
+            && s["messages"] == 1
+            && !area.is_empty()
+            && matches!(text(&s["state"]), "unknown" | "idle" | "done")
+            && !by_session.contains_key(&(agent, id));
+        let quiet = (!key.is_empty() || one_way)
+            && !pin
+            && !linked.contains_key(&(agent, id))
+            && !needs_reply(s)
+            && !crate::local::upkeep_reference(&data["local"], agent, id, "")
+            && !by_session
+                .get(&(agent, id))
+                .into_iter()
+                .flatten()
+                .any(|(_, t)| {
+                    let k = crate::identity::auto_id(t);
+                    t["blocked"] == true
+                        || t["reviewed_item"] == true
+                        || matches!(text(&t["status"]), "todo" | "doing" | "review")
+                        || !data["local"]["flags"][&k].is_null()
+                        || !data["local"]["pauses"][&k].is_null()
+                        || crate::local::upkeep_reference(&data["local"], agent, "", &k)
+                });
+        let routine = quiet && !key.is_empty();
+        if quiet && one_way && !routine {
+            forwards.entry((agent, area)).or_default().push(i);
+        }
+        if agent == "codex" && key.is_empty() {
             split(i, items(&data["work_signals"][id]), now, &mut rows)
         }
         let mut g = Group {
             session: i,
             ..Default::default()
         };
-        let pin = pinned.contains(&(agent, id));
         let updated = stamp(&s["updated_at"]);
-        if updated > 0 && updated >= now.saturating_sub(7 * DAY) {
+        if !routine && updated > 0 && updated >= now.saturating_sub(7 * DAY) {
             let entry = clients.entry(agent).or_insert_with(|| Activity {
                 agent: agent.into(),
                 ..Default::default()
@@ -383,7 +470,10 @@ pub fn analyze(data: &Value, now: i64) -> Report {
             index: i,
             updated,
             pinned: pin,
-            background: s["child"] == true
+            routine,
+            forwards: None,
+            background: !routine
+                && s["child"] == true
                 && !pin
                 && !linked.contains_key(&(agent, id))
                 && !matches!(text(&s["state"]), "active" | "waiting" | "failed"),
@@ -394,7 +484,11 @@ pub fn analyze(data: &Value, now: i64) -> Report {
             let key = crate::identity::auto_id(t);
             let marked =
                 !data["local"]["flags"][&key].is_null() || !data["local"]["pauses"][&key].is_null();
-            let ignore = marked || t["missing"] == true || !t["continuation"].is_null();
+            let ignore = marked
+                || t["missing"] == true
+                || !t["continuation"].is_null()
+                || hub_core::TaskStatus::canonical(text(&t["status"]))
+                    .is_some_and(hub_core::TaskStatus::is_stopped);
             let blocked = t["blocked"] == true || t["conflict"] == true || t["hold"] == true;
             if marked || blocked || matches!(text(&t["status"]), "todo" | "doing" | "review") {
                 row.background = false;
@@ -426,8 +520,19 @@ pub fn analyze(data: &Value, now: i64) -> Report {
             }
         }
         display.push(row);
-        if g.open + g.closed > 0 {
+        if !routine && g.open + g.closed > 0 {
             groups.push(g)
+        }
+    }
+    // At this point the source and display indices still match. Keep every
+    // row searchable and use native routing metadata, never a matching title.
+    for indices in forwards.into_values().filter(|g| g.len() >= 3) {
+        let lead = *indices
+            .iter()
+            .min_by_key(|&&i| std::cmp::Reverse(display[i].updated))
+            .unwrap();
+        for &i in &indices {
+            display[i].forwards = Some(if i == lead { indices.len() } else { 0 });
         }
     }
     display.sort_by_key(|r| std::cmp::Reverse((r.pinned, r.updated)));
@@ -452,7 +557,7 @@ pub fn analyze(data: &Value, now: i64) -> Report {
             continue;
         };
         let key = (path, r.intent);
-        if r.hold || r.limited {
+        if r.hold || r.limited || r.muted {
             history.remove(&key);
             continue;
         }
@@ -470,12 +575,17 @@ pub fn analyze(data: &Value, now: i64) -> Report {
                 r.carried.push(k)
             }
         }
-        if r.verified() {
+        if r.evidenced_checks() {
             prior.insert(0, i);
             prior.truncate(16)
         }
     }
+    let routines = group_runs(
+        sessions,
+        display.iter().filter(|r| r.routine).map(|r| r.index),
+    );
     Report {
+        routines,
         recent,
         week,
         sessions: display,

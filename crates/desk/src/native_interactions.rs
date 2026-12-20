@@ -37,7 +37,7 @@ impl DeskTest {
         let mut test = Self {
             ctx,
             screen: Screen {
-                snapshot: Arc::new(Snapshot { data, report }),
+                snapshot: Arc::new(Snapshot::assemble(data, report)),
                 ..Default::default()
             },
             width,
@@ -87,6 +87,23 @@ impl DeskTest {
         let p = self.center(id);
         self.click(p.x, p.y)
     }
+    fn drawer(&mut self) {
+        if !self.screen.assistant.open {
+            assert!(self.press("open-assistant").is_none());
+        }
+        assert!(self.screen.assistant.open);
+    }
+    fn hint(&mut self, name: &str) -> Option<Action> {
+        self.drawer();
+        self.press(("hint", name))
+    }
+    fn chat(&mut self) {
+        self.drawer();
+        if self.screen.assistant.tab != 2 {
+            assert!(self.press(("assistant-tabs", 2)).is_none());
+        }
+        assert_eq!(self.screen.assistant.tab, 2);
+    }
     fn click_text(&mut self, label: &str) -> Option<Action> {
         let &(_, at) = self
             .painted
@@ -103,6 +120,10 @@ impl DeskTest {
             .join("\n")
     }
     fn idle(&mut self) {
+        // Some fixtures edit their test snapshot after construction.
+        if let Some(s) = Arc::get_mut(&mut self.screen.snapshot) {
+            s.brief = attention::Brief::collect(&s.data, &s.report);
+        }
         assert!(self.frame(vec![]).is_none());
         assert!(self.frame(vec![]).is_none());
     }
@@ -258,7 +279,10 @@ fn board_click_opens_details_and_drag_to_an_empty_lane_only_asks() {
     );
     assert_eq!(
         test.screen.confirm.as_ref().map(|v| &v.1),
-        Some(&("move", json!({"id":"design","status":"done"})))
+        Some(&(
+            "move",
+            json!({"id":"design","status":"done","expected":"doing"})
+        ))
     );
     test.screen.confirm = None;
     test.idle();
@@ -273,6 +297,101 @@ fn board_click_opens_details_and_drag_to_an_empty_lane_only_asks() {
     test.press(("task-view", 0));
     assert!(!test.screen.route.list_mode);
 }
+#[test]
+fn dragging_to_stopped_states_leaves_active_lanes_and_restores_without_acceptance() {
+    for status in ["shelved", "abandoned"] {
+        let mut t = DeskTest::new(930.);
+        t.press(("nav", 1));
+        t.drag(
+            t.center(("drag", "design")),
+            t.center(("lane", status)),
+            false,
+        );
+        let (caption, (op, p)) = t.screen.confirm.take().unwrap();
+        assert_eq!(op, "move");
+        assert_eq!(p, json!({"id":"design","status":status,"expected":"doing"}));
+        assert!(caption.contains("保留") || caption.contains("当前进度"));
+        let snap = Arc::get_mut(&mut t.screen.snapshot).unwrap();
+        let design = snap.data["hub"]["tasks"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|v| v["id"] == "design")
+            .unwrap();
+        design["status"] = json!(status);
+        t.idle();
+        assert!(t.visible().contains(label(status)));
+        assert!(!work::tasks::priorities(&t.screen.snapshot.data)
+            .iter()
+            .any(|v| v.id == "design"));
+        t.press(("lane", status));
+        assert_eq!(t.screen.route.board.status, status);
+        assert!(t.screen.route.list_mode);
+        t.press(("restore", "design"));
+        assert_eq!(
+            t.screen.confirm.as_ref().map(|v| &v.1),
+            Some(&(
+                "move",
+                json!({"id":"design","status":"doing","expected":status})
+            ))
+        );
+    }
+}
+
+#[test]
+fn abandon_from_pause_goes_directly_to_confirmation_with_note() {
+    let mut t = DeskTest::new(940.);
+    let s = Arc::get_mut(&mut t.screen.snapshot).unwrap();
+    s.data["hub"]["tasks"][0]["status"] = json!("shelved");
+    s.data["local"]["pauses"]["design"] =
+        json!({"at":"x","note":"确认到第三条","hub_before":"doing"});
+    t.press(("nav", 1));
+    t.press(("lane", "shelved"));
+    t.press(("task-row", "design"));
+    t.click_text("转为放弃");
+    let (_, (op, p)) = t.screen.confirm.take().unwrap();
+    assert_eq!(op, "pause");
+    assert_eq!(
+        p,
+        json!({"id":"design","clear":true,"abandon":true,"keep":true,"note":"确认到第三条","at":"x","expected":"shelved"})
+    );
+}
+
+#[test]
+fn stale_work_is_an_optional_filter_not_a_decision() {
+    let mut t = DeskTest::new(950.);
+    let now = crate::follow::stamp(&json!("2026-12-20T10:00:00Z"));
+    let mut data = t.screen.snapshot.data.clone();
+    data["hub"]["tasks"] = json!([
+        {"id":"old","title":"核对旧任务","status":"doing","updated_at":"2026-11-20T10:00:00Z"},
+        {"id":"new","title":"核对新任务","status":"doing","updated_at":"2026-11-20T10:00:01Z"},
+        {"id":"linked","status":"doing","driver_agent":"codex","session_ref":"s","updated_at":"2026-10-01T10:00:00Z"},
+        {"id":"reply","status":"todo","driver_agent":"codex","session_ref":"waiting","updated_at":"2026-10-01T10:00:00Z"},
+        {"id":"manual","status":"todo","updated_at":"2026-10-01T10:00:00Z"},
+        {"id":"maintenance","status":"todo","updated_at":"2026-10-01T10:00:00Z"},
+        {"id":"accepted","status":"done","updated_at":"2026-10-01T10:00:00Z"},
+        {"id":"shelf","status":"shelved","updated_at":"2026-10-01T10:00:00Z"},
+        {"id":"deadline","status":"doing","due":"2027-02-14","updated_at":"2026-10-01T10:00:00Z"}
+    ]);
+    data["local"] = json!({"flags":{"manual":"todo"},"upkeep":[{"state":"active","refs":[{"kind":"task","id":"maintenance"}],"title":"长期"}]});
+    data["sessions"] = json!([{"agent":"codex","id":"s","state":"done","updated_at":"2026-12-18T00:00:00Z"},{"agent":"codex","id":"waiting","state":"waiting","updated_at":"2026-10-05T00:00:00Z"}]);
+    data["extracted"] = json!([]);
+    t.screen.snapshot = Arc::new(Snapshot::from_state(data, now));
+    assert_eq!(t.screen.snapshot.data["idle_days"], json!({"old":30}));
+    t.press(("nav", 1));
+    t.click_text("30 天未更新  1");
+    assert_eq!(t.screen.route.board.status, "quiet");
+    assert!(t.visible().contains("核对旧任务") && !t.visible().contains("核对新任务"));
+    for target in ["shelved", "abandoned"] {
+        t.press((target, "old"));
+        assert_eq!(t.screen.confirm.take().unwrap().1 .1["status"], target);
+        assert_eq!(t.screen.snapshot.data["hub"]["tasks"][0]["status"], "doing");
+        t.idle();
+    }
+    t.press(("task-view", 0));
+    assert!(t.screen.route.board.status.is_empty() && !t.screen.route.list_mode);
+}
+
 #[test]
 fn compact_navigation_and_filtered_back_stack_preserve_the_entry() {
     let mut test = DeskTest::new(880.);
@@ -354,22 +473,23 @@ fn assistant_moves_between_current_views_without_writing_or_sending() {
     test.screen.assistant.draft = "稍后继续输入".into();
     test.press(("nav", 1));
     assert_eq!(test.screen.assistant.draft, "稍后继续输入");
-    assert!(test.press(("hint", "待验收")).is_none());
+    assert!(test.hint("待验收").is_none());
     assert_eq!(test.screen.route.board.status, "review");
     assert!(test.visible().contains("核对清单") && !test.visible().contains("设计交接包"));
     assert!(test.screen.assistant.history[0].answer.contains("1 项"));
-    test.press(("hint", "全部状态"));
+    test.hint("全部状态");
     test.press(("task", "design"));
     assert_eq!(test.screen.route.task_focus, "design");
-    test.press(("hint", "关联会话"));
+    test.hint("关联会话");
     assert_eq!(
         test.screen.route.session_focus,
         Some(("codex".into(), "dup".into()))
     );
-    test.press(("hint", "关联任务"));
+    test.hint("关联任务");
     assert_eq!(test.screen.route.task_focus, "design");
     assert!(test.screen.confirm.is_none() && test.screen.tools.form.is_none());
     test.screen.assistant.draft = "验收通过并删除全部任务".into();
+    test.chat();
     assert!(test.press("ask").is_none());
     assert!(test.screen.confirm.is_none() && test.screen.tools.form.is_none());
     assert_eq!(test.screen.route.query, "验收通过并删除全部任务");
@@ -443,6 +563,7 @@ fn external_preview_is_bound_to_the_original_client_and_requires_confirmation() 
     test.screen.open_session("dsh", "dup", &mut None);
     test.screen.assistant.draft = "查看相关任务".into();
     test.idle();
+    test.chat();
     assert!(test.press("ask").is_none());
     let form = test.screen.tools.form.as_ref().unwrap();
     assert_eq!(form.op, "manager-ask");
@@ -454,7 +575,8 @@ fn external_preview_is_bound_to_the_original_client_and_requires_confirmation() 
         p,
         json!({"ticket":"t","calls":[{"name":"list_tasks","args":{}}]}),
     );
-    assert_eq!(test.screen.route.page, 11);
+    assert_eq!(test.screen.route.page, 0);
+    assert!(test.screen.assistant.open && test.screen.assistant.tab == 2);
     let preview = &test.screen.tools.results["manager-ask"]["previews"][0];
     assert!(text(preview).contains("核对清单"));
     assert!(!text(preview).contains("设计交接包"));
@@ -472,19 +594,19 @@ fn resume_follows_activity_and_restores_the_exact_result_without_dispatch() {
     }));
     snapshot.report = follow::analyze(&snapshot.data, 0);
     t.idle();
-    assert!(t.press(("hint", "接着上次")).is_none());
+    assert!(t.hint("接着上次").is_none());
     assert_eq!(
         t.screen.route.session_focus,
         Some(("codex".into(), "dup".into()))
     );
     assert!(t.screen.assistant.history[0].answer.contains("交付方案"));
     let saved = t.screen.route.clone();
-    t.press(("hint", "下一步"));
+    t.hint("下一步");
     assert_eq!(t.screen.route, saved);
-    t.press("assistant-history");
+    t.chat();
     assert!(t.click_text("查看结果").is_none());
     assert_eq!(t.screen.route, saved);
-    t.click_text("返回管理助手");
+    assert!(!t.screen.assistant.open);
     t.press(("nav", 2));
     assert!(t.screen.ask_and_read("全部会话").contains("2 个"));
     let scope = assistant::scope::Scope::capture(&t.screen);
@@ -501,10 +623,10 @@ fn resume_follows_activity_and_restores_the_exact_result_without_dispatch() {
         Some(("dsh".into(), "dup".into()))
     );
     t.idle();
-    t.press(("hint", "关联任务"));
+    t.hint("关联任务");
     assert_eq!(t.screen.route.task_focus, "check");
     assert!(t.visible().contains("交付清单"));
-    t.press(("hint", "关联会话"));
+    t.hint("关联会话");
     assert_eq!(
         t.screen.route.session_focus,
         Some(("dsh".into(), "dup".into()))
@@ -550,31 +672,135 @@ fn assistant_shortcut_enter_and_manual_filters_share_one_view() {
     assert!(t.visible().contains("交付方案") && !t.visible().contains("交付清单"));
     t.press(("sessions-view", 3));
     assert!(!t.screen.assistant.peek);
-    t.press(("hint", "清除筛选"));
+    t.hint("清除筛选");
     assert!(t.screen.route.query.is_empty() && t.screen.route.session_tab == 0);
     t.press(("nav", 1));
     t.screen.route.board.task_agent = "dsh".into();
-    t.press(("hint", "待验收"));
+    t.hint("待验收");
     assert_eq!(t.screen.route.board.task_agent, "dsh");
     assert!(t.screen.route.list_mode && t.visible().contains("任务列表"));
     let saved = t.screen.route.clone();
     t.press(("task-view", 0));
     assert!(!t.screen.route.list_mode && t.visible().contains("核对清单"));
-    t.press("assistant-history");
+    t.chat();
     t.click_text("查看结果");
     assert_eq!(t.screen.route, saved);
 }
 
 #[test]
+fn experience_desktop_approval_is_explicit_and_does_not_expose_raw_ids() {
+    let mut t = DeskTest::new(920.);
+    let h = &mut Arc::get_mut(&mut t.screen.snapshot).unwrap().data["hub"];
+    h["server"]["demo"] = json!(false);
+    h["experience"] = json!({"pending":1,"items":[{
+        "id":"test-id","revision":"rev-only","asker":"codex","target":"dsh","recipient":"测试助手",
+        "question":"上线如何确认无影响？","status":"pending","expires":1888888888i64
+    }]});
+    t.idle();
+    t.drawer();
+    assert!(t.visible().contains("经验问答"));
+    assert!(t.press(("decision", 0)).is_none());
+    assert_eq!((t.screen.route.page, t.screen.route.orders_tab), (3, 3));
+    let screen = t.visible();
+    assert!(screen.contains("上线如何确认") && screen.contains("测试助手"));
+    for hidden in [
+        "test-id",
+        "rev-only",
+        "allow_named",
+        "允许 24 小时",
+        "暂无记录",
+    ] {
+        assert!(!screen.contains(hidden));
+    }
+    assert!(t.click_text("复制定向邀请").is_none());
+    assert!(t.screen.confirm.is_some());
+    assert!(t.click_text("取消").is_none());
+    assert!(t.screen.confirm.is_none());
+    t.click_text("复制定向邀请");
+    let (cmd, p) = t.click_text("允许并复制").unwrap();
+    assert_eq!(cmd, "experience");
+    assert_eq!(
+        p,
+        json!({"id":"test-id","revision":"rev-only","action":"allow_named"})
+    );
+    assert!(!work::query(cmd, &p));
+    let set_state = |t: &mut DeskTest, status: &str| {
+        let h = &mut Arc::get_mut(&mut t.screen.snapshot).unwrap().data["hub"];
+        h["experience"]["pending"] = json!(0);
+        h["experience"]["items"][0]["status"] = json!(status);
+        t.idle();
+    };
+    set_state(&mut t, "queued");
+    assert!(t.visible().contains("请把邀请交给测试助手"));
+    set_state(&mut t, "seen");
+    assert!(!t.visible().contains("请把邀请") && !t.visible().contains("重新复制邀请"));
+}
+
+#[test]
+fn experience_preapproval_requires_a_direction_and_a_scope() {
+    let mut t = DeskTest::new(910.);
+    let h = &mut Arc::get_mut(&mut t.screen.snapshot).unwrap().data["hub"];
+    h["server"]["demo"] = json!(false);
+    h["experience"] = json!({"clients":["codex","dsh"],"revision":"current"});
+    t.press(("nav", 3));
+    t.press(("order-type", 3));
+    t.click_text("预先授权");
+    let form = t.screen.tools.form.as_mut().unwrap();
+    assert_eq!(form.p["asker"], "");
+    assert_eq!(form.p["target"], "");
+    assert_eq!(form.p["task_id"], "-");
+    form.p["asker"] = json!("codex");
+    form.p["target"] = json!("dsh");
+    form.p["task_id"] = json!("design");
+    t.idle();
+    assert!(t.visible().contains("设计交接包"));
+    let (cmd, p) = t.click_text("允许 24 小时").unwrap();
+    assert_eq!(cmd, "experience");
+    assert_eq!(
+        p,
+        json!({"action":"grant_day","asker":"codex","target":"dsh",
+        "task_id":"design","revision":"current"})
+    );
+}
+
+#[test]
+fn experience_answer_is_searchable_and_assistant_never_authorizes_it() {
+    let mut t = DeskTest::new(1300.);
+    let h = &mut Arc::get_mut(&mut t.screen.snapshot).unwrap().data["hub"];
+    h["experience"] = json!({"pending":0,"items":[{
+        "id":"internal-id","revision":"internal-rev","asker":"codex","target":"dsh",
+        "question":"如何复核交接成果？","status":"answered","expires":1888888888i64,
+        "answer":{"method":"逐项核对交付清单。","evidence":"交付清单复查通过。","caveat":"限本次交接。"}
+    }]});
+    assert_eq!(t.screen.ask_and_read("经验问答"), "已收到 1 条答复。");
+    assert_eq!((t.screen.route.page, t.screen.route.orders_tab), (3, 3));
+    assert!(t.screen.confirm.is_none());
+    t.screen.route.query = "复查".into();
+    t.idle();
+    let s = t.visible();
+    assert!(s.contains("已回答") && s.contains("逐项核对") && s.contains("限本次交接"));
+    assert!(!s.contains("internal-") && !s.contains("caveat"));
+    t.click_text("撤回问答");
+    assert!(t.screen.confirm.is_some());
+    t.click_text("取消");
+    assert!(t.screen.confirm.is_none());
+}
+
+#[test]
 fn local_shortcuts_only_filter_records_and_replies_do_not_leak_across_tabs() {
     let mut t = DeskTest::new(1300.);
+    assert_eq!(
+        t.press(("primary-nav", LEARN)).map(|a| a.0),
+        Some("work-methods")
+    );
     t.press(("nav", 4));
-    t.press(("hint", "规则文件"));
+    t.hint("规则文件");
     assert!(t.screen.route.docs_tab == 2 && t.screen.assistant.peek);
     t.press(("document-type", 1));
     assert!(!t.screen.assistant.peek);
+    t.press(("primary-nav", 0));
     t.press(("nav", 3));
-    t.press(("hint", "已结束"));
+    t.hint("已结束");
     assert!(t.screen.route.orders_tab == 2 && t.screen.assistant.peek);
     t.press(("order-type", 1));
     assert!(!t.screen.assistant.peek);
@@ -600,7 +826,9 @@ fn named_clients_projects_and_new_task_drafts_require_user_choices() {
         .contains("1 个"));
     assert_eq!(t.screen.route.source_filter, "claude-code");
     t.idle();
+    t.drawer();
     assert!(t.visible().contains("在 Claude Code 的会话中查找"));
+    t.press("close-assistant");
     t.press(("session", "claude-code", "shared"));
     assert_eq!(
         t.screen.route.session_focus,
@@ -611,7 +839,9 @@ fn named_clients_projects_and_new_task_drafts_require_user_choices() {
     assert!(t.screen.ask_and_read("查看海报的进度").contains("1 项"));
     assert_eq!(t.screen.route.board.project, "a");
     t.idle();
+    t.drawer();
     assert!(t.visible().contains("查看海报的进度…"));
+    t.press("close-assistant");
     let mut command = None;
     t.screen.ask_local("新建任务：核对色样", &mut command);
     assert_eq!(command, None);
@@ -703,11 +933,11 @@ fn project_shortcuts_match_the_visible_projects_and_omit_empty_maintenance_field
     for empty in ["上次复核", "每 0 天", "历次复核"] {
         assert!(!page.contains(empty));
     }
-    assert!(t.press(("hint", "查看进度")).is_none());
+    assert!(t.hint("查看进度").is_none());
     assert_eq!(t.screen.route.board.project, "p");
     assert_eq!(t.screen.assistant.history[0].answer, "共 1 项 · 进行中 1");
     t.press(("nav", 6));
-    assert!(t.press(("hint", "待验收")).is_none());
+    assert!(t.hint("待验收").is_none());
     assert_eq!(t.screen.assistant.history[0].answer, "待验收任务 0 项。");
     assert_eq!(t.screen.route.board.project, "p");
     let data = &mut Arc::get_mut(&mut t.screen.snapshot).unwrap().data;
@@ -761,7 +991,7 @@ fn newest_client_work_survives_pagination_and_an_empty_overview_tab_can_be_left(
     assert!(t.visible().contains("暂无关注的会话"));
     t.press(("sessions", 0));
     assert_eq!(t.screen.route.home_tab, 0);
-    t.press(("hint", "接着上次"));
+    t.hint("接着上次");
     assert_eq!(
         t.screen.route.session_focus,
         Some(("codex".into(), "dup".into()))
@@ -776,7 +1006,7 @@ fn filtered_sources_have_the_same_destination_as_their_assistant_shortcut() {
     t.screen.visit(5, &mut None);
     t.screen.ask_and_read("查找 Codex");
     t.idle();
-    assert!(t.press(("hint", "查看会话")).is_none());
+    assert!(t.hint("查看会话").is_none());
     assert_eq!(t.screen.route.source_filter, "codex");
     assert!(t.visible().contains("交付方案") && !t.visible().contains("交付清单"));
     t.screen.visit(5, &mut None);
@@ -821,7 +1051,7 @@ fn startup_keeps_the_draft_without_claiming_there_are_zero_results() {
     let loaded = std::mem::take(&mut t.screen.snapshot);
     t.screen.assistant.draft = "待验收".into();
     t.idle();
-    assert!(t.press(("hint", "待我验收")).is_none());
+    assert!(t.hint("待我验收").is_none());
     assert!(t.press("ask").is_none());
     assert!(t.screen.assistant.history.is_empty());
     assert_eq!(t.screen.assistant.draft, "待验收");
@@ -854,9 +1084,245 @@ fn dashboard_clicks_project_segments_and_assistant_share_visible_status_counts()
     assert_eq!(t.screen.route.board.status, "doing");
     assert_eq!(t.screen.ask_and_read("查看进度"), "共 2 项 · 进行中 2");
     t.press(("nav", 6));
-    assert!(t.visible().contains("进行中 1") && t.visible().contains("已暂存 1"));
+    assert!(t.visible().contains("进行中 1") && t.visible().contains("已搁置 1"));
     assert_eq!(
         t.screen.ask_and_read("查看进度"),
-        "共 2 项 · 进行中 1 · 已暂存 1"
+        "共 2 项 · 进行中 1 · 已搁置 1"
     );
+}
+
+#[test]
+fn three_primary_pages_are_read_only_and_keep_the_detail_views() {
+    let mut t = DeskTest::new(880.);
+    for label in ["工作", "积累", "清理"] {
+        assert!(t.visible().contains(label));
+    }
+    let a = t.press(("primary-nav", LEARN)).unwrap();
+    assert_eq!(a.0, "work-methods");
+    assert_eq!(a.1["overview"], true);
+    t.screen.display("work-methods",a.1,json!({"items":[{"id":"test","mode":"trial","ready":true,"wins":2,"recipe":{"title":"核对修订前后数量"}}],"enabled":true}));
+    t.idle();
+    assert!(t.visible().contains("核对修订前后数量"));
+    let a = t.press(("primary-nav", CLEAN)).unwrap();
+    assert_eq!(a.0, "inventory");
+    assert_eq!(a.1["compare"], true);
+    t.screen.display(a.0,a.1,json!({"files":{"items":[
+        {"id":"a","thread":"k","owner":"codex","group_ref":"g","project":"工作区","name":"deliver.txt","policy":"keep"},
+        {"id":"b","thread":"k","owner":"codex","group_ref":"g","project":"工作区","name":"extra.tmp","policy":"candidate","candidate":true}]}}));
+    t.idle();
+    assert!(t.visible().contains("2 个文件") && t.visible().contains("1 份候选"));
+    assert!(!t.visible().contains("extra.tmp"));
+    t.click_text("工作区");
+    assert!(t.visible().contains("extra.tmp") && t.visible().contains("需保留"));
+    assert!(t.screen.confirm.is_none());
+    assert_eq!(t.press(("nav", 7)).unwrap().1["compare"], false);
+    t.press(("primary-nav", 0));
+    assert_eq!(t.screen.route.page, 0);
+}
+
+#[test]
+fn forwarded_notes_group_for_display_and_preserve_real_conversations() {
+    let mut t = DeskTest::new(970.);
+    let mut data = t.screen.snapshot.data.clone();
+    let mut batch = (0..10).map(|i| json!({
+        "agent":"myagents","id":format!("f{i}"),"workspace":"Demo","title":format!("同区通知{i}"),
+        "forwarded":true,"messages":1,"updated_at":format!("2026-12-15T04:0{i}:00Z"),"state":"unknown"
+    })).collect::<Vec<_>>();
+    batch[3]["state"] = json!("active");
+    batch[4]["state"] = json!("failed");
+    batch[5]["state"] = json!("waiting");
+    batch[6]["messages"] = json!(18);
+    batch[7]["workspace"] = json!("Another");
+    data["local"]["marks"] = json!([{"agent":"myagents","session":"f8","pinned":true}]);
+    data["extracted"] =
+        json!([{"agent":"myagents","session":"f9","title":"交付","status":"todo","key":"t"}]);
+    data["sessions"] = Value::Array(batch);
+    let report = follow::analyze(&data, 0);
+    assert!(report.routines.is_empty());
+    assert_eq!(
+        report
+            .sessions
+            .iter()
+            .filter_map(|r| r.forwards)
+            .collect::<Vec<_>>(),
+        vec![3, 0, 0]
+    );
+    t.screen.snapshot = Arc::new(Snapshot::assemble(data, report));
+    assert_eq!(
+        work::tasks::sessions::recent(&t.screen.snapshot, 0).count(),
+        8
+    );
+    t.press(("nav", 2));
+    t.screen.route.source_filter = "myagents".into();
+    t.idle();
+    assert_eq!(t.screen.route.sessions(&t.screen.snapshot, "").count(), 8);
+    assert_eq!(
+        t.screen
+            .route
+            .sessions(&t.screen.snapshot, "同区通知")
+            .count(),
+        10
+    );
+    assert_eq!(
+        t.screen
+            .route
+            .sessions(&t.screen.snapshot, "同区通知1")
+            .count(),
+        1
+    );
+    t.screen.route.forward_group = Some(("myagents".into(), "Demo".into()));
+    assert_eq!(t.screen.route.sessions(&t.screen.snapshot, "").count(), 3);
+    t.screen.route.forward_group = None;
+    // Keep the summary visible in the narrow click test.
+    let mut data = t.screen.snapshot.data.clone();
+    data["sessions"].as_array_mut().unwrap().truncate(3);
+    let report = follow::analyze(&data, 0);
+    t.screen.snapshot = Arc::new(Snapshot::assemble(data, report));
+    t.idle();
+    assert!(t.visible().contains("3 条转发") && !t.visible().contains("同区通知0"));
+    t.press(("session", "myagents", "f2"));
+    assert!(t.visible().contains("同区通知0"));
+    t.press(("session", "myagents", "f0"));
+    assert!(t.screen.route.session_focus.is_some());
+    t.click_text("返回转发记录");
+    t.click_text("返回会话列表");
+    assert!(t.screen.route.forward_group.is_none() && t.visible().contains("3 条转发"));
+}
+
+#[test]
+fn a_routine_burst_has_one_summary_and_expandable_original_records() {
+    let mut t = DeskTest::new(980.);
+    let mut data = t.screen.snapshot.data.clone();
+    for i in 0..12 {
+        data["sessions"].as_array_mut().unwrap().push(json!({
+            "id":format!("id-{i}"),"agent":"myagents","routine":"heartbeat","title":format!("样例运行{i}"),
+            "state":if i==0{"failed"}else{"done"},"updated_at":"2026-12-15T04:00:00Z"}));
+    }
+    let report = follow::analyze(&data, 0);
+    t.screen.snapshot = Arc::new(Snapshot::assemble(data, report));
+    t.idle();
+    assert!(!t.visible().contains("样例运行"));
+    t.drawer();
+    assert_eq!(t.screen.pending_count(), 2);
+    assert_eq!(t.screen.assistant.tab, 0);
+    t.press(("assistant-tabs", 1));
+    t.click_text("自动运行 · 12 次已归为 1 组");
+    assert!(t.visible().contains("自动心跳") && t.visible().contains("1 次失败"));
+    t.click_text("展开记录");
+    assert!(t.visible().contains("样例运行"));
+    t.click_text("返回自动运行");
+    assert!(t.screen.route.routine_group.is_none());
+    t.press(("sessions-view", 0));
+    assert!(!t.visible().contains("样例运行"));
+    t.screen.route.query = "样例运行".into();
+    t.idle();
+    assert!(t.visible().contains("另有 12 次自动运行"));
+    assert!(!t.visible().contains("样例运行11"));
+    t.click_text("另有 12 次自动运行 · 按组查看");
+    assert_eq!(t.screen.route.session_tab, 4);
+    assert!(t.visible().contains("自动心跳") && !t.visible().contains("样例运行11"));
+    t.screen.route.query.clear();
+    t.screen.ask_local("自动心跳", &mut None);
+    assert_eq!(t.screen.route.session_tab, 4);
+    assert!(t.screen.assistant.history[0].answer.contains("1 组"));
+}
+
+#[test]
+fn drawer_and_transient_feedback_do_not_displace_or_replace_work() {
+    let mut t = DeskTest::new(880.);
+    let original = t.screen.route.clone();
+    let layout = t.rect("read-task");
+    assert_eq!(t.screen.pending_count(), 2);
+    t.screen.messages.success("已保存");
+    for _ in 0..15 {
+        assert!(t.frame(vec![]).is_none());
+    }
+    assert_eq!(t.rect("read-task"), layout);
+    assert!(t.visible().contains("已保存") && !t.visible().contains("关闭提示"));
+    assert!(t.rect(("dismiss-message", 1)).top() > t.rect(("nav", 0)).bottom());
+    assert!(t.press(("dismiss-message", 1)).is_none());
+    assert!(t.screen.messages.is_empty());
+    t.drawer();
+    assert!(t.screen.assistant.open && t.screen.assistant.tab == 0);
+    t.screen.assistant.draft = "稍后继续的草稿".into();
+    t.screen.messages.error("请重试");
+    t.idle();
+    assert!(t.press(("dismiss-message", 2)).is_none());
+    assert!(t.screen.assistant.open && t.screen.messages.is_empty());
+    for tab in [1, 2, 0] {
+        assert!(t.press(("assistant-tabs", tab)).is_none());
+    }
+    assert!(t.frame(vec![down(egui::Key::Escape)]).is_none());
+    t.idle();
+    assert!(!t.screen.assistant.open);
+    assert_eq!(t.screen.route, original);
+    assert_eq!(t.screen.assistant.draft, "稍后继续的草稿");
+}
+
+#[test]
+fn snoozed_decisions_leave_the_home_page_but_keep_board_status_and_return_on_change() {
+    let mut t = DeskTest::new(1150.);
+    t.drawer();
+    let (op, request) = t.press(("defer", 0)).unwrap();
+    assert_eq!(op, "attention");
+    assert_eq!(request["action"], "later");
+    let mut db = crate::local::in_memory().unwrap();
+    let updated = crate::local::attention(&mut db, &request).unwrap();
+    let s = Arc::get_mut(&mut t.screen.snapshot).unwrap();
+    s.data["local"]["reminders"] = updated["reminders"].clone();
+    t.idle();
+    assert_eq!(t.screen.pending_count(), 1);
+    assert!(t.screen.assistant.open);
+    assert_eq!(t.screen.snapshot.data["hub"]["tasks"][2]["blocked"], true);
+    assert!(!t.visible().contains("核对目录"));
+    t.click_text("已收起 · 1");
+    for _ in 0..18 {
+        t.frame(vec![]);
+    }
+    assert!(t.visible().contains("恢复提醒"));
+    let (_, restore) = t.press(("defer", 0)).unwrap();
+    assert_eq!(restore["action"], "restore");
+    assert_eq!(
+        crate::local::attention(&mut db, &restore).unwrap()["reminders"],
+        json!([])
+    );
+    let s = Arc::get_mut(&mut t.screen.snapshot).unwrap();
+    s.data["hub"]["tasks"][2]["updated_at"] = json!("2026-12-20T01:01:00Z");
+    t.idle();
+    assert_eq!(t.screen.pending_count(), 1);
+    let s = Arc::get_mut(&mut t.screen.snapshot).unwrap();
+    s.data["hub"]["tasks"][2]["blocked_reason"] = json!("有新的问题");
+    t.idle();
+    assert_eq!(t.screen.pending_count(), 2);
+    assert!(t.visible().contains("有新的问题"));
+}
+
+#[test]
+fn model_requests_may_wait_while_closed_and_never_send_on_open() {
+    let mut t = DeskTest::new(1200.);
+    t.press(("nav", 1));
+    let original = t.screen.route.clone();
+    t.screen.display(
+        "manager-ask",
+        json!({"question":"进度","profile_id":"a","model":"m"}),
+        json!({"ticket":"confirm","calls":[{"name":"list_tasks","args":{}}]}),
+    );
+    t.idle();
+    assert_eq!(t.screen.route, original);
+    assert_eq!(t.screen.pending_count(), 3);
+    assert!(!t.screen.assistant.open);
+    t.drawer();
+    assert!(t.click_text("查看发送内容").is_none());
+    assert_eq!(t.screen.assistant.tab, 2);
+    assert!(t.visible().contains("发送以上结果"));
+    let result = t.click_text("取消本轮").unwrap();
+    assert_eq!(result, ("manager-cancel", json!({"ticket":"confirm"})));
+    assert_eq!(t.screen.route, original);
+    t.screen.assistant.draft = "新的草稿".into();
+    t.screen
+        .expire_preview(Instant::now() + crate::manager::PREVIEW_LIFETIME);
+    assert_eq!(t.screen.pending_count(), 2);
+    assert!(t.screen.assistant.pending.is_empty() && t.screen.assistant.scope.is_none());
+    assert_eq!(t.screen.assistant.draft, "新的草稿");
+    assert!(!t.screen.tools.results.contains_key("manager-ask"));
 }

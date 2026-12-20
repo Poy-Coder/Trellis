@@ -224,6 +224,9 @@ pub(super) fn read(
     let (kind, flags) = match h.kind {
         "user_message" | "item_completed" if request => {
             let text = user_text(raw, h.kind == "user_message").unwrap_or_default();
+            if crate::routines::envelope(&text) {
+                return None;
+            }
             let flags = user(&text);
             {
                 terms = topics(&text, &flags);
@@ -236,6 +239,9 @@ pub(super) fn read(
                 return None;
             }
             let result = user_text(raw, false).unwrap_or_default();
+            if crate::routines::envelope(&result) {
+                return None;
+            }
             let flags = answer(&result);
             if flags.contains(&"release") {
                 version = release_number(&result);

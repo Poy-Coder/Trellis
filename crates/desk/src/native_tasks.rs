@@ -19,6 +19,8 @@ pub(in crate::window) struct Task<'a> {
     flag: &'a str,
     status: &'a str,
     pause: &'a Value,
+    idle: Option<u64>,
+    maintenance: Option<&'a str>,
 }
 impl<'a> Task<'a> {
     pub(in crate::window) fn read(d: &'a Value, t: &'a Value) -> Self {
@@ -29,10 +31,14 @@ impl<'a> Task<'a> {
         let hub = t["id"].is_string();
         let flag = text(&d["local"]["flags"][id.as_ref()]);
         let pause = &d["local"]["pauses"][id.as_ref()];
+        let agent = text(&t[if hub { "driver_agent" } else { "agent" }]);
+        let sid = text(&t[if hub { "session_ref" } else { "session" }]);
         Self {
             raw: t,
-            agent: text(&t[if hub { "driver_agent" } else { "agent" }]),
-            sid: text(&t[if hub { "session_ref" } else { "session" }]),
+            agent,
+            sid,
+            idle: d["idle_days"][id.as_ref()].as_u64(),
+            maintenance: crate::local::maintenance_name(&d["local"], agent, sid, &id),
             hub,
             id,
             flag,
@@ -41,11 +47,11 @@ impl<'a> Task<'a> {
         }
     }
     pub(in crate::window) fn state(&self) -> &'a str {
-        if self.status == "hidden" {
-            "hidden"
+        if self.status == "hidden" || stopped(self.status) {
+            self.status
         } else if !self.pause.is_null() {
-            "paused"
-        } else if self.raw["blocked"] == true && !matches!(self.status, "done" | "hidden") {
+            "shelved"
+        } else if self.raw["blocked"] == true && self.status != "done" {
             "blocked"
         } else {
             self.status
@@ -58,10 +64,15 @@ impl<'a> Task<'a> {
             .unwrap_or("未命名任务")
     }
     pub(in crate::window) fn note(&self) -> &str {
-        let keys = if self.state() == "blocked" {
-            ["blocked_reason", "next_action", "summary"]
+        if self.state() == "shelved" && !text(&self.pause["note"]).is_empty() {
+            return text(&self.pause["note"]);
+        }
+        let keys = if self.state() == "blocked"
+            || (stopped(self.state()) && self.raw["blocked"] == true)
+        {
+            ["blocked_reason", "next_action", "summary", "review_note"]
         } else {
-            ["next_action", "summary", "source"]
+            ["review_note", "next_action", "summary", "source"]
         };
         keys.iter()
             .map(|k| text(&self.raw[*k]).trim())
@@ -80,6 +91,12 @@ impl<'a> Task<'a> {
     }
     fn project<'b>(&'b self, h: &'b Value) -> &'b str {
         if !self.hub {
+            if let Some(name) = self.maintenance.filter(|n| !n.is_empty()) {
+                return name;
+            }
+            if self.raw["reviewed_item"] == true && !text(&self.raw["workspace"]).is_empty() {
+                return crate::delegation::workspace_label(text(&self.raw["workspace"]));
+            }
             return text(&self.raw["source"]);
         }
         items(&h["projects"])
@@ -98,6 +115,7 @@ impl<'a> Task<'a> {
             }
             && match filters.status.as_str() {
                 "" => self.status != "hidden",
+                "quiet" => self.idle.is_some(),
                 filter => self.state() == filter,
             }
             && (match_query(
@@ -110,35 +128,44 @@ impl<'a> Task<'a> {
                     text(&self.raw["blocked_reason"]),
                     text(&self.raw["source"]),
                     text(&self.raw["next_action"]),
+                    text(&self.raw["review_note"]),
+                    text(&self.pause["note"]),
+                    text(&self.pause["resume"]),
+                    self.maintenance.unwrap_or(""),
                     label(self.state()),
                 ],
-            ) || self.hub && match_query(q, &[self.project(h)]))
+            ) || match_query(q, &[self.project(h)]))
     }
     pub(in crate::window) fn rank(&self) -> Option<(u8, std::cmp::Reverse<i64>)> {
         let priority = match self.state() {
             "blocked" => 0,
             "review" => 1,
-            "doing" => 2,
-            "todo" => 3,
+            "unsure" if self.raw["reviewed_item"] == true => 2,
+            "doing" => 3,
+            "todo" => 4,
             _ => return None,
         };
         Some((priority, std::cmp::Reverse(stamp(&self.raw["updated_at"]))))
     }
 }
 
+use crate::lifecycle::stopped;
+
 fn move_caption<'a>(task: &Task<'_>, next: &'a str) -> &'a str {
     match next {
         "done" if task.hub => "验收完成",
+        "shelved" => "搁置",
+        "abandoned" => "放弃",
         "hidden" => "隐藏",
         "" => "跟随原端",
         _ => label(next),
     }
 }
 fn filter_states() -> impl Iterator<Item = &'static str> {
-    TASK_STATES
-        .iter()
-        .map(|(state, _)| *state)
-        .chain(["blocked", "paused", "unsure", "hidden"])
+    TaskStatus::ALL
+        .into_iter()
+        .map(TaskStatus::as_str)
+        .chain(["blocked", "unsure", "hidden"])
 }
 
 /// Count exactly the records supplied by the current view. Blocked and paused
@@ -179,13 +206,70 @@ pub(in crate::window) fn task_rows(d: &Value) -> impl Iterator<Item = Task<'_>> 
         .map(|t| Task::read(d, t))
 }
 
+/// A shortcut for review, never an automatic transition. Prefer the newer
+/// activity across the task and its linked conversations. Protected tasks and
+/// uncertain session-only suggestions are not candidates.
+pub(in crate::window) fn idle_days(d: &Value, report: &Report, now: i64) -> Value {
+    use std::collections::HashMap;
+    const DAY: i64 = 86_400_000;
+    let mut sessions = HashMap::new();
+    let mut linked = HashMap::new();
+    let hub = items(&d["hub"]["tasks"]);
+    for row in &report.sessions {
+        let s = &d["sessions"][row.index];
+        let latest = if row.pinned
+            || row.routine
+            || follow::needs_reply(s)
+            || follow::is_active(s)
+            || s["state"] == "failed"
+        {
+            now
+        } else {
+            row.updated
+        };
+        sessions.insert((text(&s["agent"]), text(&s["id"])), latest);
+        for &k in &row.linked {
+            if let Some(t) = hub.get(k) {
+                let at = linked.entry(text(&t["id"])).or_insert(0i64);
+                *at = (*at).max(latest);
+            }
+        }
+    }
+    let mut days = serde_json::Map::new();
+    for t in task_rows(d) {
+        if !matches!(t.state(), "todo" | "doing" | "unsure")
+            || (t.state() == "unsure" && t.raw["reviewed_item"] != true)
+            || !t.flag.is_empty()
+            || t.maintenance.is_some()
+            || !text(&t.raw["due"]).is_empty()
+            || t.raw["task_decision"] == true
+            || t.raw["missing"] == true
+            || t.raw["conflict"] == true
+            || t.raw["hold"] == true
+            || !t.raw["continuation"].is_null()
+            || crate::recognition::manually_tracked(d, &t.id)
+            || crate::local::upkeep_reference(&d["local"], t.agent, t.sid, &t.id)
+        {
+            continue;
+        }
+        let at = stamp(&t.raw["updated_at"])
+            .max(*sessions.get(&(t.agent, t.sid)).unwrap_or(&0))
+            .max(*linked.get(t.id.as_ref()).unwrap_or(&0));
+        if at > 0 && now.saturating_sub(at) >= 30 * DAY {
+            days.insert(t.id.into_owned(), json!((now - at) / DAY));
+        }
+    }
+    Value::Object(days)
+}
+
 pub(in crate::window) fn priorities(d: &Value) -> Vec<Task<'_>> {
-    let mut tasks: Vec<_> = items(&d["hub"]["tasks"])
-        .iter()
-        .filter_map(|t| {
-            let task = Task::read(d, t);
-            Some((task.rank()?, task))
+    let mut tasks: Vec<_> = task_rows(d)
+        .filter(|task| {
+            task.hub
+                || task.raw["reviewed_item"] == true
+                || matches!(task.state(), "review" | "blocked")
         })
+        .filter_map(|task| Some((task.rank()?, task)))
         .collect();
     tasks.sort_by_key(|(rank, _)| *rank);
     tasks.into_iter().map(|(_, t)| t).collect()
@@ -250,33 +334,90 @@ impl Screen {
         ));
     }
     fn pause_task(&mut self, task: &Task<'_>) {
-        self.edit(Form::new("暂存并安排接续","pause",json!({"id":task.id.as_ref(),"title":task.title(),"agent":task.agent,"session":task.sid}),vec![Line("resume","接续日 YYYY-MM-DD，可留空"),Body("note","接续说明")]));
+        let mut p = json!({"id":task.id.as_ref(),"title":task.title(),"agent":task.agent,"session":task.sid});
+        if task.hub {
+            p["hub_before"] = json!(task.status);
+        } else {
+            p["card"] = crate::local::card(task.raw);
+            p["expected"] = json!(task.flag);
+        }
+        self.edit(Form::new(
+            "搁置并安排接续",
+            "pause",
+            p,
+            vec![
+                Line("resume", "接续日 YYYY-MM-DD，可留空"),
+                Body("note", "接续说明"),
+            ],
+        ));
     }
     fn change_status(&mut self, task: &Task<'_>, next: &str) {
-        if !task.pause.is_null() || next == task.status {
+        if !task.pause.is_null() || next == task.status || (next.is_empty() && task.flag.is_empty())
+        {
             return;
         }
         let id = task.id.as_ref();
         let op = if task.hub {
-            if !TASK_STATES.iter().any(|(state, _)| *state == next) {
+            if TaskStatus::canonical(next).is_none() {
                 return;
             }
-            ("move", json!({"id":id,"status":next}))
-        } else {
             (
-                "classify",
-                json!({"id":id,"expected":task.flag,"state":next}),
+                "move",
+                json!({"id":id,"status":next,"expected":task.status}),
             )
+        } else {
+            let mut p = json!({"id":id,"expected":task.flag,"state":next});
+            if stopped(next) {
+                p["card"] = crate::local::card(task.raw);
+            }
+            ("classify", p)
         };
-        self.confirm = Some((
-            format!("{} · {}", move_caption(task, next), task.title()),
-            op,
-        ));
+        let mut caption = format!("{} · {}", move_caption(task, next), task.title());
+        if stopped(next) {
+            caption.push_str(if next == "abandoned" {
+                "\n移出待办，保留记录和进度。需要时可以恢复。"
+            } else {
+                "\n先停在当前进度，稍后可从「已搁置」继续。"
+            });
+            if task.hub {
+                caption
+                    .push_str("\n暂停接收进度回报，撤销临时授权。原端已启动的操作需在原端停止。");
+            } else {
+                caption.push_str("\n只更新本机标记，不会中止原端工作。");
+            }
+        } else if task.hub
+            && stopped(task.status)
+            && !task.agent.is_empty()
+            && matches!(next, "doing" | "review")
+        {
+            caption.push_str("\n恢复原执行端对此任务的访问。");
+        }
+        self.confirm = Some((caption, op));
+    }
+    fn finish_pause(task: &Task<'_>) -> Value {
+        let pause = task.pause;
+        json!({"id":task.id.as_ref(),"clear":true,"at":pause["at"],"keep":!text(&pause["note"]).is_empty(),"note":pause["note"]})
+    }
+    fn resume_task(&mut self, task: &Task<'_>, send: &mut Option<Action>) {
+        if task.pause.is_null() {
+            self.change_status(task, "doing");
+        } else {
+            let pause = task.pause;
+            let op = ("pause", Self::finish_pause(task));
+            if pause["hub_before"].is_string() && !task.agent.is_empty() {
+                self.confirm = Some((
+                    format!("恢复「{}」及原执行端对此任务的访问。", task.title()),
+                    op,
+                ));
+            } else {
+                *send = Some(op);
+            }
+        }
     }
     fn status_choices(&mut self, ui: &mut Ui, task: &Task<'_>) {
-        for next in TASK_STATES
-            .iter()
-            .map(|v| v.0)
+        for next in TaskStatus::ALL
+            .into_iter()
+            .map(TaskStatus::as_str)
             .chain((!task.hub).then_some("hidden"))
             .chain((!task.hub && !task.flag.is_empty()).then_some(""))
         {
@@ -298,37 +439,93 @@ impl Screen {
             ..
         } = *task;
         let id = task.id.as_ref();
-        ui.horizontal_wrapped(|ui|{
+        ui.horizontal_wrapped(|ui| {
             if !pause.is_null() {
-                ui.colored_label(colors(ui).warn,format!("接续 {}    {}",text(&pause["resume"]),text(&pause["note"])));
-                if ui.button("恢复任务").clicked(){
-                    *send=Some(("pause",json!({"id":id,"clear":true,"at":pause["at"],"keep":!text(&pause["note"]).is_empty(),"note":pause["note"]})));
+                ui.colored_label(
+                    colors(ui).warn,
+                    format!(
+                        "接续 {}    {}",
+                        text(&pause["resume"]),
+                        text(&pause["note"])
+                    ),
+                );
+                if ui.button("恢复任务").clicked() {
+                    self.resume_task(task, send);
+                }
+                if (!hub
+                    || status == "shelved"
+                    || TaskStatus::canonical(status).is_some_and(TaskStatus::is_open))
+                    && ui.button("转为放弃").clicked()
+                {
+                    let mut p = Self::finish_pause(task);
+                    p["abandon"] = json!(true);
+                    p["expected"] = json!(if hub { task.status } else { task.flag });
+                    if !hub && !pause["card"].is_object() {
+                        p["card"] = crate::local::card(task.raw);
+                    }
+                    let mut caption = format!(
+                        "放弃「{}」，保留进度。接续说明将转为本机笔记。",
+                        task.title()
+                    );
+                    if hub && pause["hub_before"].is_null() {
+                        caption.push_str(
+                            "\n撤销临时授权，停止接收进度回报。原端已启动的操作需在原端停止。",
+                        );
+                    }
+                    self.confirm = Some((caption, ("pause", p)));
                 }
                 return;
             }
-            if status!="done"{self.dispatch(ui,t,agent,h)}
-            if ui.button("交接草稿").clicked(){self.handoff(task);}
-            ui.menu_button(if hub{"更新进度"}else{"本地标记"},|ui| self.status_choices(ui,task));
-            ui.menu_button("更多",|ui|{
-                if hub && ui.button("编辑").clicked(){self.edit(edit_task(t,h)); ui.close();}
-                if status!="done" && ui.button("暂存").clicked(){
+            if !matches!(status, "done" | "hidden") && !stopped(status) {
+                self.dispatch(ui, t, agent, h)
+            }
+            if stopped(status) && ui.button("恢复到进行中").clicked() {
+                self.resume_task(task, send);
+            }
+            if ui.button("交接草稿").clicked() {
+                self.handoff(task);
+            }
+            ui.menu_button(if hub { "更新进度" } else { "本地标记" }, |ui| {
+                self.status_choices(ui, task)
+            });
+            ui.menu_button("更多", |ui| {
+                if hub && ui.button("编辑").clicked() {
+                    self.edit(edit_task(t, h));
+                    ui.close();
+                }
+                if !stopped(status)
+                    && !matches!(status, "done" | "hidden")
+                    && ui.button("搁置并记下接续点").clicked()
+                {
                     self.pause_task(task);
                     ui.close();
                 }
-                if ui.button("写笔记").clicked(){self.edit(note(&Value::Null,if agent.is_empty(){"本机"}else{agent},sid,id)); ui.close();}
-                if hub && ui.button("授权移交").clicked(){
-                    self.tools.results.remove("mcp-access");
-                    *send=Some(("mcp-access",json!({"id":id,"action":"query"})));
+                if ui.button("写笔记").clicked() {
+                    self.edit(note(
+                        &Value::Null,
+                        if agent.is_empty() { "本机" } else { agent },
+                        sid,
+                        id,
+                    ));
                     ui.close();
                 }
-                if hub && !agent.is_empty() && ui.button("释放执行端").clicked(){
-                    self.confirm=Some((format!("解除 {agent} 的执行权限，保留工作记录"),("release",json!({"id":id}))));
+                if hub && !stopped(status) && status != "done" && ui.button("授权移交").clicked()
+                {
+                    self.tools.results.remove("mcp-access");
+                    *send = Some(("mcp-access", json!({"id":id,"action":"query"})));
+                    ui.close();
+                }
+                if hub && !agent.is_empty() && ui.button("释放执行端").clicked() {
+                    self.confirm = Some((
+                        format!("解除 {agent} 的执行权限，保留工作记录"),
+                        ("release", json!({"id":id})),
+                    ));
                     ui.close();
                 }
             });
         });
         if hub {
-            if self.tools.current_task == id {
+            if !stopped(task.state()) && self.tools.current_task == id {
                 if let Some(access) = self.tools.results.get("mcp-access") {
                     ui.colored_label(
                         colors(ui).success,

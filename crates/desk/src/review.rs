@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{mpsc, Arc},
     time::Duration,
 };
 use trellis_local::storage;
@@ -22,11 +22,21 @@ use archive::store;
 #[derive(Default)]
 pub(crate) struct View {
     pub summary: Value,
+    schedule: Option<mpsc::Sender<u64>>,
     roots: BTreeMap<String, String>,
 }
 #[path = "release_evidence.rs"]
 mod delivery;
-const PERIOD: u64 = 120;
+pub(crate) const DEFAULT_INTERVAL: u64 = 120;
+pub(crate) const POLICIES: [(u64, &str); 4] = [
+    (DEFAULT_INTERVAL, "每 2 分钟"),
+    (600, "每 10 分钟"),
+    (1800, "每 30 分钟"),
+    (0, "已暂停"),
+];
+pub(crate) fn valid_interval(sec: u64) -> bool {
+    POLICIES.iter().any(|(s, _)| *s == sec)
+}
 
 // Transcripts also mention running services, databases and virtual disks.
 // Changes to these files are routine activity, never project deliveries.
@@ -358,47 +368,9 @@ impl Evidence {
                     ]
                     .iter()
                     .any(|v| message.contains(v));
-                let closed = if user
-                    && at.is_some()
-                    && ![
-                        "如果",
-                        "考虑",
-                        "例如",
-                        "是否",
-                        "可能",
-                        "假设",
-                        "不要取消",
-                        "别取消",
-                    ]
-                    .iter()
-                    .any(|w| message.contains(w))
-                {
-                    [
-                        "取消：",
-                        "取消:",
-                        "已取消：",
-                        "停止执行：",
-                        "停止：",
-                        "暂缓：",
-                        "暂存：",
-                        "先暂停：",
-                        "暂时不做：",
-                    ]
-                    .iter()
-                    .find_map(|prefix| {
-                        let subject = text(message.trim().strip_prefix(prefix)?.trim())?;
-                        if subject.is_empty() {
-                            return None;
-                        }
-                        let kind = if prefix.contains("取消") {
-                            "cancel"
-                        } else if prefix.contains("停止") {
-                            "stop"
-                        } else {
-                            "defer"
-                        };
-                        Some(json!({"kind":kind,"text":subject,"request":""}))
-                    })
+                let closed = if user && at.is_some() {
+                    crate::lifecycle::directive(&message)
+                        .map(|(kind, subject)| json!({"kind":kind,"text":subject,"request":""}))
                 } else {
                     None
                 };
@@ -604,6 +576,14 @@ impl Batch<'_> {
         } else {
             None
         };
+        // First upgrade only the sources needed for pending local work.
+        // A higher precision timestamp is historical evidence, not new activity.
+        let pending = rows(&state["extracted"])
+            .iter()
+            .chain(rows(&state["review"]["items"]))
+            .filter(|t| !matches!(field(t, "status"), "done" | "review" | "hidden"))
+            .map(|t| (field(t, "agent"), field(t, "session")))
+            .collect::<HashSet<_>>();
         let mut sessions = rows(&state["sessions"])
             .iter()
             .map(|s| {
@@ -628,10 +608,11 @@ impl Batch<'_> {
             let agent = field(s, "agent");
             let id = field(s, "id");
             let updated = field(s, "updated_at");
-            if field(s, "title").contains("Trellis 增量复盘") {
-                continue;
-            }
-            if field(s, "title").starts_with("子 Agent · ") || crate::records::is_task_reference(s)
+            // Scheduled completion is not a project receipt. Keep it on the
+            // automation timeline; manual work and errors stay independently visible.
+            if s["routine"].is_string()
+                || s["child"] == true
+                || crate::records::is_task_reference(s)
             {
                 continue;
             }
@@ -678,6 +659,15 @@ impl Batch<'_> {
                 }
             }
             let old = self.db.sources.get(&k);
+            let mut precision_upgrade = false;
+            if (matches!(agent, "workbuddy" | "claude-code")
+                || matches!(access, handoff::Access::Desktop))
+                && (pending.contains(&(agent, id))
+                    || old.is_some_and(|c| c.stamp.ends_with(":dated")))
+            {
+                precision_upgrade = old.is_some_and(|c| c.indexed && c.stamp == stamp);
+                stamp.push_str(":dated");
+            }
             if !self.requested.contains(&k) && old.is_some_and(|c| c.stamp == stamp && c.indexed) {
                 self.touched.insert(k);
                 if old.is_some_and(|c| c.partial) {
@@ -687,7 +677,7 @@ impl Batch<'_> {
                 }
                 continue;
             }
-            let historical = !recent && old.is_none_or(|c| !c.indexed);
+            let historical = precision_upgrade || (!recent && old.is_none_or(|c| !c.indexed));
             // Historical Codex records have a dedicated paged reader below.
             // Do not also read their tails, or charge for empty rollout paths.
             let paged = agent == "codex" && historical && !self.requested.contains(&k);
@@ -1029,9 +1019,35 @@ impl Checkpoint {
             roots: BTreeMap::new(),
         }
     }
+    // Count latest changes only. No second log and no raw identifiers or
+    // paths in the public day summaries.
+    fn recent(&self) -> Vec<Value> {
+        let mut days = BTreeMap::new();
+        for (key, when) in &self.changes {
+            let slot = if key.starts_with("file:") {
+                3
+            } else if key.starts_with("[\"session\",") {
+                0
+            } else if key.starts_with("[\"doc\",") {
+                1
+            } else if key.starts_with("[\"task\",") {
+                2
+            } else {
+                continue;
+            };
+            let Ok(at) = when.parse::<DateTime<Utc>>() else {
+                continue;
+            };
+            let day = at.with_timezone(&Local).date_naive();
+            let counts = days.entry(day).or_insert([0usize; 4]);
+            counts[slot] += 1;
+        }
+        days.into_iter().rev().take(7).map(|(day,[sessions,docs,tasks,files])|
+            json!({"day":day.to_string(),"sessions":sessions,"docs":docs,"tasks":tasks,"files":files})).collect()
+    }
     fn public(&self) -> Value {
         json!({"last":self.last,"sweep":self.sweep,"changed":self.changed,"sources":self.sources.len(),
-            "files":self.files.len(),"coverage":self.coverage,"revision":self.revision,"indexed":self.indexed_items})
+            "recent":self.recent(),"files":self.files.len(),"coverage":self.coverage,"revision":self.revision,"indexed":self.indexed_items})
     }
     fn bound_events(&mut self) {
         let cutoff = Utc::now() - chrono::Duration::days(store::DAYS);
@@ -1107,6 +1123,49 @@ pub(crate) fn evidence(app: &App) -> Result<Value> {
     Ok(json!({"revision":cache.revision,"events":cache.events}))
 }
 
+#[cfg(test)]
+pub(crate) fn replay_activity(c: &Connection) -> Result<Value> {
+    let body: Option<String> = c
+        .query_row("SELECT body FROM review_checkpoint WHERE id=1", [], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(if let Some(body) = body {
+        let checkpoint: Checkpoint = serde_json::from_str(&body)?;
+        let view = checkpoint.public();
+        println!(
+            "areas review dates={} latest_changes={}",
+            rows(&view["recent"]).len(),
+            checkpoint.changed
+        );
+        view
+    } else {
+        json!({})
+    })
+}
+impl View {
+    pub(crate) fn desktop_snapshot(&mut self, data: &Value) -> Value {
+        // A paused restart has no in-memory path map. Rebuild only the
+        // references of already visible sessions, without opening any files.
+        if self.roots.is_empty() && !self.summary.is_null() {
+            self.roots = visible_roots(data);
+        }
+        self.summary.clone()
+    }
+}
+fn visible_roots(data: &Value) -> BTreeMap<String, String> {
+    let mut roots = BTreeMap::new();
+    for session in rows(&data["sessions"]) {
+        store::remember(&mut roots, field(session, "workspace"));
+    }
+    roots
+}
+
+#[cfg(test)]
+pub(crate) fn replay_links(c: &Connection, data: &Value) -> Result<Value> {
+    store::links(c, &visible_roots(data))
+}
+
 pub(crate) fn links(app: &App) -> Result<Value> {
     let c = app.local.lock().unwrap();
     store::links(&c, &app.review.lock().unwrap().roots)
@@ -1130,7 +1189,7 @@ pub(crate) fn rescan(app: &App, p: &Value) -> Result<Value> {
         requested.insert(json!(["session", agent, id]).to_string());
     }
     review(app, requested)?;
-    Ok(json!({"message":"已补查本批记录，余下部分会自动继续"}))
+    Ok(json!({"message":"已补查本批记录"}))
 }
 fn review(app: &App, requested: HashSet<String>) -> Result<()> {
     // The two checkpoints are independent. A missing client or a malformed
@@ -1280,7 +1339,12 @@ fn review(app: &App, requested: HashSet<String>) -> Result<()> {
         }
         tx.commit()?;
     }
+    publish(app, &cache, roots)
+}
+
+fn publish(app: &App, cache: &Checkpoint, roots: BTreeMap<String, String>) -> Result<()> {
     let mut view = cache.public();
+    view["task_decisions"] = crate::lifecycle::decisions(&app.local.lock().unwrap())?;
     let products = cache
         .files
         .iter()
@@ -1309,36 +1373,157 @@ fn review(app: &App, requested: HashSet<String>) -> Result<()> {
             view["deliveries"] = app.review.lock().unwrap().summary["deliveries"].clone();
         }
     }
-    *app.review.lock().unwrap() = View {
-        summary: view,
-        roots,
-    };
+    let mut state = app.review.lock().unwrap();
+    state.summary = view;
+    state.roots = roots;
     Ok(())
 }
 
-pub(crate) fn start(app: &Arc<App>) {
-    let app = Arc::downgrade(app);
-    std::thread::spawn(move || loop {
-        {
-            let Some(app) = app.upgrade() else { break };
-            if tick(&app).is_err() {
-                crate::diagnostics::event("review_failed");
-                let mut view = app.review.lock().unwrap();
-                let state = &mut view.summary;
-                if state.is_null() {
-                    *state = json!({});
-                }
-                state["error"] = json!("本轮复盘未完成，稍后自动重试");
+pub(crate) fn set_interval(app: &App, p: &Value) -> Result<Value> {
+    let interval = p["seconds"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("缺少复盘频率"))?;
+    let sender = app
+        .review
+        .lock()
+        .unwrap()
+        .schedule
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("桌面复盘未运行"))?;
+    crate::local::set_review_interval(&app.local.lock().unwrap(), interval)?;
+    sender
+        .send(interval)
+        .map_err(|_| anyhow::anyhow!("复盘设置已保存，重启后生效"))?;
+    Ok(json!({"ok":true}))
+}
+
+// The desktop is the only owner of this sender. A paused worker sleeps
+// indefinitely, exits when the app is dropped and wakes immediately on resume.
+fn wait_next(rx: &mpsc::Receiver<u64>, period: &mut u64) -> bool {
+    loop {
+        if *period == 0 {
+            let Ok(value) = rx.recv() else {
+                return false;
+            };
+            *period = value;
+            if value > 0 {
+                return true;
+            }
+        } else {
+            match rx.recv_timeout(Duration::from_secs(*period)) {
+                Ok(value) => *period = value,
+                Err(mpsc::RecvTimeoutError::Timeout) => return true,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
             }
         }
-        std::thread::sleep(Duration::from_secs(PERIOD));
-    });
+    }
+}
+pub(crate) fn start(app: &Arc<App>) -> Result<()> {
+    let mut period = crate::local::review_interval(&app.local.lock().unwrap())?;
+    let (tx, rx) = mpsc::channel();
+    app.review.lock().unwrap().schedule = Some(tx);
+    if period == 0 {
+        // Reconstruct the last known state without collecting new evidence.
+        let saved = Checkpoint::load(&app.local.lock().unwrap());
+        if saved
+            .and_then(|cache| publish(app, &cache, BTreeMap::new()))
+            .is_err()
+        {
+            app.review.lock().unwrap().summary = json!({"error":"上次复盘记录暂时无法读取"});
+        }
+    }
+    let app = Arc::downgrade(app);
+    std::thread::Builder::new()
+        .name("desktop-review".to_owned())
+        .spawn(move || {
+            let mut due = period > 0;
+            loop {
+                if due {
+                    let Some(app) = app.upgrade() else {
+                        break;
+                    };
+                    if tick(&app).is_err() {
+                        crate::diagnostics::event("review_failed");
+                        let mut view = app.review.lock().unwrap();
+                        view.summary["error"] = json!("本轮复盘未完成，保留上次记录");
+                    }
+                }
+                if !wait_next(&rx, &mut period) {
+                    break;
+                }
+                due = true;
+            }
+        })?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn paused_view_restores_only_already_known_local_references() {
+        let mut view = View {
+            summary: json!({"last":"saved"}),
+            ..View::default()
+        };
+        let data = json!({"sessions":[{"workspace":"E:/demo"},{"workspace":"https://example.invalid"},{"workspace":"relative"}]});
+        assert_eq!(view.desktop_snapshot(&data), json!({"last":"saved"}));
+        assert_eq!(view.roots.len(), 1);
+        let mut e = json!({"workspace_ref":identity::source("E:/demo")});
+        store::hydrate(&mut e, &view.roots);
+        assert_eq!(e["workspace"], "E:/demo");
+    }
+
+    #[test]
+    fn interval_changes_pause_or_resume_immediately_and_disconnection_exits() {
+        let (tx, rx) = mpsc::channel();
+        let mut secs = 120;
+        tx.send(0).unwrap();
+        tx.send(600).unwrap();
+        drop(tx);
+        assert!(wait_next(&rx, &mut secs));
+        assert_eq!(secs, 600);
+        assert!(!wait_next(&rx, &mut secs));
+        secs = 0;
+        assert!(!wait_next(&rx, &mut secs));
+    }
+
+    #[test]
+    fn recent_groups_only_the_last_observation_without_identifiers() {
+        let mut cp = Checkpoint::default();
+        let task = json!(["task", "agent", "private", "id"]).to_string();
+        cp.changes
+            .insert(task.clone(), "2026-12-07T00:01:00Z".into());
+        for key in [
+            task,
+            json!(["session", "a", "id"]).to_string(),
+            json!(["doc", "p", "private"]).to_string(),
+            "file:private".into(),
+            "unknown".into(),
+        ] {
+            cp.changes.insert(key, "2026-12-08T01:02:03Z".into());
+        }
+        cp.changes.insert("file:invalid".into(), "unknown".into());
+        let r = cp.recent();
+        assert_eq!(r.len(), 1);
+        for field in ["tasks", "sessions", "docs", "files"] {
+            assert_eq!(r[0][field], 1);
+        }
+        assert!(!r[0].to_string().contains("private"));
+        for day in 10..20 {
+            cp.changes.insert(
+                format!("file:private{day}"),
+                format!("2026-12-{day}T01:02:03Z"),
+            );
+        }
+        let r = cp.recent();
+        assert_eq!(r.len(), 7);
+        assert!(r.windows(2).all(|w| text_day(&w[0]) > text_day(&w[1])));
+        fn text_day(v: &Value) -> &str {
+            v["day"].as_str().unwrap()
+        }
+    }
     #[test]
     fn bad_root_does_not_mask_other_projects() -> Result<()> {
         use std::fs;
@@ -1574,6 +1759,34 @@ mod tests {
         assert_eq!(cache.events.len(), 2);
         Ok(())
     }
+    #[test]
+    fn precision_upgrade_is_scoped_silent_and_only_runs_once() {
+        let mut cache = Checkpoint::default();
+        // Test identifiers deliberately do not pass any source reader's ID check.
+        let mut state = json!({"sessions":[
+            {"agent":"workbuddy","id":"#open","state":"done","updated_at":TIME},
+            {"agent":"workbuddy","id":"#closed","state":"done","updated_at":TIME}
+        ]});
+        cache.begin(TIME.into(), true).state(&state);
+        cache.last = TIME.into();
+        let key = |id: &str| json!(["session", "workbuddy", id]).to_string();
+        state["review"]["items"] = json!([
+            {"agent":"workbuddy","session":"#open","status":"doing"},
+            {"agent":"workbuddy","session":"#closed","status":"done"}
+        ]);
+        let mut b = cache.begin(TIME.into(), false);
+        b.state(&state);
+        assert_eq!(b.index.snapshots.len(), 1);
+        assert!(b.db.sources[&key("#open")].stamp.ends_with(":dated"));
+        assert!(!b.db.sources[&key("#closed")].stamp.ends_with(":dated"));
+        assert!(b.db.events.is_empty() && b.db.changes.is_empty());
+        state["review"]["items"][0]["status"] = json!("done");
+        let mut again = cache.begin(TIME.into(), false);
+        again.state(&state);
+        assert!(again.index.snapshots.is_empty());
+        assert!(again.db.events.is_empty() && again.db.changes.is_empty());
+    }
+
     #[test]
     fn new_task_and_session_signals_do_not_use_lifecycle_or_sensitive_text() {
         let mut cache = Checkpoint {

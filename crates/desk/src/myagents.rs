@@ -55,6 +55,7 @@ struct Stats {
 #[derive(Deserialize)]
 struct Origin {
     kind: Option<String>,
+    surface: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -97,7 +98,11 @@ pub(crate) fn scan_with_jobs(jobs: &crate::jobs::Index) -> Result<Vec<Session>> 
     let mut sessions = crate::file_cache::timed(
         &index,
         "myagents-index",
-        (&jobs.executions, crate::file_cache::stamp(&goals)),
+        (
+            &jobs.executions,
+            &jobs.schedules,
+            crate::file_cache::stamp(&goals),
+        ),
         || {
             let data = read_index(index.clone()).ok()?;
             let goals = read_index(goals).unwrap_or_default();
@@ -285,10 +290,58 @@ fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Sess
         }
     }
 
+    // When the jobs catalog is unavailable we can still identify repeated
+    // native executions. Never infer recurrence from a duplicated index row.
+    let indexed: Vec<_> = rows.flatten().collect();
+    let mut first = HashMap::new();
+    let mut repeated = std::collections::HashSet::new();
+    for (row, _) in &indexed {
+        if row.origin.as_ref().and_then(|o| o.kind.as_deref()) != Some("automation") {
+            continue;
+        }
+        let Some(job) = row
+            .cron_task_id
+            .as_deref()
+            .filter(|id| !id.is_empty() && !jobs.schedules.contains_key(*id))
+        else {
+            continue;
+        };
+        if first
+            .insert(job, row.id.as_str())
+            .is_some_and(|prev| prev != row.id)
+        {
+            repeated.insert(job.to_owned());
+        }
+    }
     let mut sessions = Vec::new();
-    for (row, mut updated) in rows.flatten() {
+    for (row, mut updated) in indexed {
         let same_sdk = row.sdk_id() == Some(row.id.as_str());
         let mut state = "unknown";
+        let origin = row.origin.as_ref().and_then(|o| o.kind.as_deref());
+        let scheduled = row.cron_task_id.as_deref();
+        let forwarded = origin == Some("session-inbox")
+            && row.origin.as_ref().and_then(|o| o.surface.as_deref()) == Some("session_send")
+            && scheduled.is_none()
+            && row.system_maintenance_kind.is_none()
+            && !latest_goals.contains_key(&row.id);
+        let system = row.system_maintenance_kind.as_deref().or_else(|| {
+            row.origin
+                .as_ref()?
+                .surface
+                .as_deref()
+                .filter(|s| *s == "heartbeat")
+        });
+        let routine = if row.pending_continue_after_abort == Some(true)
+            || matches!(origin, Some("desktop" | "session-inbox" | "agent-channel"))
+        {
+            None
+        } else {
+            crate::routines::myagents(origin, system, scheduled, jobs).or_else(|| {
+                scheduled
+                    .filter(|id| origin == Some("automation") && repeated.contains(*id))
+                    .map(crate::routines::schedule_key)
+            })
+        };
         let mut detail = match row.system_maintenance_kind.as_deref() {
             Some("memory_gardener" | "memory_molt") => "自动维护记忆",
             _ => match row.origin.and_then(|o| o.kind).as_deref() {
@@ -372,6 +425,8 @@ fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Sess
             messages: row.stats.and_then(|v| v.messages),
             hints: crate::sources::SessionHints {
                 shared_sdk: shared.then_some(true),
+                routine,
+                forwarded,
                 ..Default::default()
             },
         });
@@ -490,6 +545,52 @@ mod tests {
         assert!(parse("[]", "", "").unwrap().is_empty());
     }
 
+    #[test]
+    fn inbox_forward_is_an_explicit_surface_and_not_an_automation() {
+        let rows = parse(r#"[
+            {"id":"a","lastActiveAt":1700000000000,"origin":{"kind":"session-inbox","surface":"session_send"}},
+            {"id":"b","lastActiveAt":1700000000000,"origin":{"kind":"session-inbox"}},
+            {"id":"c","lastActiveAt":1700000000000,"origin":{"kind":"desktop","surface":"session_send"}}
+        ]"#, "", "").unwrap();
+        assert!(rows[0].hints.forwarded);
+        assert!(!rows[1].hints.forwarded && !rows[2].hints.forwarded);
+        assert!(rows.iter().all(|s| s.hints.routine.is_none()));
+    }
+
+    #[test]
+    fn missing_job_catalog_requires_distinct_runs_and_never_hides_a_people_thread() {
+        let mut index = vec![];
+        for (id, kind) in [
+            ("one", "automation"),
+            ("two", "automation"),
+            ("real", "desktop"),
+        ] {
+            index.push(serde_json::json!({"id":id,"lastActiveAt":1700000000000i64,"origin":{"kind":kind},"cronTaskId":"q"}));
+        }
+        let data = parse(&serde_json::to_string(&index).unwrap(), "", "").unwrap();
+        assert!(data[0].hints.routine.is_some());
+        assert_eq!(data[0].hints.routine, data[1].hints.routine);
+        assert!(data[2].hints.routine.is_none());
+        index[1] = index[0].clone();
+        let data = parse(&serde_json::to_string(&index).unwrap(), "", "").unwrap();
+        assert!(data.iter().all(|s| s.hints.routine.is_none()));
+    }
+    #[test]
+    fn schedule_evidence_only_groups_recurring_runs() {
+        let index = serde_json::json!([
+            {"id":"a","title":"自动心跳","origin":{"kind":"desktop"},"lastActiveAt":1700000000000i64},
+            {"id":"b","title":"普通项目","origin":{"kind":"automation"},"lastActiveAt":1700000000000i64,"cronTaskId":"keep"},
+            {"id":"c","title":"普通项目","origin":{"kind":"automation"},"lastActiveAt":1700000000000i64,"cronTaskId":"fold"},
+            {"id":"d","origin":{"kind":"automation"},"lastActiveAt":1700000000000i64,"systemMaintenanceKind":"memory_gardener"}
+        ]);
+        let data=parse(&index.to_string(),"{\"id\":\"keep\",\"executionMode\":\"once\",\"deleted\":true}\n{\"id\":\"fold\",\"executionMode\":\"recurring\"}","").unwrap();
+        assert!(data[0].hints.routine.is_none() && data[1].hints.routine.is_none());
+        assert_eq!(
+            data[2].hints.routine,
+            Some(crate::routines::schedule_key("fold"))
+        );
+        assert_eq!(data[3].hints.routine.as_deref(), Some("memory_gardener"));
+    }
     #[test]
     fn matches_execution_by_session_and_time_not_schedule_status() {
         let rows = r#"[{"id":"s","cronTaskId":"t","createdAt":"2025-01-01T00:00:00Z"}]"#;

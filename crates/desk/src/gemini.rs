@@ -395,10 +395,6 @@ impl<'a> History<'a> {
             for item in items {
                 let (status, blocked) = match item.status.as_str() {
                     "blocked" => ("todo", true),
-                    "cancelled" | "canceled" => {
-                        requests.remove(&item.description);
-                        continue;
-                    }
                     value => {
                         let Some(status) = crate::extract::checklist_status(value) else {
                             continue;

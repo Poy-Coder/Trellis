@@ -5,6 +5,305 @@ use std::{
     process::{Child, Command},
 };
 
+/// Replay without a Hub server, scanner writes, model requests, or outbound
+/// orders. The desk database and the installed clients are opened read-only.
+/// Only previously filtered, current Hub memory documents are included.
+#[test]
+#[ignore = "reads installed clients and a specified local Trellis catalog; aggregate output only"]
+fn replay_three_areas() -> Result<()> {
+    use crate::records::field;
+    let dir = PathBuf::from(
+        std::env::var_os("TRELLIS_REVIEW_DATA")
+            .context("set TRELLIS_REVIEW_DATA to a Trellis data directory")?,
+    );
+    anyhow::ensure!(dir.is_absolute());
+    let open = |file: &str| -> Result<rusqlite::Connection> {
+        let db =
+            trellis_local::storage::open_local(&dir.join(file))?.context("missing database")?;
+        db.pragma_update(None, "query_only", true)?;
+        Ok(db)
+    };
+    let local = open("desk.db")?;
+    let db = open("trellis.db")?;
+    let read = |sql: &str| -> Result<Value> {
+        let mut query = db.prepare(sql)?;
+        let names = query
+            .column_names()
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
+        let mut cursor = query.query([])?;
+        let mut rows = Vec::new();
+        while let Some(row) = cursor.next()? {
+            let mut v = json!({});
+            for (n, k) in names.iter().enumerate() {
+                v[k] = match k.as_str() {
+                    "blocked" => json!(row.get::<_, bool>(n)?),
+                    "progress" => json!(row.get::<_, i64>(n)?),
+                    _ => json!(row.get::<_, Option<String>>(n)?),
+                };
+            }
+            rows.push(v);
+        }
+        Ok(Value::Array(rows))
+    };
+    let mut hub = json!({"server":{"demo":false}});
+    hub["tasks"] =
+        read("SELECT id,title,project_id,status,driver_agent,session_ref,updated_at,priority,due,blocked,progress FROM tasks ORDER BY lane_order,updated_at DESC")?;
+    hub["projects"] = read("SELECT id,name FROM projects")?;
+    hub["inbox"]=read("SELECT id,agent_id,kind,title,summary,status,created_at FROM inbox WHERE status='pending' ORDER BY created_at DESC")?;
+    hub["capability_orders"] =
+        read("SELECT id,status FROM capability_orders WHERE status='review'")?;
+    hub["memory_docs"]=read("SELECT id,source_id,workspace,rel_path,title,layer,content,captured_at FROM memory_values
+        WHERE privacy_version>=1 AND rid IN (SELECT rid FROM memory_versions WHERE n=1) ORDER BY captured_at DESC,rid DESC")?;
+    let mut data = crate::sources::scan(&dir, &hub, false, &Default::default());
+    data["hub"] = hub;
+    data["local"] = crate::local::read(&local)?;
+    data["review"] = crate::history::load(&dir)?;
+    data["rule_docs"] = json!(crate::memory_checks::global_rules());
+    data["capabilities"] = crate::capabilities::read_snapshot(&local, false, &Value::Null)?;
+    data["activity"] = crate::review::replay_activity(&local)?;
+    data["activity"]["file_links"] = crate::review::replay_links(&local, &data)?;
+    data["activity"]["task_decisions"] = crate::lifecycle::decisions(&local)?;
+    crate::lifecycle::apply(&mut data);
+    crate::delegation::annotate(&mut data);
+    crate::memory_checks::Cache::default().inspect(&mut data, chrono::Local::now().date_naive());
+    let mut files = crate::artifacts::replay_index(&dir, &data);
+    files["compared"] = crate::artifacts::similar_documents(&files);
+    let now = chrono::Utc::now().timestamp_millis();
+    let manual = crate::identity::stamp(&data["local"]);
+    let Snapshot {
+        data,
+        report,
+        brief,
+    } = Snapshot::from_state(data, now);
+    let mut counts = std::collections::BTreeMap::new();
+    for n in &brief.needs {
+        *counts.entry(n.label).or_insert(0usize) += n.count;
+    }
+    println!(
+        "areas assistant decisions={} categories={counts:?}",
+        brief.count(now)
+    );
+    assert_eq!(manual, crate::identity::stamp(&data["local"]));
+    let mut decisions = 0;
+    for row in items(&data["extracted"]) {
+        let id = crate::identity::auto_id(row);
+        let t = work::tasks::Task::read(&data, row);
+        if let Some(flag) = data["local"]["flags"][&id].as_str() {
+            decisions += 1;
+            assert!(t.state() == flag || t.state() == "shelved" || t.state() == "blocked");
+        }
+    }
+    let route = Route::default();
+    let board = route.tasks(&data, "").collect::<Vec<_>>();
+    for item in items(&data["review"]["items"]) {
+        let id = crate::identity::review_id(item);
+        let matching = board.iter().filter(|t| t.id.as_ref() == id).count();
+        assert_eq!(
+            matching,
+            usize::from(data["local"]["flags"][&id] != "hidden")
+        );
+    }
+    println!(
+        "areas respected manual={decisions} maintained={} board={}",
+        items(&data["local"]["upkeep"])
+            .iter()
+            .filter(|r| r["state"] == "active")
+            .count(),
+        board.len()
+    );
+    let mut task_counts = std::collections::BTreeMap::<String, usize>::new();
+    for task in &board {
+        *task_counts.entry(task.state().to_owned()).or_default() += 1;
+    }
+    let priorities = work::tasks::priorities(&data);
+    assert!(priorities
+        .iter()
+        .all(|t| !crate::lifecycle::stopped(t.state())));
+    println!(
+        "areas states={task_counts:?} idle={}",
+        data["idle_days"].as_object().unwrap().len()
+    );
+    // Check for explicit instructions missed by an older index. The same
+    // role-aware adapter is used in production. Never emit source text or IDs.
+    let pending = board
+        .iter()
+        .filter(|t| matches!(t.state(), "todo" | "doing" | "unsure") && !t.sid.is_empty())
+        .map(|t| (t.agent, t.sid))
+        .collect::<std::collections::BTreeSet<_>>();
+    let index = crate::handoff::MyAgentIndex::load();
+    let (mut readable, mut directives) = (0, 0);
+    let mut by_source = std::collections::BTreeMap::new();
+    for &(agent, sid) in &pending {
+        let (lines, _) = crate::handoff::review_lines(agent, sid, index.as_ref());
+        let has_text = lines
+            .iter()
+            .any(|(user, text, _)| *user && !text.trim().is_empty());
+        let m = by_source.entry(agent).or_insert([0usize; 4]);
+        m[0] += 1;
+        m[1] += usize::from(
+            items(&data["sessions"])
+                .iter()
+                .any(|s| s["agent"] == agent && s["id"] == sid),
+        );
+        m[2] += usize::from(has_text);
+        m[3] += usize::from(
+            lines
+                .iter()
+                .any(|(user, text, at)| *user && !text.trim().is_empty() && at.is_some()),
+        );
+        readable += usize::from(has_text);
+        directives += lines
+            .iter()
+            .filter(|(user, msg, at)| {
+                *user && at.is_some() && crate::lifecycle::directive(msg).is_some()
+            })
+            .count();
+    }
+    println!(
+        "areas pending sessions={} readable={readable} explicit={directives} by_source(total,indexed,body,dated)={by_source:?}",
+        pending.len()
+    );
+    let sessions = items(&data["sessions"]);
+    let runs = report.sessions.iter().filter(|s| s.routine).count();
+    assert_eq!(sessions.len(), report.sessions.len());
+    assert_eq!(runs, report.routines.iter().map(|g| g.count).sum::<usize>());
+    for row in &report.sessions {
+        let s = &sessions[row.index];
+        if row.routine {
+            assert!(!row.pinned && !text(&s["routine"]).is_empty());
+            assert!(!crate::local::upkeep_reference(
+                &data["local"],
+                text(&s["agent"]),
+                text(&s["id"]),
+                ""
+            ));
+            assert!(!matches!(
+                text(&s["state"]),
+                "waiting" | "blocked" | "waiting_for_user"
+            ));
+        }
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    for s in sessions {
+        let c = counts.entry(field(s, "agent")).or_insert([0usize; 3]);
+        c[0] += 1;
+        c[1] += usize::from(s["routine"].is_string());
+    }
+    for g in &report.routines {
+        counts.get_mut(g.agent.as_str()).unwrap()[2] += g.count;
+    }
+    let relays: Vec<_> = report.sessions.iter().filter_map(|r| r.forwards).collect();
+    assert_eq!(relays.iter().sum::<usize>(), relays.len());
+    println!(
+        "areas forwards={} groups={}",
+        relays.len(),
+        relays.iter().filter(|&&n| n > 1).count()
+    );
+    let entries = items(&data["capabilities"]["items"]);
+    let mut issues = std::collections::BTreeMap::new();
+    for e in entries {
+        *issues.entry(field(&e["care"], "kind")).or_insert(0) += 1;
+    }
+    let docs = crate::memory_checks::SOURCES
+        .into_iter()
+        .flat_map(|p| items(data.pointer(p).unwrap_or(&Value::Null)))
+        .collect::<Vec<_>>();
+    let mut alerts = std::collections::BTreeMap::new();
+    for doc in &docs {
+        *alerts.entry(field(&doc["care"], "kind")).or_insert(0) += 1;
+    }
+    let f = items(&files["items"]);
+    let mut actions = std::collections::BTreeMap::new();
+    for ev in items(&data["capabilities"]["events"]) {
+        *actions.entry(field(ev, "action")).or_insert(0) += 1;
+    }
+    println!(
+        "areas sessions={} auto={} groups={} errors={} sources(total,hint,folded)={counts:?}",
+        sessions.len(),
+        runs,
+        report.routines.len(),
+        items(&data["errors"]).len()
+    );
+    println!("areas work hub={} reviewed={} local={} receipts={} priorities={} rounds={} checks={} carried={}",items(&data["hub"]["tasks"]).len(),items(&data["review"]["items"]).len(),items(&data["extracted"]).len(),data["stage_receipts"],work::tasks::priorities(&data).len(),report.rounds.len(),report.rounds.iter().filter(|r|r.evidenced_checks()).count(),report.rounds.iter().filter(|r|!r.carried.is_empty()).count());
+    println!(
+        "areas learn current={} successful={} used={} checks={issues:?} events={actions:?}",
+        entries.len(),
+        entries
+            .iter()
+            .filter(|e| e["care"]["reusable"] == true)
+            .count(),
+        entries.iter().filter(|e| e["care"]["used"] == true).count()
+    );
+    println!("areas clean documents={} findings={alerts:?} partial={} files={} groups={} candidates={} compared={} equal_groups={} skipped={}",docs.len(),data["checks_partial"],f.len(),f.iter().map(|f|field(f,"group_ref")).collect::<std::collections::HashSet<_>>().len(),f.iter().filter(|f|f["candidate"]==true).count(),files["compared"]["read"],items(&files["compared"]["sets"]).len(),files["compared"]["skipped"]);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let mut screen = Screen {
+        snapshot: Arc::new(Snapshot {
+            data,
+            report,
+            brief,
+        }),
+        ..Default::default()
+    };
+    screen.display("inventory", json!({}), json!({"files":files}));
+    for width in [880., 1200.] {
+        for (page, tab) in [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (2, 4),
+            (2, 5),
+            (LEARN, 0),
+            (CLEAN, 0),
+            (7, 0),
+            (11, 0),
+        ] {
+            screen.route.page = page;
+            screen.route.session_tab = tab;
+            if page == 2 && tab == 0 {
+                assert!(screen
+                    .route
+                    .sessions(&screen.snapshot, "")
+                    .all(|row| !row.routine));
+            }
+            let result = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 680.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| assert!(screen.draw(ui, false).is_none()),
+            );
+            assert!(!result.shapes.is_empty());
+        }
+        screen.visit(0, &mut None);
+        let before = screen.route.clone();
+        for tab in 0..3 {
+            screen.assistant.show(tab);
+            for _ in 0..3 {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 680.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| assert!(screen.draw(ui, false).is_none()),
+                );
+                assert!(!output.shapes.is_empty());
+            }
+            assert_eq!(screen.route, before);
+        }
+        screen.assistant.hide();
+    }
+    Ok(())
+}
+
 // No HWND, no clipboard and no client activation during render checks.
 pub(crate) fn render_records(mut data: Value, report: Report) {
     let all = [json!({"agent":"codex","scope":"shared"})];
@@ -241,7 +540,7 @@ pub(crate) fn render_records(mut data: Value, report: Report) {
             .filter(|r| r["kind"] == "session_task")
             .count()
     );
-    render(Arc::new(Snapshot { data, report }));
+    render(Arc::new(Snapshot::assemble(data, report)));
 }
 fn render(snapshot: Arc<Snapshot>) {
     let ctx = egui::Context::default();
@@ -342,10 +641,8 @@ fn no_actions_on_render() {
     let data = json!({"sessions":[{"id":"x","agent":"dsh","title":"test"}],
         "extracted":[{"session":"x","agent":"dsh","source":"会话待办","status":"todo","desk_ref":"unit","title":"check"}],
         "mappings":[{"profile":{"name":"未连接"},"error":"lost"}],"local":{"notes":[{"id":"1","title":"x","content":"y"}]}});
-    render(Arc::new(Snapshot {
-        report: follow::analyze(&data, 0),
-        data,
-    }));
+    let report = follow::analyze(&data, 0);
+    render(Arc::new(Snapshot::assemble(data, report)));
 }
 struct Demo {
     process: Child,
@@ -510,15 +807,30 @@ fn exercise_workspace(app: &App, s: &Snapshot) -> Result<()> {
     )?;
     run(
         "pause",
-        json!({"id":id,"title":"暂停","note":"复核依据","resume":"2028-01-02"}),
+        json!({"id":id,"title":"暂停","note":"复核依据","resume":"2028-01-02","hub_before":updated["status"]}),
     )?;
     let snapshot = run("state", json!({}))?;
     let pause = &snapshot["local"]["pauses"][text(id)];
     assert_eq!(pause["note"], "复核依据");
+    let held = items(&snapshot["hub"]["tasks"])
+        .iter()
+        .find(|r| r["id"] == *id)
+        .unwrap();
+    assert_eq!(held["status"], "shelved");
+    assert!(!held.to_string().contains("复核依据"));
+    assert!(run("move", json!({"id":id,"status":"done","expected":"doing"})).is_err());
     run(
         "pause",
         json!({"id":id,"at":pause["at"],"clear":true,"keep":true,"note":pause["note"]}),
     )?;
+    let restored = run("state", json!({}))?;
+    assert_eq!(
+        items(&restored["hub"]["tasks"])
+            .iter()
+            .find(|r| r["id"] == *id)
+            .unwrap()["status"],
+        updated["status"]
+    );
     let n = run(
         "note",
         json!({"task":id,"title":"核验记录","agent":"本机","content":"整理中"}),
@@ -556,6 +868,8 @@ fn exercise_workspace(app: &App, s: &Snapshot) -> Result<()> {
     let mut screen = Screen::default();
     for (op, p) in [
         ("artifacts", json!({})),
+        ("inventory", json!({"compare":true})),
+        ("work-methods", json!({"action":"view","overview":true})),
         ("work-methods", json!({"action":"view"})),
         ("manager-info", json!({})),
     ] {
@@ -564,10 +878,8 @@ fn exercise_workspace(app: &App, s: &Snapshot) -> Result<()> {
         };
         screen.display(op, p, v);
     }
-    screen.snapshot = Arc::new(Snapshot {
-        report: follow::analyze(&snapshot, 0),
-        data: snapshot,
-    });
+    let report = follow::analyze(&snapshot, 0);
+    screen.snapshot = Arc::new(Snapshot::assemble(snapshot, report));
     let ctx = egui::Context::default();
     theme(&ctx);
     for i in 0..PAGES.len() {

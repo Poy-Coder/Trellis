@@ -61,6 +61,13 @@ fn token(word: &str) -> bool {
 
 pub fn sensitive(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
+    if lower.split("xi-").skip(1).any(|tail| {
+        tail.as_bytes()
+            .get(..32)
+            .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit))
+    }) {
+        return true;
+    }
     [
         "api_key",
         "api-key",
@@ -213,6 +220,16 @@ mod tests {
         ] {
             assert!(!order_field(name, 120));
         }
+    }
+
+    #[test]
+    fn named_experience_ticket_is_never_a_work_excerpt() {
+        let ticket = format!("xi-{}", "ab".repeat(16));
+        let sentence = format!("邀请({ticket})，请仅在本次问答使用");
+        assert!(!discovery_caption(&sentence));
+        assert!(sensitive(&format!("id{ticket}")));
+        assert!(!scrub(&sentence).contains("xi-"));
+        assert!(safe_text("xi-ray work"));
     }
 
     #[test]

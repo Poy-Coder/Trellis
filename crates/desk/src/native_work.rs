@@ -2,7 +2,7 @@
 //! untrusted display values and cannot supply an operation or change a target.
 use super::*;
 #[path = "native_inbox.rs"]
-mod inbox;
+pub(super) mod inbox;
 #[path = "native_methods.rs"]
 pub(super) mod methods;
 #[path = "native_pages.rs"]
@@ -35,7 +35,7 @@ pub(super) enum Field {
 }
 use Field::*;
 impl Field {
-    fn draw(&self, ui: &mut Ui, p: &mut Value) {
+    pub(super) fn draw(&self, ui: &mut Ui, p: &mut Value) {
         ui.spacing_mut().item_spacing.y = 5.;
         ui.spacing_mut().interact_size.y = 33.;
         match self {
@@ -212,6 +212,7 @@ impl Form {
         let mut cancel = false;
         let mut submit = None;
         let stale = self.refresh_handoff(d);
+        let mut ready = stale.is_none();
         let mut dismiss = false;
         let response = modal(ui.ctx(), "editor").show(ui.ctx(), |ui| {
             ui.set_width((ui.ctx().content_rect().width() - 96.).clamp(310., 548.));
@@ -253,6 +254,19 @@ impl Form {
                             }
                         }
                     }
+                    if self.op == "experience" {
+                        ready = experience::grant_fields(ui, &d["hub"], &mut self.p);
+                    }
+                    if self.op == "pause" {
+                        ui.label(strong(ui, text(&self.p["title"]), 15.));
+                        if self.p["hub_before"].is_string() {
+                            meta(
+                                ui,
+                                &["暂停接收进度回报，撤销临时授权。原端已运行的操作需另行停止。"],
+                            );
+                        }
+                        meta(ui, &["接续日期与说明只保存在本机，恢复后说明转存为笔记。"]);
+                    }
                     let mut i = 0;
                     while i < self.fields.len() {
                         let pair = matches!(
@@ -291,12 +305,14 @@ impl Form {
             let caption = match self.op {
                 "source-preview" => "预览映射",
                 "manager-ask" => "确认发送",
+                "experience" => "允许 24 小时",
                 "new-task" | "new-project" => "创建",
                 "handoff-copy" => "复制草稿",
+                "pause" => "确认搁置",
                 "resolve" => "采纳为任务",
                 _ => "保存",
             };
-            let (back, save) = dialog_footer(ui, "取消", stale.is_none().then_some(caption), busy);
+            let (back, save) = dialog_footer(ui, "取消", ready.then_some(caption), busy);
             dismiss |= back;
             if save {
                 self.failed = None;
@@ -360,12 +376,7 @@ fn priority() -> Field {
         ]),
     )
 }
-const TASK_STATES: &[(&str, &str)] = &[
-    ("todo", "待办"),
-    ("doing", "进行中"),
-    ("review", "待验收"),
-    ("done", "已完成"),
-];
+use hub_core::TaskStatus;
 fn task_fields() -> Vec<Field> {
     vec![
         Line("title", "任务标题"),
@@ -389,7 +400,7 @@ fn new_task(h: &Value, link: Value, project: &str) -> Form {
         1,
         Choice("project_id", "所属项目", options(&h["projects"], "name")),
     );
-    fields.insert(2, Choice("status", "状态", names(TASK_STATES)));
+    fields.insert(2, Choice("status", "状态", names(&TaskStatus::choices())));
     let mut p = json!({"link":link});
     if !project.is_empty() {
         p["project_id"] = json!(project)
@@ -588,7 +599,6 @@ pub(super) fn describe(ui: &mut Ui, v: &Value) {
 }
 impl Screen {
     pub(super) fn edit(&mut self, form: Form) {
-        self.notice.clear();
         self.tools.form = Some(form)
     }
     fn new_project(&mut self) {
@@ -618,10 +628,26 @@ impl Screen {
         if let Some(form) = self.tools.form.as_mut().filter(|f| f.op == op) {
             form.failed = Some((form.p.clone(), message));
         } else {
-            self.notice = message;
+            if op == "manager-ask" && self.assistant.preview_until.is_some() {
+                // A continuation ticket is single-use even when the provider fails.
+                self.discard_preview();
+            }
+            self.messages.error(message);
         }
     }
     pub(super) fn display(&mut self, op: &'static str, p: Value, mut v: Value) {
+        if op == "inventory" {
+            self.tools.files.clear();
+            if v["policy"].is_object() {
+                self.tools
+                    .results
+                    .insert("memory-policy", v["policy"].take());
+            } else {
+                self.tools.results.remove("memory-policy");
+            }
+            self.tools.results.insert("artifacts", v["files"].take());
+            return;
+        }
         if op == "work-methods" && p["action"] == "view" {
             self.refresh_methods(&v);
             self.tools.results.insert(op, v);
@@ -632,9 +658,13 @@ impl Screen {
             return;
         }
         self.tools.form = None;
-        self.notice.clear();
         match op {
             "manager-profile-save" | "manager-profile-remove" | "manager-trust" => {
+                self.messages.success(match op {
+                    "manager-profile-save" => "模型配置已保存",
+                    "manager-profile-remove" => "已移除模型配置",
+                    _ => "模型授权已更新",
+                });
                 self.tools.results.remove("manager-ask");
                 self.assistant.finish_model();
                 self.assistant.model.clear();
@@ -647,6 +677,8 @@ impl Screen {
                     self.assistant.draft.clear();
                 }
                 if v["ticket"].is_string() {
+                    self.assistant.preview_until =
+                        Some(Instant::now() + crate::manager::PREVIEW_LIFETIME);
                     let scope = self.assistant.scope.as_ref();
                     let previews = items(&v["calls"])
                         .iter()
@@ -654,7 +686,9 @@ impl Screen {
                         .collect::<Vec<_>>();
                     v["previews"] = json!(previews);
                     v["continuation"] = json!({"model":p["model"],"identity":p["identity"],"profile_id":p["profile_id"],"ticket":v["ticket"]});
-                    self.visit(11, &mut None);
+                    if self.assistant.open && self.assistant.tab == 2 {
+                        self.assistant.open_chat(false);
+                    }
                 } else {
                     let question = std::mem::take(&mut self.assistant.pending);
                     self.assistant
@@ -747,22 +781,72 @@ impl Screen {
             ))
         }
     }
+    pub(super) fn snapshot_policy(&mut self, ui: &mut Ui) {
+        if let Some(v) = self.tools.results.get("memory-policy").cloned() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "保留 {} 天   ·   可清理 {} 份旧快照",
+                    v["policy"]["days"], v["eligible"]
+                ));
+                if ui.button("修改策略").clicked() {
+                    let mut p = v["policy"].clone();
+                    p["action"] = json!("save");
+                    self.edit(Form::new(
+                        "本机快照策略",
+                        "memory-policy",
+                        p,
+                        vec![
+                            Number("days", "保留天数"),
+                            Bool("auto_scan", "自动扫描"),
+                            Bool("auto_prune", "自动清理旧快照"),
+                            Bool("auto_dedup", "自动去重"),
+                        ],
+                    ))
+                }
+                if v["eligible"].as_u64().unwrap_or(0) > 0 && ui.button("清理旧快照").clicked()
+                {
+                    let mut p = v["policy"].clone();
+                    p["action"] = json!("purge");
+                    p["selection"] = v["selection"].clone();
+                    p["confirmed"] = json!(true);
+                    self.confirm = Some((
+                        format!("永久清理 {} 份旧快照，保留最新版", v["eligible"]),
+                        ("memory-policy", p),
+                    ))
+                }
+            });
+        }
+    }
     pub(super) fn toolbar(&mut self, ui: &mut Ui, d: &Value, send: &mut Option<Action>) {
         let h = &d["hub"];
         match self.route.page {
             1 if self.route.task_focus.is_empty() => self.board_filters(ui, d),
-            2 if self.route.session_focus.is_none() => self.session_controls(ui, d),
+            2 if self.route.session_focus.is_none() && self.route.forward_group.is_none() => {
+                self.session_controls(ui, d)
+            }
             3 => {
-                let r = ui.allocate_space(egui::vec2(290., 35.)).1;
-                if tabs(
-                    ui,
-                    r,
-                    "order-type",
-                    &["全部工单", "进行中", "已结束"],
-                    &mut self.route.orders_tab,
-                ) {
-                    self.filter_changed();
-                }
+                ui.horizontal(|ui| {
+                    let r = ui.allocate_space(egui::vec2(394., 35.)).1;
+                    if tabs(
+                        ui,
+                        r,
+                        "order-type",
+                        &["全部工单", "进行中", "已结束", "经验问答"],
+                        &mut self.route.orders_tab,
+                    ) {
+                        self.filter_changed();
+                    }
+                    if self.route.orders_tab == 3
+                        && h["server"]["demo"] == false
+                        && items(&h["experience"]["clients"]).len() >= 2
+                    {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if primary(ui, "预先授权", Some(Glyph::Link)) {
+                                self.edit(experience::grant_form(h));
+                            }
+                        });
+                    }
+                });
             }
             4 => {
                 ui.horizontal(|ui| {
@@ -790,41 +874,7 @@ impl Screen {
                         }
                     });
                 });
-                if let Some(v) = self.tools.results.get("memory-policy").cloned() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!(
-                            "保留 {} 天   ·   可清理 {} 份旧快照",
-                            v["policy"]["days"], v["eligible"]
-                        ));
-                        if ui.button("修改策略").clicked() {
-                            let mut p = v["policy"].clone();
-                            p["action"] = json!("save");
-                            self.edit(Form::new(
-                                "本机快照策略",
-                                "memory-policy",
-                                p,
-                                vec![
-                                    Number("days", "保留天数"),
-                                    Bool("auto_scan", "自动扫描"),
-                                    Bool("auto_prune", "自动清理旧快照"),
-                                    Bool("auto_dedup", "自动去重"),
-                                ],
-                            ))
-                        }
-                        if v["eligible"].as_u64().unwrap_or(0) > 0
-                            && ui.button("清理旧快照").clicked()
-                        {
-                            let mut p = v["policy"].clone();
-                            p["action"] = json!("purge");
-                            p["selection"] = v["selection"].clone();
-                            p["confirmed"] = json!(true);
-                            self.confirm = Some((
-                                format!("永久清理 {} 份旧快照，保留最新版", v["eligible"]),
-                                ("memory-policy", p),
-                            ))
-                        }
-                    });
-                }
+                self.snapshot_policy(ui);
             }
             _ => (),
         }

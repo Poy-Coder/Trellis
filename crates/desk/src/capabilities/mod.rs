@@ -210,7 +210,11 @@ pub(crate) fn read(c: &Connection, demo: bool, last: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     let tx = c.unchecked_transaction()?;
-    let rev = revision(&tx)?;
+    read_snapshot(&tx, demo, last)
+}
+
+pub(crate) fn read_snapshot(tx: &Connection, demo: bool, last: &Value) -> Result<Value> {
+    let rev = revision(tx)?;
     if last.as_i64() == Some(rev) {
         return Ok(Value::Null);
     }
@@ -223,7 +227,7 @@ pub(crate) fn read(c: &Connection, demo: bool, last: &Value) -> Result<Value> {
     let mut items = Vec::new();
     let mut events = Vec::new();
     let mut sources = Vec::new();
-    let mut rows = snapshots(&tx)?;
+    let mut rows = snapshots(tx)?;
     if demo {
         rows.insert("inventory:demo".into(), demo_source());
     }
@@ -238,7 +242,7 @@ pub(crate) fn read(c: &Connection, demo: bool, last: &Value) -> Result<Value> {
     }
     Ok(
         json!({"revision":rev,"items":items,"events":events,"sources":sources,"rules":rules,
-        "roots":registered(&tx)?}),
+        "roots":registered(tx)?}),
     )
 }
 

@@ -4,8 +4,18 @@ use super::*;
 use chrono::{Datelike, NaiveDate, Timelike, Weekday};
 use egui::{pos2, vec2, Align2, Rect, Stroke, StrokeKind};
 #[path = "native_continuity.rs"]
-mod continuity;
-const ORDER: [usize; 14] = [0, 1, 2, 6, 3, 7, 4, 8, 9, 5, 11, 10, 12, 13];
+pub(super) mod continuity;
+// Deep links remain stable. Each view has one home in the shell.
+const WORK_PAGES: &[usize] = &[0, 1, 6, 2, 3];
+const LEARN_PAGES: &[usize] = &[LEARN, 8, 4, 9];
+const CLEAN_PAGES: &[usize] = &[CLEAN, 7];
+const SETTINGS: &[usize] = &[5, 11, 10, 12, 13];
+fn family(page: usize) -> &'static [usize] {
+    [WORK_PAGES, LEARN_PAGES, CLEAN_PAGES, SETTINGS]
+        .into_iter()
+        .find(|pages| pages.contains(&page))
+        .unwrap_or(WORK_PAGES)
+}
 const ICONS: [Glyph; 14] = [
     Glyph::Dashboard,
     Glyph::Tasks,
@@ -89,48 +99,38 @@ pub(super) fn gutter(width: f32) -> f32 {
 
 impl Screen {
     pub(super) fn shell(&mut self, ui: &mut Ui, d: &Value, busy: bool, send: &mut Option<Action>) {
-        let short = ui.available_height() < 690.;
-        let height = if short { 108. } else { 145. };
-        let nav = if short { 49. } else { 57. };
         let enabled = self.modal_free();
+        let height = if ui.available_height() < 690. {
+            58.
+        } else {
+            68.
+        };
+        if enabled && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::J)) {
+            self.assistant.open_chat(true);
+        }
         egui::Panel::top("workspace")
-            .exact_size(height + nav)
+            .exact_size(height)
             .resizable(false)
             .show_separator_line(false)
             .frame(egui::Frame::NONE.fill(colors(ui).surface))
             .show(ui, |ui| {
                 let all = ui.max_rect();
-                let top = Rect::from_min_size(all.min, vec2(all.width(), height));
-                continuity::banner(ui, top);
-                let inset = vec2(gutter(all.width()), 0.);
-                let area = top.shrink2(inset);
-                let compact = area.width() < 980.;
-                let left = if compact {
-                    211.
-                } else {
-                    (area.width() * 0.245).clamp(254., 338.)
-                };
-                let right = if compact {
-                    144.
-                } else {
-                    (area.width() * 0.176).clamp(178., 254.)
-                };
-                let width = (area.width() - left - right).min(746.);
-                let x = area.left() + left + ((area.width() - left - right - width) * 0.5).max(0.);
-                let dock = Rect::from_center_size(
-                    pos2(x + width * 0.5, area.center().y),
-                    vec2(width, if short { 90. } else { 112. }),
+                let r = all.shrink2(vec2(gutter(all.width()), 0.));
+                let left = self.identity(ui, r, d, busy, send);
+                let n = self.pending_count();
+                let assistant =
+                    Rect::from_center_size(r.right_center() - vec2(210., 0.), vec2(100., 36.));
+                self.assistant_button(ui, assistant, n);
+                let main = Rect::from_min_max(
+                    pos2(left, r.top()),
+                    pos2(assistant.left() - 14., r.bottom()),
                 );
-                self.identity(ui, area, dock.left(), d, short, busy, send);
-                self.assistant_dock(ui, dock, enabled, busy, send);
-                self.navigation(
+                self.navigation(ui, main, d, enabled, send);
+                rule(
                     ui,
-                    Rect::from_min_max(top.left_bottom(), all.max).shrink2(inset),
-                    d,
-                    enabled,
-                    send,
+                    all.left_bottom() - vec2(0., 0.5),
+                    all.right_bottom() - vec2(0., 0.5),
                 );
-                rule(ui, all.left_bottom(), all.right_bottom());
             });
     }
     pub(super) fn modal_free(&self) -> bool {
@@ -143,31 +143,34 @@ impl Screen {
         &mut self,
         ui: &mut Ui,
         r: Rect,
-        left_end: f32,
         d: &Value,
-        short: bool,
         busy: bool,
         send: &mut Option<Action>,
-    ) {
+    ) -> f32 {
         let c = colors(ui);
         let demo = d["hub"]["server"]["demo"] == true;
-        let y = r.top() + if short { 24. } else { 33. };
-        let brand = pos2(r.left(), y);
-        let mark = if short { 28. } else { 34. };
+        let compact = r.width() < 930.;
+        let brand = r.left_center();
+        let mark = if compact { 28. } else { 31. };
         logo(ui, brand + vec2(mark * 0.5, 0.), mark, "trellis");
-        at(
-            ui,
-            brand + vec2(mark + 9., 0.),
-            "Trellis",
-            weight(if short { 21. } else { 23. }),
-            c.ink,
-        );
+        let mut end = mark + 8.;
+        if !(compact && demo) {
+            at(
+                ui,
+                brand + vec2(end, 0.),
+                "Trellis",
+                weight(if compact { 19. } else { 21. }),
+                c.ink,
+            );
+            end += if compact { 61. } else { 68. };
+        }
         if demo {
-            badge(ui, brand + vec2(mark + 99., 0.), "演示", c.warn, c.warn_bg);
+            badge(ui, brand + vec2(end + 20., 0.), "演示", c.warn, c.warn_bg);
+            end += 43.;
         }
         if hit(
             ui,
-            Rect::from_center_size(brand + vec2(59., 0.), vec2(118., 35.)),
+            Rect::from_min_size(brand - vec2(0., 18.), vec2(end, 36.)),
             "brand",
             "返回总览",
         )
@@ -175,45 +178,13 @@ impl Screen {
         {
             self.visit(0, send);
         }
-        let now = chrono::Local::now();
-        let (hello, phrase) = welcome(now.date_naive(), now.hour());
-        let greeting = if self.display_name.is_empty() {
-            hello.into()
-        } else {
-            format!("{hello}，{}", self.display_name)
-        };
-        let max = left_end - r.left() - 14.;
-        line(
-            ui,
-            r.left_top() + vec2(0., if short { 58. } else { 79. }),
-            max,
-            &greeting,
-            weight(if short { 18. } else { 22. }),
-            c.ink,
-        );
-        line(
-            ui,
-            r.left_top() + vec2(0., if short { 84. } else { 110. }),
-            max,
-            phrase,
-            regular(if max < 222. { 12. } else { 13. }),
-            c.muted,
-        );
-        let control = |dx, w| Rect::from_center_size(pos2(r.right() - dx, y + 2.), vec2(w, 34.));
-        let toolbar = control(64., 134.).expand2(vec2(3., 3.));
-        ui.painter().rect(
-            toolbar,
-            19,
-            c.surface.gamma_multiply(0.94),
-            Stroke::new(1., c.border.gamma_multiply(0.7)),
-            StrokeKind::Inside,
-        );
-        let avatar = control(24., 48.);
+        let control = |dx| Rect::from_center_size(r.right_center() - vec2(dx, 0.), vec2(34., 34.));
+        let avatar = control(17.);
         let response = hit(ui, avatar, "profile", "修改名称");
-        let dot = avatar.center() - vec2(6., 0.);
+        let dot = avatar.center();
         ui.painter().circle_filled(
             dot,
-            16.,
+            15.,
             if response.hovered() {
                 c.primary_hover
             } else {
@@ -231,19 +202,18 @@ impl Screen {
         } else {
             icon(ui, dot, Glyph::Person, 18., Color32::WHITE);
         }
-        icon(
-            ui,
-            avatar.right_center() - vec2(4., 0.),
-            Glyph::Down,
-            12.,
-            c.body,
-        );
-        let tip = if self.display_name.is_empty() {
-            "设置显示名称".into()
+        let now = chrono::Local::now();
+        let (hello, phrase) = welcome(now.date_naive(), now.hour());
+        let name = if self.display_name.is_empty() {
+            hello.into()
         } else {
-            format!("{}  ·  修改名称", self.display_name)
+            format!("{hello}，{}", self.display_name)
         };
-        if response.on_hover_text(tip).clicked() && !busy {
+        if response
+            .on_hover_text(format!("{name}\n{phrase}\n修改显示名称"))
+            .clicked()
+            && !busy
+        {
             self.edit(work::Form::new(
                 "个人信息",
                 "display-name",
@@ -254,7 +224,7 @@ impl Screen {
         let dark = ui.visuals().dark_mode;
         if arrow(
             ui,
-            control(71., 32.),
+            control(95.),
             "appearance",
             if dark {
                 "切换到浅色"
@@ -269,43 +239,40 @@ impl Screen {
         {
             *send = Some(("appearance", json!({"dark":!dark})));
         }
-        let refresh = control(109., 32.);
+        let refresh = control(132.);
         if busy && self.prompt.is_none() {
             ui.place(
                 Rect::from_center_size(refresh.center(), vec2(16., 16.)),
                 egui::Spinner::new().size(15.).color(c.accent),
             );
         } else {
-            let status = if self.refreshed.is_empty() {
-                "刷新".to_owned()
+            let issue = self.messages.issue();
+            let status = if !issue.is_empty() {
+                ui.painter()
+                    .circle_filled(refresh.right_top() + vec2(-5., 5.), 4., c.danger);
+                format!("同步失败，点击重试\n{issue}")
+            } else if self.refreshed.is_empty() {
+                "刷新".into()
             } else {
                 format!("刷新  ·  上次同步 {}", self.refreshed)
             };
             if arrow(ui, refresh, "refresh", &status, Glyph::Refresh).clicked() && !busy {
-                *send = Some(self.refresh(true));
+                *send = Some(if issue.is_empty() {
+                    self.refresh(true)
+                } else {
+                    ("state", json!({"rescan":true}))
+                });
             }
         }
-        let day = ["一", "二", "三", "四", "五", "六", "日"]
-            [now.weekday().num_days_from_monday() as usize];
-        let date = format!("{}  周{day}", now.format("%-m月%-d日"));
-        let center = r.right_bottom() - vec2(60., if short { 25. } else { 34. });
-        let chip = Rect::from_center_size(center, vec2(124., 30.));
-        ui.painter()
-            .rect_filled(chip, 10, c.surface.gamma_multiply(0.9));
-        icon(
-            ui,
-            chip.left_center() + vec2(17., 0.),
-            Glyph::Calendar,
-            15.,
-            c.accent,
-        );
-        ui.painter().text(
-            center + vec2(10., 0.),
-            Align2::CENTER_CENTER,
-            date,
-            regular(12.5),
-            c.body,
-        );
+        let more = control(57.);
+        if family(self.route.page) == SETTINGS {
+            ui.painter().rect_filled(more, 9, c.tint);
+        }
+        let res = arrow(ui, more, "more-views", "设置与记录", Glyph::Settings);
+        self.settings_menu(ui, &res, send);
+        let sep = brand + vec2(end + if compact { 7. } else { 18. }, 0.);
+        rule(ui, sep - vec2(0., 10.), sep + vec2(0., 10.));
+        sep.x + if compact { 7. } else { 16. }
     }
     fn navigation(
         &mut self,
@@ -319,27 +286,43 @@ impl Screen {
         let h = &d["hub"];
         let y = r.center().y;
         let b = |x, w| Rect::from_center_size(pos2(x, y), vec2(w, 35.));
-        let narrow = r.width() < 990.;
-        let add_width = if narrow { 96. } else { 112. };
+        let narrow = r.width() < 572.;
+        let width = if narrow {
+            70.
+        } else if r.width() < 725. {
+            84.
+        } else {
+            97.
+        };
+        let gap = if narrow { 1. } else { 5. };
+        let add_width = if narrow { 72. } else { 104. };
         let create = b(r.right() - add_width * 0.5, add_width);
         let response = hit(ui, create, "create", "新建任务");
-        solid(ui, create, &response, "新建任务", Some(Glyph::Plus));
+        solid(
+            ui,
+            create,
+            &response,
+            if narrow { "新建" } else { "新建任务" },
+            Some(Glyph::Plus),
+        );
         if enabled
             && (response.clicked()
                 || ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)))
         {
+            self.assistant.hide();
             self.create(h, Value::Null);
         }
         let search_id = egui::Id::unique("top-search");
         if enabled && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
-            if self.route.page == 10 {
+            self.assistant.hide();
+            if matches!(self.route.page, 10 | 11) {
                 self.visit(0, send);
             }
             ui.memory_mut(|m| m.request_focus(search_id));
         }
-        let search_width = (r.width() * 0.193).clamp(173., 278.);
-        let area = b(create.left() - 12. - search_width * 0.5, search_width);
-        if self.route.page != 10 {
+        let search_width = (r.width() - 3. * (width + gap) - add_width - 25.).clamp(95., 285.);
+        let area = b(create.left() - 11. - search_width * 0.5, search_width);
+        if !matches!(self.route.page, 10 | 11) {
             let focused = ui.memory(|m| m.has_focus(search_id));
             ui.painter().rect(
                 area,
@@ -366,7 +349,15 @@ impl Screen {
                 17.,
                 colors(ui).soft,
             );
-            let inner = Rect::from_min_max(area.min + vec2(32., 0.), area.max - vec2(52., 0.));
+            let show_key = area.width() >= 148.;
+            let inset = if !self.route.query.is_empty() {
+                32.
+            } else if show_key {
+                52.
+            } else {
+                9.
+            };
+            let inner = Rect::from_min_max(area.min + vec2(32., 0.), area.max - vec2(inset, 0.));
             let edit = egui::TextEdit::singleline(&mut self.route.query)
                 .id(search_id)
                 .font(regular(13.5))
@@ -387,7 +378,7 @@ impl Screen {
                 self.route.limit = 0;
                 self.clear_details();
             }
-            if self.route.query.is_empty() {
+            if self.route.query.is_empty() && show_key {
                 let key = b(area.right() - 28., 42.).shrink2(vec2(1., 7.));
                 ui.painter().rect(
                     key,
@@ -407,138 +398,66 @@ impl Screen {
                     regular(11.),
                     colors(ui).muted,
                 );
-            } else if arrow(
-                ui,
-                b(area.right() - 18., 29.),
-                "clear",
-                "清空搜索",
-                Glyph::Close,
-            )
-            .clicked()
+            } else if !self.route.query.is_empty()
+                && arrow(
+                    ui,
+                    b(area.right() - 18., 29.),
+                    "clear",
+                    "清空搜索",
+                    Glyph::Close,
+                )
+                .clicked()
             {
                 self.route.query.clear();
                 self.clear_details();
                 self.route.limit = 0;
             }
         }
-        let count = items(&h["inbox"])
-            .iter()
-            .filter(|entry| entry["status"] == "pending")
-            .count();
-        let size = |id: usize| {
-            let title = if narrow { short_title(id) } else { PAGES[id] };
-            let extra = if id == 6 && count > 0 { 28. } else { 0. };
-            14. * title.chars().count() as f32 + if narrow { 21. } else { 46. } + extra
-        };
-        let room = area.left() - r.left();
-        let has_menu = ORDER.iter().copied().map(size).sum::<f32>() + 6. > room;
-        let end = area.left()
-            - if !has_menu {
-                6.
-            } else if narrow {
-                78.
-            } else {
-                93.
-            };
-        let mut used = 0.;
-        let mut visible = Vec::new();
-        for id in ORDER {
-            let w = size(id);
-            if r.left() + used + w > end {
-                break;
-            }
-            visible.push(id);
-            used += w;
-        }
-        if !visible.contains(&self.route.page) {
-            while !visible.is_empty() && r.left() + used + size(self.route.page) > end {
-                used -= size(visible.pop().unwrap());
-            }
-            visible.push(self.route.page);
-        }
         let mut x = r.left();
-        for &page in &visible {
-            let width = size(page);
-            let title = if narrow {
-                short_title(page)
-            } else {
-                PAGES[page]
-            };
+        let current = family(self.route.page)[0];
+        for (page, title, glyph) in [
+            (0, "工作", Glyph::Dashboard),
+            (LEARN, "积累", Glyph::Idea),
+            (CLEAN, "清理", Glyph::Tray),
+        ] {
             let tile = Rect::from_min_size(pos2(x, r.top()), vec2(width, r.height()));
-            let selected = page == self.route.page;
-            let res = hit(ui, tile, ("nav", page), PAGES[page]);
-            if selected {
-                let underline =
-                    Rect::from_min_size(tile.left_bottom() + vec2(8., -3.), vec2(width - 16., 3.));
-                ui.painter().rect_filled(underline, 2, c.primary);
-            } else if res.hovered() {
-                ui.painter()
-                    .rect_filled(tile.shrink2(vec2(2., 8.)), 9, c.hover);
-            }
+            let res = hit(ui, tile, ("primary-nav", page), title);
+            let selected = current == page;
             let fg = if selected || res.hovered() {
                 c.accent
             } else {
                 c.body
             };
-            if !narrow {
-                icon(
-                    ui,
-                    pos2(x + 18., y),
-                    ICONS[page],
-                    17.,
-                    if selected { fg } else { c.muted },
+            if selected {
+                let bar = Rect::from_center_size(
+                    tile.center_bottom() - vec2(0., 1.5),
+                    vec2(width - 24., 3.),
                 );
+                ui.painter().rect_filled(bar, 2, c.primary);
+            } else if res.hovered() {
+                ui.painter()
+                    .rect_filled(tile.shrink2(vec2(3., 9.)), 9, c.hover);
             }
+            icon(ui, tile.center() - vec2(21., 0.), glyph, 18., fg);
             at(
                 ui,
-                pos2(x + if narrow { 10. } else { 33. }, y),
+                tile.center() - vec2(5., 0.),
                 title,
-                if selected { weight(14.) } else { regular(14.) },
+                if selected { weight(16.) } else { regular(16.) },
                 fg,
             );
-            if page == 6 && count > 0 {
-                let amount = if count > 99 {
-                    "99+".to_string()
-                } else {
-                    count.to_string()
-                };
-                badge(ui, pos2(tile.right() - 22., y), &amount, c.accent, c.tint);
-            }
             if res.clicked() {
                 self.visit(page, send);
             }
-            x += width;
+            x += width + gap;
         }
-        if visible.len() == ORDER.len() {
-            return;
-        }
-        let more = b(x + 37., 69.);
-        let res = hit(ui, more, "more-views", "更多");
-        if res.hovered() {
-            ui.painter().rect_filled(more, 8, c.hover);
-        }
-        at(
-            ui,
-            more.left_center() + vec2(10., 0.),
-            "更多",
-            regular(14.),
-            c.muted,
-        );
-        icon(
-            ui,
-            more.right_center() - vec2(16., 0.),
-            Glyph::Down,
-            14.,
-            c.muted,
-        );
-        if !items(&d["discovery"]["pending"]).is_empty() && !visible.contains(&13) {
-            ui.painter()
-                .circle_filled(more.right_top() + vec2(-9., 8.), 3., c.warn);
-        }
-        egui::Popup::menu(&res).show(|ui| {
+    }
+    fn settings_menu(&mut self, ui: &Ui, res: &egui::Response, send: &mut Option<Action>) {
+        let c = colors(ui);
+        egui::Popup::menu(res).show(|ui| {
             ui.set_width(164.);
             ui.spacing_mut().item_spacing.y = 3.;
-            for id in ORDER.into_iter().filter(|id| !visible.contains(id)) {
+            for &id in SETTINGS {
                 let row = ui.allocate_space(vec2(ui.available_width(), 34.)).1;
                 let click = hit(ui, row, ("menu", id), PAGES[id]);
                 if click.hovered() {
@@ -565,27 +484,71 @@ impl Screen {
             }
         });
     }
-    pub(super) fn heading(&mut self, ui: &mut Ui) {
-        if (self.route.page == 0 && self.route.query.trim().is_empty())
-            || matches!(self.route.page, 5 | 8 | 13)
-        {
-            return;
-        }
-        if self.route.page == 1 && !self.route.task_focus.is_empty()
-            || self.route.page == 2 && self.route.session_focus.is_some()
-        {
-            return;
-        }
-        let caption = if self.route.page == 0 {
-            "搜索结果"
-        } else if self.route.page == 1 && self.route.list_mode {
-            "任务列表"
-        } else {
-            PAGES[self.route.page]
-        };
+    pub(super) fn heading(&mut self, ui: &mut Ui, send: &mut Option<Action>) {
         let r = ui.allocate_space(vec2(ui.available_width(), 35.)).1;
-        at(ui, r.left_center(), caption, weight(22.), colors(ui).ink);
-        if self.route.page == 1 {
+        let c = colors(ui);
+        let mut x = r.left();
+        for &id in family(self.route.page) {
+            let caption = match id {
+                0 if self.route.page == 0 && !self.route.query.trim().is_empty() => "搜索结果",
+                0 => "当前工作",
+                1 if self.route.list_mode => "任务列表",
+                LEARN => "可复用",
+                CLEAN => "清理建议",
+                7 => "全部交付物",
+                _ => PAGES[id],
+            };
+            let w = caption.chars().count() as f32 * 14. + 26.;
+            let button = Rect::from_min_size(pos2(x, r.top()), vec2(w, 33.));
+            let response = hit(ui, button, ("nav", id), caption);
+            let selected = id == self.route.page;
+            if selected || response.hovered() {
+                ui.painter()
+                    .rect_filled(button, 9, if selected { c.tint } else { c.hover });
+            }
+            at(
+                ui,
+                button.left_center() + vec2(13., 0.),
+                caption,
+                if selected { weight(14.) } else { regular(14.) },
+                if selected { c.accent } else { c.body },
+            );
+            if response.clicked() {
+                self.visit(id, send);
+            }
+            x += w + 4.;
+        }
+        if self.route.page == 0 && self.route.query.is_empty() && r.right() - x > 182. {
+            let now = chrono::Local::now();
+            let (hello, _) = welcome(now.date_naive(), now.hour());
+            let day = ["一", "二", "三", "四", "五", "六", "日"]
+                [now.weekday().num_days_from_monday() as usize];
+            let greeting = if self.display_name.is_empty() {
+                hello.to_owned()
+            } else {
+                format!("{hello}，{}", self.display_name)
+            };
+            let date = format!("{}  周{day}", now.format("%-m月%-d日"));
+            let font = regular(13.);
+            let w = ui
+                .painter()
+                .layout_no_wrap(greeting.clone(), font.clone(), c.muted)
+                .size()
+                .x;
+            if w + 124. <= r.right() - x {
+                right(
+                    ui,
+                    r.right_center() - vec2(121., 0.),
+                    &greeting,
+                    font,
+                    c.body,
+                );
+                let sep = r.right_center() - vec2(108., 0.);
+                rule(ui, sep - vec2(0., 6.), sep + vec2(0., 6.));
+            }
+            right(ui, r.right_center(), &date, regular(13.), c.muted);
+        }
+        if self.route.page == 1 && self.route.task_focus.is_empty() {
             let mut view = usize::from(self.route.list_mode);
             tabs(
                 ui,
@@ -594,20 +557,17 @@ impl Screen {
                 &["看板", "列表"],
                 &mut view,
             );
+            if view == 0
+                && self.route.list_mode
+                && (crate::lifecycle::stopped(&self.route.board.status)
+                    || self.route.board.status == "quiet")
+            {
+                self.route.board.status.clear();
+                self.filter_changed();
+            }
             self.route.list_mode = view == 1;
         }
         ui.add_space(2.);
-    }
-}
-fn short_title(page: usize) -> &'static str {
-    match page {
-        0 => "总览",
-        1 => "看板",
-        2 => "会话",
-        3 => "派单",
-        4 => "记忆",
-        6 => "项目与收件箱",
-        _ => PAGES[page],
     }
 }
 #[cfg(test)]

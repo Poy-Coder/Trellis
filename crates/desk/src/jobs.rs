@@ -14,6 +14,7 @@ struct Job {
     status: Option<String>,
     deleted: Option<bool>,
     execution_mode: Option<String>,
+    managed_kind: Option<String>,
     #[serde(default, deserialize_with = "crate::source_time::optional")]
     updated_at: Option<DateTime<Utc>>,
     execution_count: Option<u64>,
@@ -36,6 +37,8 @@ pub(crate) struct Run {
 pub(crate) struct Index {
     pub rows: Vec<Value>,
     pub executions: BTreeMap<String, Run>,
+    #[serde(skip)]
+    pub schedules: BTreeMap<String, (String, String)>,
 }
 
 pub(crate) fn scan() -> Result<Index> {
@@ -62,11 +65,19 @@ pub(crate) fn parse(data: &str) -> Result<Index> {
             continue;
         };
         parsed = true;
-        if j.id.trim().is_empty()
-            || !seen.insert(j.id.clone())
-            || j.deleted == Some(true)
-            || j.status.as_deref() == Some("deleted")
-        {
+        if j.id.trim().is_empty() || !seen.insert(j.id.clone()) {
+            continue;
+        }
+        // A tombstone can still describe the run type of a historical session.
+        // Nothing from a deleted schedule is published or treated as a new run.
+        out.schedules.insert(
+            j.id.clone(),
+            (
+                j.execution_mode.clone().unwrap_or_default(),
+                j.managed_kind.clone().unwrap_or_default(),
+            ),
+        );
+        if j.deleted == Some(true) || j.status.as_deref() == Some("deleted") {
             continue;
         }
         let run = j.last_execution.map(|r| {

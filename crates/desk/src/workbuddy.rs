@@ -287,7 +287,7 @@ fn visible_text(user: bool, content: &RawValue) -> Option<String> {
     } else {
         parts.join("\n").trim().to_string()
     };
-    (text.len() <= 4096 && ordinary_request(&text)).then_some(text)
+    (text.len() <= 4096 && crate::extract::public_message(&text)).then_some(text)
 }
 
 fn verified_root(id: &str) -> Option<PathBuf> {
@@ -302,7 +302,7 @@ fn verified_root(id: &str) -> Option<PathBuf> {
         .then_some(root)
 }
 
-fn visit_verified_messages(id: &str, mut visit: impl FnMut(bool, Option<String>)) {
+fn visit_verified_messages(id: &str, mut visit: impl FnMut(bool, Option<String>, Option<i64>)) {
     let Some(root) = verified_root(id) else {
         return;
     };
@@ -312,30 +312,38 @@ fn visit_verified_messages(id: &str, mut visit: impl FnMut(bool, Option<String>)
     let Ok((data, gap)) = sample(&path, 2 * MIB) else {
         return;
     };
-    messages(id, &data[gap.unwrap_or(0)..], None, |user, text, _, _| {
-        visit(user, visible_text(user, text));
+    messages(id, &data[gap.unwrap_or(0)..], None, |user, text, at, _| {
+        visit(user, visible_text(user, text), at);
     });
 }
 
 pub(crate) fn lesson_messages(id: &str) -> Vec<(bool, String)> {
     let mut rows = vec![];
-    visit_verified_messages(id, |user, text| {
+    visit_verified_messages(id, |user, text, _| {
         rows.push((user, text.unwrap_or_default()));
     });
     rows
 }
 
-pub fn snippets(id: &str) -> Vec<(bool, String)> {
+pub(crate) fn review_lines(id: &str) -> Vec<crate::handoff::ReviewLine> {
     let mut result = vec![];
-    visit_verified_messages(id, |user, text| {
-        if let Some(t) = text {
+    visit_verified_messages(id, |user, text, at| {
+        if user || text.is_some() {
             if result.len() == 8 {
                 result.remove(0);
             }
-            result.push((user, t));
+            result.push((user, text.unwrap_or_default(), at.and_then(stamp)));
         }
     });
     result
+}
+
+pub fn snippets(id: &str) -> Vec<(bool, String)> {
+    review_lines(id)
+        .into_iter()
+        .filter(|(_, t, _)| !t.is_empty())
+        .map(|(u, t, _)| (u, t))
+        .collect()
 }
 
 pub fn artifacts(id: &str) -> Vec<String> {

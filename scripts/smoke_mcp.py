@@ -230,7 +230,8 @@ def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
     request, rpc, call = demo_session(base, agent, transport=maintenance)
     status, listed = rpc("tools/list", request_id=3)
     tools = [tool["name"] for tool in listed["result"]["tools"]]
-    assert len(tools) == 12 and {"report_session", "search_tasks", "request_handoff"} <= set(tools), tools
+    assert len(tools) == 15 and {"report_session", "search_tasks", "request_handoff",
+                                 "ask_experience", "read_experience", "reply_experience"} <= set(tools), tools
     for state in ("active", "waiting", "done"):
         pulse = call("report_session", {"session_ref": "smoke-session", "state": state})
         assert pulse["state"] == state and pulse["expires_in_seconds"] == 900
@@ -269,6 +270,9 @@ def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
         assert claim["status"] == "doing" and claim["claim_id"]
         _, current = request("GET", "/api/state?capability_orders=true")
         assert all("claim_id" not in order for order in current["capability_orders"])
+        assert "experience" not in current
+        status, questions = request("GET", "/api/state?capability_orders=true&experience=true")
+        assert status == 200 and questions["experience"]["items"] == []
         assert claim["claim_id"] not in json.dumps(current)
         report = call("report_progress", {"task_id":order_id,"status":"done","claim_id":claim["claim_id"],
                                          "summary":"演示验证已完成，无实际改动"})
@@ -300,6 +304,27 @@ def exercise(base: str, agent: str, *, maintenance: bool = False) -> int:
     )
     assert progress and progress["task"]["progress"] >= 37, progress
     print("report_progress ->", progress["task"]["status"], progress["task"]["progress"])
+
+    # Only a human action on the desktop may reopen work. Replaying a stale
+    # drop or a late agent delivery must leave both stopped states intact.
+    move = f"/api/tasks/{task['id']}/move"
+    prior = "doing"
+    for state in ("shelved", "abandoned"):
+        status, held = request("POST", move, {"status": state, "expected": prior})
+        assert status == 200 and held["status"] == state and held["progress"] == progress["task"]["progress"]
+        assert held["session_ref"] == "smoke-test" and held["next_action"] == "continue with real work"
+        assert all(t["id"] != task["id"] for t in call("get_context")["active_tasks"])
+        status, _ = request("POST", move, {"status": "done", "expected": "doing"})
+        assert 400 <= status < 500
+        status, reply = rpc("tools/call", {"name": "report_progress",
+                                           "arguments": {"task_id": task["id"], "status": "done"}})
+        assert status == 200 and reply["result"]["isError"]
+        prior = state
+    status, resumed = request("POST", move, {"status": "doing", "expected": prior})
+    assert status == 200 and resumed["driver_agent"] == agent
+    assert resumed["progress"] == progress["task"]["progress"]
+    assert any(t["id"] == task["id"] for t in call("get_context")["active_tasks"])
+    print("PASS shelve, abandon and reopen with original progress and session")
 
     other = next(t for t in context["active_tasks"] if t["id"] == "t-codex-memory")
     memory = call(

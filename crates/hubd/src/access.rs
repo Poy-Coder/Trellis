@@ -22,17 +22,6 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
          can_claim INTEGER NOT NULL CHECK(can_claim IN(0,1))
       );
       CREATE INDEX IF NOT EXISTS idx_grantee ON mcp_task_access(agent_id);
-      CREATE VIEW IF NOT EXISTS mcp_visible_tasks AS
-        SELECT id AS task_id,driver_agent AS agent_id,1 AS can_claim,1 AS owner
-          FROM tasks WHERE driver_agent IS NOT NULL AND status!='done'
-        UNION ALL
-        SELECT a.task_id,a.agent_id,a.can_claim AND t.driver_agent IS NULL,0
-          FROM mcp_task_access a JOIN tasks t ON a.task_id=t.id
-         WHERE t.status!='done' AND t.driver_agent IS NOT a.agent_id;
-      CREATE TRIGGER IF NOT EXISTS clear_task_access AFTER UPDATE ON tasks
-      WHEN NEW.driver_agent IS NOT OLD.driver_agent OR NEW.status='done'
-           OR NEW.project_id!=OLD.project_id OR (NEW.status='todo' AND OLD.status!='todo')
-      BEGIN DELETE FROM mcp_task_access WHERE task_id=NEW.id; END;
     ")?;
     // Previously issued configurations remain usable without keeping retrievable keys.
     let legacy = db
@@ -45,6 +34,33 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
             params![digest(&token), id],
         )?;
     }
+    Ok(())
+}
+
+/// Rebuild the old view for existing installations in the migration transaction.
+/// Preserve the owner/session for resumption, but never reactivate another
+/// agent's temporary grant by moving the task back to the board.
+pub(super) fn task_states(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "
+      DROP VIEW IF EXISTS mcp_visible_tasks;
+      DROP TRIGGER IF EXISTS clear_task_access;
+      DROP TRIGGER IF EXISTS experience_task_v1;
+      DROP TRIGGER IF EXISTS check_reset;
+      DROP TRIGGER IF EXISTS recheck_transfer;
+      CREATE VIEW mcp_visible_tasks AS
+        SELECT id AS task_id,driver_agent AS agent_id,1 AS can_claim,1 AS owner
+          FROM tasks WHERE driver_agent IS NOT NULL AND status IN ('todo','doing','review')
+        UNION ALL
+        SELECT a.task_id,a.agent_id,a.can_claim AND t.driver_agent IS NULL,0
+          FROM mcp_task_access a JOIN tasks t ON a.task_id=t.id
+         WHERE t.status IN ('todo','doing','review') AND t.driver_agent IS NOT a.agent_id;
+      CREATE TRIGGER clear_task_access AFTER UPDATE ON tasks
+      WHEN NEW.driver_agent IS NOT OLD.driver_agent OR NEW.status NOT IN ('todo','doing','review')
+           OR NEW.project_id!=OLD.project_id OR (NEW.status='todo' AND OLD.status!='todo')
+      BEGIN DELETE FROM mcp_task_access WHERE task_id=NEW.id; END;
+    ",
+    )?;
     Ok(())
 }
 
@@ -148,7 +164,7 @@ impl Store {
         match action {
             "read" | "claim" => {
                 let agent = body["agent"].as_str().context("请指定接手方")?;
-                ensure!(task.status != TaskStatus::Done, "任务已完成");
+                ensure!(task.status.is_open(), "只能向接手方授权正在跟进的任务");
                 ensure!(
                     task.driver_agent.as_deref() != Some(agent),
                     "该客户端已经认领任务"

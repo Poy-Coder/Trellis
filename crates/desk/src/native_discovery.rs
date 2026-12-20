@@ -160,7 +160,7 @@ fn legacy(d: &Value, scopes: &[Value]) -> Vec<Value> {
 fn excluded_task(d: &Value, t: &Value) -> bool {
     let local = crate::identity::auto_id(t);
     t["missing"] == true
-        || t["status"] == "hidden"
+        || matches!(text(&t["status"]), "hidden" | "shelved" | "abandoned")
         || !t["continuation"].is_null()
         || !d["local"]["flags"][&local].is_null()
         || !d["local"]["pauses"][&local].is_null()
@@ -378,7 +378,11 @@ impl Screen {
         records(ui, |ui| {
             for r in items(&log["events"]) {
                 let a = text(&r["agent"]);
-                let name = client_name(h, a);
+                let name = if a == "desktop" {
+                    "工作台"
+                } else {
+                    client_name(h, a)
+                };
                 let tool = text(&r["tool"]);
                 let word = text(&r["keyword"]);
                 let status = text(&r["outcome"]);
@@ -426,6 +430,10 @@ impl Screen {
                     "memory_search" => "搜索记忆",
                     "memory_read" => "查看记忆",
                     "request_handoff" => "请求接手",
+                    "ask_experience" => "请教经验",
+                    "read_experience" => "查看问答",
+                    "reply_experience" => "回答问题",
+                    "manage_experience" => "管理问答",
                     "get_resume_packet" => "查看接续资料",
                     "get_context" => "查看上下文",
                     _ => tool,

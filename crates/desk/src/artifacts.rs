@@ -1,4 +1,4 @@
-//! The index reads metadata only. A separate explicit comparison can check
+//! The index reads metadata only. A bounded local comparison can check
 //! verified local documents by reference. No file contents leave this module.
 use crate::records::{field, rows};
 use crate::{discovery::private, handoff, App};
@@ -16,6 +16,10 @@ use std::{
 mod check;
 #[path = "artifact_compare.rs"]
 mod compare;
+pub(crate) use compare::{comparison_options, similar_documents};
+pub(crate) fn file_pick(f: &Value) -> Value {
+    json!({"id":f["id"],"stamp":f["stamp"],"revision":f["document"]["revision"]})
+}
 #[path = "artifact_roots.rs"]
 mod roots;
 const PATH_LIMIT: usize = 2048;
@@ -627,7 +631,8 @@ impl<'a> Index<'a> {
                 .filter(|s| {
                     matches!(field(s, "agent"), "codex" | "dsh" | "myagents")
                         && !crate::records::is_task_reference(s)
-                        && !field(s, "title").starts_with("子 Agent · ")
+                        && s["child"] != true
+                        && !s["routine"].is_string()
                 })
                 .collect();
             native.sort_by_key(|s| std::cmp::Reverse(field(s, "updated_at")));
@@ -783,6 +788,17 @@ fn show_parent(path: &str) -> Result<()> {
     };
     ensure!((result.0 as isize) > 32, "无法打开文件夹");
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn replay_index(dir: &Path, data: &Value) -> Value {
+    let mut index = Index::collect(data, None);
+    if roots::add(dir, &mut index).is_err() {
+        index.partial.insert("项目目录配置");
+    }
+    let mut snapshot = index.snapshot(metadata);
+    check::enrich(&mut snapshot, data);
+    snapshot
 }
 
 impl App {

@@ -220,7 +220,6 @@ fn title(raw: &str) -> Option<String> {
 fn status(raw: &str) -> &'static str {
     match raw {
         "complete" => "done",
-        "paused" => "todo",
         "active" | "blocked" => "doing",
         other => crate::extract::checklist_status(other).unwrap_or(""),
     }

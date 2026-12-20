@@ -28,6 +28,10 @@ pub fn router(ctx: AppCtx) -> Router {
         .route("/api/health", get(health))
         .route("/api/state", get(get_state))
         .route(
+            "/api/experience",
+            post(experience).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/discovery",
             post(discovery).layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
         )
@@ -99,11 +103,15 @@ async fn health(State(ctx): State<AppCtx>) -> Json<Health> {
 struct StateOptions {
     #[serde(default)]
     capability_orders: bool,
+    #[serde(default)]
+    experience: bool,
 }
 #[derive(serde::Serialize)]
 struct StateResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     recognition: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    experience: Option<Value>,
     #[serde(flatten)]
     state: AppState,
     session_activity: Vec<Value>,
@@ -127,11 +135,27 @@ async fn get_state(
         .unzip();
     Ok(Json(StateResponse {
         recognition: ctx.store.recognition_scope().ok().flatten(),
+        experience: options
+            .experience
+            .then(|| ctx.store.desk_experience())
+            .transpose()
+            .map_err(api_error)?,
         state,
         session_activity: ctx.store.session_activity().map_err(api_error)?,
         capability_orders,
         work_orders,
     }))
+}
+
+async fn experience(
+    State(ctx): State<AppCtx>,
+    axum::Extension(desktop): axum::Extension<crate::gateway::DesktopRequest>,
+    Json(request): Json<Value>,
+) -> ApiResult<Value> {
+    ctx.store
+        .manage_experience(desktop, &request)
+        .map(Json)
+        .map_err(api_error)
 }
 
 async fn discovery(
@@ -353,7 +377,7 @@ async fn move_task(
 ) -> ApiResult<Task> {
     let task = ctx
         .store
-        .move_task(&task_id, request.status)
+        .move_checked(&task_id, request.status, request.expected)
         .map_err(api_error)?;
     Ok(Json(task))
 }

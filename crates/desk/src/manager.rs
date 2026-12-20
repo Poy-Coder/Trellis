@@ -46,7 +46,7 @@ fn tools() -> Value {
     define(
         "list_tasks",
         "查询任务、阻塞、进度与待确认请求。kind=plans 仅查客户端计划，此时不使用 status。",
-        json!({"kind":choices(&["tasks","plans"]),"status":choices(&["all","open","todo","doing","review","done","unsure","blocked","paused"])}),
+        json!({"kind":choices(&["tasks","plans"]),"status":choices(&["all","open","todo","doing","review","done","unsure","blocked","shelved","abandoned","paused"])}),
         &[],
     );
     define(
@@ -79,7 +79,7 @@ fn tools() -> Value {
         json!({}),
         &["query"],
     );
-    define("propose_task_change","仅根据用户的明确要求生成一个任务的变更预览。query 使用完整任务标题，status 值为 todo/doing/review/done，priority 为 low/medium/high/urgent，labels 为完整的新标签列表，用逗号分开。永不自动执行。",json!({"field":choices(&["status","priority","labels"]),"value":{"type":"string","maxLength":240}}),&["query","field","value"]);
+    define("propose_task_change","仅根据用户的明确要求生成一个任务的变更预览。query 使用完整任务标题，status 值为 todo/doing/review/done/shelved/abandoned。已搁置和已放弃均不属于未结工作，未活动不能推断为放弃。priority 为 low/medium/high/urgent，labels 为完整的新标签列表，用逗号分开。永不自动执行。",json!({"field":choices(&["status","priority","labels"]),"value":{"type":"string","maxLength":240}}),&["query","field","value"]);
     Value::Array(definitions)
 }
 
@@ -140,6 +140,8 @@ fn parse_calls(message: &Value) -> Result<Vec<Value>> {
     Ok(calls)
 }
 
+pub(crate) const PREVIEW_LIFETIME: Duration = Duration::from_secs(600);
+
 pub struct Turn {
     at: Instant,
     identity: String,
@@ -148,7 +150,7 @@ pub struct Turn {
 }
 impl Turn {
     pub fn active(&self) -> bool {
-        self.at.elapsed() < Duration::from_secs(600)
+        self.at.elapsed() < PREVIEW_LIFETIME
     }
     fn new(p: &Value, identity: String) -> Result<Self> {
         let q = p["question"].as_str().unwrap_or_default().trim();
@@ -225,7 +227,7 @@ impl App {
             .to_owned();
         ensure!(
             p["model"] == settings["model"] && p["identity"] == key,
-            "当前模型设置已变更，请重新打开管理助手"
+            "当前模型设置已变更，请重新打开助手设置"
         );
         ensure!(
             settings["configured"] == true,
@@ -234,7 +236,7 @@ impl App {
         let setup = p["purpose"] == "setup";
         ensure!(
             settings["trusted"] == true,
-            "请先在管理助手中确认启用此模型"
+            "请先在助手设置中确认启用此模型"
         );
         if setup {
             ensure!(

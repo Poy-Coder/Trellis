@@ -516,9 +516,7 @@ impl View {
                 };
                 let key = format!("{agent}-{id}");
                 let fields = |name: &str| changes.split(',').any(|s| s.trim() == name);
-                if fields("status")
-                    && matches!(args.status.as_deref(), Some("deleted" | "cancelled"))
-                {
+                if fields("status") && args.status.as_deref() == Some("deleted") {
                     self.tasks.remove(&key);
                     return;
                 }

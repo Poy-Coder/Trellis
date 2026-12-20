@@ -19,7 +19,7 @@ pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
     let mut result = vec![];
     let known: HashMap<_, _> = sessions
         .iter()
-        .filter(|s| s.agent == "myagents")
+        .filter(|s| s.agent == "myagents" && s.hints.routine.is_none())
         .map(|s| (s.id.as_str(), s))
         .collect();
     let Some(home) = home_dir().filter(|p| !known.is_empty() && regular_path(p, true)) else {
@@ -182,7 +182,7 @@ fn add_goals(data: &str, known: &HashMap<&str, &Session>, result: &mut Vec<Extra
         let Ok(g) = serde_json::from_str::<Target>(raw.get()) else {
             continue;
         };
-        if matches!(g.status.as_str(), "canceled" | "cancelled" | "deleted") {
+        if g.status == "deleted" {
             continue;
         }
         let Some(s) = known.get(g.session_id.as_str()) else {
@@ -566,7 +566,7 @@ fn tasks_from_calls(
                     continue;
                 };
                 let status = input.status.as_deref().unwrap_or_default();
-                if matches!(status, "deleted" | "cancelled" | "canceled") {
+                if status == "deleted" {
                     retired.insert(tasks.remove(i).title, key);
                     continue;
                 }

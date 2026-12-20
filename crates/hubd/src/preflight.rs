@@ -162,7 +162,7 @@ pub(super) fn init(c: &Connection) -> Result<()> {
  BEGIN DELETE FROM delivery_checks WHERE task=OLD.id AND (
  NEW.driver_agent IS NOT OLD.driver_agent AND NEW.driver_agent IS NOT owner OR NEW.project_id IS NOT OLD.project_id
  OR NEW.summary IS NOT OLD.summary OR NEW.title IS NOT OLD.title OR NEW.labels_json IS NOT OLD.labels_json
- OR NEW.blocked=1 OR (OLD.status='done' AND NEW.status!='done') OR (NEW.status='todo' AND OLD.status!='todo'));END;")?;
+ OR NEW.blocked=1 OR NEW.status IN ('shelved','abandoned') OR (OLD.status='done' AND NEW.status!='done') OR (NEW.status='todo' AND OLD.status!='todo'));END;")?;
     Ok(())
 }
 pub(super) fn enabled_for(c: &Connection) -> Result<bool> {

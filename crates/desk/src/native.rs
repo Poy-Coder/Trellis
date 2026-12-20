@@ -21,11 +21,19 @@ mod visual;
 use visual::*;
 #[path = "native_assistant.rs"]
 mod assistant;
+#[path = "native_attention.rs"]
+mod attention;
+#[path = "native_centers.rs"]
+mod centers;
+#[path = "native_experience.rs"]
+mod experience;
 #[cfg(test)]
 #[path = "native_interactions.rs"]
 mod interactions;
 #[path = "native_discovery.rs"]
 mod lookup;
+#[path = "native_messages.rs"]
+mod messages;
 #[path = "native_shell.rs"]
 mod shell;
 #[path = "native_sources.rs"]
@@ -136,6 +144,7 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
                 #[cfg(windows)]
                 exit: false,
                 hidden: false,
+                suspended: false,
                 #[cfg(windows)]
                 upgrade: trellis_diagnostics::UpgradeExit::listen(),
                 instance,
@@ -159,6 +168,24 @@ type Action = (&'static str, Value);
 struct Snapshot {
     data: Value,
     report: Report,
+    brief: attention::Brief,
+}
+impl Snapshot {
+    fn from_state(mut data: Value, now: i64) -> Self {
+        crate::history::project(&mut data);
+        crate::care::annotate(&mut data, now);
+        let report = follow::analyze(&data, now);
+        data["idle_days"] = work::tasks::idle_days(&data, &report, now);
+        Self::assemble(data, report)
+    }
+    fn assemble(data: Value, report: Report) -> Self {
+        let brief = attention::Brief::collect(&data, &report);
+        Self {
+            data,
+            report,
+            brief,
+        }
+    }
 }
 enum Reply {
     Appearance(egui::Theme),
@@ -204,8 +231,26 @@ fn perform(app: &App, op: &str, mut p: Value) -> Result<Reply> {
             egui::Theme::Light
         }));
     }
+    if op == "inventory" {
+        if p["rescan"] == true {
+            app.reset_scan();
+        }
+        let mut files = app.artifacts("artifacts", &json!({}))?;
+        if p["compare"] == true && !app.demo {
+            files["compared"] = crate::artifacts::similar_documents(&files);
+        }
+        let policy = if !app.demo {
+            app.command("memory-policy", json!({"action":"query"})).ok()
+        } else {
+            None
+        };
+        return Ok(Reply::Data(p, json!({"files":files,"policy":policy})));
+    }
     if op == "work-methods" {
-        p["list_models"] = json!(true);
+        p["list_models"] = json!(p["overview"] != true);
+        if let Some(args) = p.as_object_mut() {
+            args.remove("overview");
+        }
     }
     if matches!(op, "new-task" | "edit-task") {
         normalize_due(&mut p)?;
@@ -251,13 +296,10 @@ fn perform(app: &App, op: &str, mut p: Value) -> Result<Reply> {
         return Ok(Reply::Data(p, result));
     }
     Ok(match op {
-        "state" => {
-            let report = follow::analyze(&result, chrono::Utc::now().timestamp_millis());
-            Reply::Snapshot(Arc::new(Snapshot {
-                data: result,
-                report,
-            }))
-        }
+        "state" => Reply::Snapshot(Arc::new(Snapshot::from_state(
+            result,
+            chrono::Utc::now().timestamp_millis(),
+        ))),
         _ if dispatch && app.demo => Reply::Message("演示工单已保存".into()),
         _ if dispatch
             && (result["order"]["status"] != "todo"
@@ -276,6 +318,10 @@ fn perform(app: &App, op: &str, mut p: Value) -> Result<Reply> {
                 .context("工单缺少编号")?
                 .into(),
         ),
+        "experience" if result["prompt"].is_string() => {
+            // The reminder belongs to this unread card, never a persistent global notice.
+            Reply::Copy(text(&result["prompt"]).to_owned(), String::new())
+        }
         "capability-copy" => Reply::Copy(
             result["prompt"].as_str().context("暂无交接内容")?.into(),
             "已请求复制工单".into(),
@@ -295,8 +341,33 @@ fn perform(app: &App, op: &str, mut p: Value) -> Result<Reply> {
                 })
                 .to_owned(),
         ),
+        "move" | "classify" if text(&result["message"]).is_empty() => {
+            let state = text(&p[if op == "move" { "status" } else { "state" }]);
+            Reply::Message(if state.is_empty() {
+                "已恢复自动判断".into()
+            } else {
+                format!("任务状态已更新为「{}」", label(state))
+            })
+        }
+        "manager-cancel" => Reply::Message("已取消本轮请求".into()),
         "agent-register" => Reply::Message("已注册。请在该 Agent 下复制私密配置。".into()),
         "agent-setup" => setup_reply(result)?,
+        "attention" => Reply::Message(
+            match text(&p["action"]) {
+                "restore" => "已恢复提醒",
+                "later" => "已收起这条提醒，24 小时后恢复",
+                _ => "",
+            }
+            .into(),
+        ),
+        "review-interval" => Reply::Message(if p["seconds"] == 0 {
+            "定期复盘已暂停".into()
+        } else {
+            format!(
+                "已设置为每 {} 分钟复盘一次",
+                p["seconds"].as_u64().unwrap_or_default() / 60
+            )
+        }),
         "source-remove" => Reply::Message("已移除映射，原文件已保留".into()),
         _ => Reply::Message(result["message"].as_str().unwrap_or("已保存").into()),
     })
@@ -335,6 +406,7 @@ struct Desk {
     #[cfg(windows)]
     exit: bool,
     hidden: bool,
+    suspended: bool,
     #[cfg(windows)]
     upgrade: trellis_diagnostics::UpgradeExit,
     instance: lifecycle::Instance,
@@ -354,7 +426,7 @@ impl Desk {
     fn request(&mut self, action: Action) {
         self.busy = self.send.send(action).is_ok();
         if !self.busy {
-            self.screen.notice = "后台已退出，请重新启动".into()
+            self.screen.messages.error("后台已退出，请重新启动")
         }
     }
 }
@@ -422,6 +494,7 @@ impl eframe::App for Desk {
             match result {
                 Ok(Reply::DisplayName(name)) => {
                     self.screen.display_name = name;
+                    self.screen.messages.success("显示名称已更新");
                     self.screen.tools.form = None;
                 }
                 Ok(Reply::Appearance(theme)) => {
@@ -430,14 +503,16 @@ impl eframe::App for Desk {
                 }
                 Ok(Reply::Data(p, v)) => {
                     self.screen.display(op, p, v);
-                    if op == "work-methods" && self.screen.missing_method_tasks() {
+                    if op == "work-methods"
+                        && (self.screen.route.page == LEARN || self.screen.missing_method_tasks())
+                    {
                         self.request(("state", json!({})));
                     }
                 }
                 Ok(Reply::Snapshot(snapshot)) => {
                     self.screen.snapshot = snapshot;
                     self.screen.refreshed = chrono::Local::now().format("%H:%M:%S").to_string();
-                    self.screen.problem.clear();
+                    self.screen.messages.sync("");
                     if self.screen.route.page == 13 {
                         self.request(lookup::refresh());
                     }
@@ -445,16 +520,19 @@ impl eframe::App for Desk {
                 Ok(Reply::Ticket(prompt, id)) => {
                     self.screen.tools.form = None;
                     ctx.copy_text(prompt);
-                    self.screen.notice.clear();
+                    self.screen.messages.success("工单已复制");
                     self.request(("capability-open", json!({"id":id})));
                 }
                 Ok(Reply::Copy(prompt, msg)) => {
                     ctx.copy_text(prompt);
                     self.screen.tools.form = None;
-                    self.screen.notice = msg
+                    self.screen.messages.success(msg);
+                    if op == "experience" {
+                        self.request(("state", json!({})));
+                    }
                 }
                 Ok(Reply::Message(msg)) => {
-                    self.screen.notice = msg;
+                    self.screen.messages.success(msg);
                     self.screen.tools.form = None;
                     if op == "mcp-access" {
                         self.screen.tools.current_task.clear();
@@ -475,13 +553,22 @@ impl eframe::App for Desk {
                         self.screen.agent_name.clear();
                         self.screen.route.query.clear();
                     }
-                    self.request(("state", json!({})));
+                    if op == "artifact-keep" && matches!(self.screen.route.page, 7 | CLEAN) {
+                        self.request(self.screen.page_read().unwrap());
+                    } else {
+                        self.request(("state", json!({})));
+                    }
                 }
-                Err(e) if op == "state" => self.screen.problem = e,
+                Err(e) if op == "state" => self.screen.messages.sync(&e),
                 Err(e) => self.screen.failed(op, e),
             }
         }
-        if !self.busy && Instant::now() >= self.refresh {
+        let suspended = self.hidden || ctx.input(|i| i.viewport().minimized == Some(true));
+        if (show || self.suspended) && !suspended {
+            self.refresh = Instant::now();
+        }
+        self.suspended = suspended;
+        if !suspended && !self.busy && Instant::now() >= self.refresh {
             self.request(self.screen.refresh(false))
         }
         ctx.request_repaint_after(Duration::from_millis(650));
@@ -493,14 +580,13 @@ impl eframe::App for Desk {
     }
 }
 fn label(s: &str) -> &str {
+    if let Some(state) = hub_core::TaskStatus::canonical(s) {
+        return state.label();
+    }
     match s {
-        "todo" => "待办",
         "ready" => "已启用",
         "inactive" => "未启用",
         "active" => "执行中",
-        "doing" => "进行中",
-        "review" => "待验收",
-        "done" => "已完成",
         "hidden" => "已隐藏",
         "paused" => "已暂存",
         "blocked" => "已阻塞",
@@ -510,6 +596,7 @@ fn label(s: &str) -> &str {
         "cancelled" => "已取消",
         "unknown" => "状态未知",
         "unsure" => "待确认",
+        "quiet" => "30 天未更新",
         "backup" => "备份与恢复",
         "real" => "真实任务验证范围",
         "format" => "原有格式",
@@ -643,6 +730,8 @@ struct Route {
     docs_tab: usize,
     orders_tab: usize,
     show_children: bool,
+    routine_group: Option<(String, String)>,
+    forward_group: Option<(String, String)>,
     list_mode: bool,
     limit: usize,
 }
@@ -655,17 +744,29 @@ struct Screen {
     display_name: String,
     assistant: assistant::Assistant,
     refreshed: String,
-    show_queue: bool,
     show_alerts: bool,
     choice: usize,
-    notice: String,
-    problem: String,
+    messages: messages::Messages,
     tools: work::Tools,
     agent_name: String,
     confirm: Option<(String, Action)>,
     prompt: Option<dialog::Pending>,
 }
-const PAGES: [&str; 14] = [
+const LEARN: usize = 14;
+const CLEAN: usize = 15;
+fn review_policy(d: &Value) -> &'static str {
+    if d["hub"]["server"]["demo"] == true {
+        return "示例数据";
+    }
+    let period = d["local"]["review_interval"]
+        .as_u64()
+        .unwrap_or(crate::review::DEFAULT_INTERVAL);
+    crate::review::POLICIES
+        .iter()
+        .find(|(v, _)| *v == period)
+        .map_or("已暂停", |p| p.1)
+}
+const PAGES: [&str; 16] = [
     "工作总览",
     "任务看板",
     "全部会话",
@@ -677,9 +778,11 @@ const PAGES: [&str; 14] = [
     "工作方法",
     "能力管理",
     "文件映射",
-    "管理助手",
+    "助手设置",
     "历史复盘",
     "查询足迹",
+    "积累",
+    "清理",
 ];
 impl Screen {
     fn open_task(&mut self, id: &str, send: &mut Option<Action>) {
@@ -712,7 +815,8 @@ impl Screen {
             Some(origin) if origin.page == 0 => "返回工作总览",
             Some(origin) if origin.session_focus.is_some() => "返回会话详情",
             Some(origin) if !origin.task_focus.is_empty() => "返回任务详情",
-            Some(origin) if origin.page == 11 => "返回管理助手",
+            Some(origin) if origin.page == 11 => "返回助手设置",
+            Some(origin) if origin.forward_group.is_some() => "返回转发记录",
             Some(origin) if origin.page == 2 => "返回会话列表",
             Some(origin) if origin.page == 1 && origin.list_mode => "返回任务列表",
             Some(origin) if origin.page == 1 => "返回任务看板",
@@ -741,10 +845,12 @@ impl Screen {
         self.trail.clear();
         self.route.task_focus.clear();
         self.route.session_focus = None;
+        self.route.forward_group = None;
     }
     fn visit(&mut self, page: usize, send: &mut Option<Action>) {
         self.route.page = page;
         self.route.session_tab = 0;
+        self.route.routine_group = None;
         self.route.source_filter.clear();
         self.clear_details();
         self.route.query.clear();
@@ -756,7 +862,8 @@ impl Screen {
     }
     fn page_read(&self) -> Option<Action> {
         match self.route.page {
-            8 => Some(self.refresh(false)),
+            8 | LEARN => Some(self.refresh(false)),
+            7 | CLEAN => Some(("inventory", json!({"compare":self.route.page==CLEAN}))),
             11 if self.snapshot.data["hub"]["server"]["demo"] == false => {
                 Some(("manager-info", json!({})))
             }
@@ -765,8 +872,18 @@ impl Screen {
         }
     }
     fn refresh(&self, rescan: bool) -> Action {
-        if self.route.page == 8 {
-            ("work-methods", json!({"action":"view"}))
+        if rescan && matches!(self.route.page, 7 | CLEAN) {
+            return (
+                "inventory",
+                json!({"compare":self.route.page==CLEAN,"rescan":true}),
+            );
+        }
+        if matches!(self.route.page, 8 | LEARN) {
+            if self.route.page == LEARN {
+                ("work-methods", json!({"action":"view","overview":true}))
+            } else {
+                ("work-methods", json!({"action":"view"}))
+            }
         } else {
             ("state", json!({"rescan":rescan}))
         }
@@ -776,7 +893,11 @@ impl Screen {
         let d = &snapshot.data;
         let h = &d["hub"];
         let mut send = None;
+        if !busy {
+            self.expire_preview(Instant::now());
+        }
         self.shell(ui, d, busy, &mut send);
+        let mut message_top = 12.;
         let margin = shell::gutter(ui.available_width()).min(120.) as i8;
         egui::CentralPanel::default()
             .frame(
@@ -794,18 +915,9 @@ impl Screen {
                     startup(ui);
                     return;
                 }
-                self.heading(ui);
-                if !self.problem.is_empty() {
-                    ui.colored_label(colors(ui).warn, &self.problem);
-                }
-                if !self.notice.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.small_button("关闭提示").clicked() {
-                            self.notice.clear()
-                        }
-                        ui.colored_label(colors(ui).success, &self.notice);
-                    });
-                }
+                self.heading(ui, &mut send);
+                message_top = ui.cursor().top() - ui.ctx().content_rect().top();
+                self.assistant_peek(ui);
                 self.toolbar(ui, d, &mut send);
                 let q = self.route.query.trim().to_lowercase();
                 let mut count = 0usize;
@@ -816,7 +928,11 @@ impl Screen {
                         &self.route.page,
                         &q,
                         &self.route.source_filter,
-                        self.route.session_tab,
+                        (
+                            self.route.session_tab,
+                            &self.route.routine_group,
+                            &self.route.forward_group,
+                        ),
                         self.route.docs_tab,
                         self.route.orders_tab,
                         &self.route.task_focus,
@@ -845,8 +961,13 @@ impl Screen {
                                 self.sessions(ui, &snapshot, &q, &mut fits, &mut send);
                             }
                             0 => self.pulse(ui, &snapshot, &mut send),
+                            LEARN => self.accumulation(ui, &snapshot, &q, &mut send),
+                            CLEAN => self.cleanup(ui, &snapshot, &q, &mut send),
                             1 => self.tasks(ui, d, &q, &mut fits, &mut send),
                             2 => self.sessions(ui, &snapshot, &q, &mut fits, &mut send),
+                            3 if self.route.orders_tab == 3 => {
+                                self.experience(ui, h, &q, &mut fits, &mut send);
+                            }
                             3 => self.orders(ui, d, &q, &mut fits, &mut send),
                             4 => self.docs(ui, d, &q, &mut fits, &mut send),
                             5 => self.sources(ui, d, &q, &mut fits, &mut send),
@@ -898,6 +1019,7 @@ impl Screen {
                     "mcp-access" | "release" => ("变更授权", Glyph::Link, "确认变更"),
                     "source-remove" => ("移除映射", Glyph::Map, "确认移除"),
                     "work-methods" if sharing => ("分享前核对", Glyph::Send, "确认分享"),
+                    "experience" => experience::dialog(&a.1),
                     _ => ("确认操作", Glyph::Alert, "确认"),
                 };
                 close = dialog_header(ui, title, Mark::Symbol(symbol));
@@ -999,6 +1121,14 @@ impl Screen {
                 self.tools.history = None
             }
         }
+        if self.modal_free() && self.assistant.open {
+            self.assistant_drawer(ui.ctx(), busy, &mut send);
+        }
+        self.messages.show(
+            ui.ctx(),
+            if self.modal_free() { message_top } else { 12. },
+            self.assistant.open && self.modal_free(),
+        );
         self.ready_action(send, busy)
     }
     // Page changes are immediate during a refresh. Only the current page's
@@ -1087,8 +1217,17 @@ impl Screen {
             let name = text(&doc["title"]);
             let body = crate::inbox::memory_body(doc);
             let source = text(&doc["source_id"]);
-            (match_query(q, &[name, &body, source, client_name(h, source)]))
-                .then_some((doc, kind, body))
+            (match_query(
+                q,
+                &[
+                    name,
+                    &body,
+                    source,
+                    text(&doc["rel_path"]),
+                    client_name(h, source),
+                ],
+            ))
+            .then_some((doc, kind, body))
         })
     }
     fn docs(
@@ -1155,7 +1294,7 @@ impl Screen {
                             ui.add(egui::Label::new(body.as_ref()).wrap().selectable(true));
                             ui.horizontal_wrapped(|ui| {
                                 if link_button(ui, "复制正文") {
-                                    ui.ctx().copy_text(body.into_owned());
+                                    self.messages.copy(ui, body.into_owned());
                                 }
                                 self.document_actions(ui, d, doc, send);
                             });
@@ -1178,7 +1317,7 @@ impl Screen {
             self.visit(3, &mut None);
         } else {
             self.confirm=Some((format!("派回 {agent} 核对「{}」。只查已有交付和未结项，暂停发布。新工单将复制到剪贴板，唤醒前另行确认。",text(&t["title"])),
-                ("work-dispatch",json!({"id":id,"title":t["title"],"at":t.get("updated_at").unwrap_or(&t["day"]),"hold":true,"conflict":t["conflict"]==true,"request_id":uuid::Uuid::new_v4().simple().to_string(),"expires":chrono::Utc::now().timestamp()+900}))));
+                ("work-dispatch",json!({"id":id,"title":t["title"],"at":if t["reviewed_item"]==true{&t["day"]}else{t.get("updated_at").unwrap_or(&t["day"])},"hold":true,"conflict":t["conflict"]==true,"request_id":uuid::Uuid::new_v4().simple().to_string(),"expires":chrono::Utc::now().timestamp()+900}))));
         }
     }
     fn dispatch(&mut self, ui: &mut Ui, t: &Value, agent: &str, h: &Value) {
@@ -1197,17 +1336,37 @@ impl Screen {
 
     fn pulse(&mut self, ui: &mut Ui, snapshot: &Snapshot, send: &mut Option<Action>) {
         let now = chrono::Utc::now().timestamp_millis();
+        if !self.focus_tasks(ui, snapshot, send) && snapshot.data["hub"].is_object() {
+            card(ui, |ui| {
+                title(ui, "暂无待跟进事项");
+                ui.horizontal(|ui| {
+                    if ui.button("查看会话").clicked() {
+                        self.visit(2, send)
+                    }
+                    if ui.button("接入来源").clicked() {
+                        self.visit(5, send)
+                    }
+                    if action(ui, "新建任务") {
+                        self.create(&snapshot.data["hub"], Value::Null)
+                    }
+                });
+            });
+        }
+        ui.add_space(8.);
+        ui.collapsing("后台核对与近期活动", |ui| {
+            self.activity(ui, snapshot, send);
+            self.check_details(ui, snapshot, send, now);
+        });
+    }
+    fn check_details(
+        &mut self,
+        ui: &mut Ui,
+        snapshot: &Snapshot,
+        send: &mut Option<Action>,
+        now: i64,
+    ) {
         let sessions = items(&snapshot.data["sessions"]);
         let report = &snapshot.report;
-        let pending = items(&snapshot.data["discovery"]["pending"]).len();
-        if pending > 0
-            && ui
-                .button(format!("有 {pending} 个 Agent 申请接手工作 · 查看申请"))
-                .clicked()
-        {
-            self.open_audit(send);
-        }
-        let focus = self.focus_tasks(ui, snapshot, send);
         let closed: usize = report.groups.iter().map(|g| g.closed).sum();
         let open: usize = report.groups.iter().map(|g| g.open).sum();
         if !report.groups.is_empty() {
@@ -1262,7 +1421,7 @@ impl Screen {
                 ui.strong(gaps.join(" · "));
                 ui.horizontal(|ui|{
                     if ui.button("复制核对要求").clicked(){
-                        ui.ctx().copy_text(format!("请只核对本会话 {} 开始的{}。{}。对照后续记录和实际交付，仅提出仍需取舍的事项。不重复执行、不扩大授权、不代为验收。",time(r.start),kind,gaps.join("，")));
+                        self.messages.copy(ui,format!("请只核对本会话 {} 开始的{}。{}。对照后续记录和实际交付，仅提出仍需取舍的事项。不重复执行、不扩大授权、不代为验收。",time(r.start),kind,gaps.join("，")));
                     }
                     if snapshot.data["hub"]["server"]["demo"]!=true && ui.button("打开原端").clicked(){*send=Some(("navigate",json!({"agent":s["agent"],"session":s["id"]})))}
                 });
@@ -1293,7 +1452,7 @@ impl Screen {
                     g.open, g.blocked, g.closed
                 ));
                 ui.horizontal(|ui|{
-                    if ui.button("复制核对要求").clicked(){ui.ctx().copy_text(format!("请对照 {} 更新的清单，只查未结的 {} 项，优先核对 {} 项阻塞。对照交付物和后续记录，仅列剩余差异及依据。不要代为执行或验收。",time(g.updated),g.open,g.blocked))}
+                    if ui.button("复制核对要求").clicked(){self.messages.copy(ui,format!("请对照 {} 更新的清单，只查未结的 {} 项，优先核对 {} 项阻塞。对照交付物和后续记录，仅列剩余差异及依据。不要代为执行或验收。",time(g.updated),g.open,g.blocked))}
                     if ui.button("查看会话").clicked(){self.open_session(text(&s["agent"]),text(&s["id"]),send)}
                 });
             });
@@ -1319,21 +1478,6 @@ impl Screen {
         if recent.peek().is_some() {
             ui.add_space(12.);
             ui.heading("近期核验与可复用经验");
-        } else if !focus && alerts == 0 && pending == 0 && snapshot.data["hub"].is_object() {
-            card(ui, |ui| {
-                title(ui, "暂无待跟进事项");
-                ui.horizontal(|ui| {
-                    if ui.button("查看会话").clicked() {
-                        self.visit(2, send)
-                    }
-                    if ui.button("接入来源").clicked() {
-                        self.visit(5, send)
-                    }
-                    if action(ui, "新建任务") {
-                        self.create(&snapshot.data["hub"], Value::Null)
-                    }
-                });
-            });
         }
         for r in recent {
             card(ui, |ui| {
@@ -1363,7 +1507,7 @@ impl Screen {
                     );
                     ui.label(&message);
                     if ui.button("复制核验要求").clicked() {
-                        ui.ctx().copy_text(message)
+                        self.messages.copy(ui, message)
                     }
                 }
             });

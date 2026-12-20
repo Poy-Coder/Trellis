@@ -26,14 +26,26 @@ impl Screen {
         s: &Snapshot,
         send: &mut Option<Action>,
     ) -> bool {
-        let tasks = priorities(&s.data);
+        let now = chrono::Utc::now().timestamp_millis();
+        let needs = s.brief.needs.iter().filter(|n| !n.paused(now));
+        let active = needs
+            .clone()
+            .filter_map(|n| n.task_id())
+            .collect::<std::collections::HashSet<_>>();
+        let mut tasks = priorities(&s.data);
+        tasks.retain(|t| {
+            !matches!(t.state(), "blocked" | "review" | "unsure") || active.contains(t.id.as_ref())
+        });
         let upcoming = tasks.get(self.choice % tasks.len().max(1));
         let mut shown: Vec<_> = recent(s, self.route.home_tab).take(6).collect();
-        let fallback = shown.first().map(|row| &s.data["sessions"][row.index]);
-        let inbox = items(&s.data["hub"]["inbox"])
-            .iter()
-            .any(|e| e["status"] == "pending");
-        if upcoming.is_none() && s.report.sessions.is_empty() && !inbox {
+        let fallback = shown
+            .first()
+            .filter(|row| row.forwards.is_none())
+            .map(|row| &s.data["sessions"][row.index]);
+        if upcoming.is_none()
+            && !s.report.sessions.iter().any(|r| !r.routine)
+            && needs.clone().next().is_none()
+        {
             return false;
         }
         let width = ui.available_width();
@@ -51,6 +63,7 @@ impl Screen {
                 let lead = match t.state() {
                     "blocked" => "等你决定",
                     "review" => "等你验收",
+                    "unsure" => "等你确认",
                     "todo" => "待开始",
                     _ => "继续工作",
                 };
@@ -179,16 +192,9 @@ impl Screen {
             }
             ui.add_space(if dense { 4. } else { 10. });
         }
-        let pending = tasks.iter().filter(|t| {
-            matches!(t.state(), "blocked" | "review") && !upcoming.is_some_and(|a| a.id == t.id)
-        });
-        let mut queue: Vec<_> = pending.map(Pending::Task).collect();
-        queue.extend(
-            items(&s.data["hub"]["inbox"])
-                .iter()
-                .filter(|e| e["status"] == "pending")
-                .map(Pending::Inbox),
-        );
+        let queue = needs
+            .filter(|n| !upcoming.is_some_and(|t| n.task_id() == Some(t.id.as_ref())))
+            .collect::<Vec<_>>();
         let counts = if queue.is_empty() {
             state_totals(self.route.tasks(&s.data, ""))
         } else {
@@ -200,12 +206,12 @@ impl Screen {
         } else {
             (width, 0.)
         };
-        if upcoming.is_none() && self.route.home_tab == 0 && shown.len() > 1 {
+        if upcoming.is_none() && fallback.is_some() && self.route.home_tab == 0 && shown.len() > 1 {
             shown.remove(0);
         }
         shown.truncate(5);
         let main_height = 110. + (shown.len().max(1) as f32 * 74.).max(148.);
-        let queue_limit = self.queue_limit(queue.len());
+        let queue_limit = queue.len().min(5);
         let extra = queue.len() > 5;
         let right_height = if queue.is_empty() {
             66. + counts.len() as f32 * 36.
@@ -234,9 +240,9 @@ impl Screen {
         if !counts.is_empty() {
             self.progress_panel(ui, aside, &counts, send);
         } else if !queue.is_empty() {
-            self.inbox_panel(ui, aside, &queue, &s.data, send);
+            let has_featured = upcoming.is_some_and(|t| active.contains(t.id.as_ref()));
+            self.inbox_panel(ui, aside, &queue, &s.data, has_featured, send);
         }
-        self.activity(ui, s, send);
         true
     }
 
@@ -309,36 +315,39 @@ impl Screen {
         }
     }
 
-    fn queue_limit(&self, count: usize) -> usize {
-        if self.show_queue {
-            count
-        } else {
-            count.min(5)
-        }
-    }
     fn inbox_panel(
         &mut self,
         ui: &Ui,
         r: Rect,
-        items: &[Pending<'_>],
+        items: &[&attention::Need],
         d: &Value,
+        has_featured: bool,
         send: &mut Option<Action>,
     ) {
         surface(ui, r, 15, false);
         let head = Rect::from_min_size(r.min, vec2(r.width(), 59.));
-        group_header(ui, head, "待处理", items.len());
+        group_header(
+            ui,
+            head,
+            if has_featured {
+                "其他待处理"
+            } else {
+                "待处理"
+            },
+            items.iter().map(|n| n.count).sum(),
+        );
         if arrow(
             ui,
             Rect::from_center_size(head.right_center() - vec2(32., 0.), vec2(28., 28.)),
             "inbox",
-            "项目与收件箱",
+            "查看全部待处理",
             Glyph::Arrow,
         )
         .clicked()
         {
-            self.visit(6, send);
+            self.assistant.open_needs();
         }
-        for (i, item) in items.iter().take(self.queue_limit(items.len())).enumerate() {
+        for (i, item) in items.iter().take(5).enumerate() {
             let area = Rect::from_min_size(
                 head.left_bottom() + vec2(11., 75. * i as f32),
                 vec2(r.width() - 22., 75.),
@@ -353,35 +362,11 @@ impl Screen {
                     area.right_top() - vec2(10., 0.),
                 );
             }
-            let (title, agent, time, state, caption, glyph) = match item {
-                Pending::Task(t) => (
-                    t.title(),
-                    t.agent_name(&d["hub"]),
-                    &t.raw["updated_at"],
-                    t.state(),
-                    label(t.state()),
-                    if t.state() == "blocked" {
-                        Glyph::Alert
-                    } else {
-                        Glyph::Tasks
-                    },
-                ),
-                Pending::Inbox(v) => {
-                    let (caption, icon) = match text(&v["kind"]) {
-                        "memory" => ("记忆建议", Glyph::Files),
-                        "progress" => ("进度建议", Glyph::Check),
-                        _ => ("任务建议", Glyph::Clock),
-                    };
-                    (
-                        text(&v["title"]),
-                        client_name(&d["hub"], text(&v["agent_id"])),
-                        &v["created_at"],
-                        "doing",
-                        caption,
-                        icon,
-                    )
-                }
-            };
+            let title = &item.title;
+            let agent = client_name(&d["hub"], &item.agent);
+            let state = item.state;
+            let caption = item.label;
+            let glyph = item.glyph();
             let res = hit(ui, area, ("queued", i), title);
             if res.hovered() {
                 ui.painter().rect_filled(area, 8, colors(ui).hover);
@@ -402,7 +387,14 @@ impl Screen {
             );
             at(ui, start + vec2(0., 11.), caption, regular(12.), fg);
             let label_width = caption.chars().count() as f32 * 12. + 5.;
-            let desc = [agent, &ago(time)]
+            let note = if item.count > 1 {
+                format!("{} 项", item.count)
+            } else if item.when > 0 {
+                time(item.when)
+            } else {
+                String::new()
+            };
+            let desc = [agent, &note]
                 .into_iter()
                 .filter(|v| !v.is_empty())
                 .collect::<Vec<_>>()
@@ -425,13 +417,7 @@ impl Screen {
                 colors(ui).soft,
             );
             if res.clicked() {
-                match item {
-                    Pending::Task(t) => self.open_task(&t.id, send),
-                    Pending::Inbox(_) => {
-                        self.visit(6, send);
-                        self.route.query = title.to_string();
-                    }
-                }
+                item.open(self, send);
             }
         }
         if items.len() > 5
@@ -439,15 +425,11 @@ impl Screen {
                 ui,
                 Rect::from_center_size(r.center_bottom() - vec2(0., 22.), vec2(122., 32.)),
                 "queue-size",
-                if self.show_queue {
-                    "收起"
-                } else {
-                    "展开更多"
-                },
+                "查看全部",
                 None,
             )
         {
-            self.show_queue = !self.show_queue;
+            self.assistant.open_needs();
         }
     }
     fn progress_panel(
@@ -503,7 +485,12 @@ impl Screen {
             }
         }
     }
-    fn activity(&mut self, ui: &mut Ui, s: &Snapshot, send: &mut Option<Action>) {
+    pub(in crate::window) fn activity(
+        &mut self,
+        ui: &mut Ui,
+        s: &Snapshot,
+        send: &mut Option<Action>,
+    ) {
         let d = &s.data;
         let h = &d["hub"];
         let rows = &s.report.week;
@@ -577,9 +564,4 @@ impl Screen {
             }
         }
     }
-}
-
-enum Pending<'a> {
-    Task(&'a Task<'a>),
-    Inbox(&'a Value),
 }

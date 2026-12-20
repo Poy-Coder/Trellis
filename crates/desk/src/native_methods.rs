@@ -128,7 +128,7 @@ impl Screen {
                 && current(view, text(&p["id"]), text(&p["version"])).is_none()
             {
                 self.confirm = None;
-                self.notice = "记录已变化，请重新核对。".into();
+                self.messages.info("记录已变化，请重新核对。");
             }
         }
     }
@@ -419,12 +419,15 @@ impl Screen {
                         }
                     }
                     if ui.button("复制步骤与核验要求").clicked() {
-                        ui.ctx().copy_text(format!(
-                            "{}\n{}\n{}",
-                            text(&r["steps"]),
-                            text(&r["verify"]),
-                            text(&r["avoid"])
-                        ))
+                        self.messages.copy(
+                            ui,
+                            format!(
+                                "{}\n{}\n{}",
+                                text(&r["steps"]),
+                                text(&r["verify"]),
+                                text(&r["avoid"])
+                            ),
+                        )
                     }
                     if !items(&m["samples"]).is_empty() {
                         ui.collapsing("试用记录", |ui| evidence(ui, m, h));
@@ -540,7 +543,7 @@ mod tests {
         let mut s = Screen::default();
         s.edit(recipe(&Value::Null, None));
         s.failed("work-methods", "重复".into());
-        assert!(s.notice.is_empty());
+        assert!(s.messages.is_empty());
         let f = s.tools.form.as_mut().unwrap();
         assert_eq!(f.error(), Some("重复"));
         f.p["recipe"]["keyword"] = json!("新词");

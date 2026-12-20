@@ -105,6 +105,7 @@ impl Screen {
             1 => [("待验收", Tasks("review")), ("看阻塞", Tasks("blocked"))],
             2 if self.route.session_tab != 0 => [("全部会话", Sessions(0)), ("接着上次", Recent)],
             2 => [("执行中", Sessions(1)), ("已关注", Sessions(3))],
+            3 if self.route.orders_tab != 3 => [("经验问答", Orders(3)), ("已结束", Orders(2))],
             3 => [("进行中的工单", Orders(1)), ("已结束", Orders(2))],
             4 => [("我的笔记", Documents(1)), ("规则文件", Documents(2))],
             5 => [("全部会话", Sessions(0)), ("文件映射", Page(10))],
@@ -115,6 +116,8 @@ impl Screen {
             10 => [("接入来源", Page(5)), ("查询足迹", Page(13))],
             11 => [("待我验收", Tasks("review")), ("接着上次", Recent)],
             12 => [("工作方法", Page(8)), ("已完成", Tasks("done"))],
+            LEARN => [("工作方法", Page(8)), ("技能与插件", Page(9))],
+            CLEAN => [("全部交付物", Page(7)), ("派单记录", Page(3))],
             _ => [("记忆与规则", Page(4)), ("接入来源", Page(5))],
         }
     }
@@ -153,9 +156,30 @@ impl Screen {
             "待办" | "待办任务" => Tasks("todo"),
             "进行中" | "进行中的任务" => Tasks("doing"),
             "已完成" | "已完成的任务" => Tasks("done"),
+            "已搁置" | "搁置" | "搁置的任务" | "已搁置的任务" | "已暂存" => {
+                Tasks("shelved")
+            }
+            "已放弃" | "放弃的任务" | "已放弃的任务" => Tasks("abandoned"),
+            "久未推进" | "很久没动的任务" | "30天未更新" | "30 天未更新" => {
+                Tasks("quiet")
+            }
             "全部任务" | "看板" | "任务" => Tasks(""),
+            "工作" | "当前工作" | "需要我处理" => Page(0),
+            "积累" | "经验" | "可复用" | "已有经验" => Page(LEARN),
+            "清理"
+            | "清理建议"
+            | "可以清理什么"
+            | "哪些文件可以清理"
+            | "过时的记忆"
+            | "清理重复文件" => Page(CLEAN),
+            "技能" | "插件" | "技能与插件" => Page(9),
+            "自动运行" | "自动化" | "自动心跳" | "定时任务" | "自动检查" => {
+                Sessions(4)
+            }
+            "待回复" | "哪些会话需要我回复" => Sessions(5),
             "项目" | "收件箱" | "待处理建议" => Page(6),
             "全部会话" | "最近会话" | "会话" => Sessions(0),
+            "经验问答" | "工作问答" | "待授权的问答" | "谁在请教" => Orders(3),
             "进行中的工单" | "未完成的工单" => Orders(1),
             "已结束的工单" | "已完成的工单" => Orders(2),
             "执行中的会话" | "执行中" => Sessions(1),
@@ -202,9 +226,11 @@ impl Screen {
                     name.trim_start_matches([' ', ':', '：']),
                 );
                 self.assistant.peek = false;
+                self.assistant.hide();
                 return;
             }
         }
+        let before = self.route.clone();
         let mut jump = self.intent(question);
         if let Search(None, _) = jump {
             if let Some((target, action)) = named_query(d, subject(input)) {
@@ -212,7 +238,7 @@ impl Screen {
                 self.apply_target(target, action, send);
             }
         }
-        self.follow_local(question, jump, send)
+        self.run_local(question, jump, before, send)
     }
     pub(super) fn follow_local(
         &mut self,
@@ -220,9 +246,25 @@ impl Screen {
         jump: View<'_>,
         send: &mut Option<Action>,
     ) {
+        self.run_local(question, jump, self.route.clone(), send);
+    }
+    fn run_local(
+        &mut self,
+        question: &str,
+        jump: View<'_>,
+        before: Route,
+        send: &mut Option<Action>,
+    ) {
         let answer = self.local_result(jump, send);
         self.assistant
             .push(question, &answer, "本机", Some(self.route.clone()));
+        if self.assistant.open {
+            if self.route == before {
+                self.assistant.open_chat(false);
+            } else {
+                self.assistant.hide();
+            }
+        }
     }
     fn apply_target(&mut self, target: Target<'_>, jump: View<'_>, send: &mut Option<Action>) {
         match target {
@@ -301,6 +343,32 @@ impl Screen {
                         .filter(|e| e["status"] == "pending")
                         .count();
                     format!("收件箱有 {n} 条建议待处理。")
+                } else if page == CLEAN {
+                    let issues = items(&d["capabilities"]["items"])
+                        .iter()
+                        .filter(|e| {
+                            !matches!(text(&e["care"]["kind"]), "" | "listed")
+                                && e["care"]["muted"] != true
+                        })
+                        .count();
+                    let docs = crate::memory_checks::SOURCES
+                        .iter()
+                        .flat_map(|p| items(d.pointer(p).unwrap_or(&Value::Null)))
+                        .filter(|v| v["care"].is_object() && v["care"]["muted"] != true)
+                        .count();
+                    format!("发现 {docs} 条记忆或规则提示，{issues} 项能力需核查。文件按来源盘点，只展示建议。")
+                } else if page == LEARN {
+                    let proven = items(&d["capabilities"]["items"])
+                        .iter()
+                        .filter(|e| e["care"]["reusable"] == true)
+                        .count();
+                    let checks = snapshot
+                        .report
+                        .rounds
+                        .iter()
+                        .filter(|r| r.evidenced_checks())
+                        .count();
+                    format!("找到 {checks} 条带明确检查结果的原端回报，{proven} 项能力有可对应的成功记录。")
                 } else {
                     format!("已打开{}。", PAGES[page])
                 }
@@ -323,12 +391,33 @@ impl Screen {
                 }
                 self.clear_details();
                 self.route.session_tab = tab;
+                self.route.routine_group = None;
                 self.route.limit = 0;
                 let q = self.route.query.trim().to_lowercase();
                 let n = self.route.sessions(&snapshot, &q).count();
+                if tab == 4 && q.is_empty() {
+                    let groups = &snapshot.report.routines;
+                    let count = groups
+                        .iter()
+                        .filter(|g| {
+                            self.route.source_filter.is_empty()
+                                || self.route.source_filter == g.agent
+                        })
+                        .count();
+                    return format!(
+                        "自动运行 {n} 次，归为 {count} 组。需回复的记录仍在日常会话中。"
+                    );
+                }
                 format!(
                     "{}会话 {n} 个。",
-                    ["全部", "执行中", "关联任务的", "已关注"][tab]
+                    [
+                        "全部",
+                        "执行中",
+                        "关联任务的",
+                        "已关注",
+                        "自动运行",
+                        "待回复"
+                    ][tab]
                 )
             }
             Progress => self.progress_in_view(&snapshot, send),
@@ -347,6 +436,10 @@ impl Screen {
                     "{} {count} 条。",
                     ["记忆与规则", "本机笔记", "规则文件"][tab]
                 )
+            }
+            Orders(3) => {
+                self.open_questions(send);
+                experience::summary(&d["hub"])
             }
             Orders(tab) => {
                 if self.route.page != 3 {
@@ -504,6 +597,7 @@ impl Screen {
         let row = if route.page == 2 || route.page == 0 && !route.query.is_empty() {
             route
                 .sessions(snapshot, &route.query.trim().to_lowercase())
+                .filter(|r| !r.routine || route.session_focus.is_some())
                 .max_by_key(|r| r.updated)
         } else {
             recent(snapshot, if route.page == 0 { route.home_tab } else { 0 }).next()

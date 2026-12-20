@@ -80,6 +80,7 @@ pub fn scan() -> Result<Vec<Session>> {
                         &session.workspace,
                         &session.updated_at,
                         session.hints.child,
+                        session.hints.routine.clone(),
                         EVENT_BYTES,
                     );
                     if let Some(current) = crate::file_cache::timed(
@@ -161,7 +162,10 @@ pub(crate) fn indexed_sessions(conn: &Connection, limit: i64) -> Result<Vec<(Ses
                     NULLIF(substr({name}, 1, 80), ''), substr(id, -6))
                 ELSE COALESCE(NULLIF(substr({name}, 1, 120), ''),
                 CASE WHEN length({title}) <= 80 AND instr({title}, char(10)) = 0 THEN {title} END, '') END,
-                {cwd}, {stamp} AS modified_ms, {rollout}, {child} FROM threads
+                {cwd}, {stamp} AS modified_ms, {rollout}, {child},
+                CASE WHEN {origin}='guardian_review' OR {source} IN ('guardian_review','\"guardian_review\"') THEN 'guardian_review'
+                     WHEN {origin} IN ('heartbeat','automation') THEN {origin} END
+                FROM threads
          WHERE {visible} AND length(id)>0 ORDER BY modified_ms DESC, id LIMIT ?1"
     ))?;
     let mut rows = query.query([limit])?;
@@ -183,6 +187,7 @@ pub(crate) fn indexed_sessions(conn: &Connection, limit: i64) -> Result<Vec<(Ses
         let cwd = row.get::<_, String>(2).unwrap_or_default();
         let mut current = session(id, &title, &cwd, updated);
         current.hints.child = row.get(5).unwrap_or(true);
+        current.hints.routine = row.get(6)?;
         sessions.push((current, row.get(4).unwrap_or_default()));
     }
     Ok(sessions)

@@ -500,7 +500,9 @@ fn inputs(
                 if let Some(db) = crate::codex::database(&p.home, "state_")? {
                     let entries = crate::codex::from_db(&db)?
                         .into_iter()
-                        .filter(|(s, _)| !s.title.starts_with("子 Agent · ") && valid_id(&s.id))
+                        .filter(|(s, _)| {
+                            !s.hints.child && s.hints.routine.is_none() && valid_id(&s.id)
+                        })
                         .map(|(s, path)| (s.id, path));
                     for (id, path) in window(entries, offset, index) {
                         if let Some(f) = crate::codex::open_rollout(&root, &path, &id) {

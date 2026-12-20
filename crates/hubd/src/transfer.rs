@@ -130,7 +130,7 @@ pub(super) fn init(c: &Connection) -> Result<()> {
  NEW.title IS NOT OLD.title OR NEW.summary IS NOT OLD.summary OR NEW.labels_json IS NOT OLD.labels_json
  OR NEW.project_id IS NOT OLD.project_id OR NEW.blocked=1 OR
  (NEW.driver_agent IS NOT OLD.driver_agent AND NEW.driver_agent IS NOT owner)
- OR (OLD.status='done' AND NEW.status!='done') OR (NEW.status='todo' AND OLD.status!='todo'));
+ OR NEW.status IN ('shelved','abandoned') OR (OLD.status='done' AND NEW.status!='done') OR (NEW.status='todo' AND OLD.status!='todo'));
  INSERT OR IGNORE INTO learner_suggestions(task,owner)
  SELECT NEW.id,NEW.driver_agent FROM learner_transfer_grant
  WHERE NEW.driver_agent IS NOT NULL AND NEW.driver_agent IS NOT OLD.driver_agent

@@ -24,13 +24,13 @@ pub struct Extracted {
 pub(crate) use trellis_local::privacy::safe_text;
 
 /// Only explicit checklist values use this mapping. Session outcomes, goals,
-/// cancellations and blockers have their own meaning in each adapter.
+/// deletions and blockers have their own meaning in each adapter.
 pub(crate) fn checklist_status(value: &str) -> Option<&'static str> {
     match value {
         "pending" => Some("todo"),
         "in_progress" | "inProgress" | "in-progress" => Some("doing"),
         "completed" => Some("done"),
-        _ => None,
+        other => crate::lifecycle::explicit_state(other),
     }
 }
 
@@ -59,6 +59,12 @@ pub(crate) fn maintenance_order(text: &str) -> bool {
 // These checks run before splitting a message so a second line of a pasted
 // credential, diagnostic or tool response cannot become its own candidate.
 pub(crate) fn ordinary_request(text: &str) -> bool {
+    public_message(text) && crate::lifecycle::directive(text).is_none()
+}
+
+// A named stop or resumption is a valid public message, but should not
+// generate a second task named after the command itself.
+pub(crate) fn public_message(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty()
         || maintenance_order(t)
@@ -516,7 +522,14 @@ impl Cache {
                     .collect();
                 let mut hash = std::hash::DefaultHasher::new();
                 for s in &group {
-                    (&s.id, &s.updated_at, s.hints.child, &s.state).hash(&mut hash)
+                    (
+                        &s.id,
+                        &s.updated_at,
+                        s.hints.child,
+                        &s.hints.routine,
+                        &s.state,
+                    )
+                        .hash(&mut hash)
                 }
                 let rev = hash.finish();
                 if let Some((prev, at, items)) = self.boards.get(agent) {
@@ -565,11 +578,11 @@ fn normalize(sessions: &[Session], mut found: Vec<Extracted>) -> Vec<Extracted> 
             .take(160)
             .collect();
         if t.title.is_empty()
-            || !matches!(t.status.as_str(), "" | "todo" | "doing" | "review" | "done")
+            || (!t.status.is_empty() && hub_core::TaskStatus::canonical(&t.status).is_none())
         {
             return false;
         }
-        if t.status == "done" {
+        if hub_core::TaskStatus::canonical(&t.status).is_some_and(|s| !s.is_open()) {
             t.blocked = false;
         }
         let key = (t.agent.clone(), t.session.clone(), t.key.clone());

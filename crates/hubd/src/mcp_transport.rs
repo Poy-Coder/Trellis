@@ -1,6 +1,6 @@
 //! Stateless loopback transport. Both generations dispatch through one
 //! authenticated tool path. Client metadata is never an identity or grant.
-use super::{handle_tool_call, tool_definitions, Agent, AppCtx};
+use super::{handle_verified_call, tool_definitions, Agent, AppCtx};
 use crate::gateway::header_once;
 use axum::{
     extract::State,
@@ -27,7 +27,7 @@ const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 const VERSION_HEADER: &str = "mcp-protocol-version";
-const INSTRUCTIONS: &str = "先用 get_context 查授权任务。用户要找回工作时，即使活动任务为空也用 search_tasks 按项目或工作词查找，核对既有决定和适用范围。检索不授权，只有用户明确要求接手且缺少权限时才用 request_handoff。按需用 get_resume_packet、memory_search、memory_read 查依据。认领后用 report_progress 报告进度、证据、阻塞与下一步。done 仅进入待验收。新任务和记忆建议用 propose_task、submit_memory 提交，保留原始记录。";
+const INSTRUCTIONS: &str = "先用 get_context 查授权任务与经验问答。需要其他 Agent 的做法时，按 experience.grants 主动用 ask_experience 询问，收到问题用 read_experience 核对并用 reply_experience 脱敏回答或婉拒。经验不授予执行权限。用户要找回工作时，即使活动任务为空也用 search_tasks 按项目或工作词查找，核对既有决定和适用范围。检索不授权，只有用户明确要求接手且缺少权限时才用 request_handoff。按需用 get_resume_packet、memory_search、memory_read 查依据。认领后用 report_progress 报告进度、证据、阻塞与下一步。done 仅进入待验收。新任务和记忆建议用 propose_task、submit_memory 提交，保留原始记录。";
 
 fn server_info() -> Value {
     json!({"name":"trellis-hub","title":"Trellis 任务与记忆中枢","version":env!("CARGO_PKG_VERSION")})
@@ -48,7 +48,7 @@ async fn mcp_post(
     let Some(token) = bearer_token(&headers) else {
         return unauthorized();
     };
-    let Ok(agent) = ctx.store.authenticate(token) else {
+    let Ok((agent, stamp)) = ctx.store.authenticate_with_stamp(token) else {
         return unauthorized();
     };
 
@@ -71,7 +71,7 @@ async fn mcp_post(
         }
         let replies: Vec<_> = items
             .iter()
-            .filter_map(|item| handle_request(&ctx, &agent, &headers, item).map(|(_, r)| r))
+            .filter_map(|item| handle_request(&ctx, &agent, &stamp, &headers, item).map(|(_, r)| r))
             .collect();
         return if replies.is_empty() {
             StatusCode::ACCEPTED.into_response()
@@ -79,7 +79,7 @@ async fn mcp_post(
             Json(replies).into_response()
         };
     }
-    match handle_request(&ctx, &agent, &headers, &request) {
+    match handle_request(&ctx, &agent, &stamp, &headers, &request) {
         Some((status, response)) => (status, Json(response)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -206,6 +206,7 @@ fn initialize(request: &Value) -> Value {
 fn handle_request(
     ctx: &AppCtx,
     agent: &Agent,
+    stamp: &str,
     headers: &HeaderMap,
     request: &Value,
 ) -> Option<(StatusCode, Value)> {
@@ -253,7 +254,7 @@ fn handle_request(
             {
                 return bad(rpc_error(id, -32602, "Unknown tool"));
             }
-            match handle_tool_call(ctx, agent, name, args) {
+            match handle_verified_call(ctx, agent, stamp, name, args) {
                 Ok(value) => tool_ok(value, wire),
                 Err(error) => tool_error(error),
             }
@@ -324,6 +325,97 @@ fn tool_error(message: impl Into<String>) -> Value {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[tokio::test]
+    async fn experience_flows_between_authenticated_clients_and_survives_no_active_tasks(
+    ) -> anyhow::Result<()> {
+        use crate::{gateway::DesktopRequest, Store};
+        use std::{path::Path, sync::Arc};
+
+        let ctx = AppCtx {
+            store: Arc::new(Store::open(Path::new(":memory:"), false)?),
+            server: hub_core::ServerInfo {
+                name: "test".into(),
+                version: "1".into(),
+                port: 1,
+                endpoint: "http://127.0.0.1:1/mcp".into(),
+                demo: false,
+            },
+        };
+        let connect = |client| -> anyhow::Result<HeaderMap> {
+            let cfg = ctx
+                .store
+                .issue_setup(client, &ctx.server.endpoint, false)?
+                .unwrap();
+            let cfg: Value = serde_json::from_str(&cfg.snippet)?;
+            let server = if client == "myagents" {
+                &cfg
+            } else {
+                &cfg["mcpServers"]["trellis"]
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                server["headers"]["Authorization"]
+                    .as_str()
+                    .unwrap()
+                    .parse()?,
+            );
+            headers.insert(VERSION_HEADER, HeaderValue::from_static(LEGACY));
+            Ok(headers)
+        };
+        let a = connect("claude-code")?;
+        let b = connect("myagents")?;
+        let call = async |h: &HeaderMap, name: &str, args: Value| -> Value {
+            let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,
+                "params":{"name":name,"arguments":args}});
+            let response = mcp_post(State(ctx.clone()), h.clone(), Json(request)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap();
+            let result: Value = serde_json::from_slice(&body).unwrap();
+            if result["result"]["isError"] == true {
+                return Value::Null;
+            }
+            result["result"]["structuredContent"].clone()
+        };
+        let q =
+            json!({"target":"myagents","question":"如何核对交付清单？","request_permission":true});
+        let id = call(&a, "ask_experience", q).await["id"].clone();
+        assert!(id.is_string());
+        assert!(call(&b, "get_context", json!({}))
+            .await
+            .get("experience")
+            .is_none());
+        let read = json!({"id":id});
+        assert!(call(&b, "read_experience", read.clone()).await.is_null());
+        let desk = ctx.store.desk_experience()?;
+        ctx.store.manage_experience(
+            DesktopRequest::fixture(),
+            &json!({
+                "action":"allow_once","id":id,"revision":desk["items"][0]["revision"]
+            }),
+        )?;
+        let incoming = call(&b, "get_context", json!({})).await;
+        assert_eq!(incoming["active_tasks"], json!([]));
+        assert_eq!(incoming["experience"]["incoming"][0]["id"], id);
+        assert_eq!(
+            call(&b, "read_experience", read.clone()).await["status"],
+            "seen"
+        );
+        let r=call(&b,"reply_experience",json!({"id":id,"method":"按目录核验每份交付。","evidence":"检查结果与清单一致。","caveat":"只核验了文件数量。"})).await;
+        assert_eq!(r["status"], "answered");
+        let outgoing = call(&a, "get_context", json!({})).await;
+        assert_eq!(outgoing["experience"]["outgoing"][0]["status"], "answered");
+        assert_eq!(
+            call(&a, "read_experience", read).await["answer"]["caveat"],
+            "只核验了文件数量。"
+        );
+        let hits = call(&a, "search_tasks", json!({"query":"交付清单"})).await;
+        assert_eq!(hits["results"][0]["source"], "myagents");
+        Ok(())
+    }
 
     #[test]
     fn credentials_and_routing_headers_must_be_unambiguous() {
@@ -396,7 +488,14 @@ mod tests {
                     .iter()
                     .all(|k| schema.get(*k).is_none()));
             }
-            assert!(names.contains("get_context"));
+            for required in [
+                "get_context",
+                "ask_experience",
+                "read_experience",
+                "reply_experience",
+            ] {
+                assert!(names.contains(required));
+            }
             assert_eq!(names.contains("find_work_methods"), enabled);
         }
     }

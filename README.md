@@ -20,6 +20,8 @@
 
 Trellis 是一个本地优先的人机协作工作台。**人做人的工作，Agent 做 Agent 的工作。** 人定方向、做取舍、验收结果，Agent 查证、执行、自检。你可以暂时放下一件事，不必一直把它记在脑子里。
 
+打开后从三个入口开始。**工作**收拢要决定和验收的事项，自动心跳按组查看。做到一半的任务可以搁置或放弃，随时找回。**积累**找回用过的技能和有依据的检查方法。**清理**按会话盘点产物，集中核对过期规则和重复内容。详见[桌面使用说明](docs/DESKTOP.md#每天从哪里看起)。
+
 [![原生工作总览，使用演示数据](docs/screenshots/desk-overview.png)](docs/DESKTOP.md#每天从哪里看起)
 
 [任务看板](docs/screenshots/desk-board.png) · [管理助手](docs/DESKTOP.md#用管理助手查进度整理任务) · [深色外观](docs/screenshots/desk-dark.png) · [接入来源](docs/screenshots/desk-clients.png)
@@ -29,7 +31,7 @@ Trellis 是一个本地优先的人机协作工作台。**人做人的工作，A
 | 你想少操的心 | Trellis 能帮上的忙 |
 | --- | --- |
 | 追进度、找文件 | 从 Codex、Claude Code 等 **8 种客户端**只读汇总本机记录。按[项目](docs/FOCUS.md#项目跟进)查看决定、未落实的约定和进展，回到原会话找交付文件。日常整理无需模型。 |
-| 反复确认 | 把「等我决定」和「等待反馈」分开。能核实的重复提醒合并显示，执行失败和计划受阻仍然可查。 |
+| 反复确认 | 点「助手」看需要你决定、回复或验收的事项，按 `Ctrl+J` 直接提问。自动心跳和重复转发归组显示，可在「已整理」查看。 |
 | 重讲背景 | 把决定和下一步写进[交接工单](docs/DESKTOP.md#用交接工单换-agent)。接入同一 Hub 的 Agent 可用 [MCP](docs/INTEGRATION.md#按任务取回上下文) 查授权任务和自己可见的已采纳记忆。上报 `done` 后仍由人验收。 |
 | 从头找工具 | 有明确成功记录时，可按同类已完成任务[推荐技能或插件](docs/AGENT_CAPABILITIES.md#找回以前用过的能力)。换客户端后，按接手方实际可用的能力推荐。 |
 
@@ -53,24 +55,26 @@ Trellis 还在成长。它能找回用过的工具，也能让 Agent 按共同�
 
 **如果下次少了这条记录，你或你的 Agent 会重复哪一步，或做错哪个决定？** 我们从这个问题出发，判断[哪些经验值得留下，什么时候用得上](docs/REUSE.md)。
 
+**让 Agent 互相请教**　在支持[经验问答](docs/DESKTOP.md#让-agent-互相请教)的工作台和 Hub 中，你可以只放行一个问题，也可以提前指定谁能向谁请教、限哪项任务。回答只需说明做法、依据和适用范围，各端私人记忆仍然分开。
+
 **工作方法实验**　在「工作方法」中按需开启执行端复盘。Agent 可以随交付提交核验过的做法。验收后，同项目原执行端可以按授权试用。跨客户端共享仍由你确认。[了解复用范围](docs/AGENT_CAPABILITIES.md#随任务积累)
 
 ## 下载与试用
 
-[Trellis v0.19.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.19.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.19.0/SHA256SUMS.txt) 核对文件。
+[Trellis v0.20.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.20.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/SHA256SUMS.txt) 核对文件。
 
 | 电脑 | 下载文件 |
 | --- | --- |
-| Windows x64 安装与升级，推荐 | [Trellis-v0.19.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.19.0/Trellis-v0.19.0-windows-x64-setup.exe) |
-| Windows x64 便携版 | [Trellis-v0.19.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.19.0/Trellis-v0.19.0-windows-x64.zip) |
-| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.19.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.19.0/Trellis-v0.19.0-macos-arm64.zip) |
-| Intel Mac，macOS 14 或更新 | [Trellis-v0.19.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.19.0/Trellis-v0.19.0-macos-x86_64.zip) |
+| Windows x64 安装与升级，推荐 | [Trellis-v0.20.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/Trellis-v0.20.0-windows-x64-setup.exe) |
+| Windows x64 便携版 | [Trellis-v0.20.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/Trellis-v0.20.0-windows-x64.zip) |
+| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.20.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/Trellis-v0.20.0-macos-arm64.zip) |
+| Intel Mac，macOS 14 或更新 | [Trellis-v0.20.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/Trellis-v0.20.0-macos-x86_64.zip) |
 
 **本机运行。** 原生桌面、Hub 和 Windows 安装器均用 Rust 编写。系统提供 SQLite 和图形接口。Windows 请先安装系统更新。Windows 程序未签名，Mac 包使用本地签名，未经过 Apple 公证。
 
 - **Windows**　双击安装包。升级 v0.13 至 v0.17 的完整发行包或 v0.18 起带校验清单的原生版时，请先保存工作，确认原程序目录。目录不对时选「否」重新指定。便携版请完整解压到个人可写目录。
 - **macOS**　解压后将 `Trellis.app` 拖到「应用程序」。升级前先退出工作台和对应的 Hub，备份数据，再替换应用。[安装与恢复](docs/DESKTOP.md#安装与升级)
-- **先用演示数据**　退出已打开的工作台后，Windows 在程序目录运行 `.\Trellis.exe --demo`，Mac 运行 `open -a Trellis --args --demo`。在总览顶部点「待我验收」，看板会筛出等你检查的任务。演示模式使用独立数据库，跳过真实客户端扫描。
+- **先用演示数据**　退出已打开的工作台后，Windows 在程序目录运行 `.\Trellis.exe --demo`，Mac 运行 `open -a Trellis --args --demo`。在总览点「助手 → 待我验收」，看板会筛出等你检查的任务。演示模式使用独立数据库，跳过真实客户端扫描。
 
 **Mac 上没有读到 Claude Code 或豆包工作？** 在「接入来源」找到对应客户端，点「选择本地目录」。Claude 桌面版选 `~/Library/Application Support/Claude/claude-code-sessions`，豆包内置工作模式选 `~/Library/Application Support/Doubao`。文件选择框中按 `⌘⇧G` 可输入路径。[自定义目录与读取范围](docs/INTEGRATION.md#自定义目录)
 

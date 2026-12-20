@@ -49,7 +49,10 @@ fn history_ready(s: &Session, now: i64) -> bool {
 }
 
 pub(crate) fn tasks(sessions: &[Session], signals: &mut WorkSignals) -> Vec<Extracted> {
-    let mut selected: Vec<_> = sessions.iter().filter(|s| s.agent == "codex").collect();
+    let mut selected: Vec<_> = sessions
+        .iter()
+        .filter(|s| s.agent == "codex" && s.hints.routine.is_none())
+        .collect();
     if selected.is_empty() {
         return vec![];
     }
@@ -187,11 +190,11 @@ fn goal(s: &Session, title: &str, state: &str, at: DateTime<Utc>) -> Option<Extr
     let (status, blocked) = match state {
         "complete" => ("done", false),
         "active" => ("doing", false),
-        "paused" => ("todo", false),
+
         "blocked" | "usage_limited" | "budget_limited" | "usageLimited" | "budgetLimited" => {
             ("doing", true)
         }
-        _ => return None,
+        other => (crate::lifecycle::explicit_state(other)?, false),
     };
     let mut row = task(s, "goal", title, status, at)?;
     row.blocked = blocked;
@@ -548,7 +551,7 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
     let mut terminal_seen = false;
     let mut resume = false;
     let mut previous_end = false;
-    let user_thread = !s.hints.child;
+    let user_thread = !s.hints.child && s.hints.routine.is_none();
     // Traversing backwards, take just the newest snapshot between distinct
     // user requests. Never resurrect dropped steps from earlier revisions.
     let mut last_plan_at = None;

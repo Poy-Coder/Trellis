@@ -2,7 +2,7 @@
 use super::*;
 use crate::inbox::{detail, supplement};
 
-fn card_text(entry: &Value) -> (&str, &str) {
+pub(in crate::window) fn card_text(entry: &Value) -> (&str, &str) {
     let title = text(&entry["title"]).trim();
     let summary = text(&entry["summary"]).trim();
     // Untitled submissions get a title synthesized from the first 28 characters.
@@ -147,7 +147,7 @@ impl Screen {
                 prompt = format!("在「{}」创建任务「{heading}」", text(&project["name"]));
                 p["project_id"] = project["id"].clone();
             } else if projects.is_empty() {
-                self.notice = "请先新建项目".into();
+                self.messages.info("请先新建项目");
                 return;
             } else {
                 self.edit(Form::new(

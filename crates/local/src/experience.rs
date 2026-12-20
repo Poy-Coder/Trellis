@@ -22,8 +22,23 @@ fn forbidden(s: &str) -> bool {
 pub fn safe_excerpt(s: &str) -> bool {
     safe(s)
 }
+pub const INVITE_INTRO: &str = "，这是用户授权的 Trellis 定向经验问答。";
+
+/// A client may use the beginning of our invitation as its session title.
+/// Recognize only this exact header. A label never establishes identity.
+pub fn invite_caption(title: &str) -> Option<String> {
+    let (name, _) = title.split_once(INVITE_INTRO)?;
+    safe_recipient(name).then(|| format!("经验问答 · {name}"))
+}
+
+pub fn safe_recipient(s: &str) -> bool {
+    s.chars().count() <= 20 && s.chars().all(char::is_alphabetic) && safe_fragment(s, 1)
+}
 fn safe(s: &str) -> bool {
-    if !(5..=96).contains(&s.chars().count()) || !crate::privacy::discovery_caption(s) || forbidden(s)
+    safe_fragment(s, 5)
+}
+fn safe_fragment(s: &str, min: usize) -> bool {
+    if !(min..=96).contains(&s.chars().count()) || !crate::privacy::discovery_caption(s) || forbidden(s)
         || s.contains(['\x60','|','{','}','$','[',']',';',':','#','%','&','=','~','@','?','？','*','_'])
         || any(s,"www.|localhost|→http|命令行|终端输入|复制以下|联系我|老师您好|先生|女士|同学|主任|经理|老板|同志|邮箱|微信|账号|账户|客户名|公司|人民币|元整|地址|电话|域名|链接|发给|真实姓名")
         || s.chars().filter(|c|c.is_numeric()).count()>4
@@ -303,6 +318,16 @@ impl Lesson {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invitation_captions_are_short_and_do_not_classify_other_questions() {
+        let headline = format!("测试助手{INVITE_INTRO}仅限你在当前会话通…");
+        assert_eq!(
+            invite_caption(&headline).as_deref(),
+            Some("经验问答 · 测试助手")
+        );
+        assert!(invite_caption("如何使用 Trellis 定向经验问答").is_none());
+        assert!(invite_caption(&format!("请执行{INVITE_INTRO}")).is_none());
+    }
     #[test]
     fn unrelated_subjects_use_the_same_evidence_contract() {
         for (u,a) in [

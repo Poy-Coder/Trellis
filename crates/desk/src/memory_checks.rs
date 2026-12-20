@@ -110,8 +110,8 @@ fn claim(line: &str) -> Option<(String, String)> {
     }
     Some((format!("setting/{key}"), val.into()))
 }
-fn mark(flags: &mut Value, line: usize, reason: String) {
-    let msg = json!({"line":line,"reason":reason});
+fn mark(flags: &mut Value, line: usize, kind: &str, reason: String) {
+    let msg = json!({"line":line,"kind":kind,"reason":reason});
     if flags.is_null() {
         *flags = json!([])
     }
@@ -144,6 +144,7 @@ impl Comparison {
                 mark(
                     &mut d["flags"],
                     *line,
+                    "agent-conflict",
                     format!("可能冲突 · 助手核对动作含义 · 对照 {name} 第 {other} 行"),
                 );
             }
@@ -204,7 +205,8 @@ fn directive(s: &str) -> Option<(&str, &str, bool, Operation)> {
     }
     None
 }
-const SOURCES: [&str; 4] = [
+pub(crate) const DOCUMENT_BUDGET: usize = 12 * 1024 * 1024;
+pub(crate) const SOURCES: [&str; 4] = [
     "/hub/memory_docs",
     "/feed_docs",
     "/rule_docs",
@@ -245,7 +247,7 @@ fn compare(data: &Value, today: NaiveDate) -> Findings {
     let mut findings = Findings::default();
     let mut seen: HashMap<(String, String, String), (String, usize, usize)> = HashMap::new();
     let mut entries = vec![];
-    let mut budget = 12 * 1024 * 1024;
+    let mut budget = DOCUMENT_BUDGET;
     for path in SOURCES {
         if let Some(docs) = data.pointer(path).and_then(Value::as_array) {
             for (idx, doc) in docs.iter().enumerate() {
@@ -293,6 +295,7 @@ fn compare(data: &Value, today: NaiveDate) -> Findings {
                         mark(
                             findings.flags.entry((path, idx)).or_default(),
                             i + 1,
+                            "expired",
                             format!("可能过时 · 已过明示期限 {d}"),
                         );
                         continue;
@@ -335,11 +338,13 @@ fn compare(data: &Value, today: NaiveDate) -> Findings {
                                 mark(
                                     findings.flags.entry((path, idx)).or_default(),
                                     i + 1,
+                                    "conflict",
                                     format!("可能冲突 · 对照 {name} 第 {j} 行"),
                                 );
                                 mark(
                                     findings.flags.entry((other_path, *other_idx)).or_default(),
                                     *j,
+                                    "conflict",
                                     format!("可能冲突 · 对照 {} 第 {} 行", entries[n].2, i + 1),
                                 );
                             }

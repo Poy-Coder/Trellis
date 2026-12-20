@@ -16,12 +16,12 @@ Trellis is a local-first desktop app for working with AI agents. **People set pr
 
 ## What Trellis can do today
 
-Trellis runs on Windows and macOS. Its interface is in Simplified Chinese.
+Trellis runs on Windows and macOS. Its interface is in Simplified Chinese. Use 工作 to follow tasks and resume paused work, 积累 to find reusable methods, and 清理 to review duplicate files, aging rules and unused tools.
 
 | Spend less time on | How Trellis helps |
 | --- | --- |
 | Chasing updates and files | Read local records from **eight clients** including Codex and Claude Code. [Follow a project](docs/FOCUS.md#项目跟进) to see progress, decisions, open commitments and deliverables. Everyday tracking works offline without a model. |
-| Sorting through alerts | See decisions that need you under 等我决定 and replies you're waiting for under 等待反馈. Trellis groups verified duplicates and keeps failed runs and blocked plans visible. |
+| Sorting through alerts | Open 助手 to see pending decisions, replies and reviews. Repeated background runs and forwarded messages are grouped under 已整理. Press `Ctrl+J` or `⌘J` to ask a question. |
 | Repeating yourself | Put the decision and next step into an [editable handoff](docs/DESKTOP.md#用交接工单换-agent). Agents can use [MCP](docs/INTEGRATION.md#按任务取回上下文) to check authorized tasks and accepted notes they can access. You review the result when an agent reports `done`. |
 | Finding tools again | Trellis can [recommend skills and plugins](docs/AGENT_CAPABILITIES.md#找回以前用过的能力) that succeeded on similar completed tasks. Handoff suggestions reflect the receiving client's own capabilities. |
 
@@ -49,14 +49,14 @@ When you deliver a budget, the spreadsheet is only part of what you gained. You 
 
 ## Download and try the demo
 
-[Trellis v0.19.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.19.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.19.0/SHA256SUMS.txt).
+[Trellis v0.20.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.20.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/SHA256SUMS.txt).
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 installer, recommended | [Trellis-v0.19.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.19.0/Trellis-v0.19.0-windows-x64-setup.exe) |
-| Windows x64 portable | [Trellis-v0.19.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.19.0/Trellis-v0.19.0-windows-x64.zip) |
-| Apple Silicon, macOS 14 or later | [Trellis-v0.19.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.19.0/Trellis-v0.19.0-macos-arm64.zip) |
-| Intel, macOS 14 or later | [Trellis-v0.19.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.19.0/Trellis-v0.19.0-macos-x86_64.zip) |
+| Windows x64 installer, recommended | [Trellis-v0.20.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/Trellis-v0.20.0-windows-x64-setup.exe) |
+| Windows x64 portable | [Trellis-v0.20.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/Trellis-v0.20.0-windows-x64.zip) |
+| Apple Silicon, macOS 14 or later | [Trellis-v0.20.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/Trellis-v0.20.0-macos-arm64.zip) |
+| Intel, macOS 14 or later | [Trellis-v0.20.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/Trellis-v0.20.0-macos-x86_64.zip) |
 
 [Native overview](docs/screenshots/desk-overview.png) · [Task board](docs/screenshots/desk-board.png) · [Assistant](docs/screenshots/desk-assistant.png) · [Dark mode](docs/screenshots/desk-dark.png) · [Local clients](docs/screenshots/desk-clients.png)
 
@@ -64,7 +64,7 @@ The desktop, local Hub and Windows installer are written in Rust. Trellis uses s
 
 - **Windows** — Save your work, run the installer and verify the destination. Choose No to select an existing installation. In-place upgrades support complete v0.13 through v0.17 releases and native releases with intact checksums from v0.18 onward. For a portable installation, extract the entire ZIP into a writable folder.
 - **macOS** — Drag `Trellis.app` into Applications. Quit both the desktop and the matching Hub and back up your data before replacing an older copy.
-- **Try the demo first** — Quit any running desktop instance. Run `.\Trellis.exe --demo` on Windows or `open -a Trellis --args --demo` on macOS. Select 待我验收 at the top of the overview to see tasks waiting for your review. Demo mode uses separate databases and skips real client scans.
+- **Try the demo first** — Quit any running desktop instance. Run `.\Trellis.exe --demo` on Windows or `open -a Trellis --args --demo` on macOS. From the overview, choose 助手 → 待我验收 to see tasks waiting for your review. Demo mode uses separate databases and skips real client scans.
 
 **Missing Claude Code or Doubao Work sessions on Mac?** In 接入来源, choose 选择本地目录 under the affected client. For Claude Desktop select `~/Library/Application Support/Claude/claude-code-sessions`. For work mode inside Doubao select `~/Library/Application Support/Doubao`. Use `⌘⇧G` to enter a hidden path. [Directory guide](docs/INTEGRATION.md#自定义目录)
 

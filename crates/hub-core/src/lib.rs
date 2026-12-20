@@ -30,15 +30,35 @@ pub enum TaskStatus {
     Doing,
     Review,
     Done,
+    Shelved,
+    Abandoned,
 }
 
 impl TaskStatus {
-    pub const ALL: [TaskStatus; 4] = [
+    pub const ALL: [TaskStatus; 6] = [
         TaskStatus::Todo,
         TaskStatus::Doing,
         TaskStatus::Review,
         TaskStatus::Done,
+        TaskStatus::Shelved,
+        TaskStatus::Abandoned,
     ];
+
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Todo | Self::Doing | Self::Review)
+    }
+
+    pub const fn is_stopped(self) -> bool {
+        matches!(self, Self::Shelved | Self::Abandoned)
+    }
+
+    pub fn choices() -> [(&'static str, &'static str); Self::ALL.len()] {
+        Self::ALL.map(|s| (s.as_str(), s.label()))
+    }
+
+    pub fn canonical(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == value)
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -46,6 +66,8 @@ impl TaskStatus {
             TaskStatus::Doing => "doing",
             TaskStatus::Review => "review",
             TaskStatus::Done => "done",
+            TaskStatus::Shelved => "shelved",
+            TaskStatus::Abandoned => "abandoned",
         }
     }
 
@@ -55,6 +77,8 @@ impl TaskStatus {
             "doing" | "in_progress" | "working" | "active" => Some(TaskStatus::Doing),
             "review" | "in_review" | "waiting_review" => Some(TaskStatus::Review),
             "done" | "completed" | "complete" => Some(TaskStatus::Done),
+            "shelved" => Some(TaskStatus::Shelved),
+            "abandoned" => Some(TaskStatus::Abandoned),
             other => other.parse::<i64>().ok().and_then(|n| Self::from_index(n)),
         }
     }
@@ -65,6 +89,8 @@ impl TaskStatus {
             1 => Some(TaskStatus::Doing),
             2 => Some(TaskStatus::Review),
             3 => Some(TaskStatus::Done),
+            4 => Some(TaskStatus::Shelved),
+            5 => Some(TaskStatus::Abandoned),
             _ => None,
         }
     }
@@ -75,6 +101,8 @@ impl TaskStatus {
             TaskStatus::Doing => "进行中",
             TaskStatus::Review => "待验收",
             TaskStatus::Done => "已完成",
+            TaskStatus::Shelved => "已搁置",
+            TaskStatus::Abandoned => "已放弃",
         }
     }
 
@@ -84,6 +112,8 @@ impl TaskStatus {
             TaskStatus::Doing => "IN MOTION",
             TaskStatus::Review => "IN REVIEW",
             TaskStatus::Done => "ARCHIVED",
+            TaskStatus::Shelved => "SHELVED",
+            TaskStatus::Abandoned => "ABANDONED",
         }
     }
 }
@@ -422,6 +452,8 @@ pub struct UpdateTaskRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MoveTaskRequest {
     pub status: TaskStatus,
+    #[serde(default)]
+    pub expected: Option<TaskStatus>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

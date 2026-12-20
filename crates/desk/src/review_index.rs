@@ -337,7 +337,7 @@ impl Batch<'_> {
         for (s, path) in records {
             if uuid::Uuid::parse_str(&s.id).is_err()
                 || s.hints.child
-                || s.title.contains("Trellis 增量复盘")
+                || s.hints.routine.is_some()
                 || path.is_empty()
             {
                 continue;

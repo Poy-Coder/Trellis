@@ -190,6 +190,8 @@ mod access;
 mod activity;
 #[path = "discovery.rs"]
 mod discovery;
+#[path = "experience.rs"]
+mod experience;
 #[path = "memory_policy.rs"]
 mod memory_policy;
 #[path = "memory_pool.rs"]
@@ -275,6 +277,7 @@ impl Store {
             crate::memory::migrate,
             memory_pool::migrate,
             capability_orders::upgrade,
+            access::task_states,
         ];
         storage::compatible(&conn, steps)?;
         conn.execute_batch(
@@ -291,6 +294,7 @@ impl Store {
         ensure_agents(&conn)?;
         activity::init(&conn)?;
         discovery::init(&conn)?;
+        experience::init(&conn)?;
         work_methods::protect_brief(&conn)?;
         work_methods::learning::init(&conn)?;
         crate::memory::ensure_sources(&conn)?;
@@ -533,14 +537,20 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn authenticate(&self, token: &str) -> Result<Agent> {
+        self.authenticate_with_stamp(token).map(|(agent, _)| agent)
+    }
+
+    pub(crate) fn authenticate_with_stamp(&self, token: &str) -> Result<(Agent, String)> {
+        let stamp = access::digest(token);
         let conn = self.lock();
         let agent = conn
             .query_row(
                 "SELECT id, name, kind, tagline, description, accent, status, last_seen,
                         capabilities_json, model_hint, transport
                  FROM agents WHERE token = ?1 AND kind=id",
-                params![access::digest(token)],
+                params![stamp],
                 map_agent,
             )
             .optional()?
@@ -554,7 +564,7 @@ impl Store {
         let mut updated = agent;
         updated.status = AgentStatus::Online;
         updated.last_seen = Some(seen);
-        Ok(updated)
+        Ok((updated, stamp))
     }
 
     pub fn register_agent(&self, name: &str) -> Result<Value> {
@@ -805,6 +815,7 @@ impl Store {
             TaskStatus::Doing => 10,
             TaskStatus::Review => 90,
             TaskStatus::Done => 100,
+            TaskStatus::Shelved | TaskStatus::Abandoned => 0,
         };
         let lane_order = Self::next_lane_order(conn, &project_id, status)?;
         let now = now_iso();
@@ -1302,14 +1313,31 @@ impl Store {
         self.create_task_conn(&conn, req, actor, provenance, detail)
     }
 
+    #[cfg(test)]
     pub fn move_task(&self, task_id: &str, status: TaskStatus) -> Result<Task> {
-        let conn = self.lock();
-        let current = load_task_conn(&conn, task_id)?;
+        self.move_checked(task_id, status, None)
+    }
+
+    pub fn move_checked(
+        &self,
+        task_id: &str,
+        status: TaskStatus,
+        expected: Option<TaskStatus>,
+    ) -> Result<Task> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = load_task_conn(&tx, task_id)?;
+        anyhow::ensure!(
+            expected.is_none_or(|v| v == current.status),
+            "任务状态已改变，请刷新后核对"
+        );
         if current.status == status {
             return Ok(current);
         }
         let detail = format!("手动移动：{} → {}", current.status.label(), status.label());
-        self.move_task_conn(&conn, current, task_id, status, "user", &detail)
+        let saved = self.move_task_conn(&tx, current, task_id, status, "user", &detail)?;
+        tx.commit()?;
+        Ok(saved)
     }
 
     fn move_progress(conn: &Connection, current: &Task, status: TaskStatus) -> Result<u8> {
@@ -1336,9 +1364,13 @@ impl Store {
         }
         Ok(match status {
             TaskStatus::Todo => 0,
+            TaskStatus::Doing if current.status.is_stopped() && current.progress > 0 => {
+                current.progress.min(99)
+            }
             TaskStatus::Doing => current.progress.clamp(10, 99),
             TaskStatus::Review => current.progress.clamp(85, 100),
             TaskStatus::Done => 100,
+            TaskStatus::Shelved | TaskStatus::Abandoned => current.progress,
         })
     }
 
@@ -1456,8 +1488,9 @@ impl Store {
         };
         conn.execute(
             "UPDATE tasks
-             SET status = ?1, progress = ?2, blocked = 0, blocked_reason = NULL,
-                 waiting_on = NULL, driver_agent = ?3, session_ref = ?4,
+             SET status = ?1, progress = ?2, blocked = CASE WHEN ?8 THEN blocked ELSE 0 END,
+                 blocked_reason = CASE WHEN ?8 THEN blocked_reason END,
+                 waiting_on = CASE WHEN ?8 THEN waiting_on END, driver_agent = ?3, session_ref = ?4,
                  updated_at = ?5, lane_order = ?6
              WHERE id = ?7",
             params![
@@ -1467,7 +1500,8 @@ impl Store {
                 session_ref,
                 now,
                 lane_order,
-                task_id
+                task_id,
+                status.is_stopped()
             ],
         )?;
         append_event(conn, actor, "task.move", task_id, Some(detail))?;
@@ -1715,8 +1749,8 @@ impl Store {
         let task_id = arg_str(args, "task_id").ok_or_else(|| anyhow!("task_id 是必填项"))?;
         access::require(&conn, agent, &task_id, Need::Owner)?;
         let current = load_task_conn(&conn, &task_id)?;
-        if current.status == TaskStatus::Done {
-            bail!("任务已完成；如要继续，请让用户在 Hub 里重新打开任务");
+        if !current.status.is_open() {
+            bail!("任务已停止跟进，需由用户在工作台重新打开");
         }
 
         let status_arg = arg_str(args, "status").map(|s| s.to_ascii_lowercase());
@@ -1771,6 +1805,7 @@ impl Store {
                 }
             }
             TaskStatus::Done => progress = 100,
+            TaskStatus::Shelved | TaskStatus::Abandoned => bail!("搁置和放弃任务需由用户决定"),
         }
         if status != TaskStatus::Todo && progress < current.progress {
             progress = current.progress;
@@ -2664,6 +2699,106 @@ mod tests {
     fn cleanup(store: Store, dir: std::path::PathBuf) {
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upgrade_existing_hub_replaces_visibility_and_keeps_current_owner() -> Result<()> {
+        let (db, dir) = test_store();
+        let task = db.create_task(&CreateTaskRequest {
+            title: "已接手的任务".into(),
+            ..Default::default()
+        })?;
+        let agents = query_agents(&db.lock())?;
+        let agent = agents.iter().find(|a| a.id == "codex").unwrap();
+        grant(&db, &task.id, &agent.id, "claim");
+        db.claim_task(agent, &task.id, Some("prior".into()))?;
+        // Model the previous version's broad visibility rule on a live assignment.
+        db.lock().execute_batch(
+            "DROP VIEW mcp_visible_tasks;
+            CREATE VIEW mcp_visible_tasks AS
+              SELECT id AS task_id,driver_agent AS agent_id,1 AS can_claim,1 AS owner
+              FROM tasks WHERE driver_agent IS NOT NULL AND status!='done';
+            PRAGMA user_version=5;",
+        )?;
+        drop(db);
+        let path = dir.join("hub.db");
+        let db = Store::open(&path, false)?;
+        let server = test_server();
+        assert_eq!(
+            db.agent_state(&server, agent)?.tasks[0]
+                .session_ref
+                .as_deref(),
+            Some("prior")
+        );
+        let n:i64=db.lock().query_row("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN ('clear_task_access','experience_task_v1','check_reset','recheck_transfer')",[], |r|r.get(0))?;
+        assert_eq!(n, 4);
+        db.move_task(&task.id, TaskStatus::Shelved)?;
+        drop(db);
+        let db = Store::open(&path, false)?;
+        assert!(db.agent_state(&server, agent)?.tasks.is_empty());
+        db.move_task(&task.id, TaskStatus::Doing)?;
+        assert_eq!(db.agent_state(&server, agent)?.tasks[0].id, task.id);
+        drop(db);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_tasks_keep_work_but_reject_late_updates_and_temporary_grants() -> Result<()> {
+        let db = Store::open(Path::new(":memory:"), false)?;
+        let agents = query_agents(&db.lock())?;
+        let a = agents.iter().find(|a| a.id == "codex").unwrap();
+        let b = agents.iter().find(|a| a.id == "dsh").unwrap();
+        let server = test_server();
+        let task = db.create_task(&CreateTaskRequest {
+            title: "保留一半的工作".into(),
+            ..Default::default()
+        })?;
+        grant(&db, &task.id, &a.id, "claim");
+        db.claim_task(a, &task.id, Some("original".to_owned()))?;
+        let report =
+            json!({"task_id":task.id,"status":"doing","progress":45,"next_action":"回到第三步"});
+        db.report_progress(a,&json!({"task_id":task.id,"status":"doing","progress":4,"blocked":true,"blocked_reason":"核对第三条","waiting_on":"确认新版"}))?;
+        let early = db.move_task(&task.id, TaskStatus::Shelved)?;
+        assert!(early.blocked);
+        assert_eq!(early.blocked_reason.as_deref(), Some("核对第三条"));
+        assert_eq!(early.waiting_on.as_deref(), Some("确认新版"));
+        assert_eq!(
+            db.move_task(&task.id, TaskStatus::Doing)?.progress,
+            early.progress
+        );
+        db.report_progress(a, &report)?;
+        for status in [TaskStatus::Shelved, TaskStatus::Abandoned] {
+            let attempt = json!({"task_id":task.id,"status":status.as_str()});
+            assert!(db.report_progress(a, &attempt).is_err());
+            grant(&db, &task.id, &b.id, "read");
+            let held = db.move_task(&task.id, status)?;
+            assert_eq!(held.status, status);
+            assert_eq!(held.progress, 45);
+            assert_eq!(held.session_ref.as_deref(), Some("original"));
+            assert_eq!(held.next_action.as_deref(), Some("回到第三步"));
+            for agent in [a, b] {
+                assert!(db.agent_state(&server, agent)?.tasks.is_empty());
+                assert!(db.claim_task(agent, &task.id, None).is_err());
+                assert!(db.report_progress(agent, &report).is_err());
+            }
+            let now = db.task_access(&task.id, &json!({"action":"query"}))?;
+            assert!(now["agent"].is_null());
+            assert!(db
+                .task_access(
+                    &task.id,
+                    &json!({"action":"read","version":now["version"],"agent":b.id})
+                )
+                .is_err());
+            let restored = db.move_task(&task.id, TaskStatus::Doing)?;
+            assert_eq!(
+                (restored.status, restored.progress),
+                (TaskStatus::Doing, 45)
+            );
+            assert_eq!(db.agent_state(&server, a)?.tasks.len(), 1);
+            assert!(db.agent_state(&server, b)?.tasks.is_empty());
+        }
+        Ok(())
     }
 
     #[test]

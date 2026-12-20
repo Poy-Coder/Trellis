@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod artifacts;
 mod capabilities;
+mod care;
 mod claude;
 mod cli;
 mod client_dirs;
@@ -20,6 +21,7 @@ mod history;
 mod identity;
 mod inbox;
 mod jobs;
+mod lifecycle;
 mod local;
 mod manager;
 mod memory_checks;
@@ -31,6 +33,7 @@ mod projects;
 mod recognition;
 mod records;
 mod review;
+mod routines;
 #[cfg(windows)]
 mod shortcuts;
 mod source_db;
@@ -44,10 +47,10 @@ mod wake;
 mod window;
 #[cfg(not(any(windows, target_os = "macos")))]
 compile_error!("Trellis desktop requires Windows or macOS.");
-mod workbuddy;
 #[cfg(test)]
 #[path = "../../local/src/wal_test.rs"]
 mod wal_test;
+mod workbuddy;
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -81,7 +84,7 @@ impl App {
 
     fn state(&self, p: &Value) -> Result<Value> {
         let route = if p["capRev"] != "skip" {
-            "state?capability_orders=true"
+            "state?capability_orders=true&experience=true"
         } else {
             "state"
         };
@@ -110,14 +113,15 @@ impl App {
         let mut out = sources::scan(&self.dir, &hub, self.demo, &self.cache);
         discovery::extend(self, &mut out)?;
         out["hub"] = hub;
-        out["local"] = local::read(&self.local.lock().unwrap())?;
+        out["local"] = local::reconcile_hub_pauses(&self.local.lock().unwrap(), &out["hub"])?;
         #[cfg(windows)]
         if !self.demo {
             out["windows"] = shortcuts::state(&self.local.lock().unwrap())?;
         }
-        out["capabilities"] = capabilities::read(&self.local.lock().unwrap(), self.demo, &p["capRev"])?;
+        out["capabilities"] =
+            capabilities::read(&self.local.lock().unwrap(), self.demo, &p["capRev"])?;
         if !self.demo {
-            out["activity"] = self.review.lock().unwrap().summary.clone();
+            out["activity"] = self.review.lock().unwrap().desktop_snapshot(&out);
             match history::load(&self.dir) {
                 Ok(review) => out["review"] = review,
                 Err(e) => {
@@ -127,6 +131,7 @@ impl App {
                 }
             }
         }
+        lifecycle::apply(&mut out);
         delegation::annotate(&mut out);
         out["discovery"] =
             window::search_scope(self, &out).unwrap_or_else(|_| json!({"unavailable":true}));
@@ -168,13 +173,21 @@ impl App {
             | "capability-restore" => capabilities::command(self, op, &p),
             "artifacts" | "artifact-reveal" | "artifact-keep" | "artifact-compare"
             | "artifact-diff" => self.artifacts(op, &p),
-            "pause" => local::pause(&self.local.lock().unwrap(), &p),
+            "pause" => local::pause_with(&self.local.lock().unwrap(), &p, |from, to| {
+                ensure!(valid_id, "任务编号无效");
+                self.hub_request(
+                    &format!("tasks/{id}/move"),
+                    Some(&json!({"status":to,"expected":from})),
+                )?;
+                Ok(())
+            }),
             "attention" => local::attention(&mut self.local.lock().unwrap(), &p),
+            "review-interval" if !self.demo => review::set_interval(self, &p),
             "review-rescan" => review::rescan(self, &p),
             "review-evidence" if !self.demo => review::evidence(self),
             "project-sync" => projects::update(&mut self.local.lock().unwrap(), &p),
             "upkeep" => local::upkeep(&self.local.lock().unwrap(), &p),
-            "client-root" if !self.demo => client_dirs::update(self,id,&p),
+            "client-root" if !self.demo => client_dirs::update(self, id, &p),
             "source-search" | "source-inspect" | "source-preview" | "source-save"
             | "source-remove" => self.discovery(op, &p),
             "handoff-context" => handoff::context(&p, self.demo),
@@ -186,7 +199,8 @@ impl App {
             | "manager-profile-remove" => self.manager(op, &p),
             "manager-change" if valid_id => self.hub_request("manager/change", Some(&p)),
             "manager-change" if id.starts_with("auto:") => {
-                let state = self.state(&json!({}))?;
+                let mut state = self.state(&json!({}))?;
+                history::project(&mut state);
                 let source = state["extracted"]
                     .as_array()
                     .into_iter()
@@ -196,6 +210,7 @@ impl App {
                 local::change(&mut self.local.lock().unwrap(), source, &p)
             }
             "classify" => local::classify_checked(&mut self.local.lock().unwrap(), &p),
+            "care-mute" => local::set_care_mute(&self.local.lock().unwrap(), &p),
             #[cfg(any(windows, target_os = "macos"))]
             "navigate" if !self.demo => navigate::jump(&p),
             "state" => self.state(&p),
@@ -204,11 +219,10 @@ impl App {
             }
             // Setup includes the per-client MCP credential. Only a deliberate
             // copy action in the native UI may request it, never a state poll.
-            "agent-setup" if !self.demo && trellis_local::supports_mcp(id) => self
-                .hub_request(
-                    &format!("agents/{id}/setup"),
-                    Some(&json!({"action":p["action"]})),
-                ),
+            "agent-setup" if !self.demo && trellis_local::supports_mcp(id) => self.hub_request(
+                &format!("agents/{id}/setup"),
+                Some(&json!({"action":p["action"]})),
+            ),
             "pin" | "seen" | "link" | "unlink" | "note" | "remove-note" => {
                 local::update(&self.local.lock().unwrap(), op, &p)
             }
@@ -225,6 +239,7 @@ impl App {
             }
             "new-project" => self.hub_request("projects", Some(&p)),
             "discovery" => self.hub_request("discovery", Some(&p)),
+            "experience" => self.hub_request("experience", Some(&p)),
             "work-methods" if p["action"] != "recognize" => {
                 self.hub_request("work-methods", Some(&p))
             }
@@ -249,9 +264,7 @@ impl App {
             "scan" if !self.demo => {
                 self.hub_request("memory/scan", Some(&json!({"automatic":false})))
             }
-            "memory-policy" if !self.demo => {
-                self.hub_request("memory/policy", Some(&p))
-            }
+            "memory-policy" if !self.demo => self.hub_request("memory/policy", Some(&p)),
             #[cfg(any(windows, target_os = "macos"))]
             "open-feeds" => {
                 let path = self
@@ -286,8 +299,14 @@ fn root() -> Result<PathBuf> {
     // A checkout keeps data beside the Trellis directory. Portable archives
     // and installer deployments keep it beside the executable.
     #[cfg(windows)]
-    if dir.file_name().is_some_and(|s| s.eq_ignore_ascii_case("Trellis")) {
-        if let Some(parent) = dir.parent().filter(|p| p.join("crates/desk/Cargo.toml").is_file()) {
+    if dir
+        .file_name()
+        .is_some_and(|s| s.eq_ignore_ascii_case("Trellis"))
+    {
+        if let Some(parent) = dir
+            .parent()
+            .filter(|p| p.join("crates/desk/Cargo.toml").is_file())
+        {
             return Ok(parent.to_owned());
         }
     }
@@ -296,7 +315,8 @@ fn root() -> Result<PathBuf> {
 
 fn data_dir(root: &Path) -> Result<PathBuf> {
     if cfg!(target_os = "macos") {
-        return Ok(std::env::home_dir().context("无法定位用户主目录")?
+        return Ok(std::env::home_dir()
+            .context("无法定位用户主目录")?
             .join("Library/Application Support/Trellis/data"));
     }
     Ok(root.join("data"))
@@ -430,7 +450,7 @@ async fn run() -> Result<()> {
         return review::tick(&app);
     }
     if !app.demo {
-        review::start(&app);
+        review::start(&app)?;
     }
     let transient = Arc::downgrade(&app);
     tokio::spawn(async move {

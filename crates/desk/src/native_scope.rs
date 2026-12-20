@@ -237,7 +237,11 @@ pub(in crate::window) fn preview(d: &Value, scope: Option<&Scope>, call: &Value)
                 }
                 if !match status {
                     "" | "all" => true,
-                    "open" => t.state() != "done",
+                    "open" => matches!(
+                        t.state(),
+                        "todo" | "doing" | "review" | "blocked" | "unsure"
+                    ),
+                    "paused" => t.state() == "shelved",
                     k => k == t.state(),
                 } {
                     continue;

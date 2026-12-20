@@ -93,7 +93,7 @@ fn weave(ui: &Ui) -> egui::ColorImage {
     egui::ColorImage::new([W, H], pixels)
 }
 
-pub(super) fn banner(ui: &Ui, r: Rect) {
+pub(in crate::window) fn banner(ui: &Ui, r: Rect) {
     let c = colors(ui);
     let name = if ui.visuals().dark_mode {
         "continuity-dark"

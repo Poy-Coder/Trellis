@@ -85,6 +85,20 @@ fn work(state: &Value, p: &Value) -> Result<Value> {
         "工作已更新，请重新核对本轮目标"
     );
     let hub = t.get("driver_agent").is_some();
+    let task_id = if hub {
+        field(t, "id").to_owned()
+    } else if t["day"].is_string() {
+        crate::identity::review_id(t)
+    } else {
+        crate::identity::auto_id(t)
+    };
+    let status = crate::local::task_status(t, field(&state["local"]["flags"], &task_id));
+    ensure!(
+        !crate::lifecycle::stopped(status)
+            && !matches!(status, "done" | "hidden")
+            && state["local"]["pauses"][&task_id].is_null(),
+        "该任务当前不再跟进，请先恢复再派单"
+    );
     let agent = field(t, if hub { "driver_agent" } else { "agent" });
     let sid = field(t, if hub { "session_ref" } else { "session" });
     ensure!(supported(agent), "原端未绑定，请使用交接草稿");

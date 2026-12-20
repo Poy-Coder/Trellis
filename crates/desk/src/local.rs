@@ -5,6 +5,97 @@ use serde_json::{json, Value};
 use std::path::Path;
 use uuid::Uuid;
 
+/// A user can anchor either a task or the source session for long-term care.
+pub(crate) fn upkeep_reference(local: &Value, agent: &str, session: &str, task: &str) -> bool {
+    crate::records::rows(&local["upkeep"])
+        .iter()
+        .any(|v| matches_upkeep(v, agent, session, task))
+}
+
+fn matches_upkeep(v: &Value, agent: &str, session: &str, task: &str) -> bool {
+    use crate::records::{field, rows};
+
+    matches!(field(v, "state"), "active" | "paused")
+        && rows(&v["refs"]).iter().any(|r| {
+            if r["kind"] == "session" {
+                !session.is_empty() && r["id"] == session && r["agent"] == agent
+            } else {
+                !task.is_empty() && r["id"] == task
+            }
+        })
+}
+
+pub(crate) fn maintenance_name<'a>(
+    local: &'a Value,
+    agent: &str,
+    session: &str,
+    task: &str,
+) -> Option<&'a str> {
+    // A session can legitimately serve two ongoing projects. Don't choose
+    // one as its owner when the user's references are ambiguous.
+    let mut matches = crate::records::rows(&local["upkeep"])
+        .iter()
+        .filter(|v| matches_upkeep(v, agent, session, task));
+    let row = matches.next()?;
+    matches
+        .next()
+        .is_none()
+        .then(|| crate::records::field(row, "title"))
+}
+
+/// Dismiss one exact finding, not its source or future versions. Keep only
+/// opaque hashes and bound the preference history even on a large workspace.
+pub(crate) fn set_care_mute(c: &Connection, p: &Value) -> Result<Value> {
+    let key = p["key"]
+        .as_str()
+        .filter(|s| trellis_local::is_sha256(s))
+        .context("提示标识无效")?;
+    let muted = p["muted"].as_bool().context("请选择提示状态")?;
+    let tx = c.unchecked_transaction()?;
+    let name = format!("care/{key}");
+    if muted {
+        tx.execute(
+            "INSERT OR REPLACE INTO desktop_preferences(name,value) VALUES(?1,?2)",
+            params![name, chrono::Utc::now().timestamp_millis().to_string()],
+        )?;
+        tx.execute("DELETE FROM desktop_preferences WHERE name IN (SELECT name FROM desktop_preferences WHERE name GLOB 'care/*' ORDER BY value DESC,rowid DESC LIMIT -1 OFFSET 1000)",[])?;
+    } else {
+        tx.execute("DELETE FROM desktop_preferences WHERE name=?1", [name])?;
+    }
+    tx.commit()?;
+    Ok(json!({"message":if muted {"已收起这条提示，来源变更后会重新核对"} else {"已恢复提示"}}))
+}
+
+pub(crate) fn review_interval(c: &Connection) -> Result<u64> {
+    let saved: Option<String> = c
+        .query_row(
+            "SELECT value FROM desktop_preferences WHERE name='review_interval'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match saved {
+        None => crate::review::DEFAULT_INTERVAL,
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|v| crate::review::valid_interval(*v))
+            .unwrap_or(0),
+    })
+}
+pub(crate) fn set_review_interval(c: &Connection, seconds: u64) -> Result<()> {
+    ensure!(
+        crate::review::valid_interval(seconds),
+        "请选择支持的复盘频率"
+    );
+    c.execute(
+        "INSERT INTO desktop_preferences(name,value) VALUES('review_interval',?1)
+        ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+        [seconds.to_string()],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn dark_mode(c: &Connection) -> Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM desktop_preferences WHERE name='dark_mode')",
@@ -63,6 +154,12 @@ pub fn open(dir: &Path, demo: bool) -> Result<Connection> {
     Ok(c)
 }
 
+#[cfg(test)]
+pub(crate) fn in_memory() -> Result<Connection> {
+    let c = Connection::open_in_memory()?;
+    init(&c)?;
+    Ok(c)
+}
 fn init(c: &Connection) -> Result<()> {
     use trellis_local::storage;
     let steps: &[storage::Migration] = &[
@@ -80,6 +177,9 @@ fn init(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS client_roots_v1(client TEXT PRIMARY KEY, root TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS desktop_preferences(name TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS classification(id TEXT PRIMARY KEY, state TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS task_cards_v1(
+            id TEXT PRIMARY KEY REFERENCES classification(id) ON DELETE CASCADE,
+            record TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS mapped_sources(id TEXT PRIMARY KEY, config TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS pauses(id TEXT PRIMARY KEY, record TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS reminders(
@@ -148,6 +248,15 @@ pub fn read(c: &Connection) -> Result<Value> {
     let flags = rows
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+    // Read-only replay can examine a previous desktop database without upgrading it.
+    let mut saved = std::collections::BTreeMap::<String, Value>::new();
+    if c.table_exists(None, "task_cards_v1")? {
+        let mut query = c.prepare("SELECT id,record FROM task_cards_v1 JOIN classification USING(id) WHERE state!='hidden'")?;
+        for v in query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, card) = v?;
+            saved.insert(id, serde_json::from_str(&card)?);
+        }
+    }
     let mut rows = c.prepare("SELECT id,priority,labels FROM task_meta")?;
     let meta = rows
         .query_map([], |r| {
@@ -166,6 +275,11 @@ pub fn read(c: &Connection) -> Result<Value> {
         .into_iter()
         .map(|(k, v)| Ok((k, serde_json::from_str::<Value>(&v)?)))
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
+    for (id, entry) in &pauses {
+        if entry["card"].is_object() {
+            saved.insert(id.clone(), entry["card"].clone());
+        }
+    }
     let mut rows =
         c.prepare("SELECT record FROM upkeep ORDER BY json_extract(record,'$.updated') DESC, id")?;
     let upkeep = rows
@@ -177,12 +291,18 @@ pub fn read(c: &Connection) -> Result<Value> {
         .prepare("SELECT reference FROM kept_files_v1 ORDER BY reference")?
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let muted = c
+        .prepare(
+            "SELECT substr(name,6) FROM desktop_preferences WHERE name GLOB 'care/*' LIMIT 1000",
+        )?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let reminders = read_timing(c, false, now)?;
     let focus = read_timing(c, true, now)?;
     Ok(
         json!({"marks":marks,"links":links,"notes":notes,"flags":flags,"meta":meta,
-        "pauses":pauses,"upkeep":upkeep,"kept_files":kept,"reminders":reminders,"focus":focus,
-        "tracking":crate::projects::read(c)?}),
+        "pauses":pauses,"saved_tasks":saved,"upkeep":upkeep,"kept_files":kept,"muted_care":muted,"reminders":reminders,"focus":focus,
+        "review_interval":review_interval(c)?, "tracking":crate::projects::read(c)?}),
     )
 }
 
@@ -453,39 +573,140 @@ pub fn upkeep(c: &Connection, p: &Value) -> Result<Value> {
     Ok(json!({"ok":true,"id":id,"updated":updated,"record":record}))
 }
 
-pub fn pause(c: &Connection, p: &Value) -> Result<Value> {
+/// Store a minimal local card for an explicitly retained task. The live source
+/// always wins when present. In particular no raw transcript, order reference,
+/// workspace path or client-supplied action can be replayed from a saved card.
+pub(crate) fn card(t: &Value) -> Value {
+    json!({"title":t["title"],"agent":t["agent"],"session":t["session"],"key":t["key"],
+        "status":t["status"],"reviewed_item":t["reviewed_item"]==true,"updated_at":t["updated_at"]})
+}
+fn checked_card(id: &str, source: &Value) -> Result<Value> {
+    let record = card(source);
+    let title = record["title"].as_str().unwrap_or_default();
+    ensure!(
+        id.starts_with("auto:")
+            && crate::identity::auto_id(&record) == id
+            && !title.trim().is_empty()
+            && title.chars().count() <= 1000
+            && crate::extract::safe_text(title)
+            && record.to_string().len() <= 12 * 1024,
+        "任务来源已变化，请刷新后重新标记"
+    );
+    Ok(record)
+}
+
+#[cfg(test)]
+fn pause(c: &Connection, p: &Value) -> Result<Value> {
+    pause_with(c, p, |_, _| anyhow::bail!("unexpected Hub move"))
+}
+
+fn archive_pause(c: &Connection, id: &str, at: &Value, content: Option<&str>) -> Result<Value> {
+    let raw: String = c
+        .query_row("SELECT record FROM pauses WHERE id=?1", [id], |r| r.get(0))
+        .context("搁置记录已移除，请刷新")?;
+    let prior: Value = serde_json::from_str(&raw)?;
+    ensure!(&prior["at"] == at, "搁置记录已更新，请重新查看");
+    if let Some(content) = content {
+        let name = prior["agent"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .unwrap_or("本机");
+        let title = format!("接续 · {}", prior["title"].as_str().unwrap_or_default())
+            .chars()
+            .take(160)
+            .collect::<String>();
+        ensure!(content.chars().count() <= 1400, "请精简接续内容");
+        insert_note(
+            c,
+            name,
+            prior["session"].as_str().unwrap_or_default(),
+            &title,
+            content,
+            id,
+        )?;
+    }
+    c.execute("DELETE FROM pauses WHERE id=?1", [id])?;
+    Ok(prior)
+}
+
+/// A later explicit board transition on another desktop supersedes a Hub
+/// pause. Keep the local note, without moving the task again. Older local-only
+/// pauses have no Hub counterpart and remain entirely under the user's control.
+pub(crate) fn reconcile_hub_pauses(c: &Connection, hub: &Value) -> Result<Value> {
+    use crate::records::{field, rows};
+    let view = read(c)?;
+    if view["pauses"].as_object().is_none_or(|p| p.is_empty()) {
+        return Ok(view);
+    }
+    let mut updated = false;
+    for task in rows(&hub["tasks"]) {
+        let id = field(task, "id");
+        let pause = &view["pauses"][id];
+        let at = crate::follow::stamp(&pause["at"]);
+        if !pause["hub_before"].is_string()
+            || at <= 0
+            || crate::follow::stamp(&task["updated_at"]) <= at
+            || task["status"] == "shelved"
+            || hub_core::TaskStatus::canonical(field(task, "status")).is_none()
+        {
+            continue;
+        }
+        let tx = c.unchecked_transaction()?;
+        archive_pause(
+            &tx,
+            id,
+            &pause["at"],
+            pause["note"].as_str().filter(|v| !v.trim().is_empty()),
+        )?;
+        tx.commit()?;
+        updated = true;
+    }
+    if updated {
+        read(c)
+    } else {
+        Ok(view)
+    }
+}
+
+pub fn pause_with(
+    c: &Connection,
+    p: &Value,
+    move_hub: impl FnOnce(&str, &str) -> Result<()>,
+) -> Result<Value> {
     let get = |k: &str| p[k].as_str().unwrap_or("").trim();
     let id = get("id");
     ensure!(!id.is_empty() && id.len() <= 4096, "任务编号无效");
     if p["clear"] == true {
         // Archive the user's note and dismiss the reminder atomically.
         let tx = c.unchecked_transaction()?;
-        let prior: String = tx
-            .query_row("SELECT record FROM pauses WHERE id=?1", [id], |r| r.get(0))
-            .context("暂存已移除，请刷新")?;
-        let prior: Value = serde_json::from_str(&prior)?;
-        ensure!(prior["at"] == p["at"], "暂存已更新，请重新查看");
-        if p["keep"] == true {
-            let name = prior["agent"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .unwrap_or("本机");
-            let title = format!("接续 · {}", prior["title"].as_str().unwrap_or(""))
-                .chars()
-                .take(160)
-                .collect::<String>();
-            let content = p["note"].as_str().unwrap_or_default().trim();
-            ensure!(content.chars().count() <= 1400, "请精简暂存内容");
-            insert_note(
-                &tx,
-                name,
-                prior["session"].as_str().unwrap_or_default(),
-                &title,
-                content,
-                id,
-            )?;
+        let prior = archive_pause(&tx, id, &p["at"], (p["keep"] == true).then(|| get("note")))?;
+        if p["abandon"] == true {
+            if id.starts_with("auto:") {
+                check_flag(&tx, id, &p["expected"])?;
+                let card = prior.get("card").unwrap_or(&p["card"]);
+                ensure!(card.is_object(), "缺少会话任务，请刷新");
+                classify(&tx, &json!({"id":id,"state":"abandoned","card":card}))?;
+            } else {
+                let expected = get("expected");
+                ensure!(
+                    if prior["hub_before"].is_string() {
+                        expected == "shelved"
+                    } else {
+                        hub_core::TaskStatus::canonical(expected)
+                            .is_some_and(hub_core::TaskStatus::is_open)
+                    },
+                    "任务状态已变化，请刷新"
+                );
+                move_hub(expected, "abandoned")?;
+            }
+        } else if let Some(previous) = prior["hub_before"].as_str() {
+            ensure!(
+                hub_core::TaskStatus::canonical(previous)
+                    .is_some_and(hub_core::TaskStatus::is_open),
+                "接续状态无效"
+            );
+            move_hub("shelved", previous)?;
         }
-        tx.execute("DELETE FROM pauses WHERE id=?1", [id])?;
         tx.commit()?;
     } else {
         let resume = get("resume");
@@ -499,11 +720,31 @@ pub fn pause(c: &Connection, p: &Value) -> Result<Value> {
                 && get("title").chars().count() <= 1000,
             "请精简暂存内容"
         );
-        let r = json!({"at":chrono::Utc::now().to_rfc3339(),"note":get("note"),"resume":resume,"title":get("title"),"agent":get("agent"),"session":get("session")});
-        c.execute(
-            "INSERT INTO pauses VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET record=excluded.record",
-            params![id, r.to_string()],
-        )?;
+        let mut r = json!({"at":chrono::Utc::now().to_rfc3339(),"note":get("note"),"resume":resume,"title":get("title"),"agent":get("agent"),"session":get("session")});
+        let tx = c.unchecked_transaction()?;
+        if let Some(source) = p.get("card") {
+            r["card"] = checked_card(id, source)?;
+            check_flag(&tx, id, &p["expected"])?;
+        }
+        if let Some(previous) = p["hub_before"].as_str() {
+            ensure!(
+                hub_core::TaskStatus::canonical(previous)
+                    .is_some_and(hub_core::TaskStatus::is_open),
+                "只能搁置正在跟进的任务"
+            );
+            r["hub_before"] = json!(previous);
+        }
+        ensure!(
+            tx.execute(
+                "INSERT OR IGNORE INTO pauses VALUES(?1,?2)",
+                params![id, r.to_string()]
+            )? == 1,
+            "已有接续记录，请刷新后核对"
+        );
+        if let Some(previous) = r["hub_before"].as_str() {
+            move_hub(previous, "shelved")?;
+        }
+        tx.commit()?;
     }
     Ok(json!({"ok":true}))
 }
@@ -555,10 +796,12 @@ pub fn change(c: &mut Connection, source: &Value, p: &Value) -> Result<Value> {
         Some("status") => {
             let value = p["value"].as_str().unwrap_or_default();
             ensure!(
-                matches!(value, "todo" | "doing" | "review" | "done") && value != status,
+                hub_core::TaskStatus::canonical(value).is_some()
+                    && value != status
+                    && current["pauses"][id].is_null(),
                 "请选择新的任务状态"
             );
-            classify(&tx, &json!({"id":id,"state":value}))?;
+            classify(&tx, &json!({"id":id,"state":value,"card":card(source)}))?;
         }
         Some("priority") | Some("labels") => {
             if p["field"] == "priority" {
@@ -594,24 +837,26 @@ pub fn change(c: &mut Connection, source: &Value, p: &Value) -> Result<Value> {
     Ok(json!({"ok":true}))
 }
 
+fn check_flag(c: &Connection, id: &str, expected: &Value) -> Result<()> {
+    let flag: String = c.query_row(
+        "SELECT COALESCE((SELECT state FROM classification WHERE id=?1),'')",
+        [id],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        expected.as_str() == Some(flag.as_str()),
+        "任务标记已变化，请重新核对"
+    );
+    Ok(())
+}
+
 /// A status shortcut may be used just before a refresh, and undo may run
 /// after the card has left its list. Never clobber a newer local decision.
 pub fn classify_checked(c: &mut Connection, p: &Value) -> Result<Value> {
-    let Some(expected) = p.get("expected") else {
-        return classify(c, p);
-    };
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let current: Option<String> = tx
-        .query_row(
-            "SELECT state FROM classification WHERE id=?1",
-            [p["id"].as_str().unwrap_or_default()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    ensure!(
-        expected.as_str() == Some(current.as_deref().unwrap_or_default()),
-        "任务标记已变化，请重新核对"
-    );
+    if let Some(expected) = p.get("expected") {
+        check_flag(&tx, p["id"].as_str().unwrap_or_default(), expected)?;
+    }
     let result = classify(&tx, p)?;
     tx.commit()?;
     Ok(result)
@@ -625,13 +870,23 @@ fn classify(c: &Connection, p: &Value) -> Result<Value> {
         "会话任务标识有误"
     );
     ensure!(
-        matches!(state, "" | "todo" | "doing" | "review" | "done" | "hidden"),
+        matches!(state, "" | "hidden") || hub_core::TaskStatus::canonical(state).is_some(),
         "不能设置该任务状态"
+    );
+    ensure!(
+        !c.prepare("SELECT 1 FROM pauses WHERE id=?1")?
+            .exists([id])?,
+        "请先恢复已有的搁置记录"
     );
     if state.is_empty() {
         c.execute("DELETE FROM classification WHERE id=?1", [id])?;
     } else {
         c.execute("INSERT INTO classification VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET state=excluded.state",params![id,state])?;
+        if crate::lifecycle::stopped(state) && p["card"].is_object() {
+            let record = checked_card(id, &p["card"])?;
+            c.execute("INSERT INTO task_cards_v1(id, record) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET record=excluded.record",
+                params![id,record.to_string()])?;
+        }
     }
     Ok(json!({"ok":true}))
 }
@@ -739,6 +994,48 @@ pub fn update(c: &Connection, op: &str, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn maintenance_references_are_explicit_and_scoped() {
+        let row = json!({"state":"active","title":"资料归档","refs":[{"kind":"session","id":"s","agent":"codex"}]});
+        let mut local = json!({"upkeep":[row]});
+        assert_eq!(
+            maintenance_name(&local, "codex", "s", "t"),
+            Some("资料归档")
+        );
+        assert_eq!(maintenance_name(&local, "myagents", "s", "t"), None);
+        local["upkeep"][0]["state"] = json!("ignored");
+        assert!(!upkeep_reference(&local, "codex", "s", "t"));
+        local["upkeep"] = json!([row, row]);
+        assert_eq!(maintenance_name(&local, "codex", "s", "t"), None);
+        assert!(upkeep_reference(&local, "codex", "s", "t"));
+    }
+    #[test]
+    fn care_dismissal_is_local_reversible_and_rejects_arbitrary_text() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        init(&c)?;
+        let key = "b".repeat(64);
+        assert!(set_care_mute(&c, &json!({"key":"do not store","muted":true})).is_err());
+        set_care_mute(&c, &json!({"key":key,"muted":true}))?;
+        set_care_mute(&c, &json!({"key":key,"muted":true}))?;
+        assert_eq!(read(&c)?["muted_care"], json!([key]));
+        set_care_mute(&c, &json!({"key":key,"muted":false}))?;
+        assert_eq!(read(&c)?["muted_care"], json!([]));
+        Ok(())
+    }
+    #[test]
+    fn review_preference_is_persisted_locally_and_invalid_edits_cannot_enable_it() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        init(&c)?;
+        assert_eq!(review_interval(&c)?, 120);
+        for value in [600, 1800, 120, 0] {
+            set_review_interval(&c, value)?;
+            init(&c)?;
+            assert_eq!(read(&c)?["review_interval"], value);
+        }
+        assert!(set_review_interval(&c, 1).is_err());
+        assert_eq!(review_interval(&c)?, 0);
+        Ok(())
+    }
     #[test]
     fn display_name_survives_upgrade_but_never_joins_shared_data() -> Result<()> {
         let c = Connection::open_in_memory()?;
@@ -850,6 +1147,131 @@ mod tests {
         classify_checked(&mut c, &mark("done", "doing"))?;
         classify_checked(&mut c, &mark("doing", ""))?;
         assert_eq!(read(&c)?["flags"], json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn retained_cards_survive_missing_sources_without_shadowing_live_tasks() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        init(&c)?;
+        let mut task = json!({"key":"q","title":"提交任务草稿","agent":"codex","session":"s",
+            "workspace":"private/workspace","summary":"secret text","status":"doing","desk_ref":"opaque"});
+        let id = crate::identity::auto_id(&task);
+        let mark = |from: &str, to: &str| json!({"id":id,"expected":from,"state":to,"card":task});
+        classify_checked(&mut c, &mark("", "shelved"))?;
+        let mut invalid = mark("shelved", "abandoned");
+        invalid["card"]["session"] = json!("elsewhere");
+        assert!(classify_checked(&mut c, &invalid).is_err());
+        let mut view = json!({"local":read(&c)?});
+        assert_eq!(view["local"]["flags"][&id], "shelved");
+        crate::history::project(&mut view);
+        let saved = &view["extracted"][0];
+        assert_eq!(crate::identity::auto_id(saved), id);
+        assert!(
+            saved["saved_only"] == true
+                && saved["desk_ref"].is_null()
+                && saved["workspace"].is_null()
+                && saved["summary"].is_null()
+        );
+        classify_checked(&mut c, &mark("shelved", "abandoned"))?;
+        assert!(classify_checked(&mut c, &mark("shelved", "doing")).is_err());
+        classify_checked(&mut c, &mark("abandoned", "doing"))?;
+        view["local"] = read(&c)?;
+        task["title"] = json!("最新的任务名");
+        view["extracted"] = json!([task]);
+        crate::history::project(&mut view);
+        assert_eq!(view["extracted"], json!([task]));
+        classify_checked(&mut c, &json!({"id":id,"state":"","expected":"doing"}))?;
+        assert_eq!(read(&c)?["saved_tasks"], json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn note_and_hub_transition_must_agree_before_local_commit() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        init(&c)?;
+        let form = json!({"id":"t","title":"待接续","note":"做到一半","hub_before":"doing"});
+        assert!(pause_with(&c, &form, |_, _| anyhow::bail!("stale")).is_err());
+        assert_eq!(read(&c)?["pauses"], json!({}));
+        pause_with(&c, &form, |from, to| {
+            assert_eq!((from, to), ("doing", "shelved"));
+            Ok(())
+        })?;
+        let before = read(&c)?;
+        let resume = json!({"id":"t","clear":true,"keep":true,"at":before["pauses"]["t"]["at"],"note":"做到一半"});
+        assert!(pause_with(&c, &resume, |_, _| anyhow::bail!("stale")).is_err());
+        assert_eq!(read(&c)?["pauses"], before["pauses"]);
+        assert!(read(&c)?["notes"].as_array().unwrap().is_empty());
+        pause_with(&c, &resume, |from, to| {
+            assert_eq!((from, to), ("shelved", "doing"));
+            Ok(())
+        })?;
+        assert_eq!(read(&c)?["notes"].as_array().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_shelved_note_can_be_abandoned_without_reopening_or_losing_context() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        init(&c)?;
+        let local =
+            json!({"agent":"codex","key":"q","session":"s","title":"旧稿核对","status":"doing"});
+        let id = crate::identity::auto_id(&local);
+        pause(
+            &c,
+            &json!({"id":id,"title":local["title"],"expected":"","card":card(&local),"note":"第二节"}),
+        )?;
+        let at = read(&c)?["pauses"][&id]["at"].clone();
+        let mut action = json!({"id":id,"clear":true,"at":at,"abandon":true,"keep":true,"note":"第二节","expected":"doing"});
+        assert!(pause(&c, &action).is_err());
+        assert_eq!(read(&c)?["notes"], json!([]));
+        action["expected"] = json!("");
+        pause(&c, &action)?;
+        let state = read(&c)?;
+        assert_eq!(state["notes"][0]["task"], id);
+        assert_eq!(state["flags"][&id], "abandoned");
+        assert_eq!(state["saved_tasks"][&id]["title"], "旧稿核对");
+        assert!(pause(&c, &action).is_err());
+        let form = json!({"id":"t","title":"当前工作","note":"已对照","hub_before":"doing"});
+        pause_with(&c, &form, |_, _| Ok(()))?;
+        let action = json!({"id":"t","clear":true,"at":read(&c)?["pauses"]["t"]["at"],"abandon":true,"keep":true,"note":"已对照","expected":"shelved"});
+        assert!(pause_with(&c, &action, |_, _| anyhow::bail!("stale")).is_err());
+        pause_with(&c, &action, |from, to| {
+            assert_eq!((from, to), ("shelved", "abandoned"));
+            Ok(())
+        })?;
+        assert_eq!(read(&c)?["notes"].as_array().unwrap().len(), 2);
+        assert_eq!(read(&c)?["pauses"], json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn newer_hub_action_retains_note_once_without_dismissing_local_holds() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        init(&c)?;
+        pause(&c, &json!({"id":"legacy","title":"旧工单","note":"待接续"}))?;
+        for id in ["moved", "still", "earlier"] {
+            pause_with(
+                &c,
+                &json!({"id":id,"title":"有接续的任务","note":"验证到一半","hub_before":"doing"}),
+                |_, _| Ok(()),
+            )?;
+        }
+        let when = (chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339();
+        let view = json!({"tasks":[
+            {"id":"legacy","status":"doing","updated_at":when},
+            {"id":"still","status":"shelved","updated_at":when},
+            {"id":"earlier","status":"doing","updated_at":"2000-01-01T00:00:00Z"},
+            {"id":"moved","status":"abandoned","updated_at":when}
+        ]});
+        for _ in 0..2 {
+            let state = reconcile_hub_pauses(&c, &view)?;
+            assert_eq!(state["pauses"].as_object().unwrap().len(), 3);
+            assert!(state["pauses"]["moved"].is_null());
+            assert_eq!(state["notes"].as_array().unwrap().len(), 1);
+            assert_eq!(state["notes"][0]["content"], "验证到一半");
+            assert_eq!(state["notes"][0]["task"], "moved");
+        }
         Ok(())
     }
 

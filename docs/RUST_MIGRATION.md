@@ -28,4 +28,11 @@
 cargo test --locked --release -p trellis replay_native_clients -- --ignored --nocapture
 ```
 
+如需同时检查历史复盘、自动运行分组、技能使用和产物清单，可明确指定现有工作台的数据目录运行下列只读测试。它使用本地只读连接，只取 Hub 当前且已过滤的记忆版本，不启动服务、调用模型或向原端派单。输出限于计数和来源类别。
+
+```powershell
+$env:TRELLIS_REVIEW_DATA = (Resolve-Path -LiteralPath './data').Path
+cargo test --locked --release -p trellis replay_three_areas -- --ignored --nocapture
+```
+
 `replay_reference` 另需本机私有样本。它从 `TRELLIS_REPLAY_DIR` 读取脱敏事件 `rust-live.log`、时间序列 `event-times.json` 和已标注的 `compare-rust.json`。按会话编号和请求时间对齐，比较意图、回报核验、前置条件、终态、核验参考和请求数。评估时间间隔时只传入截至当时已出现的事件。私有样本与回放报告均不随代码分发。

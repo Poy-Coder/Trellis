@@ -121,7 +121,7 @@ impl Screen {
             8 => self.methods(ui, h, q, send),
             9 => self.capabilities(ui, d, q, send),
             10 => self.discovery(ui, d, send),
-            11 => self.manager(ui, h, q, send),
+            11 => self.manager(ui, d, send),
             12 => self.review(ui, d, q, send),
             13 => self.audit(ui, d, q, send),
             _ => (),
@@ -232,7 +232,102 @@ impl Screen {
                     1 => "每天".into(),
                     n => format!("每 {n} 天"),
                 };
-                meta(ui, &[&date, &interval, text(&r["owner"])]);
+                let state = match text(&r["state"]) {
+                    "active" => "维护中",
+                    "paused" => "已暂停",
+                    "ignored" => "已忽略",
+                    v => label(v),
+                };
+                meta(ui, &[state, &date, &interval, text(&r["owner"])]);
+                let refs = items(&r["refs"]);
+                if !refs.is_empty() {
+                    ui.push_id(("upkeep-refs", text(&r["id"])), |ui| {
+                        ui.collapsing(format!("关联依据 · {} 条", refs.len()), |ui| {
+                            for reference in refs {
+                                let agent = text(&reference["agent"]);
+                                let id = text(&reference["id"]);
+                                if id.is_empty() {
+                                    continue;
+                                }
+                                match text(&reference["kind"]) {
+                                    "session" => {
+                                        if let Some(v) = items(&d["sessions"])
+                                            .iter()
+                                            .find(|v| v["id"] == id && v["agent"] == agent)
+                                        {
+                                            if ui
+                                                .link(format!("会话 · {}", text(&v["title"])))
+                                                .clicked()
+                                            {
+                                                self.open_session(agent, id, send);
+                                            }
+                                        } else {
+                                            meta(
+                                                ui,
+                                                &[
+                                                    client_name(&d["hub"], agent),
+                                                    "会话已不在当前读取范围",
+                                                ],
+                                            );
+                                        }
+                                    }
+                                    "memory" => {
+                                        if let Some(v) = crate::memory_checks::SOURCES
+                                            .iter()
+                                            .flat_map(|p| {
+                                                items(d.pointer(p).unwrap_or(&Value::Null))
+                                            })
+                                            .find(|v| {
+                                                v["source_id"] == agent
+                                                    && (v["id"] == id
+                                                        || (!text(&reference["path"]).is_empty()
+                                                            && v["rel_path"] == reference["path"]
+                                                            && v["workspace"]
+                                                                == reference["workspace"]))
+                                            })
+                                        {
+                                            let path = text(&v["rel_path"]);
+                                            let name = text(&v["title"]);
+                                            if ui
+                                                .link(format!(
+                                                    "记忆 · {}",
+                                                    if name.is_empty() { path } else { name }
+                                                ))
+                                                .clicked()
+                                            {
+                                                self.open_filtered(
+                                                    4,
+                                                    if path.is_empty() { name } else { path },
+                                                    send,
+                                                );
+                                            }
+                                        } else {
+                                            meta(
+                                                ui,
+                                                &[
+                                                    client_name(&d["hub"], agent),
+                                                    "记忆已不在当前读取范围",
+                                                ],
+                                            );
+                                        }
+                                    }
+                                    "task" => {
+                                        if let Some(t) = Route::default()
+                                            .tasks(d, "")
+                                            .find(|t| t.id.as_ref() == id)
+                                            .map(|t| t.title().to_owned())
+                                        {
+                                            if ui.link(format!("任务 · {}", t)).clicked() {
+                                                self.open_task(id, send);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+                    });
+                }
                 let note = text(&r["note"]).trim();
                 if !note.is_empty() {
                     ui.label(note);
@@ -293,18 +388,20 @@ impl Screen {
         let selected = &mut self.tools.files;
         if !selected.is_empty() {
             inset(ui, |ui| {
-                ui.horizontal_wrapped(|ui|{
-            ui.label(strong(ui,&format!("已选 {} 项",selected.len()),14.));
-            if ui.button("清空").clicked(){selected.clear()}
-            if selected.len()>=2 && ui.button("比对版本").clicked(){*send=Some(("artifact-compare",json!({"files":selected})))}
-            if selected.len()==2 && ui.button("查看差异").clicked(){*send=Some(("artifact-diff",json!({"files":selected})))}
-            if !selected.is_empty(){
-                for (op,name) in [("trace","查明用途"),("archive","整理归档"),("discard","申请删除")]{
-                    if ui.button(name).clicked(){self.confirm=Some((format!("向原端派单 · {name} · 共 {} 个文件。请核对范围，Trellis 不会直接删除文件。",selected.len()),
-                        ("artifact-dispatch",json!({"files":selected,"checked_at":view["checked_at"],"purpose":op}))))}
-                }
-            }
-        }).inner
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(strong(ui, &format!("已选 {} 项", selected.len()), 14.));
+                    if ui.button("清空").clicked() {
+                        selected.clear()
+                    }
+                    centers::inventory::selection_actions(
+                        ui,
+                        view,
+                        selected,
+                        &mut self.confirm,
+                        send,
+                    );
+                })
+                .inner
             });
         }
         let mut count = 0;
@@ -324,7 +421,7 @@ impl Screen {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(14,12)).show(ui,|ui|{
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y=5.;
-                    let reference=json!({"id":f["id"],"stamp":f["stamp"],"revision":f["document"]["revision"]});
+                    let reference=crate::artifacts::file_pick(f);
                     let mut checked=selected.contains(&reference);
                     ui.horizontal(|ui|{
                         let available=ui.available_width();
@@ -489,27 +586,13 @@ impl Screen {
                                         ],
                                     ))
                                 }
-                                for (op, caption) in [("check", "核查"), ("update", "检查更新")]
-                                {
-                                    if ui.button(caption).clicked() {
-                                        let mut question =
-                                            format!("派给 {client} · {caption}「{name}」");
-                                        if duplicate {
-                                            question.push_str(&format!(
-                                                "\n{}",
-                                                joined(&[project, origin])
-                                            ));
-                                        }
-                                        self.confirm = Some((
-                                            question,
-                                            (
-                                                "capability-dispatch",
-                                                json!({"id":id,"action":op,"mode":e["mode"],
-                                            "version":e["version"],"fingerprint":e["fingerprint"]}),
-                                            ),
-                                        ));
-                                    }
-                                }
+                                centers::capability_actions(
+                                    ui,
+                                    e,
+                                    client,
+                                    &mut self.confirm,
+                                    false,
+                                );
                             });
                         },
                     );
@@ -651,140 +734,93 @@ impl Screen {
             ));
         }
     }
-    fn manager(&mut self, ui: &mut Ui, h: &Value, q: &str, send: &mut Option<Action>) {
-        let demo = h["server"]["demo"] != false;
+    fn manager(&mut self, ui: &mut Ui, d: &Value, send: &mut Option<Action>) {
+        let demo = d["hub"]["server"]["demo"] != false;
         panes(ui, |ui, main| {
             if !main {
+                section(ui, Glyph::Spark, "提问方式", None, |_| {});
+                card(ui, |ui| {
+                    title(ui, "本机查询");
+                    ui.label("查进度、找会话或查看下一步，在当前页面打开助手即可。");
+                    meta(ui, &["默认在本机处理，无需配置模型"]);
+                    if self.selected_model().is_some() && ui.button("切回本机查询").clicked()
+                    {
+                        self.assistant.model.clear();
+                    }
+                    if action(ui, "打开对话") {
+                        self.assistant.open_chat(true);
+                    }
+                });
                 if !demo {
                     self.profile_list(ui, send);
                 }
-                section(ui, Glyph::Spark, "本机查询", None, |_| {});
-                card(ui, |ui| {
-                    for query in [
-                        "上次做到哪了",
-                        "查看项目进度",
-                        "待我验收",
-                        "有哪些阻塞",
-                        "我关注的会话",
-                        "打开收件箱",
-                    ] {
-                        let row = ui.allocate_space(egui::vec2(ui.available_width(), 31.)).1;
-                        let res = hit(ui, row, ("example", query), query);
-                        let c = colors(ui);
-                        if res.hovered() {
-                            ui.painter().rect_filled(row, 7, c.hover);
-                        }
-                        at(
-                            ui,
-                            row.left_center() + egui::vec2(4., 0.),
-                            query,
-                            regular(14.),
-                            if res.hovered() { c.accent } else { c.body },
-                        );
-                        icon(
-                            ui,
-                            row.right_center() - egui::vec2(12., 0.),
-                            Glyph::Arrow,
-                            15.,
-                            c.accent,
-                        );
-                        if res.clicked() {
-                            self.ask_local(query, send);
-                        }
-                    }
-                });
                 return;
             }
-            if let Some(reply) = self
-                .tools
-                .results
-                .get("manager-ask")
-                .filter(|v| v["ticket"].is_string())
-            {
-                section(ui, Glyph::Send, "发送前核对", None, |_| {});
-                card(ui, |ui| {
-                    title(ui, &self.assistant.pending);
-                    meta(ui, &[text(&reply["continuation"]["model"])]);
-                    for (call, result) in
-                        items(&reply["calls"]).iter().zip(items(&reply["previews"]))
-                    {
-                        let title = match text(&call["name"]) {
-                            "list_sessions" => "会话状态",
-                            "search_memory" => "记忆摘录",
-                            "propose_task_change" => "变更建议所需记录",
-                            "analyze_progress" => "进度记录",
-                            _ => "任务记录",
-                        };
-                        inset(ui, |ui| {
-                            ui.label(strong(ui, title, 14.));
-                            ui.add(egui::Label::new(text(result)).wrap().selectable(true));
-                        });
-                    }
+            section(ui, Glyph::Clock, "后台复盘", None, |_| {});
+            card(ui, |ui| {
+                title(ui, "自动核对本机变化");
+                ui.label(
+                    "关联新会话、记忆和产物，按回执更新阶段。自动运行归组显示，交付等你验收。",
+                );
+                if demo {
+                    meta(ui, &["示例数据 · 未启动定期复盘"]);
+                } else {
+                    let current = review_policy(d);
                     ui.horizontal_wrapped(|ui| {
-                        if action(ui, "发送以上结果") {
-                            let mut p = reply["continuation"].clone();
-                            p["results"] = reply["previews"].clone();
-                            *send = Some(("manager-ask", p));
-                        }
-                        if ui.button("取消本轮").clicked() {
-                            *send = Some(("manager-cancel", json!({"ticket":reply["ticket"]})))
-                        }
+                        ui.label("复盘频率");
+                        egui::ComboBox::from_id_salt("review-interval")
+                            .selected_text(current)
+                            .width(146.)
+                            .show_ui(ui, |ui| {
+                                for (seconds, caption) in crate::review::POLICIES {
+                                    let label = if seconds == 0 { "暂停" } else { caption };
+                                    if ui.selectable_label(current == caption, label).clicked()
+                                        && current != caption
+                                    {
+                                        *send =
+                                            Some(("review-interval", json!({"seconds":seconds})));
+                                    }
+                                }
+                            });
                     });
+                    let last = time(stamp(&d["activity"]["last"]));
+                    if !last.is_empty() {
+                        meta(ui, &[&format!("最近核对 {last}")]);
+                    }
+                    if let Some(msg) = d["activity"]["error"].as_str() {
+                        ui.colored_label(colors(ui).warn, msg);
+                    }
+                    ui.label("收进托盘后停止页面刷新。暂停复盘会让当前一轮先完成，手动补查和外部计划仍可运行。");
+                    meta(ui, &["后台复盘不调用对话模型"]);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("查看已整理").clicked() {
+                        self.assistant.show(1);
+                    }
+                    if ui.button("历史复盘").clicked() {
+                        self.visit(12, send);
+                    }
                 });
-            }
-            section(ui, Glyph::Chat, "本次对话", None, |ui| {
-                if !self.assistant.history.is_empty() && ui.link("清空对话").clicked() {
-                    self.assistant.history.clear();
-                    self.assistant.peek = false;
+            });
+            section(ui, Glyph::Idea, "工作经验助手", None, |_| {});
+            card(ui, |ui| {
+                ui.label("从验收过的交付中整理检查方法，在接手时复用。分享范围和授权可在工作方法中管理。");
+                if ui.button("查看工作方法").clicked() {
+                    self.visit(8, send);
                 }
             });
-            if self.assistant.history.is_empty() {
-                card(ui, |ui| {
-                    empty(ui, Glyph::Chat, "在顶部提问，回复会留在这里")
-                });
-            }
-            let mut reopen = None;
-            for turn in &self.assistant.history {
-                if !match_query(q, &[&turn.question, &turn.answer, &turn.source]) {
-                    continue;
-                }
-                card(ui, |ui| {
-                    ui.label(strong(ui, &turn.question, 16.));
-                    inset(ui, |ui| {
-                        ui.add(egui::Label::new(&turn.answer).wrap().selectable(true));
-                    });
-                    ui.horizontal(|ui| {
-                        meta(ui, &[&turn.source]);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(target) = &turn.result {
-                                if target.page != 11 && ui.link("查看结果").clicked() {
-                                    reopen = Some(target.clone());
-                                }
-                            }
-                            if ui.link("复制回复").clicked() {
-                                ui.ctx().copy_text(turn.answer.clone());
-                            }
-                        });
-                    });
-                });
-            }
-            if let Some(route) = reopen {
-                let origin = self.route.clone();
-                self.visit(route.page, send);
-                if !route.task_focus.is_empty() || route.session_focus.is_some() {
-                    self.trail.push(origin);
-                }
-                self.route = route;
-            }
         });
     }
-
     fn profile_list(&mut self, ui: &mut Ui, send: &mut Option<Action>) {
         section(ui, Glyph::Settings, "模型与授权", None, |ui| {
             if ui.button("新增模型").clicked() {
                 self.edit(profile(None));
             }
         });
+        meta(
+            ui,
+            &["选用仅对本次启动生效。提问及后续发送的记录均需逐次核对。"],
+        );
         let Some(info) = self.tools.results.get("manager-info").cloned() else {
             if ui.button("读取模型设置").clicked() {
                 *send = Some(("manager-info", json!({})));
@@ -814,8 +850,12 @@ impl Screen {
                         ui.add(egui::Label::new(url).wrap());
                     }
                     ui.horizontal_wrapped(|ui| {
-                        if trusted && link_button(ui, "提问") {
-                            self.ask_model(m);
+                        if trusted && m["configured"] == true {
+                            if m["id"] == self.assistant.model {
+                                ui.label(strong(ui, "本次已选用", 13.));
+                            } else if link_button(ui, "选用") {
+                                self.assistant.model = text(&m["id"]).into();
+                            }
                         }
                         if ui.button("编辑配置").clicked() {
                             self.edit(profile(Some(m)));

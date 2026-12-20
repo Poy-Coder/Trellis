@@ -30,10 +30,17 @@ fn filter(
         .unwrap_or(false)
 }
 
+const BOARD_LANES: [TaskStatus; 4] = [
+    TaskStatus::Todo,
+    TaskStatus::Doing,
+    TaskStatus::Review,
+    TaskStatus::Done,
+];
+
 fn lane(t: &Task<'_>) -> usize {
-    TASK_STATES
+    BOARD_LANES
         .iter()
-        .position(|(k, _)| *k == t.status)
+        .position(|s| s.as_str() == t.status)
         .unwrap_or(0)
 }
 
@@ -109,11 +116,36 @@ struct DragTask {
 }
 
 impl Screen {
+    fn drop_task(&mut self, ui: &Ui, response: &egui::Response, state: &str, tasks: &[Task<'_>]) {
+        #[cfg(test)]
+        crate::window::interactions::track(ui, &("lane", state), response.rect);
+        if let Some(payload) = response.dnd_hover_payload::<DragTask>() {
+            if payload.status != state {
+                ui.painter().rect_stroke(
+                    response.rect.expand(3.),
+                    10,
+                    Stroke::new(1.5, colors(ui).accent),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+        if let Some(payload) = response.dnd_release_payload::<DragTask>() {
+            if let Some(task) = tasks.iter().find(|t| {
+                t.id == payload.id
+                    && t.status == payload.status
+                    && text(&t.raw["updated_at"]) == payload.updated
+            }) {
+                self.change_status(task, state);
+            }
+        }
+    }
+
     pub(in crate::window) fn board_filters(&mut self, ui: &mut Ui, d: &Value) {
         let h = &d["hub"];
         let mut agents = options(&h["agents"], "name");
         agents.extend(options(&d["feeds"], "name"));
         let states = filter_states()
+            .chain(std::iter::once("quiet"))
             .map(|state| (state.into(), label(state).into()))
             .collect::<Options>();
         ui.horizontal_wrapped(|ui| {
@@ -154,6 +186,45 @@ impl Screen {
                 self.new_project();
             }
         });
+        // These destinations stay reachable when the board is scrolled, without
+        // compressing the four everyday lanes or adding inactive work to them.
+        if !self.route.list_mode && self.route.board.status.is_empty() {
+            let q = self.route.query.trim().to_lowercase();
+            let rows = self.route.tasks(d, &q).collect::<Vec<_>>();
+            let mut choice = None;
+            ui.horizontal(|ui| {
+                for state in [TaskStatus::Shelved, TaskStatus::Abandoned] {
+                    let n = rows.iter().filter(|t| t.state() == state.as_str()).count();
+                    let response = ui.add_sized(
+                        [118., 30.],
+                        egui::Button::new(format!("{}  {n}", state.label())),
+                    );
+                    if response.clicked() {
+                        choice = Some(state.as_str());
+                    }
+                    self.drop_task(ui, &response, state.as_str(), &rows);
+                }
+                let n = rows.iter().filter(|t| t.idle.is_some()).count();
+                if n > 0
+                    && ui
+                        .add_sized([138., 30.], egui::Button::new(format!("30 天未更新  {n}")))
+                        .on_hover_text("查看久未更新的任务，保持原状态")
+                        .clicked()
+                {
+                    choice = Some("quiet");
+                }
+                meta(ui, &["拖入搁置或放弃，点击查看"]);
+            });
+            if let Some(state) = choice {
+                self.filter_tasks(state, true, &mut None);
+            }
+        }
+        if self.route.board.status == "quiet" {
+            meta(
+                ui,
+                &["任务和关联会话至少 30 天未更新。已跳过有手动标记、长期维护或需回复的事项。"],
+            );
+        }
         ui.add_space(2.);
     }
 
@@ -184,16 +255,26 @@ impl Screen {
             relation_hints(ui, d, q, "follow");
         }
         let as_list = global || self.route.list_mode;
-        let mut counts = [0_usize; 4];
+        let mut counts = [0_usize; BOARD_LANES.len()];
         let mut visible = Vec::new();
         let mut limit = 0;
         // Preserve manual order in the Hub and show the most recent work from
         // clients before older imports, even across the first page boundary.
-        let mut rows: Vec<_> = self.route.tasks(d, q).collect();
+        let mut rows: Vec<_> = self
+            .route
+            .tasks(d, q)
+            .filter(|t| as_list || !stopped(t.state()))
+            .collect();
         rows.sort_by_cached_key(|t| {
             (
                 t.state() != "blocked",
-                matches!(t.state(), "paused" | "unsure"),
+                std::cmp::Reverse(if self.route.board.status == "quiet" {
+                    t.idle
+                } else {
+                    None
+                }),
+                stopped(t.state()),
+                t.state() == "unsure",
                 !t.hub,
                 std::cmp::Reverse(if t.hub {
                     0
@@ -203,7 +284,7 @@ impl Screen {
             )
         });
         let pending = rows.iter().any(|t| t.status == "unsure");
-        let mut lanes: [Vec<Task<'_>>; 4] = Default::default();
+        let mut lanes: [Vec<Task<'_>>; BOARD_LANES.len()] = Default::default();
         for t in rows {
             let current = lane(&t);
             counts[current] += 1;
@@ -252,9 +333,9 @@ impl Screen {
             .show(ui, |ui| {
                 ui.set_min_width(744.);
                 ui.spacing_mut().item_spacing.x = 16.;
-                ui.columns(TASK_STATES.len(), |columns| {
+                ui.columns(BOARD_LANES.len(), |columns| {
                     for (i, ui) in columns.iter_mut().enumerate() {
-                        let (state, name) = TASK_STATES[i];
+                        let (state, name) = (BOARD_LANES[i].as_str(), BOARD_LANES[i].label());
                         let name = if i == 0 && pending {
                             "待办与待确认"
                         } else {
@@ -299,32 +380,12 @@ impl Screen {
                             head.min,
                             pos2(head.right(), min.max(ui.min_rect().bottom())),
                         );
-                        #[cfg(test)]
-                        crate::window::interactions::track(ui, &("lane", state), target);
                         let drop = ui.interact(
                             target,
                             ui.scope_id().with(("lane", i)),
                             egui::Sense::hover(),
                         );
-                        if let Some(payload) = drop.dnd_hover_payload::<DragTask>() {
-                            if payload.status != state {
-                                ui.painter().rect_stroke(
-                                    target.expand(3.),
-                                    10,
-                                    Stroke::new(1.5, colors(ui).accent),
-                                    StrokeKind::Inside,
-                                );
-                            }
-                        }
-                        if let Some(payload) = drop.dnd_release_payload::<DragTask>() {
-                            if let Some(t) = visible.iter().find(|t| {
-                                t.id == payload.id
-                                    && t.status == payload.status
-                                    && text(&t.raw["updated_at"]) == payload.updated
-                            }) {
-                                self.change_status(t, state);
-                            }
-                        }
+                        self.drop_task(ui, &drop, state, &visible);
                     }
                 });
             });
@@ -526,7 +587,13 @@ impl Screen {
         if !ui.is_rect_visible(r) {
             return;
         }
-        let res = hit(ui, r, ("task-row", t.id.as_ref()), t.title());
+        let held = stopped(t.state());
+        let quiet = self.route.page == 1 && self.route.board.status == "quiet" && t.idle.is_some();
+        let mut body = r;
+        if held || quiet {
+            body.max.x -= 123.;
+        }
+        let res = hit(ui, body, ("task-row", t.id.as_ref()), t.title());
         surface(ui, r, 11, res.hovered());
         let x = r.left() + 58.;
         let y = r.center().y;
@@ -540,7 +607,12 @@ impl Screen {
             weight(14.5),
             colors(ui).ink,
         );
-        let subtitle = [t.agent_name(h), t.project(h), t.note()]
+        let since = t
+            .idle
+            .filter(|_| quiet)
+            .map(|n| format!("{n} 天未更新"))
+            .unwrap_or_default();
+        let subtitle = [since.as_str(), t.agent_name(h), t.project(h), t.note()]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
@@ -566,20 +638,59 @@ impl Screen {
             label(t.state()),
             t.state(),
         );
-        right(
-            ui,
-            r.right_center() - vec2(46., 0.),
-            &ago(&t.raw["updated_at"]),
-            regular(12.),
-            colors(ui).muted,
-        );
-        icon(
-            ui,
-            r.right_center() - vec2(21., 0.),
-            Glyph::Right,
-            15.,
-            colors(ui).soft,
-        );
+        let quick = |key: &str, caption: &str, x: f32, w: f32| {
+            let button = Rect::from_center_size(r.right_center() - vec2(x, 0.), vec2(w, 34.));
+            let response = hit(ui, button, (key, t.id.as_ref()), caption);
+            ui.painter().rect_filled(
+                button,
+                8,
+                if response.hovered() {
+                    colors(ui).hover
+                } else {
+                    colors(ui).tint
+                },
+            );
+            ui.painter().text(
+                button.center(),
+                Align2::CENTER_CENTER,
+                caption,
+                weight(13.),
+                colors(ui).accent,
+            );
+            response.clicked()
+        };
+        if held {
+            let caption = if t.pause.is_null() {
+                "恢复进行"
+            } else {
+                "恢复任务"
+            };
+            if quick("restore", caption, 62., 92.) {
+                self.resume_task(t, send);
+            }
+        } else if quiet {
+            if quick("shelved", "搁置", 92., 52.) {
+                self.change_status(t, "shelved");
+            }
+            if quick("abandoned", "放弃", 34., 52.) {
+                self.change_status(t, "abandoned");
+            }
+        } else {
+            right(
+                ui,
+                r.right_center() - vec2(46., 0.),
+                &ago(&t.raw["updated_at"]),
+                regular(12.),
+                colors(ui).muted,
+            );
+            icon(
+                ui,
+                r.right_center() - vec2(21., 0.),
+                Glyph::Right,
+                15.,
+                colors(ui).soft,
+            );
+        }
         if res.clicked() {
             self.open_task(&t.id, send);
         }
@@ -607,6 +718,13 @@ impl Screen {
                         .1;
                     meter(ui, bar, t);
                 }
+                if let Some(maintenance) = t.maintenance {
+                    meta(ui, &["长期维护", maintenance]);
+                }
+                if let Some(note) = t.raw["review_note"].as_str() {
+                    ui.label(strong(ui, "复盘依据", 14.));
+                    ui.label(note);
+                }
                 let mut shown = vec![t.title()];
                 for (k, caption, color) in [
                     ("blocked_reason", "阻塞原因", colors(ui).danger),
@@ -624,6 +742,7 @@ impl Screen {
                     labeled_text(ui, caption, v, color);
                 }
                 let snapshot = self.snapshot.clone();
+                self.reuse_context(ui, t, &snapshot, send);
                 for s in sessions::related_sessions(&snapshot, t) {
                     let agent = text(&s["agent"]);
                     let title = sessions::session_title(s);

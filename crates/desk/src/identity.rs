@@ -33,7 +33,23 @@ pub(crate) fn source(key: &str) -> String {
 // This encoding is shared with web/src/identity.ts and predates the current
 // adapters. A reviewed item keeps its ID when its source session changes.
 pub(crate) fn auto_id(task: &serde_json::Value) -> String {
+    if task["reviewed_item"] == true {
+        return review_id(task);
+    }
     task_key(task, crate::records::field(task, "session"))
+}
+
+/// Stable local references shared with review_delta.py, including non-BMP text.
+pub(crate) fn hint(parts: &[&str]) -> String {
+    let (mut a, mut b) = (2166136261u32, 5381u32);
+    for u in serde_json::to_string(parts)
+        .expect("string tuple")
+        .encode_utf16()
+    {
+        a = (a ^ u as u32).wrapping_mul(16777619);
+        b = b.wrapping_mul(33) ^ u as u32;
+    }
+    format!("hint:{a:08x}{b:08x}")
 }
 
 pub(crate) fn review_id(task: &serde_json::Value) -> String {

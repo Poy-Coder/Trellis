@@ -158,7 +158,7 @@ impl Screen {
                                                     json!({"id":id,"path":path}),
                                                 ))
                                             }
-                                            Err(e) => self.notice = e.to_string(),
+                                            Err(e) => self.messages.error(e.to_string()),
                                             Ok(None) => (),
                                         }
                                     }
