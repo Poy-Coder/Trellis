@@ -287,10 +287,7 @@ fn scope(s: &str) -> &str {
 }
 impl Screen {
     pub(super) fn open_audit(&mut self, send: &mut Option<Action>) {
-        self.page = 13;
-        self.query.clear();
-        self.limit = 0;
-        *send = Some(refresh());
+        self.visit(13, send);
     }
     pub(super) fn audit(&mut self, ui: &mut Ui, d: &Value, q: &str, send: &mut Option<Action>) {
         let h = &d["hub"];

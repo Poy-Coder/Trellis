@@ -1,7 +1,14 @@
 //! One interpretation of task identity, manual flags and pause state for
 //! the overview, the full list and all controls.
 use super::*;
+use egui::{pos2, vec2, Align2, Rect, Stroke, StrokeKind};
 use std::borrow::Cow;
+#[path = "native_board.rs"]
+mod board;
+#[path = "native_overview.rs"]
+mod overview;
+#[path = "native_sessions.rs"]
+mod sessions;
 
 struct Task<'a> {
     raw: &'a Value,
@@ -37,11 +44,63 @@ impl<'a> Task<'a> {
             },
         }
     }
+    fn state(&self) -> &str {
+        if !self.pause.is_null() {
+            "paused"
+        } else if self.raw["blocked"] == true && !matches!(self.status, "done" | "hidden") {
+            "blocked"
+        } else {
+            self.status
+        }
+    }
+    fn title(&self) -> &str {
+        self.raw["title"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("未命名任务")
+    }
+    fn note(&self) -> &str {
+        let keys = if self.state() == "blocked" {
+            ["blocked_reason", "next_action", "summary"]
+        } else {
+            ["next_action", "summary", "source"]
+        };
+        keys.iter()
+            .map(|k| text(&self.raw[*k]).trim())
+            .find(|s| !s.is_empty() && *s != self.title())
+            .unwrap_or_default()
+    }
+    fn progress(&self) -> Option<u64> {
+        self.raw["progress"].as_u64().filter(|v| *v <= 100)
+    }
+    fn agent_name<'b>(&'b self, h: &'b Value) -> &'b str {
+        if self.agent.is_empty() {
+            "未分配"
+        } else {
+            client_name(h, self.agent)
+        }
+    }
+    fn project<'b>(&'b self, h: &'b Value) -> &'b str {
+        if !self.hub {
+            return text(&self.raw["source"]);
+        }
+        items(&h["projects"])
+            .iter()
+            .find(|p| p["id"] == self.raw["project_id"])
+            .map(|p| text(&p["name"]))
+            .unwrap_or("")
+    }
     fn matches(&self, filters: &Tools, q: &str, h: &Value) -> bool {
         (filters.project.is_empty() || self.raw["project_id"] == filters.project)
+            && (filters.task_agent.is_empty() || self.agent == filters.task_agent)
+            && match filters.origin.as_str() {
+                "hub" => self.hub,
+                "local" => !self.hub,
+                _ => true,
+            }
             && match filters.status.as_str() {
                 "" => self.status != "hidden",
-                "paused" => !self.pause.is_null(),
+                "paused" | "blocked" => self.state() == filters.status,
                 filter => self.status == filter,
             }
             && match_query(
@@ -51,18 +110,18 @@ impl<'a> Task<'a> {
                     client_name(h, self.agent),
                     text(&self.raw["title"]),
                     text(&self.raw["summary"]),
+                    text(&self.raw["blocked_reason"]),
+                    text(&self.raw["source"]),
                     text(&self.raw["next_action"]),
                     label(self.status),
+                    label(self.state()),
                 ],
             )
     }
     fn rank(&self) -> Option<(u8, std::cmp::Reverse<i64>)> {
-        if !self.pause.is_null() {
-            return None;
-        }
-        let priority = match self.status {
-            "review" => 0,
-            "blocked" => 1,
+        let priority = match self.state() {
+            "blocked" => 0,
+            "review" => 1,
             "doing" => 2,
             "todo" => 3,
             _ => return None,
@@ -71,6 +130,14 @@ impl<'a> Task<'a> {
     }
 }
 
+fn move_caption<'a>(task: &Task<'_>, next: &'a str) -> &'a str {
+    match next {
+        "done" if task.hub => "验收完成",
+        "hidden" => "隐藏",
+        "" => "跟随原端",
+        _ => label(next),
+    }
+}
 fn priorities(d: &Value) -> Vec<Task<'_>> {
     let mut tasks: Vec<_> = items(&d["hub"]["tasks"])
         .iter()
@@ -80,101 +147,55 @@ fn priorities(d: &Value) -> Vec<Task<'_>> {
         })
         .collect();
     tasks.sort_by_key(|(rank, _)| *rank);
-    tasks.into_iter().take(3).map(|(_, t)| t).collect()
+    tasks.into_iter().map(|(_, t)| t).collect()
 }
 
 impl Screen {
-    pub(in super::super) fn focus_tasks(
-        &mut self,
-        ui: &mut Ui,
-        d: &Value,
-        send: &mut Option<Action>,
-    ) -> bool {
-        let tasks = priorities(d);
-        if tasks.is_empty() {
-            return false;
-        }
-        ui.horizontal(|ui| {
-            ui.heading("当前任务");
-            if ui.link("查看全部").clicked() {
-                self.tools.project.clear();
-                self.tools.status.clear();
-                self.visit(1, send);
-            }
-        });
-        for t in tasks {
-            self.task_card(ui, d, &t, send, true);
-        }
-        true
+    fn handoff(&mut self, task: &Task<'_>) {
+        let draft = snippet(task.raw);
+        self.edit(Form::new(
+            "交接前核对公开范围",
+            "handoff-copy",
+            json!({"text":draft,"original":draft,"source":task.id.as_ref()}),
+            vec![Body("text", "只复制选定正文，不发送或授予权限")],
+        ));
     }
-    pub(in super::super) fn tasks(
-        &mut self,
-        ui: &mut Ui,
-        d: &Value,
-        q: &str,
-        fits: &mut impl FnMut() -> bool,
-        send: &mut Option<Action>,
-    ) {
-        let h = &d["hub"];
-        if self.tools.project.is_empty() {
-            relation_hints(ui, d, q, "follow");
-        }
-        for t in items(&h["tasks"]).iter().chain(items(&d["extracted"])) {
-            let task = Task::read(d, t);
-            if task.matches(&self.tools, q, h) && fits() {
-                self.task_card(ui, d, &task, send, false);
-            }
-        }
+    fn pause_task(&mut self, task: &Task<'_>) {
+        self.edit(Form::new("暂存并安排接续","pause",json!({"id":task.id.as_ref(),"title":task.title(),"agent":task.agent,"session":task.sid}),vec![Line("resume","接续日 YYYY-MM-DD，可留空"),Body("note","接续说明")]));
     }
-    fn task_card(
-        &mut self,
-        ui: &mut Ui,
-        d: &Value,
-        task: &Task<'_>,
-        send: &mut Option<Action>,
-        compact: bool,
-    ) {
-        let t = task.raw;
-        let h = &d["hub"];
-        let state = if task.pause.is_null() {
-            task.status
+    fn change_status(&mut self, task: &Task<'_>, next: &str) {
+        if !task.pause.is_null() || next == task.status {
+            return;
+        }
+        let id = task.id.as_ref();
+        let op = if task.hub {
+            if !TASK_STATES.iter().any(|(state, _)| *state == next) {
+                return;
+            }
+            ("move", json!({"id":id,"status":next}))
         } else {
-            "paused"
+            (
+                "classify",
+                json!({"id":id,"expected":task.flag,"state":next}),
+            )
         };
-        let color = match state {
-            "review" | "blocked" => AMBER,
-            "doing" => GREEN,
-            _ => MUTED,
-        };
-        ui.push_id(&task.id, |ui| {
-            card(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(color, label(state));
-                    meta(
-                        ui,
-                        &[
-                            client_name(h, task.agent),
-                            text(&t["source"]),
-                            &time(stamp(&t["updated_at"])),
-                        ],
-                    );
-                });
-                title(ui, text(&t["title"]));
-                let summary = text(&t["summary"]).trim();
-                let next = text(&t["next_action"]).trim();
-                if !summary.is_empty()
-                    && summary != next
-                    && summary != text(&t["title"])
-                    && (!compact || next.is_empty())
-                {
-                    ui.label(summary);
-                }
-                if !next.is_empty() && next != text(&t["title"]) {
-                    ui.colored_label(GREEN, next);
-                }
-                self.task_actions(ui, d, task, send);
-            });
-        });
+        self.confirm = Some((
+            format!("{} · {}", move_caption(task, next), task.title()),
+            op,
+        ));
+    }
+    fn status_choices(&mut self, ui: &mut Ui, task: &Task<'_>) {
+        for next in TASK_STATES
+            .iter()
+            .map(|v| v.0)
+            .chain((!task.hub).then_some("hidden"))
+            .chain((!task.hub && !task.flag.is_empty()).then_some(""))
+        {
+            if next != task.status && ui.button(move_caption(task, next)).clicked() {
+                self.change_status(task, next);
+                ui.close();
+            }
+        }
     }
     fn task_actions(&mut self, ui: &mut Ui, d: &Value, task: &Task<'_>, send: &mut Option<Action>) {
         let h = &d["hub"];
@@ -183,7 +204,6 @@ impl Screen {
             hub,
             agent,
             sid,
-            flag,
             pause,
             status,
             ..
@@ -198,32 +218,12 @@ impl Screen {
                 return;
             }
             if status!="done"{self.dispatch(ui,t,agent,h)}
-            if ui.button("交接草稿").clicked(){
-                let draft=snippet(t);
-                self.edit(Form::new("交接前核对公开范围","handoff-copy",json!({"text":draft,"original":draft,"source":id}),vec![Body("text","只复制选定正文，不发送或授予权限")]));
-            }
-            ui.menu_button(if hub{"更新进度"}else{"本地标记"},|ui|{
-                let mut choices=TASK_STATES.to_vec();
-                if !hub {
-                    choices.push(("hidden","隐藏"));
-                    if !flag.is_empty(){choices.push(("","跟随原端"));}
-                }
-                for (next,caption) in choices {
-                    if next==status {continue}
-                    let caption=if hub && next=="done" {"验收完成"}else{caption};
-                    if ui.button(caption).clicked(){
-                        let a=if hub {("move",json!({"id":id,"status":next}))}else{
-                            ("classify",json!({"id":id,"expected":flag,"state":next}))
-                        };
-                        self.confirm=Some((format!("{} · {}",caption,text(&t["title"])),a));
-                        ui.close();
-                    }
-                }
-            });
+            if ui.button("交接草稿").clicked(){self.handoff(task);}
+            ui.menu_button(if hub{"更新进度"}else{"本地标记"},|ui| self.status_choices(ui,task));
             ui.menu_button("更多",|ui|{
                 if hub && ui.button("编辑").clicked(){self.edit(edit_task(t,h)); ui.close();}
                 if status!="done" && ui.button("暂存").clicked(){
-                    self.edit(Form::new("暂存并安排接续","pause",json!({"id":id,"title":t["title"],"agent":agent,"session":sid}),vec![Line("resume","接续日 YYYY-MM-DD，可留空"),Body("note","接续说明")]));
+                    self.pause_task(task);
                     ui.close();
                 }
                 if ui.button("写笔记").clicked(){self.edit(note(&Value::Null,if agent.is_empty(){"本机"}else{agent},sid,id)); ui.close();}
@@ -333,7 +333,7 @@ mod tests {
         let tasks = priorities(&d);
         assert_eq!(
             tasks.iter().map(|t| t.id.as_ref()).collect::<Vec<_>>(),
-            ["r", "new", "old"]
+            ["r", "new", "old", "todo"]
         );
         assert!(tasks[0].matches(&Tools::default(), "汇率", &d["hub"]));
         let t = Task::read(&d, &d["hub"]["tasks"][2]);

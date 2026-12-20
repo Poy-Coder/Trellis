@@ -58,11 +58,13 @@ When you deliver a budget, the spreadsheet is only part of what you gained. You 
 | Apple Silicon, macOS 14 or later | [Trellis-v0.18.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.18.0/Trellis-v0.18.0-macos-arm64.zip) |
 | Intel, macOS 14 or later | [Trellis-v0.18.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.18.0/Trellis-v0.18.0-macos-x86_64.zip) |
 
+[Native overview](docs/screenshots/desk-overview.png) · [Task board](docs/screenshots/desk-board.png) · [Local clients](docs/screenshots/desk-clients.png)
+
 The desktop, local Hub and Windows installer are written in Rust. Trellis uses system SQLite and graphics libraries. Update Windows before installing. Windows binaries are unsigned. Mac builds are ad hoc signed and have no Apple notarization.
 
 - **Windows** — Run the installer and verify the destination. Choose No to select an existing installation. Complete v0.13 through v0.17 installations can be upgraded in place. For a portable installation, extract the entire ZIP into a writable folder.
 - **macOS** — Drag `Trellis.app` into Applications. Quit both the desktop and the matching Hub and back up your data before replacing an older copy.
-- **Try the demo first** — Quit any running desktop instance. Run `.\Trellis.exe --demo` on Windows or `open -a Trellis --args --demo` on macOS. Open a task under 工作任务 and select 交接草稿. Demo mode uses separate databases and skips real client scans.
+- **Try the demo first** — Quit any running desktop instance. Run `.\Trellis.exe --demo` on Windows or `open -a Trellis --args --demo` on macOS. Open a task under 任务看板 and select 交接草稿. Demo mode uses separate databases and skips real client scans.
 
 **Missing Claude Code or Doubao Work sessions on Mac?** In 接入来源, choose 选择本地目录 under the affected client. For Claude Desktop select `~/Library/Application Support/Claude/claude-code-sessions`. For work mode inside Doubao select `~/Library/Application Support/Doubao`. Use `⌘⇧G` to enter a hidden path. [Directory guide](docs/INTEGRATION.md#自定义目录)
 

@@ -294,14 +294,30 @@ pub(crate) fn checklist(agent: &str, source: &str) -> bool {
 pub struct SessionRow {
     pub index: usize,
     pub pinned: bool,
+    pub updated: i64,
     pub background: bool,
     pub candidates: Vec<usize>,
+    /// Hub task indices for this exact client and session, including manual links.
+    pub linked: Vec<usize>,
+}
+#[derive(Debug, Default, PartialEq)]
+pub struct Activity {
+    pub agent: String,
+    pub count: usize,
+    pub active: usize,
+    pub last: i64,
 }
 #[derive(Debug, Default, PartialEq)]
 pub struct Report {
+    /// Indices into sessions, newest first regardless of pinning.
+    pub recent: Vec<usize>,
+    pub week: Vec<Activity>,
     pub sessions: Vec<SessionRow>,
     pub rounds: Vec<Round>,
     pub groups: Vec<Group>,
+}
+pub fn is_active(s: &Value) -> bool {
+    matches!(text(&s["state"]), "active" | "doing")
 }
 pub fn analyze(data: &Value, now: i64) -> Report {
     let sessions = items(&data["sessions"]);
@@ -313,16 +329,29 @@ pub fn analyze(data: &Value, now: i64) -> Report {
         .filter(|r| r["pinned"] == true)
         .map(|r| (text(&r["agent"]), text(&r["session"])))
         .collect();
-    let linked: HashSet<_> = items(&data["local"]["links"])
-        .iter()
-        .map(|r| (text(&r["agent"]), text(&r["session"])))
-        .chain(
-            items(&data["hub"]["tasks"])
-                .iter()
-                .map(|t| (text(&t["driver_agent"]), text(&t["session_ref"]))),
-        )
-        .collect();
+    let hub_tasks = items(&data["hub"]["tasks"]);
+    let mut linked: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    let mut task_ids = HashMap::new();
+    for (index, t) in hub_tasks.iter().enumerate() {
+        if let Some(id) = t["id"].as_str() {
+            task_ids.insert(id, index);
+        }
+        let key = (text(&t["driver_agent"]), text(&t["session_ref"]));
+        if !key.0.is_empty() && !key.1.is_empty() {
+            linked.entry(key).or_default().push(index);
+        }
+    }
+    for r in items(&data["local"]["links"]) {
+        let key = (text(&r["agent"]), text(&r["session"]));
+        let indices = linked.entry(key).or_default();
+        if let Some(&index) = task_ids.get(text(&r["task"])) {
+            if !indices.contains(&index) {
+                indices.push(index);
+            }
+        }
+    }
     let mut display = Vec::with_capacity(sessions.len());
+    let mut clients = std::collections::BTreeMap::new();
     let mut by_session = HashMap::new();
     for (index, task) in items(&data["extracted"]).iter().enumerate() {
         by_session
@@ -340,14 +369,26 @@ pub fn analyze(data: &Value, now: i64) -> Report {
             ..Default::default()
         };
         let pin = pinned.contains(&(agent, id));
+        let updated = stamp(&s["updated_at"]);
+        if updated > 0 && updated >= now.saturating_sub(7 * DAY) {
+            let entry = clients.entry(agent).or_insert_with(|| Activity {
+                agent: agent.into(),
+                ..Default::default()
+            });
+            entry.count += 1;
+            entry.last = entry.last.max(updated);
+            entry.active += usize::from(is_active(s));
+        }
         let mut row = SessionRow {
             index: i,
+            updated,
             pinned: pin,
             background: s["child"] == true
                 && !pin
-                && !linked.contains(&(agent, id))
+                && !linked.contains_key(&(agent, id))
                 && !matches!(text(&s["state"]), "active" | "waiting" | "failed"),
             candidates: vec![],
+            linked: linked.get(&(agent, id)).cloned().unwrap_or_default(),
         };
         for &(index, t) in by_session.get(&(agent, id)).into_iter().flatten() {
             let key = crate::identity::auto_id(t);
@@ -389,9 +430,11 @@ pub fn analyze(data: &Value, now: i64) -> Report {
             groups.push(g)
         }
     }
-    display.sort_by_cached_key(|r| {
-        std::cmp::Reverse((r.pinned, stamp(&sessions[r.index]["updated_at"])))
-    });
+    display.sort_by_key(|r| std::cmp::Reverse((r.pinned, r.updated)));
+    let mut recent: Vec<_> = (0..display.len()).collect();
+    recent.sort_by_key(|&i| std::cmp::Reverse(display[i].updated));
+    let mut week: Vec<_> = clients.into_values().collect();
+    week.sort_by_key(|a| std::cmp::Reverse((a.count, a.last)));
     groups.sort_by_key(|g| std::cmp::Reverse((g.blocked > 0, g.open > 0, g.updated)));
     rows.sort_by_key(|r| r.start);
     let mut history: HashMap<(String, &str), Vec<usize>> = HashMap::new();
@@ -433,6 +476,8 @@ pub fn analyze(data: &Value, now: i64) -> Report {
         }
     }
     Report {
+        recent,
+        week,
         sessions: display,
         rounds: rows,
         groups,

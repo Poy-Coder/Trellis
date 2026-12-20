@@ -132,12 +132,7 @@ impl Screen {
         let h = &d["hub"];
         ui.horizontal(|ui| {
             if action(ui, "新建项目") {
-                self.edit(Form::new(
-                    "新建项目",
-                    "new-project",
-                    json!({}),
-                    vec![Line("name", "名称"), Body("description", "说明")],
-                ))
+                self.new_project()
             }
             if ui.button("新增维护项").clicked() {
                 self.edit(upkeep(None))
@@ -206,10 +201,11 @@ impl Screen {
                     count("done")
                 ));
                 if ui.button("进入项目任务").clicked() {
+                    self.visit(1, send);
                     self.tools.project = text(&p["id"]).into();
                     self.tools.status.clear();
-                    self.page = 1;
-                    self.query.clear();
+                    self.tools.origin.clear();
+                    self.tools.task_agent.clear();
                 }
             });
         }

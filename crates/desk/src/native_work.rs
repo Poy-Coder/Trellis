@@ -20,7 +20,7 @@ fn names(rows: &[(&str, &str)]) -> Options {
         .map(|(v, k)| (v.to_string(), k.to_string()))
         .collect()
 }
-fn at<'a>(v: &'a mut Value, key: &str) -> &'a mut Value {
+fn field_value<'a>(v: &'a mut Value, key: &str) -> &'a mut Value {
     key.split('.').fold(v, |v, k| &mut v[k])
 }
 pub(super) enum Field {
@@ -122,7 +122,7 @@ impl Form {
                     for (i, field) in self.fields.iter().enumerate() {
                         ui.push_id(i, |ui| match field {
                             Line(k, caption) | Body(k, caption) => {
-                                let dst = at(&mut self.p, k);
+                                let dst = field_value(&mut self.p, k);
                                 let mut s = text(dst).to_string();
                                 ui.label(*caption);
                                 let edit = if matches!(field, Body(..)) {
@@ -137,7 +137,7 @@ impl Form {
                                 }
                             }
                             Choice(k, caption, list) => {
-                                let dst = at(&mut self.p, k);
+                                let dst = field_value(&mut self.p, k);
                                 if dst.is_null() {
                                     if let Some((id, _)) = list.first() {
                                         *dst = json!(id)
@@ -160,7 +160,7 @@ impl Form {
                             }
                             Multi(k, caption, list) => {
                                 ui.label(*caption);
-                                let dst = at(&mut self.p, k);
+                                let dst = field_value(&mut self.p, k);
                                 if !dst.is_array() {
                                     *dst = json!([])
                                 }
@@ -177,14 +177,14 @@ impl Form {
                                 }
                             }
                             Bool(k, caption) => {
-                                let dst = at(&mut self.p, k);
+                                let dst = field_value(&mut self.p, k);
                                 let mut on = dst.as_bool().unwrap_or(false);
                                 if ui.checkbox(&mut on, *caption).changed() || !dst.is_boolean() {
                                     *dst = json!(on)
                                 }
                             }
                             Number(k, caption) => {
-                                let dst = at(&mut self.p, k);
+                                let dst = field_value(&mut self.p, k);
                                 let mut n = dst.as_i64().unwrap_or(0);
                                 ui.horizontal(|ui| {
                                     ui.label(*caption);
@@ -245,6 +245,8 @@ pub(super) struct Tools {
     pub files: Vec<Value>,
     pub project: String,
     pub status: String,
+    pub task_agent: String,
+    pub origin: String,
     pub source: String,
     pub path: String,
     pub history: Option<(&'static str, Value)>,
@@ -287,7 +289,7 @@ fn priority() -> Field {
 }
 const TASK_STATES: &[(&str, &str)] = &[
     ("todo", "待办"),
-    ("doing", "执行中"),
+    ("doing", "进行中"),
     ("review", "待验收"),
     ("done", "已完成"),
 ];
@@ -466,6 +468,14 @@ impl Screen {
         self.notice.clear();
         self.tools.form = Some(form)
     }
+    fn new_project(&mut self) {
+        self.edit(Form::new(
+            "新建项目",
+            "new-project",
+            json!({}),
+            vec![Line("name", "名称"), Body("description", "说明")],
+        ))
+    }
     pub(super) fn create(&mut self, h: &Value, link: Value) {
         self.edit(new_task(h, link, &self.tools.project))
     }
@@ -585,39 +595,7 @@ impl Screen {
     pub(super) fn toolbar(&mut self, ui: &mut Ui, d: &Value, send: &mut Option<Action>) {
         let h = &d["hub"];
         match self.page {
-            1 => {
-                ui.horizontal_wrapped(|ui| {
-                    egui::ComboBox::from_id_salt("project")
-                        .selected_text(
-                            items(&h["projects"])
-                                .iter()
-                                .find(|p| p["id"] == self.tools.project)
-                                .map(|p| text(&p["name"]))
-                                .unwrap_or("全部项目"),
-                        )
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.tools.project, String::new(), "全部项目");
-                            for (id, n) in options(&h["projects"], "name") {
-                                ui.selectable_value(&mut self.tools.project, id, n);
-                            }
-                        });
-                    for (k, n) in [("", "全部")]
-                        .into_iter()
-                        .chain(TASK_STATES.iter().copied())
-                        .chain([("hidden", "已隐藏"), ("paused", "暂存")])
-                    {
-                        ui.selectable_value(&mut self.tools.status, k.into(), n);
-                    }
-                    if ui.button("新建项目").clicked() {
-                        self.edit(Form::new(
-                            "新建项目",
-                            "new-project",
-                            json!({}),
-                            vec![Line("name", "名称"), Body("description", "说明")],
-                        ))
-                    }
-                });
-            }
+            1 if self.task_focus.is_empty() => self.board_filters(ui, d),
             4 => {
                 ui.horizontal(|ui| {
                     if action(ui, "新建笔记") {
@@ -667,25 +645,6 @@ impl Screen {
                         }
                     });
                 }
-            }
-            5 => {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("打开接入目录").clicked() {
-                        *send = Some(("open-feeds", json!({})))
-                    }
-                    #[cfg(windows)]
-                    if h["server"]["demo"] == false {
-                        for (k, n) in [("desktop", "桌面快捷方式"), ("start", "添加到开始菜单")]
-                        {
-                            if ui.button(n).clicked() {
-                                *send = Some(("shortcut", json!({"target":k})))
-                            }
-                        }
-                        if ui.button("运行记录").clicked() {
-                            *send = Some(("open-diagnostics", json!({})))
-                        }
-                    }
-                });
             }
             _ => (),
         }

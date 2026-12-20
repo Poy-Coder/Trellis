@@ -20,6 +20,10 @@
 
 Trellis 是一个本地优先的人机协作工作台。**人做人的工作，Agent 做 Agent 的工作。** 人定方向、做取舍、验收结果，Agent 查证、执行、自检。你可以暂时放下一件事，不必一直把它记在脑子里。
 
+[![原生工作总览，使用演示数据](docs/screenshots/desk-overview.png)](docs/DESKTOP.md#每天从哪里看起)
+
+[查看任务看板](docs/screenshots/desk-board.png) · [查看接入来源](docs/screenshots/desk-clients.png)
+
 ## 今天，Trellis 能做什么？
 
 | 你想少操的心 | Trellis 能帮上的忙 |
@@ -66,7 +70,7 @@ Trellis 还在成长。它能找回用过的工具，也能让 Agent 按共同�
 
 - **Windows**　双击安装包。要升级 v0.13 到 v0.17 的完整发行包，请先保存工作，确认原程序目录。目录不对时选「否」重新指定。便携版请完整解压到个人可写目录。
 - **macOS**　解压后将 `Trellis.app` 拖到「应用程序」。升级前先退出工作台和对应的 Hub，备份数据，再替换应用。[安装与恢复](docs/DESKTOP.md#安装与升级)
-- **先用演示数据**　退出已打开的工作台后，Windows 在程序目录运行 `.\Trellis.exe --demo`，Mac 运行 `open -a Trellis --args --demo`。进入「工作任务」，打开一项任务，查看「交接草稿」。演示模式使用独立数据库，跳过真实客户端扫描。
+- **先用演示数据**　退出已打开的工作台后，Windows 在程序目录运行 `.\Trellis.exe --demo`，Mac 运行 `open -a Trellis --args --demo`。进入「任务看板」，打开一项任务，查看「交接草稿」。演示模式使用独立数据库，跳过真实客户端扫描。
 
 **Mac 上没有读到 Claude Code 或豆包工作？** 在「接入来源」找到对应客户端，点「选择本地目录」。Claude 桌面版选 `~/Library/Application Support/Claude/claude-code-sessions`，豆包内置工作模式选 `~/Library/Application Support/Doubao`。文件选择框中按 `⌘⇧G` 可输入路径。[自定义目录与读取范围](docs/INTEGRATION.md#自定义目录)
 
