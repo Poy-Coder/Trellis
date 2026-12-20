@@ -8,7 +8,7 @@ on:
       - 'crates/**'
       - 'Cargo.*'
       - 'scripts/*macos*'
-      - 'scripts/third_party.py'
+      - 'xtask/**'
       - 'docs/licenses/**'
   workflow_dispatch:
 
@@ -33,14 +33,6 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: crates/desk/web/package-lock.json
       - name: Select stable Rust
         run: |
           test "$(uname -m)" = "${{ matrix.arch }}"
@@ -52,9 +44,9 @@ jobs:
           path: |
             ~/.cargo/registry
             target/release
-          key: macos-${{ matrix.arch }}-${{ hashFiles('Cargo.lock','crates/**/Cargo.toml') }}-${{ github.sha }}
+          key: macos-${{ matrix.arch }}-${{ hashFiles('Cargo.lock','crates/**/Cargo.toml','xtask/Cargo.toml') }}-${{ github.sha }}
           restore-keys: |
-            macos-${{ matrix.arch }}-${{ hashFiles('Cargo.lock','crates/**/Cargo.toml') }}-
+            macos-${{ matrix.arch }}-${{ hashFiles('Cargo.lock','crates/**/Cargo.toml','xtask/Cargo.toml') }}-
       - name: Build native app and verify packaged executables
         run: bash scripts/build-macos.sh --test
       - uses: actions/upload-artifact@v7
