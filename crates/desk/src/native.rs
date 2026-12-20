@@ -367,7 +367,9 @@ impl eframe::App for Desk {
             ctx.send_viewport_cmd(View::Close);
             return;
         }
-        let mut show = self.instance.restore_requested();
+        let show = self.instance.restore_requested();
+        #[cfg(windows)]
+        let mut show = show;
         #[cfg(windows)]
         if let Some(tray) = self.tray.as_mut() {
             while let Ok(event) = self.events.try_recv() {

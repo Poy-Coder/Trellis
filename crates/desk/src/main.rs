@@ -44,6 +44,9 @@ mod window;
 #[cfg(not(any(windows, target_os = "macos")))]
 compile_error!("Trellis desktop requires Windows or macOS.");
 mod workbuddy;
+#[cfg(test)]
+#[path = "../../local/src/wal_test.rs"]
+mod wal_test;
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};

@@ -106,7 +106,6 @@ fn replay_native_clients() {
         entry[4] += usize::from(g.open > 0);
         entry[5] += g.blocked;
     }
-    #[cfg(windows)]
     crate::window::tests::render_records(data.clone(), analyze(&data, now));
     for s in data["sessions"].as_array_mut().unwrap() {
         s["title"] = json!("已发布 已升级 暂停 等待")

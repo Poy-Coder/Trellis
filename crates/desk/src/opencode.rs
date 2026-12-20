@@ -503,21 +503,14 @@ mod tests {
         #[cfg(not(windows))]
         let base = base.canonicalize().unwrap();
         let path = base.join(format!("opencode-#%-{}.db", uuid::Uuid::new_v4()));
-        let sidecar =
-            |suffix: &str| std::path::PathBuf::from(format!("{}{suffix}", path.display()));
         assert!(read_at(&path).unwrap().0.is_empty());
         assert!(!path.exists());
-        {
-            let db = Connection::open(&path).unwrap();
-            db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
-            db.execute_batch(V2).unwrap();
-            assert_eq!(read_at(&path).unwrap().1.len(), 2);
-        }
-        let before = fs::read(&path).unwrap();
-        assert_eq!(read_at(&path).unwrap().1.len(), 2);
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert!(!sidecar("-shm").exists());
-        assert!(!sidecar("-wal").exists());
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        db.execute_batch(V2).unwrap();
+        let check = || assert_eq!(read_at(&path).unwrap().1.len(), 2);
+        check();
+        crate::wal_test::check_closed(db, &path, check);
         fs::remove_file(path).unwrap();
     }
 }

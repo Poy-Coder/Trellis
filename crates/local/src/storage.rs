@@ -322,26 +322,19 @@ mod tests {
         #[cfg(unix)]
         let root = root.canonicalize()?;
         let file = root.join("a # name.sqlite");
-        {
-            let db = Connection::open(&file)?;
-            db.execute_batch(
-                "PRAGMA journal_mode=WAL;CREATE TABLE x(v);INSERT INTO x VALUES(10);",
-            )?;
-            let view = open_local(&file)?.unwrap();
+        let db = Connection::open(&file)?;
+        db.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE x(v);INSERT INTO x VALUES(10);")?;
+        let check = || {
+            let view = open_local(&file).unwrap().unwrap();
             assert_eq!(
-                view.query_row("SELECT v FROM x", [], |r| r.get::<_, i64>(0))?,
-                10
-            );
-        }
-        assert_eq!(fs::read_dir(&root)?.count(), 1);
-        {
-            let view = open_local(&file)?.unwrap();
-            assert_eq!(
-                view.query_row("SELECT v FROM x", [], |r| r.get::<_, i64>(0))?,
+                view.query_row("SELECT v FROM x", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
                 10
             );
             assert!(view.execute("INSERT INTO x VALUES (1)", []).is_err());
-        }
+        };
+        check();
+        crate::wal_test::check_closed(db, &file, check);
         assert_eq!(fs::read_dir(&root)?.count(), 1);
         fs::remove_file(file)?;
         fs::remove_dir(root)?;

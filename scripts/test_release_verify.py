@@ -74,9 +74,9 @@ class ReleaseVerifyTests(unittest.TestCase):
         archive = self.folder / f"Trellis-v{self.version}-windows-x64.zip"
         archive.write_bytes(payload)
         setup = self.folder / verify.setup_name(self.version)
-        resource = struct.pack("<I", len(payload)) + payload
-        digest = hashlib.sha256(payload).hexdigest().encode("utf-16le")
-        head = b"Trellis.Windows.zip"
+        resource = payload + struct.pack("<Q", len(payload))
+        digest = hashlib.sha256(payload).digest() + verify.NATIVE_FOOTER
+        head = b"MZ-stub"
         check = lambda: verify.verify_setup(setup, archive, self.version)
         with self.assertRaises(ValueError):
             check()
@@ -86,7 +86,12 @@ class ReleaseVerifyTests(unittest.TestCase):
                 setup.write_bytes(bad)
                 with self.assertRaises(ValueError):
                     check()
-            setup.write_bytes(head + digest + resource)
+            for bad in (head + resource + digest[:-1], head + resource + digest + b"x",
+                        head + resource * 2 + digest, head + resource + bytes(len(digest))):
+                setup.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    check()
+            setup.write_bytes(head + resource + digest)
             self.assertEqual(check(), hashlib.sha256(setup.read_bytes()).hexdigest())
 
     def test_previous_releases_are_verifiable_without_installer(self):

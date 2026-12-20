@@ -18,11 +18,11 @@ import shutil
 import sys
 import tempfile
 import tomllib
-from smoke_bridge import DemoHub
+from smoke_bridge import DemoHub, service
 
 
 def main() -> int:
-    from smoke_desk import BIN, port, service
+    BIN = Path(__file__).resolve().parents[1] / "Trellis"
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin-dir", type=Path, default=BIN, help="Folder containing hubd.exe")
@@ -38,8 +38,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="trellis-mcp-") as tmp:
             folder = Path(tmp)
             shutil.copyfile(args.bin_dir / "hubd.exe", folder / "hubd.exe")
-            number = port()
-            with service(folder, "hubd.exe", number, "--port", number, admin=True) as base:
+            with service(folder) as base:
                 if enabled:
                     status = exercise(base, agent, maintenance=True)
                     if status:

@@ -43,9 +43,7 @@ class ReleasePlanTests(unittest.TestCase):
         setting.write_text(f"{cache}\n", encoding="utf-8-sig")
         env, root = release.windows_build_env()
         self.assertEqual(root, cache)
-        for key, folder in {"TEMP": "Temp", "TMP": "Temp", "TMPDIR": "Temp", "CARGO_HOME": "cargo",
-                            "NPM_CONFIG_CACHE": "npm", "ZIG_GLOBAL_CACHE_DIR": "zig",
-                            "ZIG_LOCAL_CACHE_DIR": "zig-local", "PIP_CACHE_DIR": "pip"}.items():
+        for key, folder in {"TEMP": "Temp", "TMP": "Temp", "TMPDIR": "Temp", "CARGO_HOME": "cargo"}.items():
             self.assertEqual(Path(env[key]), cache / folder)
             self.assertTrue(Path(env[key]).is_dir())
         self.assertEqual(dict(os.environ), original)
@@ -62,8 +60,6 @@ class ReleasePlanTests(unittest.TestCase):
                 p["version"] = self.new
         self.assertEqual(packages(plan["Cargo.lock"]), before)
         for name in release.FILES[2:4]:
-            self.assertEqual(json.loads(plan[name])["version"], self.new)
-        for name in release.FILES[4:6]:
             for asset in release.github.filenames(self.new):
                 self.assertIn(f"/download/v{self.new}/{asset}", plan[name].decode())
         self.assertIn("修复筛选", release.notes(self.new, plan["CHANGELOG.md"].decode()))
@@ -83,10 +79,10 @@ class ReleasePlanTests(unittest.TestCase):
                 self.assertLess(text.index(second), text.index(first))
 
     def test_setup_source_files_included_with_release(self):
-        sources = {"scripts/windows/setup/Window.cs", "scripts/windows/setup/app.manifest"}
+        sources = {"xtask/src/bin/trellis-setup.rs", "xtask/src/install/backup.rs", "xtask/Info.plist.in"}
         with patch.object(release, "paths", return_value=sources):
             self.assertEqual(release.new_sources(), sources)
-        with patch.object(release, "paths", return_value=sources | {"scripts/windows/setup/extra.txt"}):
+        with patch.object(release, "paths", return_value=sources | {"xtask/extra.txt"}):
             with self.assertRaises(ValueError):
                 release.new_sources()
 

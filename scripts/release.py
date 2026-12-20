@@ -22,9 +22,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "target/releases"
-WEB = "crates/desk/web"
-FILES = ("crates/desk/Cargo.toml", "Cargo.lock", f"{WEB}/package.json",
-         f"{WEB}/package-lock.json", "README.md", "README.en.md", "CHANGELOG.md")
+FILES = ("crates/desk/Cargo.toml", "Cargo.lock", "README.md", "README.en.md", "CHANGELOG.md")
 VERSION = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
 check = github.check
 
@@ -46,11 +44,6 @@ def prepare(root, old, version, messages):
         texts[name], count = re.subn(pattern, lambda m: m[1] + version + '"', texts[name])
         check(count == 1, f"无法定位 {name} 中的 trellis 版本")
     for name in FILES[2:4]:
-        pattern = (r'("name": "trellis-desktop",\s*(?:"private": true,\s*)?"version": ")'
-                   + re.escape(old) + '"')
-        texts[name], count = re.subn(pattern, lambda m: m[1] + version + '"', texts[name])
-        check(count == (2 if name.endswith("-lock.json") else 1), f"{name} 版本不匹配")
-    for name in FILES[4:6]:
         text = texts[name]
         start = text.index(f"[Trellis v{old}]")
         end = text.index("\n\n", text.index("\n\n", start) + 2)
@@ -91,8 +84,8 @@ def notes(version, history):
     if has_setup(version):
         titles.insert(0, "Windows x64 安装与升级（推荐）")
         files[0], files[1] = files[1], files[0]
-        windows = ("双击 `-setup.exe` 结尾的安装包。已有旧版（含 ZIP 版）请选原来的 `Trellis.exe` 所在目录，"
-                   "保存工作后点击「升级并打开」。安装器会备份数据库，保留数据和快捷方式，无需先删除旧版。")
+        windows = ("双击安装包。升级 v0.13–v0.17 完整发行包或新版时，保存工作，选择原程序目录。"
+                   "安装器会先备份数据库。更早或改动过的版本请备份 data 后使用便携版。")
     links = "\n".join(f"- [{title}]({base}/releases/download/v{version}/{name})"
                       for title, name in zip(titles, files, strict=True))
     return f"""## 本次更新
@@ -105,7 +98,7 @@ def notes(version, history):
 
 ## 安装与升级
 
-- Windows 需安装 WebView2 Runtime，程序未签名。{windows}
+- Windows x64 使用系统 SQLite，请先安装系统更新。发行程序未签名。{windows}
 - Mac 请将 `Trellis.app` 拖入「应用程序」。升级时先退出工作台和对应的 Hub，再选择「替换」。应用使用本地签名，未经过 Apple 公证。
 - 请勿分享个人数据或访问令牌。
 
@@ -126,10 +119,10 @@ def new_sources():
     # Pick up new code alongside tracked edits. Data, screenshots, notes and
     # other resources require an explicit git add, even in interactive mode.
     sources = {p for p in unknown if re.fullmatch(
-        r"crates/[^/]+/(?:web/)?(?:src|tests)/.+\.(?:rs|ts|tsx|css|js|mjs)|scripts/[\w.-]+\.(?:py|sh|ps1)"
-        r"|crates/[-\w]+/Cargo\.toml|scripts/windows/setup/[\w.-]+\.(?:cs|manifest)",
+        r"crates/[^/]+/(?:build\.rs|(?:src|tests)/.+\.rs|Cargo\.toml)|scripts/[\w.-]+\.(?:py|sh|ps1)"
+        r"|xtask/(?:Cargo\.toml|Info\.plist\.in|build\.rs|src/(?:bin/|install/)?[\w-]+\.rs)",
         p)}
-    pending = {p for p in unknown - sources if p.startswith(("crates/", "scripts/", "docs/", ".github/"))}
+    pending = {p for p in unknown - sources if p.startswith(("crates/", "scripts/", "docs/", ".github/", "xtask/"))}
     check(not pending, "有未纳入版本管理的项目文件，请 git add 要发布的资源或移走无关文件。\n"
           + "\n".join(sorted(pending)))
     return sources
@@ -207,18 +200,15 @@ def windows_build_env():
     # The desktop detects a source checkout from any ancestor of its EXE.
     # Demo copies and installer tests must be outside it.
     check(not cache.is_relative_to(ROOT.resolve()), "请将测试临时目录放在源码树以外")
-    for subdir in ("Temp", "cargo", "npm", "zig", "zig-local", "pip"):
+    for subdir in ("Temp", "cargo"):
         (cache / subdir).mkdir(exist_ok=True)
     temp = str(cache / "Temp")
-    env.update(TEMP=temp, TMP=temp, TMPDIR=temp, CARGO_HOME=str(cache / "cargo"),
-               NPM_CONFIG_CACHE=str(cache / "npm"), PIP_CACHE_DIR=str(cache / "pip"),
-               ZIG_GLOBAL_CACHE_DIR=str(cache / "zig"), ZIG_LOCAL_CACHE_DIR=str(cache / "zig-local"))
+    env.update(TEMP=temp, TMP=temp, TMPDIR=temp, CARGO_HOME=str(cache / "cargo"))
     return env, cache
 
 
 def build_windows(version, folder):
-    exe = shutil.which("pwsh") or shutil.which("powershell")
-    check(exe and os.name == "nt", "请在 Windows 上执行打包")
+    check(os.name == "nt", "请在 Windows 上执行打包")
     env, cache = windows_build_env()
     env["CARGO_TARGET_DIR"] = str(OUT / "build")
     # Use the encoded form to support workspaces containing spaces.
@@ -227,7 +217,6 @@ def build_windows(version, folder):
     if cache:
         flags.insert(0, f"--remap-path-prefix={cache}=/build/cache")
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
-    env.setdefault("npm_config_prefer_offline", "true")
     binaries = folder / "bin"
     archive = folder / github.filenames(version)[0]
     setup = folder / setup_name(version)
@@ -240,22 +229,24 @@ def build_windows(version, folder):
             verify_setup(setup, archive, version)
         print("复用该提交已测试的 Windows 构建")
         return
-    run(exe, "-NoProfile", "-File", "scripts/build-desk.ps1", "-RebuildWeb",
-        "-OutputDirectory", str(binaries), env=env)
-    run("node", "--test", f"{WEB}/tests/*.test.mjs", env=env)
-    # Both release platforms use the root workspace's default-members.
-    run("cargo", "test", "--locked", "--release", env=env)
+    xtask = ("cargo", "run", "--locked", "--release", "-p", "xtask", "--")
     python = (sys.executable, "-X", "utf8")
+    run(*xtask, "test", env=env)
     run(*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py", env=env)
-    for suite in ("desk", "upkeep", "upgrade", "mcp", "clients", "codex", "office", "manager",
-                  "focus", "projects", "capabilities", "work_methods", "versions", "delegation", "windows"):
-        run(*python, f"scripts/smoke_{suite}.py", "--bin-dir", str(binaries), env=env)
-    run(*python, "scripts/package_windows.py", "--bin-dir", str(binaries), "--output-dir", str(folder), env=env)
-    digests = [verify_archive(archive, version, "windows-x64", bin_dir=binaries)]
-    if has_setup(version):
-        run(*python, "scripts/package_setup.py", "--archive", str(archive), "--output-dir", str(folder), env=env)
-        run(*python, "scripts/smoke_setup.py", "--folder", str(folder), "--hub", str(binaries / "hubd.exe"), env=env)
-        digests.append(verify_setup(setup, archive, version))
+    # Build into a fresh child so that an interrupted attempt cannot mix
+    # old and new files. Verify the two public assets before promoting them.
+    with tempfile.TemporaryDirectory(dir=folder, prefix="stage-") as temp:
+        stage = Path(temp)
+        run(*xtask, "dist", str(stage), env=env)
+        run(*python, "scripts/smoke_mcp.py", "--bin-dir", str(stage / "bin"), "--all-clients", env=env)
+        run(*python, "scripts/smoke_setup.py", "--folder", str(stage), env=env)
+        digests = [verify_archive(stage / archive.name, version, "windows-x64", bin_dir=stage / "bin"),
+                   verify_setup(stage / setup.name, stage / archive.name, version)]
+        binaries.mkdir(exist_ok=True)
+        for name in ("Trellis.exe", "hubd.exe"):
+            write_asset(binaries / name, (stage / "bin" / name).read_bytes())
+        for path in packages:
+            write_asset(path, (stage / path.name).read_bytes())
     write_asset(marker, "\n".join(digests).encode("ascii"))
 
 
@@ -309,7 +300,7 @@ def verify_delivery(version, folder, *, commit=None, latest=False):
 
 def preflight(version):
     tag = f"v{version}"
-    for command in ("gh", "curl", "cargo", "node", "npm.cmd"):
+    for command in ("gh", "curl", "cargo"):
         check(shutil.which(command), f"缺少命令 {command}")
     check(sys.platform == "win32", "正式发布需要 Windows x64 构建环境")
     check(github.api("")["permissions"]["push"], "当前 GitHub CLI 账号没有推送权限")

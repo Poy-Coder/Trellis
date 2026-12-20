@@ -22,7 +22,7 @@ export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build/home"$'\037'"--
 cargo fetch --locked --target "$target"
 export CARGO_NET_OFFLINE=true
 if [[ "${1:-}" == --test ]]; then
-  cargo run --locked --release -p xtask -- test
+  RUST_TEST_NOCAPTURE=1 cargo run --locked --release -p xtask -- test
   export TRELLIS_TEST_BUNDLE=1
 fi
 cargo run --locked --release -p xtask -- dist "$CARGO_TARGET_DIR/macos"
