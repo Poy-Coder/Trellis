@@ -3,14 +3,14 @@ use crate::{myagents::regular_path, Extracted, Session};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     env,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 type Reader = fn() -> anyhow::Result<(Vec<Session>, Vec<Extracted>)>;
-const READERS: [(&str, Reader); 5] = [
-    ("claude-code", crate::claude::scan),
+const READERS: [(&str, Reader); 4] = [
     ("gemini-cli", crate::gemini::scan),
     ("opencode", crate::opencode::scan),
     ("workbuddy", crate::workbuddy::scan),
@@ -26,19 +26,31 @@ pub struct Snapshot {
 }
 
 #[derive(Default)]
-pub struct Cache(Option<(Instant, Snapshot)>);
+pub struct Cache {
+    recent: Option<(Instant, Snapshot)>,
+    // Not exported. A confirmed SDK copy can invalidate an old review,
+    // whereas an absent or unreadable client must keep its last snapshot.
+    pub(crate) sdk_exclusions: HashSet<String>,
+}
 
 impl Cache {
     pub fn read(&mut self) -> Snapshot {
         // Several local UI operations can fetch the same state in one poll.
-        if let Some((at, cached)) = &self.0 {
+        if let Some((at, cached)) = &self.recent {
             if at.elapsed() < Duration::from_secs(12) {
                 return cached.clone();
             }
         }
         let mut result = Snapshot::default();
-        for (id, read) in READERS {
-            match read() {
+        self.sdk_exclusions.clear();
+        let claude = crate::claude::scan_excluding_sdk(&mut self.sdk_exclusions);
+        if claude.is_err() {
+            self.sdk_exclusions.clear();
+        }
+        for (id, records) in std::iter::once(("claude-code", claude))
+            .chain(READERS.into_iter().map(|(id, read)| (id, read())))
+        {
+            match records {
                 Ok((mut sessions, mut tasks)) => {
                     result.sessions.append(&mut sessions);
                     result.tasks.append(&mut tasks);
@@ -61,7 +73,7 @@ impl Cache {
         }
         result.docs.extend(crate::workbuddy::memory());
         result.docs.extend(crate::doubao::memory());
-        self.0 = Some((Instant::now(), result.clone()));
+        self.recent = Some((Instant::now(), result.clone()));
         result
     }
 }

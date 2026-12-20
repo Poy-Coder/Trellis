@@ -2,6 +2,8 @@
 //! session index. Client paths and titles never supply new search roots.
 #[path = "claude_desktop.rs"]
 mod desktop;
+#[path = "claude_origin.rs"]
+pub(crate) mod origin;
 
 use crate::{
     extract::{ordinary_request, request_label as label, request_titles, safe_text},
@@ -18,9 +20,22 @@ use std::{collections::HashSet, fs, path::Path};
 const AGENT: &str = "claude-code";
 const KIB: usize = 1024;
 pub fn scan() -> Result<(Vec<Session>, Vec<Extracted>)> {
+    scan_excluding_sdk(&mut HashSet::new())
+}
+
+pub(crate) fn scan_excluding_sdk(
+    excluded: &mut HashSet<String>,
+) -> Result<(Vec<Session>, Vec<Extracted>)> {
     let roots = crate::client_dirs::claude_roots()?;
-    let bodies = roots.projects_home.as_deref().map(scan_home).transpose();
     let metadata = desktop::read(roots.index.as_deref());
+    let bodies = roots
+        .projects_home
+        .as_deref()
+        .map(|home| {
+            let index = origin::Index::new(metadata.as_deref().unwrap_or_default());
+            scan_home(home, &index, excluded)
+        })
+        .transpose();
     // If one store is missing or not readable, keep valid rows from the other.
     let (mut sessions, tasks) = match bodies {
         Ok(pair) => pair.unwrap_or_default(),
@@ -51,15 +66,14 @@ pub fn desktop_id(id: &str) -> Option<String> {
         .map(|e| e.local_id)
 }
 
-fn scan_home(home: &Path) -> Result<(Vec<Session>, Vec<Extracted>)> {
-    let root = home.join("projects");
-    let mut files = crate::cli::project_transcripts(&root, |id| {
-        id.len() == 36 && uuid::Uuid::try_parse(id).is_ok()
-    })
-    .context(
+fn scan_home(
+    home: &Path,
+    index: &origin::Index,
+    excluded: &mut HashSet<String>,
+) -> Result<(Vec<Session>, Vec<Extracted>)> {
+    let files = index.files(home, 128, excluded).context(
         "无法读取 Claude Code 目录。请将 CLAUDE_CONFIG_DIR 指向本机实际目录，避开软链接或目录联接",
     )?;
-    files.sort_unstable_by(|a, b| b.cmp(a));
     let found = !files.is_empty();
     let mut sessions = vec![];
     let mut rows = vec![];
@@ -70,26 +84,32 @@ fn scan_home(home: &Path) -> Result<(Vec<Session>, Vec<Extracted>)> {
     } else {
         0
     };
-    for (rank, (at, id, path)) in files.into_iter().take(128).enumerate() {
+    for (rank, (at, id, path)) in files.into_iter().enumerate() {
         if seen.contains(&id) {
             continue;
         }
         let limit = transcripts::window(rank);
+        let policy = index.policy(&id);
         let Some((session, requests)) = crate::file_cache::timed(
             &path,
             "claude-session",
-            limit,
+            (limit, policy),
             || {
                 let (data, gap) = sample(&path, limit).ok()?;
-                parse(&id, &data, gap, at.into())
+                parse_with_review(&id, &data, gap, at.into(), policy, None)
             },
             |pair| crate::file_cache::session_lifetime(&pair.0),
         ) else {
             continue;
         };
         seen.insert(id);
-        let mut list =
-            transcripts::read_tasks(&tasks, &session.id, &mut budget, AGENT, "Claude Code 任务");
+        // Per-ID checklist files have no entrypoint. Do not borrow them
+        // from MyAgents when a native client later resumes that same log.
+        let mut list = if policy.is_shared(Some(&session.workspace)) {
+            vec![]
+        } else {
+            transcripts::read_tasks(&tasks, &session.id, &mut budget, AGENT, "Claude Code 任务")
+        };
         transcripts::merge_requests(&mut list, requests);
         sessions.push(session);
         rows.extend(list);
@@ -108,6 +128,7 @@ struct Record<'a> {
     uuid: Option<&'a str>,
     parent_uuid: Option<&'a str>,
     session_id: Option<&'a str>,
+    entrypoint: Option<&'a str>,
     is_sidechain: Option<bool>,
     team_name: Option<IgnoredAny>,
     is_meta: Option<bool>,
@@ -122,6 +143,15 @@ struct Record<'a> {
     ai_title: Option<String>,
     summary: Option<String>,
     message: Option<Message<'a>>,
+}
+
+impl Record<'_> {
+    fn main_thread(&self, id: &str) -> bool {
+        self.session_id
+            .is_none_or(|sid| sid.eq_ignore_ascii_case(id))
+            && self.is_sidechain != Some(true)
+            && self.team_name.is_none()
+    }
 }
 
 #[derive(Deserialize)]
@@ -188,13 +218,14 @@ fn stamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+#[cfg(test)]
 fn parse(
     id: &str,
     data: &[u8],
     gap: Option<usize>,
     modified: DateTime<Utc>,
 ) -> Option<(Session, Vec<Extracted>)> {
-    parse_with_review(id, data, gap, modified, None)
+    parse_with_review(id, data, gap, modified, origin::Policy::default(), None)
 }
 
 pub(crate) fn review_lines(id: &str) -> Vec<(bool, String)> {
@@ -221,7 +252,15 @@ pub(crate) fn review_lines(id: &str) -> Vec<(bool, String)> {
             continue;
         }
         if let Ok((data, gap)) = sample(&path, 2048 * KIB) {
-            parse_with_review(id, &data, gap, Utc::now(), Some(&mut lines));
+            let index = origin::Index::for_home(&home);
+            parse_with_review(
+                id,
+                &data,
+                gap,
+                Utc::now(),
+                index.policy(id),
+                Some(&mut lines),
+            );
         }
         break;
     }
@@ -233,6 +272,7 @@ fn parse_with_review(
     data: &[u8],
     gap: Option<usize>,
     modified: DateTime<Utc>,
+    policy: origin::Policy<'_>,
     mut review: Option<&mut Vec<(bool, String)>>,
 ) -> Option<(Session, Vec<Extracted>)> {
     let mut custom = None;
@@ -257,11 +297,7 @@ fn parse_with_review(
             let Ok(r) = trellis_local::storage::decode_json::<Record>(line) else {
                 continue;
             };
-            if r.session_id
-                .is_some_and(|sid| !sid.eq_ignore_ascii_case(id))
-                || r.is_sidechain == Some(true)
-                || r.team_name.is_some()
-            {
+            if !r.main_thread(id) || !policy.allows(r.entrypoint, r.cwd.as_deref()) {
                 continue;
             }
             if matches!(r.kind, "custom-title" | "ai-title" | "summary") && r.is_meta != Some(true)
@@ -525,6 +561,74 @@ mod tests {
     }
 
     #[test]
+    fn sdk_rows_require_an_owner_and_do_not_leak_between_clients() {
+        let mut sdk = user("检查后台任务的执行日志");
+        sdk["entrypoint"] = json!("sdk-ts");
+        sdk["uuid"] = json!("sdk");
+        let mut native = user("请整理季度工作简报");
+        native["entrypoint"] = json!("claude-desktop");
+        native["parentUuid"] = json!("sdk");
+        native["uuid"] = json!("own");
+        let data = log(&[sdk.clone(), native.clone()]);
+        let mut lines = vec![];
+        let (s, tasks) = parse_with_review(
+            ID,
+            &data,
+            None,
+            Utc::now(),
+            origin::Policy::default(),
+            Some(&mut lines),
+        )
+        .unwrap();
+        assert_eq!(s.title, "请整理季度工作简报");
+        assert_eq!(s.messages, Some(1));
+        assert_eq!(lines, vec![(true, s.title.clone())]);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].title, s.title);
+        for entry in ["sdk-ts", "sdk-py", "sdk", "myagents"] {
+            sdk["entrypoint"] = json!(entry);
+            assert!(parse(ID, &log(&[sdk.clone()]), None, Utc::now()).is_none());
+        }
+        for entry in ["cli", "sdk-cli", "claude-desktop", "claude-vscode"] {
+            native["entrypoint"] = json!(entry);
+            assert!(parse(ID, &log(&[native.clone()]), None, Utc::now()).is_some());
+        }
+    }
+
+    #[test]
+    fn newer_sdk_copies_do_not_hide_an_older_cli_request() -> Result<()> {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("trellis-origins-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("projects/-example");
+        fs::create_dir_all(&project)?;
+        let write = |n: u128, entry: &str| -> Result<()> {
+            let id = uuid::Uuid::from_u128(n).to_string();
+            let file = project.join(format!("{id}.jsonl"));
+            let mut value = user("核对季度采购清单");
+            value["sessionId"] = json!(id);
+            value["entrypoint"] = json!(entry);
+            fs::write(&file, log(&[value]))?;
+            fs::File::options().write(true).open(&file)?.set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + n as u64),
+            )?;
+            Ok(())
+        };
+        let index = origin::Index::default();
+        for i in 2..=132 {
+            write(i, "sdk-ts")?;
+        }
+        assert!(scan_home(&dir, &index, &mut HashSet::new())?.0.is_empty());
+        write(1, "cli")?;
+        let (sessions, tasks) = scan_home(&dir, &index, &mut HashSet::new())?;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, uuid::Uuid::from_u128(1).to_string());
+        assert_eq!(tasks.len(), 1);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn rewind_discards_old_branch_but_preserves_its_parent() {
         let mut a = user("起草产品手册");
         a["uuid"] = json!("a");
@@ -547,7 +651,12 @@ mod tests {
             .unwrap()
             .join(format!("trellis-claude-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
-        assert!(scan_home(&dir).unwrap().0.is_empty());
+        assert!(
+            scan_home(&dir, &origin::Index::default(), &mut HashSet::new())
+                .unwrap()
+                .0
+                .is_empty()
+        );
         let project = dir.join("projects").join("-demo");
         fs::create_dir_all(&project).unwrap();
         let file = project.join(format!("{ID}.jsonl"));
@@ -589,7 +698,8 @@ mod tests {
             json!({"id":"5","subject":"其他会话任务","status":"completed"}).to_string(),
         )
         .unwrap();
-        let (sessions, items) = scan_home(&dir).unwrap();
+        let (sessions, items) =
+            scan_home(&dir, &origin::Index::default(), &mut HashSet::new()).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].messages, None);
         assert_eq!(items.len(), 3);
@@ -599,7 +709,7 @@ mod tests {
         assert_eq!(items[2].title, "部署公司主页");
         assert!(items[2].topic_order > items[0].topic_order);
         save("completed");
-        let (_, updates) = scan_home(&dir).unwrap();
+        let (_, updates) = scan_home(&dir, &origin::Index::default(), &mut HashSet::new()).unwrap();
         assert_eq!(items[0].key, updates[0].key);
         assert_eq!(updates[0].status, "done");
         assert!(!updates[1].blocked);

@@ -37,6 +37,15 @@ struct Row {
     pending_continue_after_abort: Option<bool>,
 }
 
+impl Row {
+    fn sdk_id(&self) -> Option<&str> {
+        self.sdk_session_id
+            .as_ref()?
+            .as_str()
+            .filter(|id| id.len() == 36 && uuid::Uuid::try_parse(id).is_ok())
+    }
+}
+
 #[derive(Deserialize)]
 struct Stats {
     #[serde(rename = "messageCount")]
@@ -223,13 +232,44 @@ fn apply_turn(session: &mut Session, turn: Turn, now: DateTime<Utc>) {
     session.updated_at = at.max(last).to_rfc3339_opts(SecondsFormat::Millis, true);
 }
 
+type IndexedRow = (Row, DateTime<Utc>);
+fn index_rows(index: &str) -> Result<impl ExactSizeIterator<Item = Option<IndexedRow>> + '_> {
+    let rows: Vec<&RawValue> =
+        serde_json::from_str(index).map_err(|_| anyhow::anyhow!("MyAgents 会话索引格式异常"))?;
+    Ok(rows.into_iter().map(|raw| {
+        let row: Row = serde_json::from_str(raw.get()).ok()?;
+        let at = row.last_active_at.or(row.created_at)?;
+        (!row.id.trim().is_empty()).then_some((row, at))
+    }))
+}
+
+// Scheduled and channel runs also use the SDK. Only the native index can
+// claim an SDK ID. The project path is comparison data, never a search root.
+pub(crate) fn sdk_workspaces() -> HashMap<String, String> {
+    let Some(home) = home_dir().filter(|p| regular_path(p, true)) else {
+        return HashMap::new();
+    };
+    let path = home.join("sessions.json");
+    crate::file_cache::read(&path, "myagents-sdk", (), || {
+        let data = read_index(path.clone()).ok()?;
+        let mut owners = HashMap::new();
+        for (row, _) in index_rows(&data).ok()?.flatten() {
+            let Some(sdk) = row.sdk_id() else { continue };
+            let dir = row.agent_dir.as_deref().unwrap_or_default();
+            owners.insert(sdk.to_ascii_lowercase(), dir.to_owned());
+        }
+        Some(owners)
+    })
+    .unwrap_or_default()
+}
+
 pub(crate) fn sessions_from_index(index: &str) -> Result<Vec<Session>> {
     parse(index, &Default::default(), "")
 }
 
 fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Session>> {
-    let rows: Vec<&RawValue> =
-        serde_json::from_str(index).map_err(|_| anyhow::anyhow!("MyAgents 会话索引格式异常"))?;
+    let rows = index_rows(index)?;
+    let empty = rows.len() == 0;
     let mut latest_goals: HashMap<String, Goal> = HashMap::new();
     if let Ok(entries) = serde_json::from_str::<Goals>(goals) {
         for entry in entries.goals {
@@ -246,16 +286,8 @@ fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Sess
     }
 
     let mut sessions = Vec::new();
-    for raw in &rows {
-        let Ok(row) = serde_json::from_str::<Row>(raw.get()) else {
-            continue;
-        };
-        if row.id.trim().is_empty() {
-            continue;
-        }
-        let Some(mut updated) = row.last_active_at.or(row.created_at) else {
-            continue;
-        };
+    for (row, mut updated) in rows.flatten() {
+        let same_sdk = row.sdk_id() == Some(row.id.as_str());
         let mut state = "unknown";
         let mut detail = match row.system_maintenance_kind.as_deref() {
             Some("memory_gardener" | "memory_molt") => "自动维护记忆",
@@ -323,9 +355,7 @@ fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Sess
         // The SDK may also record this same desktop turn in Claude Code.
         // Do not expose the SDK configuration or infer links from a title.
         let shared = row.unified_session.as_ref().and_then(|v| v.as_bool()) == Some(true)
-            && row.sdk_session_id.as_ref().and_then(|v| v.as_str()) == Some(row.id.as_str())
-            && row.id.len() == 36
-            && uuid::Uuid::try_parse(&row.id).is_ok()
+            && same_sdk
             && row.cron_task_id.is_none()
             && detail == "桌面会话";
         sessions.push(Session {
@@ -346,10 +376,7 @@ fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Sess
             },
         });
     }
-    ensure!(
-        rows.is_empty() || !sessions.is_empty(),
-        "无法识别 MyAgents 会话记录"
-    );
+    ensure!(empty || !sessions.is_empty(), "无法识别 MyAgents 会话记录");
     Ok(sessions)
 }
 

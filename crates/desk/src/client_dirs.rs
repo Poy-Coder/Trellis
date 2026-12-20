@@ -381,6 +381,50 @@ mod tests {
         let (merged, _) = crate::claude::scan()?;
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].title, "请核对季度工作简报");
+        // An SDK stream can land in the same project directory as a real
+        // Desktop record. Adding/removing ownership must invalidate warm caches.
+        let sdk_log = json!({"type":"user","sessionId":ID,"cwd":"/Users/example/中文 项目",
+            "entrypoint":"sdk-ts","message":{"role":"user","content":"请整理季度采购记录"}});
+        fs::write(&original, sdk_log.to_string())?;
+        assert_eq!(crate::claude::scan()?.0[0].title, "请整理季度采购记录");
+        let my = home.join(".myagents");
+        fs::create_dir_all(&my)?;
+        let idx = my.join("sessions.json");
+        let owner = json!({"id":ID, "sdkSessionId":ID.to_ascii_uppercase(), "unifiedSession":true,
+            "agentDir":"/Users/example/中文 项目/","lastActiveAt":"2026-01-01T00:00:00Z",
+            "title":"核对月报","cronTaskId":"schedule"});
+        fs::write(&idx, json!([owner]).to_string())?;
+        let (separated, tasks) = crate::claude::scan()?;
+        assert_eq!(separated.len(), 1);
+        assert_eq!(separated[0].title, "核对月报");
+        assert_eq!(separated[0].messages, None);
+        assert!(tasks.is_empty());
+        assert!(crate::claude::review_lines(ID).is_empty());
+        app.reset_scan();
+        let data = scan();
+        for client in ["myagents", "claude-code"] {
+            let own: Vec<_> = data["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["agent"] == client && s["id"] == ID)
+                .collect();
+            assert_eq!(own.len(), 1);
+        }
+        assert!(!data["extracted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["agent"] == "claude-code" && t["session"] == ID));
+        // No entrypoint on an older SDK mirror. Require matching workspace,
+        // not merely the title or UUID, before attributing the copy.
+        fs::write(&original, &bytes)?;
+        assert!(crate::claude::scan()?.0[0].messages.is_none());
+        let mut other = owner.clone();
+        other["agentDir"] = json!("/Users/example/另一个项目");
+        fs::write(&idx, json!([other]).to_string())?;
+        assert_eq!(crate::claude::scan()?.0[0].title, "请核对季度工作简报");
+        fs::write(&idx, "[]")?;
         for location in [&claude, &index] {
             app.command("client-root", json!({"id":"claude-code","path":location}))?;
             assert_eq!(selected("claude-code").as_ref(), Some(&index));

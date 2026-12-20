@@ -1,12 +1,10 @@
 //! Structured client metadata and opt-in local reports. No matching against
 //! free-form chat, shell command lines, tool results or generated documents.
 use super::*;
+use crate::claude::origin;
 use chrono::SecondsFormat;
 use serde_json::value::RawValue;
-use std::{
-    collections::{HashMap, HashSet},
-    io::{Seek, SeekFrom},
-};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Default, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -397,7 +395,11 @@ fn maintenance_message(agent: &str, v: &Value) -> bool {
         _ => false,
     }
 }
+#[cfg(test)]
 fn parse(agent: &str, id: &str, bytes: &[u8]) -> Vec<Event> {
+    parse_events(agent, id, bytes, origin::Policy::default())
+}
+fn parse_events(agent: &str, id: &str, bytes: &[u8], policy: origin::Policy<'_>) -> Vec<Event> {
     let mut r = Reader {
         agent,
         id,
@@ -445,7 +447,9 @@ fn parse(agent: &str, id: &str, bytes: &[u8]) -> Vec<Event> {
         };
         match agent {
             "codex" => r.codex(&row),
-            "claude-code" => r.claude(&row),
+            "claude-code" if policy.allows(row["entrypoint"].as_str(), row["cwd"].as_str()) => {
+                r.claude(&row)
+            }
             "myagents" => r.myagents(&row),
             "workbuddy" => r.buddy(&row),
             _ => {}
@@ -484,6 +488,8 @@ fn inputs(
     p: &Profile,
     offset: usize,
     index: &mut HashSet<String>,
+    origins: &origin::Index,
+    excluded: &mut HashSet<String>,
 ) -> Result<Vec<(String, fs::File)>> {
     let mut files = vec![];
     let projects = p.home.join("projects");
@@ -546,41 +552,13 @@ fn inputs(
             }
         }
         "claude-code" if directory(&projects) => {
-            let mut left = 8192;
-            let mut rows = vec![];
-            for sub in fs::read_dir(projects)?.take(1024) {
-                let dir = sub?.path();
-                if left == 0 {
-                    break;
-                }
-                if !regular_path(&dir, true) {
-                    continue;
-                }
-                for f in fs::read_dir(dir)?.take(left) {
-                    left -= 1;
-                    let path = f?.path();
-                    let Some(id) = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .and_then(|s| s.strip_suffix(".jsonl"))
-                    else {
-                        continue;
-                    };
-                    if id.len() == 36
-                        && uuid::Uuid::try_parse(id).is_ok()
-                        && regular_path(&path, false)
-                    {
-                        rows.push((path.metadata()?.modified()?, id.to_string(), path));
-                    }
-                }
-            }
-            rows.sort_unstable_by(|a, b| b.cmp(a));
+            let rows = origins.files(&p.home, INDEX, excluded)?;
             for (id, path) in window(
                 rows.into_iter().map(|(_, id, path)| (id, path)),
                 offset,
                 index,
             ) {
-                files.push((id, fs::File::open(path)?))
+                files.push((id, trellis_local::storage::open_regular(&path)?))
             }
         }
         _ => {}
@@ -625,8 +603,18 @@ pub(super) fn native(p: &Profile, prev: &Source, force: bool) -> Result<Source> 
         return Ok(Source::default());
     }
     let mut index = HashSet::new();
-    let files = inputs(p, prev.offset, &mut index)?;
-    ensure!(!files.is_empty() || prev.sampled == 0, "会话来源暂不可用");
+    let origins = if p.agent == "claude-code" {
+        origin::Index::for_home(&p.home)
+    } else {
+        origin::Index::default()
+    };
+    let mut complete = HashSet::new();
+    let files = inputs(p, prev.offset, &mut index, &origins, &mut complete)?;
+    // Explicit SDK exclusions are decisive, even if every file was a mirror.
+    ensure!(
+        !files.is_empty() || !complete.is_empty() || prev.sampled == 0,
+        "会话来源暂不可用"
+    );
     let mut out = Source {
         indexed: index.len(),
         ..Source::default()
@@ -641,36 +629,29 @@ pub(super) fn native(p: &Profile, prev: &Source, force: bool) -> Result<Source> 
     }
     let mut budget = 54 * 1024 * 1024u64;
     let mut seen = HashSet::new();
-    let mut complete = HashSet::new();
     out.partial = files.len() < index.len() || index.len() >= RECENT;
-    for (idx, (id, mut f)) in files.into_iter().enumerate() {
+    for (idx, (id, f)) in files.into_iter().enumerate() {
         if !seen.insert(id.clone()) {
             continue;
         }
         let m = f.metadata()?;
         let len = m.len();
-        let tag = format!("{}:{:?}", len, m.modified()?);
+        let policy = origins.policy(&id);
+        let mut tag = format!("{}:{:?}", len, m.modified()?);
+        if p.agent == "claude-code" {
+            tag.push_str(&format!(
+                ":origin-{:x}",
+                crate::file_cache::fingerprint(policy)
+            ));
+        }
         let limit = if idx < 8 { 1536 * 1024 } else { 384 * 1024 };
         let keep = prev.cursors.get(&id) == Some(&tag) && !force;
         let take = len.min(limit);
         out.partial |= take < len;
         if !keep && budget >= take {
             budget -= take;
-            let mut bytes = Vec::new();
-            if len > limit {
-                let head = 96 * 1024;
-                (&mut f).take(head).read_to_end(&mut bytes)?;
-                bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
-                let mut tail = Vec::new();
-                f.seek(SeekFrom::Start(len - (limit - head)))?;
-                f.take(limit - head).read_to_end(&mut tail)?;
-                if let Some(i) = tail.iter().position(|b| *b == b'\n') {
-                    bytes.extend_from_slice(&tail[i + 1..])
-                }
-            } else {
-                f.take(limit).read_to_end(&mut bytes)?;
-            }
-            let mut events = parse(&p.agent, &id, &bytes);
+            let (bytes, _) = crate::transcripts::sample_parts(f, 96 * 1024, limit as usize)?;
+            let mut events = parse_events(&p.agent, &id, &bytes, policy);
             if events.len() > 192 {
                 out.partial = true;
                 events.sort_by_key(|e| e.action == "visible");
@@ -798,6 +779,9 @@ mod tests {
             "type":"tool_use","name":"Skill","id":"a","input":{"skill":"outline","extra":"private"}}]}});
         let finish = json!({"type":"user","sessionId":"s","timestamp":t,"message":{"content":[{
             "type":"tool_result","tool_use_id":"a","is_error":false,"content":"private"}]}});
+        let mut via_sdk = use_block.clone();
+        via_sdk["entrypoint"] = json!("sdk-ts");
+        assert!(parse("claude-code", "s", &batch(vec![via_sdk])).is_empty());
         let claude = batch(vec![use_block, finish]);
         assert!(parse("claude-code", "other", &claude).is_empty());
         let buddy = batch(vec![

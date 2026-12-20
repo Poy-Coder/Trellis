@@ -748,6 +748,19 @@ impl Batch<'_> {
         }
     }
 
+    // Rebuildable observations only. Never move flags or links across
+    // clients, and let a separately verified Desktop index keep its row.
+    fn retire_sdk_copies(&mut self, excluded: &HashSet<String>) {
+        for id in excluded {
+            let key = json!(["session", "claude-code", id]).to_string();
+            if !self.touched.contains(&key) && self.db.sources.remove(&key).is_some() {
+                self.db.missing_since.remove(&key);
+                self.db.changes.remove(&key);
+                self.index.retire.insert(identity::source(&key));
+            }
+        }
+    }
+
     fn retire_missing(&mut self, today: &str, disk_partial: bool, errors: &[Value]) {
         // The short client list may rotate, so never treat a single absence
         // as deletion. A good Codex inventory is authoritative for that client.
@@ -1126,6 +1139,13 @@ fn review(app: &App, requested: HashSet<String>) -> Result<()> {
     batch.requested = requested;
     batch.paths.extend(outputs);
     batch.state(&state);
+    batch.retire_sdk_copies(
+        &app.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cli
+            .sdk_exclusions,
+    );
     // A busy or incompatible historical index must not discard the latest
     // human messages and memory changes from the other sources.
     if batch.extend_codex(app, &state).is_err() {
@@ -1309,6 +1329,29 @@ mod tests {
         Ok(())
     }
     const TIME: &str = "2026-12-18T04:00:00.000Z";
+    #[test]
+    fn only_confirmed_sdk_copies_retire_from_the_claude_review_cache() {
+        let mut cache = Checkpoint::default();
+        let own = json!(["session", "myagents", "a"]).to_string();
+        let mirror = json!(["session", "claude-code", "a"]).to_string();
+        let desktop = json!(["session", "claude-code", "b"]).to_string();
+        let unknown = json!(["session", "claude-code", "other"]).to_string();
+        for key in [&own, &mirror, &desktop, &unknown] {
+            cache.sources.insert(key.clone(), Cursor::default());
+        }
+        let mut batch = cache.begin(TIME.into(), false);
+        batch.touched.insert(desktop.clone());
+        batch.retire_sdk_copies(&HashSet::from(["a".to_owned(), "b".to_owned()]));
+        assert_eq!(
+            batch.index.retire,
+            HashSet::from([identity::source(&mirror)])
+        );
+        assert!(!batch.db.sources.contains_key(&mirror));
+        for k in [own, desktop, unknown] {
+            assert!(batch.db.sources.contains_key(&k));
+        }
+    }
+
     #[test]
     fn retirement_respects_partial_sources_and_grace_periods() {
         let mut cache = Checkpoint::default();
