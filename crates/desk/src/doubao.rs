@@ -6,7 +6,7 @@ use crate::{
     myagents::regular_path,
     Extracted, Session,
 };
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
@@ -26,12 +26,13 @@ fn timestamp(at: SystemTime) -> String {
 }
 
 fn valid_session(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit())
+    (!id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit()))
+        || (id.len() == 36 && uuid::Uuid::try_parse(id).is_ok())
 }
 
 fn valid_agent(name: &str) -> bool {
     // s_* helpers run independent prompts for the same parent session.
-    name.starts_with("m_")
+    (name == "main" || name.starts_with("m_"))
         && (3..=80).contains(&name.len())
         && name
             .bytes()
@@ -43,12 +44,17 @@ fn profile_roots(base: &Path, config: &str, roots: &mut Vec<PathBuf>) {
         return;
     }
     let mut profiles = vec![base.join("Default"), base.to_path_buf()];
+    // A named profile need not have a numeric Chromium suffix. Probe only
+    // this exact workspace under real, immediate children of the app root.
     if let Ok(entries) = fs::read_dir(base) {
         profiles.extend(entries.take(128).flatten().filter_map(|e| {
             let name = e.file_name();
             let name = name.to_str()?;
-            let number = name.strip_prefix("Profile ").unwrap_or(name);
-            (valid_session(number) && e.file_type().ok()?.is_dir()).then(|| e.path())
+            (!name.starts_with('.')
+                && name != "Default"
+                && name != "User Data"
+                && e.file_type().ok()?.is_dir())
+            .then(|| e.path())
         }));
     }
     for profile in profiles {
@@ -59,7 +65,7 @@ fn profile_roots(base: &Path, config: &str, roots: &mut Vec<PathBuf>) {
     }
 }
 
-fn custom_roots(p: PathBuf) -> Vec<PathBuf> {
+pub(crate) fn custom_roots(p: PathBuf) -> Vec<PathBuf> {
     if !directory(&p) {
         return vec![];
     }
@@ -83,31 +89,57 @@ fn custom_roots(p: PathBuf) -> Vec<PathBuf> {
     roots
 }
 
-fn roots() -> Vec<PathBuf> {
-    if let Some(custom) = env::var_os("TRELLIS_DOUBAO_HOME") {
-        return custom_roots(custom.into());
-    }
+fn application_roots(parent: &Path) -> Vec<PathBuf> {
     let mut roots = vec![];
-    for (app, config) in [("DoubaoWork", ".doubaowork"), ("Doubao", ".doubao")] {
-        if cfg!(windows) {
-            for key in ["LOCALAPPDATA", "APPDATA"] {
-                let Some(base) = env::var_os(key)
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
-                else {
-                    continue;
-                };
-                let base = base.join(app);
-                profile_roots(&base.join("User Data"), config, &mut roots);
-                profile_roots(&base, config, &mut roots);
-            }
-        } else if let Some(home) = env::home_dir() {
-            let base = home.join("Library/Application Support").join(app);
-            profile_roots(&base, config, &mut roots);
-            profile_roots(&base.join("User Data"), config, &mut roots);
-        }
+    for (app, config) in [
+        ("DoubaoWork", ".doubaowork"),
+        ("Doubao Work", ".doubaowork"),
+        ("Doubao", ".doubao"),
+        ("豆包工作", ".doubaowork"),
+        ("豆包", ".doubao"),
+    ] {
+        let base = parent.join(app);
+        profile_roots(&base, config, &mut roots);
+        profile_roots(&base.join("User Data"), config, &mut roots);
     }
     roots
+}
+
+fn discover() -> Result<Vec<PathBuf>> {
+    let custom = crate::client_dirs::selected(ID).or_else(|| {
+        env::var_os("TRELLIS_DOUBAO_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(custom) = custom {
+        let root = trellis_local::client_paths::expand_home(&custom)?;
+        ensure!(
+            trellis_local::storage::directory(&root)?,
+            "豆包工作目录不可用，请重新选择"
+        );
+        let result = custom_roots(root);
+        ensure!(!result.is_empty(), "未找到 .sessions，请核对豆包工作目录");
+        return Ok(result);
+    }
+    let mut roots = vec![];
+    if cfg!(windows) {
+        for key in ["LOCALAPPDATA", "APPDATA"] {
+            if let Some(base) = env::var_os(key)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+            {
+                roots.extend(application_roots(&base));
+            }
+        }
+    } else if let Some(home) = env::home_dir() {
+        roots.extend(application_roots(&home.join("Library/Application Support")));
+    }
+    roots.sort();
+    roots.dedup();
+    Ok(roots)
+}
+pub(crate) fn roots() -> Vec<PathBuf> {
+    discover().unwrap_or_default()
 }
 
 struct Record {
@@ -201,8 +233,9 @@ fn find(id: &str) -> Option<Record> {
 pub fn standalone(id: &str) -> bool {
     find(id).is_some_and(|r| {
         r.path.ancestors().any(|p| {
-            p.file_name()
-                .is_some_and(|s| s == ".doubaowork" || s == "DoubaoWork")
+            p.file_name().is_some_and(|s| {
+                s == ".doubaowork" || s == "DoubaoWork" || s == "Doubao Work" || s == "豆包工作"
+            })
         })
     })
 }
@@ -640,7 +673,6 @@ pub(crate) fn review(id: &str) -> (Vec<(bool, String)>, Vec<String>) {
         .unwrap_or_default()
 }
 
-#[cfg(all(feature = "native", not(feature = "web")))]
 pub(crate) fn lesson_messages(id: &str) -> Vec<(bool, String)> {
     let Some(record) = find(id) else {
         return vec![];
@@ -673,7 +705,17 @@ pub fn snippets(id: &str) -> Vec<(bool, String)> {
 }
 
 pub fn scan() -> Result<(Vec<Session>, Vec<Extracted>)> {
-    Ok(scan_roots(&roots()))
+    let roots = discover()?;
+    let data = scan_roots(&roots);
+    if data.0.is_empty() {
+        for root in &roots {
+            let mut entries = fs::read_dir(root).context("无法读取豆包工作目录，请核对访问权限")?;
+            if entries.any(|e| e.is_ok_and(|f| f.file_name().to_str().is_some_and(valid_session))) {
+                anyhow::bail!("找到了豆包工作记录，暂时无法读取任务内容，请核对目录和权限")
+            }
+        }
+    }
+    Ok(data)
 }
 
 fn scan_roots(roots: &[PathBuf]) -> (Vec<Session>, Vec<Extracted>) {

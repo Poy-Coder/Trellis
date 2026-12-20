@@ -6,11 +6,15 @@ use windows_sys::Win32::{
     System::Threading::{CreateEventW, WaitForSingleObject},
 };
 
+pub fn upgrade_event_name(pid: u32) -> String {
+    format!(r"Local\Trellis.UpgradeExit.v1.{pid}")
+}
+
 pub struct UpgradeExit(Option<OwnedHandle>);
 
 impl UpgradeExit {
     pub fn listen() -> Self {
-        let name: Vec<u16> = format!(r"Local\Trellis.UpgradeExit.v1.{}", std::process::id())
+        let name: Vec<u16> = upgrade_event_name(std::process::id())
             .encode_utf16()
             .chain([0])
             .collect();

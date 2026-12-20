@@ -3,6 +3,7 @@ mod artifacts;
 mod capabilities;
 mod claude;
 mod cli;
+mod client_dirs;
 mod codex;
 mod delegation;
 mod discovery;
@@ -12,14 +13,6 @@ mod extract;
 mod file_cache;
 pub use extract::{request_title, Extracted};
 mod bridge;
-#[cfg(any(
-    test,
-    all(
-        any(windows, target_os = "macos"),
-        feature = "native",
-        not(feature = "web")
-    )
-))]
 mod follow;
 mod gemini;
 mod handoff;
@@ -45,31 +38,14 @@ mod sources;
 mod transcripts;
 #[cfg(any(windows, target_os = "macos"))]
 mod wake;
-#[cfg(all(feature = "web", any(windows, target_os = "macos")))]
-mod window;
-#[cfg(all(
-    any(windows, target_os = "macos"),
-    feature = "native",
-    not(feature = "web")
-))]
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "native.rs"]
 mod window;
-#[cfg(all(
-    not(feature = "web"),
-    not(all(any(windows, target_os = "macos"), feature = "native"))
-))]
-compile_error!("The first native desktop target requires Windows or macOS and --features native.");
+#[cfg(not(any(windows, target_os = "macos")))]
+compile_error!("Trellis desktop requires Windows or macOS.");
 mod workbuddy;
 
 use anyhow::{bail, ensure, Context, Result};
-#[cfg(feature = "web")]
-use axum::{
-    extract::{Path as RoutePath, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    routing::{get, post},
-    Json, Router,
-};
 use serde_json::{json, Value};
 pub use sources::Session;
 use std::{
@@ -79,8 +55,6 @@ use std::{
     time::Duration,
 };
 use trellis_diagnostics as diagnostics;
-#[cfg(feature = "web")]
-use uuid::Uuid;
 
 struct App {
     runtime: tokio::runtime::Handle,
@@ -90,18 +64,18 @@ struct App {
     cache: Mutex<extract::Cache>,
     turns: Mutex<std::collections::HashMap<String, manager::Turn>>,
     demo: bool,
-    #[cfg(feature = "web")]
-    host: String,
-    #[cfg(feature = "web")]
-    key: String,
-    preview: bool,
     review: Mutex<review::View>,
     capabilities: Mutex<()>,
 }
 
 impl App {
+    fn reset_scan(&self) {
+        file_cache::reset();
+        *self.cache.lock().unwrap() = extract::Cache::default();
+    }
+
     fn state(&self, p: &Value) -> Result<Value> {
-        let route = if (!self.preview || self.demo) && p["capRev"] != "skip" {
+        let route = if p["capRev"] != "skip" {
             "state?capability_orders=true"
         } else {
             "state"
@@ -126,21 +100,17 @@ impl App {
         // A client may append user messages before updating its session
         // index. Only explicit refresh bypasses the normal scan cache.
         if p["rescan"] == true {
-            file_cache::reset();
-            *self.cache.lock().unwrap() = extract::Cache::default();
+            self.reset_scan();
         }
         let mut out = sources::scan(&self.dir, &hub, self.demo, &self.cache);
         discovery::extend(self, &mut out)?;
         out["hub"] = hub;
         out["local"] = local::read(&self.local.lock().unwrap())?;
         #[cfg(windows)]
-        if !self.demo && !self.preview {
+        if !self.demo {
             out["windows"] = shortcuts::state(&self.local.lock().unwrap())?;
         }
-        if !self.preview || self.demo {
-            out["capabilities"] =
-                capabilities::read(&self.local.lock().unwrap(), self.demo, &p["capRev"])?;
-        }
+        out["capabilities"] = capabilities::read(&self.local.lock().unwrap(), self.demo, &p["capRev"])?;
         if !self.demo {
             out["activity"] = self.review.lock().unwrap().summary.clone();
             match history::load(&self.dir) {
@@ -153,13 +123,11 @@ impl App {
             }
         }
         delegation::annotate(&mut out);
-        #[cfg(all(feature = "native", not(feature = "web")))]
-        if !self.preview {
-            out["discovery"] =
-                window::search_scope(self, &out).unwrap_or_else(|_| json!({"unavailable":true}));
-        }
-        if !self.demo && !self.preview {
+        out["discovery"] =
+            window::search_scope(self, &out).unwrap_or_else(|_| json!({"unavailable":true}));
+        if !self.demo {
             out["rule_docs"] = json!(memory_checks::global_rules());
+            out["client_roots"] = client_dirs::status(out["sessions"].as_array().map(Vec::as_slice).unwrap_or(&[]));
         }
         let rules = self
             .cache
@@ -167,10 +135,9 @@ impl App {
             .unwrap_or_else(|e| e.into_inner())
             .checks
             .inspect(&mut out, chrono::Local::now().date_naive());
-        if !self.demo && !self.preview && out["hub"]["recognition"].is_object() {
+        if !self.demo && out["hub"]["recognition"].is_object() {
             recognition::annotate(self, &mut out, rules);
         }
-        records::compact(&mut out, p);
         Ok(out)
     }
 
@@ -200,9 +167,10 @@ impl App {
             "pause" => local::pause(&self.local.lock().unwrap(), &p),
             "attention" => local::attention(&mut self.local.lock().unwrap(), &p),
             "review-rescan" => review::rescan(self, &p),
-            "review-evidence" if !self.demo && !self.preview => review::evidence(self),
+            "review-evidence" if !self.demo => review::evidence(self),
             "project-sync" => projects::update(&mut self.local.lock().unwrap(), &p),
             "upkeep" => local::upkeep(&self.local.lock().unwrap(), &p),
+            "client-root" if !self.demo => client_dirs::update(self,id,&p),
             "source-search" | "source-inspect" | "source-preview" | "source-save"
             | "source-remove" => self.discovery(op, &p),
             "handoff-context" => handoff::context(&p, self.demo),
@@ -225,14 +193,14 @@ impl App {
             }
             "classify" => local::classify_checked(&mut self.local.lock().unwrap(), &p),
             #[cfg(any(windows, target_os = "macos"))]
-            "navigate" if !self.demo && !self.preview => navigate::jump(&p),
+            "navigate" if !self.demo => navigate::jump(&p),
             "state" => self.state(&p),
-            "agent-register" if !self.demo && !self.preview => {
+            "agent-register" if !self.demo => {
                 self.hub_request("agents/register", Some(&json!({"name":p["name"]})))
             }
             // Setup includes the per-client MCP credential. Only a deliberate
             // copy action in the native UI may request it, never a state poll.
-            "agent-setup" if !self.demo && !self.preview && trellis_local::supports_mcp(id) => self
+            "agent-setup" if !self.demo && trellis_local::supports_mcp(id) => self
                 .hub_request(
                     &format!("agents/{id}/setup"),
                     Some(&json!({"action":p["action"]})),
@@ -252,17 +220,16 @@ impl App {
                 Ok(t)
             }
             "new-project" => self.hub_request("projects", Some(&p)),
-            #[cfg(all(feature = "native", not(feature = "web")))]
-            "discovery" if !self.preview => self.hub_request("discovery", Some(&p)),
-            "work-methods" if (!self.preview || self.demo) && p["action"] != "recognize" => {
+            "discovery" => self.hub_request("discovery", Some(&p)),
+            "work-methods" if p["action"] != "recognize" => {
                 self.hub_request("work-methods", Some(&p))
             }
             "edit-task" if valid_id => self.hub_request(&format!("tasks/{id}"), Some(&p)),
-            "mcp-access" if valid_id && (!self.preview || self.demo) => {
+            "mcp-access" if valid_id => {
                 let route = format!("tasks/{id}/access");
                 let access = self.hub_request(&route, Some(&p))?;
                 #[cfg(any(windows, target_os = "macos"))]
-                if !self.demo && !self.preview && p["action"] == "claim" {
+                if !self.demo && p["action"] == "claim" {
                     // Access was committed. A cancelled launch never undoes it.
                     wake::after_grant(self, &route, &access);
                 }
@@ -273,14 +240,14 @@ impl App {
             }
             "resolve" if valid_id => self.hub_request(&format!("inbox/{id}/resolve"), Some(&p)),
             "history" if valid_id => self.hub_request(&format!("memory/docs/{id}/history"), None),
-            "scan" if !self.demo && !self.preview => {
+            "scan" if !self.demo => {
                 self.hub_request("memory/scan", Some(&json!({"automatic":false})))
             }
-            "memory-policy" if !self.demo && !self.preview => {
+            "memory-policy" if !self.demo => {
                 self.hub_request("memory/policy", Some(&p))
             }
             #[cfg(any(windows, target_os = "macos"))]
-            "open-feeds" if !self.preview => {
+            "open-feeds" => {
                 let path = self
                     .dir
                     .join(if self.demo { "demo-feeds" } else { "feeds" });
@@ -307,86 +274,24 @@ impl App {
     }
 }
 
-#[cfg(feature = "web")]
-async fn api(
-    State(app): State<Arc<App>>,
-    RoutePath(op): RoutePath<String>,
-    h: HeaderMap,
-    Json(p): Json<Value>,
-) -> Response {
-    if h.get(header::HOST).and_then(|s| s.to_str().ok()) != Some(&app.host)
-        || h.get(header::ORIGIN)
-            .is_some_and(|v| v.as_bytes() != format!("http://{}", app.host).as_bytes())
-        || h.get("sec-fetch-site").is_some_and(|v| v != "same-origin")
-        || h.get("x-trellis").and_then(|s| s.to_str().ok()) != Some(&app.key)
-    {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let res = tokio::task::spawn_blocking(move || app.command(&op, p)).await;
-    match res {
-        Ok(Ok(data)) => ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response(),
-        Ok(Err(e)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":e.to_string()})),
-        )
-            .into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-}
-
-#[cfg(feature = "web")]
-async fn page(State(app): State<Arc<App>>, uri: axum::http::Uri, h: HeaderMap) -> Response {
-    if h.get(header::HOST).and_then(|s| s.to_str().ok()) != Some(&app.host) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let file = uri.path().trim_start_matches('/');
-    let (mime,bytes):(&str,&[u8]) = match file{
-        "app.js"=>("text/javascript; charset=utf-8",include_bytes!("../web/dist/app.js")),
-        "index.css"=>("text/css; charset=utf-8",include_bytes!("../web/dist/index.css")),
-        "trellis.png"=>("image/png",include_bytes!("../icon.png")),
-        "agents/myagents.png"=>("image/png",include_bytes!("../agents/myagents.png")),
-        "agents/dsh.png"=>("image/png",include_bytes!("../agents/dsh.png")),
-        "agents/codex.png"=>("image/png",include_bytes!("../agents/codex.png")),
-        "agents/claude-code.png"=>("image/png",include_bytes!("../agents/claude-code.png")),
-        "agents/gemini-cli.svg"=>("image/svg+xml",include_bytes!("../agents/gemini-cli.svg")),
-        "agents/opencode.svg"=>("image/svg+xml",include_bytes!("../agents/opencode.svg")),
-        "agents/workbuddy.png"=>("image/png",include_bytes!("../agents/workbuddy.png")),
-        "agents/doubao.png"=>("image/png",include_bytes!("../agents/doubao.png")),
-        other if other==app.key || (app.preview && other.is_empty())=>{
-            return ([
-                (header::CONTENT_TYPE,"text/html; charset=utf-8"),
-                (header::CACHE_CONTROL,"no-store"),
-                (header::REFERRER_POLICY,"no-referrer"),
-                (header::CONTENT_SECURITY_POLICY,"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
-            ],include_str!("../web/dist/index.html").replace("__DESK_KEY__",&app.key)).into_response()
-        },
-        _=>return StatusCode::NOT_FOUND.into_response()
-    };
-    ([(header::CONTENT_TYPE, mime)], bytes).into_response()
-}
-
 fn root() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
-    #[cfg(feature = "web")]
-    if let Some(root) = exe
-        .ancestors()
-        .find(|a| a.join("crates/desk/Cargo.toml").is_file())
-    {
-        return Ok(root.to_owned());
+    let dir = exe.parent().context("缺少安装目录")?;
+    // A checkout keeps data beside the Trellis directory. Portable archives
+    // and installer deployments keep it beside the executable.
+    #[cfg(windows)]
+    if dir.file_name().is_some_and(|s| s.eq_ignore_ascii_case("Trellis")) {
+        if let Some(parent) = dir.parent().filter(|p| p.join("crates/desk/Cargo.toml").is_file()) {
+            return Ok(parent.to_owned());
+        }
     }
-    Ok(exe.parent().context("缺少安装目录")?.to_owned())
+    Ok(dir.to_owned())
 }
 
 fn data_dir(root: &Path) -> Result<PathBuf> {
     if cfg!(target_os = "macos") {
-        // The signed app bundle can be read-only and may move on upgrades.
-        return Ok(std::env::home_dir().context("无法定位用户主目录")?.join(
-            if cfg!(feature = "web") {
-                "Library/Application Support/Trellis/data"
-            } else {
-                "Library/Application Support/TrellisNative/data"
-            },
-        ));
+        return Ok(std::env::home_dir().context("无法定位用户主目录")?
+            .join("Library/Application Support/Trellis/data"));
     }
     Ok(root.join("data"))
 }
@@ -439,7 +344,7 @@ fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(150));
         if check().is_ok() {
-            if !app.demo && !app.preview {
+            if !app.demo {
                 diagnostics::event("hub_ready");
                 // Observe only the child we launched. Do not kill a shared Hub
                 // on tray exit or override an operator's intentional shutdown.
@@ -465,35 +370,26 @@ async fn run() -> Result<()> {
     let root = root()?;
     let mut args = std::env::args().skip(1);
     let mut review_once = false;
-    let (mut demo, mut port, mut preview, mut dir) = (false, None, None, data_dir(&root)?);
+    let (mut demo, mut port, mut dir) = (false, None, data_dir(&root)?);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => demo = true,
             "--review-once" => review_once = true,
             "--port" => port = Some(args.next().context("缺少 Hub 端口")?.parse::<u16>()?),
-            "--preview" => preview = Some(args.next().context("缺少预览端口")?.parse::<u16>()?),
+            "--version" => {
+                println!("Trellis {} · Rust", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "--data-dir" => dir = std::path::absolute(args.next().context("缺少数据目录")?)?,
             #[cfg(target_os = "macos")]
             _ if arg.starts_with("-psn_") => (),
             _ => bail!("未知参数 {arg}"),
         }
     }
-    #[cfg(all(
-        any(windows, target_os = "macos"),
-        feature = "native",
-        not(feature = "web")
-    ))]
-    ensure!(preview.is_none(), "原生版不提供网页预览");
-    // The preview ships beside the installed desktop. Never attach its
-    // private database to the user's configured Hub by accident.
-    let base_port = if cfg!(feature = "web") { 17873 } else { 17875 };
-    let port = port.unwrap_or(base_port + u16::from(demo));
-    ensure!(
-        !review_once || (!demo && preview.is_none()),
-        "复盘不能在演示或预览中运行"
-    );
-    #[cfg(any(windows, target_os = "macos"))]
-    let instance = if preview.is_none() && !review_once {
+    let port = port.unwrap_or(17873 + u16::from(demo));
+    ensure!(!review_once || !demo, "演示模式不运行工作复核");
+    trellis_local::storage::check_runtime()?;
+    let instance = if !review_once {
         let Some(instance) = window::claim()? else {
             return Ok(());
         };
@@ -501,26 +397,23 @@ async fn run() -> Result<()> {
     } else {
         None
     };
-    if !demo && preview.is_none() && !review_once {
+    if !demo && !review_once {
         diagnostics::start(&dir, "desktop", port, env!("CARGO_PKG_VERSION"));
         diagnostics::event("opening_workspace");
     }
     fs::create_dir_all(dir.join(if demo { "demo-feeds" } else { "feeds" }))?;
-    #[cfg(feature = "web")]
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", preview.unwrap_or(0))).await?;
+    let local = local::open(&dir, demo)?;
+    if !demo {
+        client_dirs::restore(&local)?;
+    }
     let app = Arc::new(App {
         runtime: tokio::runtime::Handle::current(),
         port,
-        local: Mutex::new(local::open(&dir, demo)?),
+        local: Mutex::new(local),
         cache: Mutex::default(),
         turns: Mutex::default(),
         dir,
         demo,
-        #[cfg(feature = "web")]
-        host: listener.local_addr()?.to_string(),
-        #[cfg(feature = "web")]
-        key: Uuid::new_v4().to_string(),
-        preview: preview.is_some(),
         review: Mutex::new(review::View::default()),
         capabilities: Mutex::default(),
     });
@@ -529,7 +422,7 @@ async fn run() -> Result<()> {
     if review_once {
         return review::tick(&app);
     }
-    if !app.demo && !app.preview {
+    if !app.demo {
         review::start(&app);
     }
     let transient = Arc::downgrade(&app);
@@ -542,39 +435,8 @@ async fn run() -> Result<()> {
             app.turns.lock().unwrap().retain(|_, v| v.active());
         }
     });
-    #[cfg(all(
-        any(windows, target_os = "macos"),
-        feature = "native",
-        not(feature = "web")
-    ))]
+    diagnostics::event("opening_window");
     window::open(app, demo, instance.expect("desktop instance"))?;
-    #[cfg(feature = "web")]
-    {
-        let router = Router::new()
-            .route("/desk/{op}", post(api))
-            .fallback(get(page))
-            .with_state(app.clone());
-        if preview.is_some() {
-            axum::serve(listener, router).await?;
-            return Ok(());
-        }
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            tokio::spawn(async move {
-                if axum::serve(listener, router).await.is_err() {
-                    diagnostics::event("desktop_server_failed");
-                }
-            });
-            diagnostics::event("opening_window");
-            window::open(
-                format!("http://{}/{}", app.host, app.key),
-                demo,
-                instance.expect("desktop instance"),
-            )?;
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        bail!("当前平台请指定 --preview 端口");
-    }
     Ok(())
 }
 

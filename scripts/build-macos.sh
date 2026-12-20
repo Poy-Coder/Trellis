@@ -12,70 +12,17 @@ esac
 [[ "$(rustc -vV | awk '/^host:/ {print $2}')" == "$target" ]] || {
   echo "Use the native Rust host: $target" >&2; exit 1
 }
-export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+export MACOSX_DEPLOYMENT_TARGET=14.0
+export SQLITE3_NO_PKG_CONFIG=1
 export CARGO_TARGET_DIR="$PWD/target"
-version="$(node -p "require('./crates/desk/web/package.json').version")"
-out="$CARGO_TARGET_DIR/macos"
-mkdir -p "$out"
-stage="$(mktemp -d "$out/package.XXXXXXXX")"
-app="$stage/Trellis.app"
-bin="$app/Contents/MacOS"
-res="$app/Contents/Resources"
-mkdir -p "$bin" "$res"
-
-(cd crates/desk/web && npm ci --no-audit --no-fund && npm run build)
-if [[ "${1:-}" == --test ]]; then
-  # macOS can expose TMPDIR through /var, a symlink to /private/var.
-  # Use the physical location for isolated fixtures, like a real local source.
-  TMPDIR="$(cd "${TMPDIR:-/tmp}" && pwd -P)/"
-  export TMPDIR
-  node --test "crates/desk/web/tests/*.test.mjs"
-  cargo test --locked --release
-fi
-cargo build --locked --release -p trellis -p hubd
-install -m 755 target/release/trellis "$bin/Trellis"
-install -m 755 target/release/hubd "$bin/hubd"
-for exe in "$bin/Trellis" "$bin/hubd"; do
-  lipo "$exe" -verify_arch "$arch"
-done
-
-cat > "$app/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleIdentifier</key><string>io.github.poy-coder.trellis</string>
-  <key>CFBundleName</key><string>Trellis</string>
-  <key>CFBundleDisplayName</key><string>Trellis</string>
-  <key>CFBundleExecutable</key><string>Trellis</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>$version</string>
-  <key>CFBundleShortVersionString</key><string>$version</string>
-  <key>CFBundleIconFile</key><string>Trellis.icns</string>
-  <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
-  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
-  <key>NSDocumentsFolderUsageDescription</key><string>按你的设置读取任务来源，并核对记录中引用的文件。</string>
-  <key>NSDownloadsFolderUsageDescription</key><string>核对会话和记忆中引用的下载文件。</string>
-  <key>NSDesktopFolderUsageDescription</key><string>核对任务记录中引用的桌面文件。</string>
-</dict>
-</plist>
-PLIST
-plutil -lint "$app/Contents/Info.plist"
-cp crates/desk/Trellis.icns "$res/Trellis.icns"
-cp LICENSE "$res/"
+# Resolve macOS's /var alias once, before testing our no-symlinks policy.
+TMPDIR="$(cd "${TMPDIR:-/tmp}" && pwd -P)/"
+export TMPDIR
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build/home"$'\037'"--remap-path-prefix=$PWD=/build/trellis"
 cargo fetch --locked --target "$target"
-python3 scripts/third_party.py --target "$target" --output "$res/THIRD_PARTY_LICENSES.txt"
-
-# Ad-hoc signing makes the bundle internally verifiable. It is not notarization.
-codesign --force --sign - --identifier io.github.poy-coder.trellis.hubd "$bin/hubd"
-codesign --force --sign - "$app"
-codesign --verify --deep --strict --verbose=2 "$app"
+export CARGO_NET_OFFLINE=true
 if [[ "${1:-}" == --test ]]; then
-  TRELLIS_MAC_VIEW_SMOKE=1 python3 scripts/smoke_macos.py "$app"
+  cargo run --locked --release -p xtask -- test
+  export TRELLIS_TEST_BUNDLE=1
 fi
-archive="Trellis-v${version}-macos-${arch}.zip"
-ditto -c -k --keepParent "$app" "$stage/$archive"
-mv "$stage/$archive" "$out/$archive"
-shasum -a 256 "$out/$archive"
+cargo run --locked --release -p xtask -- dist "$CARGO_TARGET_DIR/macos"

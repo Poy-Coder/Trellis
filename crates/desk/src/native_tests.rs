@@ -374,7 +374,6 @@ async fn native_demo_smoke() -> Result<()> {
         cache: Default::default(),
         turns: Default::default(),
         demo: true,
-        preview: false,
         review: Default::default(),
         capabilities: Default::default(),
     };

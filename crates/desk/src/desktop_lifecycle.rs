@@ -28,15 +28,11 @@ use windows::{
     },
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-#[cfg(feature = "web")]
-type Sink = winit::event_loop::EventLoopProxy<Action>;
-#[cfg(not(feature = "web"))]
 #[derive(Clone)]
 pub struct Sink(
     pub std::sync::mpsc::Sender<Action>,
     pub eframe::egui::Context,
 );
-#[cfg(not(feature = "web"))]
 impl Sink {
     fn send_event(&self, action: Action) {
         let _ = self.0.send(action);
@@ -44,14 +40,8 @@ impl Sink {
     }
 }
 
-#[cfg(feature = "web")]
 pub const CLASS: &str = "Trellis.Workbench.9e9e9d69";
-#[cfg(not(feature = "web"))]
-pub const CLASS: &str = "Trellis.NativePreview.9e9e9d69";
-#[cfg(feature = "web")]
 const EVENT: &str = r"Local\Trellis.Workbench.Restore.9e9e9d69";
-#[cfg(not(feature = "web"))]
-const EVENT: &str = r"Local\Trellis.NativePreview.Restore.9e9e9d69";
 
 pub struct Instance(HANDLE);
 
@@ -86,7 +76,7 @@ pub fn claim() -> Result<Option<Instance>> {
     }
     unsafe {
         // The launched process can grant foreground rights to the running UI.
-        // No arguments, commands, WebView URLs or data paths cross processes.
+        // No arguments, commands or data paths cross processes.
         let hwnd = FindWindowW(&HSTRING::from(CLASS), PCWSTR::null()).ok();
         if let Some(hwnd) = hwnd {
             let mut pid = 0;
@@ -110,7 +100,6 @@ const EXIT: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    WebViewFailed(i32),
     Show,
     Menu,
     Reinstall,

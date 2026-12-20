@@ -4,115 +4,8 @@ use crate::{diagnostics, App};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::{
-    ffi::OsString,
-    fs,
-    os::windows::ffi::OsStringExt,
-    path::{Path, PathBuf},
-};
-use windows::{
-    core::{w, Interface, HSTRING},
-    Win32::{
-        Storage::FileSystem::MoveFileW,
-        System::Com::{
-            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
-            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STGM_READ,
-        },
-        System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ},
-        UI::Shell::{
-            FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath, ShellLink,
-            KF_FLAG_DEFAULT,
-        },
-    },
-};
-
-struct Com;
-impl Com {
-    fn enter() -> Result<Self> {
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-        Ok(Self)
-    }
-}
-impl Drop for Com {
-    fn drop(&mut self) {
-        unsafe { CoUninitialize() };
-    }
-}
-
-fn known_folder(desktop: bool) -> Result<PathBuf> {
-    let id = if desktop {
-        FOLDERID_Desktop
-    } else {
-        FOLDERID_Programs
-    };
-    unsafe {
-        let raw = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None)?;
-        let path = PathBuf::from(OsString::from_wide(raw.as_wide()));
-        CoTaskMemFree(Some(raw.as_ptr().cast()));
-        Ok(path)
-    }
-}
-
-fn buffer_path(value: &[u16]) -> PathBuf {
-    let len = value.iter().position(|&v| v == 0).unwrap_or(value.len());
-    OsString::from_wide(&value[..len]).into()
-}
-
-fn same_target(path: &Path, exe: &Path) -> Result<bool> {
-    unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-        let file: IPersistFile = link.cast()?;
-        file.Load(&HSTRING::from(path.as_os_str()), STGM_READ)?;
-        let mut target = vec![0; 32768];
-        let mut args = [0; 256];
-        link.GetPath(&mut target, std::ptr::null_mut(), 0)?;
-        link.GetArguments(&mut args)?;
-        // ShellLink normalizes the casing of directory components.
-        Ok(buffer_path(&target)
-            .as_os_str()
-            .eq_ignore_ascii_case(exe.as_os_str())
-            && args[0] == 0)
-    }
-}
-
-fn create_link(folder: &Path, exe: &Path) -> Result<bool> {
-    ensure!(
-        folder.is_dir() && exe.is_file(),
-        "未找到快捷方式目录或 Trellis 程序"
-    );
-    let path = folder.join("Trellis.lnk");
-    if path.try_exists()? {
-        ensure!(
-            fs::symlink_metadata(&path)?.is_file() && same_target(&path, exe).unwrap_or(false),
-            "已存在其他同名快捷方式。请先重命名原文件，再创建。"
-        );
-        return Ok(false);
-    }
-    let temp = folder.join(format!(".Trellis-{}.lnk", uuid::Uuid::new_v4()));
-    let parent = exe.parent().context("找不到程序所在的文件夹")?;
-    let target = HSTRING::from(exe.as_os_str());
-    let temp_name = HSTRING::from(temp.as_os_str());
-    let result = (|| -> Result<()> {
-        unsafe {
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            link.SetPath(&target)?;
-            link.SetWorkingDirectory(&HSTRING::from(parent.as_os_str()))?;
-            link.SetDescription(w!("Trellis · Agent 工作台"))?;
-            link.SetIconLocation(&target, 0)?;
-            let file: IPersistFile = link.cast()?;
-            file.Save(&temp_name, true)?;
-        }
-        // MoveFileW fails if another application created the destination
-        // between our check and Save. Never replace a user's existing link.
-        unsafe { MoveFileW(&temp_name, &HSTRING::from(path.as_os_str()))? };
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result?;
-    Ok(true)
-}
+use std::{fs,path::Path};
+use trellis_windows_shell::{Com,known_folder,create_link,setup_location};
 
 fn offer(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
@@ -132,25 +25,6 @@ fn dismiss(conn: &Connection) -> Result<()> {
 
 // Setup already offered both shortcut choices, including declining both.
 // Only suppress the prompt for its exact destination, never other ZIP copies.
-fn setup_location() -> Option<PathBuf> {
-    let mut buf = [0u16; 512];
-    let mut len = (buf.len() * 2) as u32;
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\PoyCoder\\Trellis"),
-            w!("InstallDir"),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut len),
-        )
-        .ok()
-        .ok()?;
-    }
-    Some(buffer_path(&buf))
-}
-
 fn setup_offered(exe: &Path, directory: Option<&Path>) -> bool {
     directory.is_some_and(|dir| {
         dir.is_absolute()
@@ -170,7 +44,7 @@ pub fn state(conn: &Connection) -> Result<Value> {
 }
 
 pub fn command(app: &App, op: &str, params: &Value) -> Result<Value> {
-    ensure!(!app.preview && !app.demo, "仅支持本机正式工作台");
+    ensure!(!app.demo, "仅支持本机正式工作台");
     if op == "open-diagnostics" {
         let folder = app.dir.join("diagnostics");
         ensure!(
@@ -210,6 +84,11 @@ pub fn command(app: &App, op: &str, params: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use trellis_windows_shell::{same_target,buffer_path};
+    use windows::{core::{Interface,HSTRING},Win32::{
+        System::Com::{CoCreateInstance,IPersistFile,CLSCTX_INPROC_SERVER,STGM_READ},
+        UI::Shell::{IShellLinkW,ShellLink},
+    }};
 
     #[test]
     fn unicode_shortcut_roundtrip_preserves_other_files_and_records_choice() -> Result<()> {

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/local", "crates/hub-core", "crates/hubd", "crates/hub-ui", "crates/desk", "crates/diagnostics", "xtask"]
-default-members = ["crates/local", "crates/hub-core", "crates/hubd", "crates/desk", "crates/diagnostics", "xtask"]
+members = ["crates/local", "crates/hub-core", "crates/hubd", "crates/hub-ui", "crates/desk", "crates/diagnostics", "crates/windows-shell", "xtask"]
+default-members = ["crates/local", "crates/hub-core", "crates/hubd", "crates/desk", "crates/diagnostics", "crates/windows-shell", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,9 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde", "clock"] }
+# SQLite 3.38+ is provided by the OS. Newer drivers import sqlite3_set_clientdata at startup.
+rusqlite = { version = "0.40", default-features = false, features = ["cache"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

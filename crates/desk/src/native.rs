@@ -91,7 +91,7 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
         if demo {
             "Trellis · 演示"
         } else {
-            "Trellis · 原生预览"
+            concat!("Trellis · v",env!("CARGO_PKG_VERSION"))
         },
         options,
         Box::new(move |cc| {
@@ -132,6 +132,8 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
                 tray,
                 #[cfg(windows)]
                 exit: false,
+                #[cfg(windows)]
+                upgrade: trellis_diagnostics::UpgradeExit::listen(),
                 instance,
                 send,
                 receive,
@@ -331,6 +333,8 @@ struct Desk {
     tray: Option<lifecycle::Tray>,
     #[cfg(windows)]
     exit: bool,
+    #[cfg(windows)]
+    upgrade: trellis_diagnostics::UpgradeExit,
     instance: lifecycle::Instance,
     send: mpsc::Sender<Action>,
     receive: mpsc::Receiver<(&'static str, Result<Reply, String>)>,
@@ -356,6 +360,13 @@ impl eframe::App for Desk {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         use egui::ViewportCommand as View;
         use lifecycle::Action as Event;
+        #[cfg(windows)]
+        if self.upgrade.requested() {
+            trellis_diagnostics::event("upgrade_exit_requested");
+            self.exit = true;
+            ctx.send_viewport_cmd(View::Close);
+            return;
+        }
         let mut show = self.instance.restore_requested();
         #[cfg(windows)]
         if let Some(tray) = self.tray.as_mut() {
@@ -400,7 +411,12 @@ impl eframe::App for Desk {
             self.busy = false;
             self.refresh = Instant::now() + Duration::from_secs(20);
             match result {
-                Ok(Reply::Data(p, v)) => self.screen.display(op, p, v),
+                Ok(Reply::Data(p, v)) => {
+                    self.screen.display(op, p, v);
+                    if op == "work-methods" && self.screen.missing_method_tasks() {
+                        self.request(("state", json!({})));
+                    }
+                }
                 Ok(Reply::Snapshot(snapshot)) => {
                     self.screen.snapshot = snapshot;
                     self.screen.problem.clear();
@@ -443,11 +459,11 @@ impl eframe::App for Desk {
                     self.request(("state", json!({})));
                 }
                 Err(e) if op == "state" => self.screen.problem = e,
-                Err(e) => self.screen.notice = e,
+                Err(e) => self.screen.failed(op, e),
             }
         }
         if !self.busy && Instant::now() >= self.refresh {
-            self.request(("state", json!({})))
+            self.request(self.screen.refresh(false))
         }
         ctx.request_repaint_after(Duration::from_millis(650));
     }
@@ -596,6 +612,13 @@ const PAGES: [&str; 14] = [
     "查询足迹",
 ];
 impl Screen {
+    fn refresh(&self, rescan: bool) -> Action {
+        if self.page == 8 {
+            ("work-methods", json!({"action":"view"}))
+        } else {
+            ("state", json!({"rescan":rescan}))
+        }
+    }
     fn draw(&mut self, ui: &mut Ui, busy: bool) -> Option<Action> {
         let snapshot = self.snapshot.clone();
         let d = &snapshot.data;
@@ -645,7 +668,7 @@ impl Screen {
                             {
                                 self.page = i;
                                 if i == 8 {
-                                    send = Some(("work-methods", json!({"action":"view"})));
+                                    send = Some(self.refresh(false));
                                 }
                                 if i == 13 {
                                     send = Some(lookup::refresh());
@@ -675,7 +698,7 @@ impl Screen {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(!busy, egui::Button::new("刷新")).clicked() {
-                            send = Some(("state", json!({"rescan":true})))
+                            send = Some(self.refresh(true))
                         }
                         if self.page > 0
                             && ui
@@ -741,21 +764,23 @@ impl Screen {
         if let Some((caption, a)) = self.confirm.clone() {
             send = None;
             egui::Modal::new(egui::Id::unique("confirm")).show(ui.ctx(), |ui| {
-                ui.set_width(380.);
+                let sharing = a.0 == "work-methods" && a.1["action"] == "share";
+                ui.set_width(if sharing { 530. } else { 380. });
                 ui.heading("确认操作");
                 ui.label(caption);
+                let ready = !sharing || self.share_review(ui, &a.1, h, busy, &mut send);
                 ui.horizontal(|ui| {
                     if ui.button("取消").clicked() {
                         self.confirm = None;
                     }
-                    if !busy && action(ui, "确认") {
+                    if ready && !busy && action(ui, "确认") {
                         send = Some(a);
                         self.confirm = None;
                     }
                 });
             });
         } else if let Some(form) = self.tools.form.as_mut() {
-            let (cancel, a) = form.draw(ui, busy, &self.notice, d);
+            let (cancel, a) = form.draw(ui, busy, d);
             send = a;
             if cancel {
                 self.tools.form = None;
@@ -1084,6 +1109,35 @@ impl Screen {
                     ),
                 );
                 let id = text(&a["id"]);
+                if setup && matches!(id, "claude-code" | "doubao") {
+                    let location = &d["client_roots"][id];
+                    let error = items(&d["errors"]).iter().find(|e| e["id"] == id);
+                    if let Some(e) = error {
+                        ui.colored_label(AMBER, text(&e["error"]));
+                    } else if let Some(missing) = location["missing"].as_bool() {
+                        ui.weak(if missing { "未找到本地记录目录" } else { "目录中暂无可显示的会话" });
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("选择本地目录").clicked() {
+                            #[cfg(target_os = "macos")]
+                            if let Some(path) = lifecycle::choose_folder() {
+                                *send = Some(("client-root",json!({"id":id,"path":path})));
+                            }
+                            #[cfg(windows)]
+                            match trellis_windows_shell::pick(owner(),"选择本地记录目录",true) {
+                                Ok(Some(path)) => *send=Some(("client-root",json!({"id":id,"path":path}))),
+                                Err(e) => self.notice=e.to_string(),
+                                Ok(None) => (),
+                            }
+                        }
+                        if location["custom"] == true {
+                            if ui.button("恢复自动识别").clicked() {
+                                *send = Some(("client-root", json!({"id":id,"reset":true})));
+                            }
+                            ui.weak(text(&location["path"]));
+                        }
+                    });
+                }
                 if setup && registered && trellis_local::supports_mcp(id) {
                     let name = text(&a["name"]);
                     ui.horizontal_wrapped(|ui| {
@@ -1116,6 +1170,9 @@ impl Screen {
             });
         }
         for e in items(&d["errors"]) {
+            if setup && matches!(text(&e["id"]), "claude-code" | "doubao") {
+                continue;
+            }
             ui.colored_label(AMBER, format!("{}   {}", text(&e["id"]), text(&e["error"])));
         }
     }

@@ -48,7 +48,7 @@ impl Cache {
         }
         use trellis_local::client_paths;
         if let (Ok(claude), Ok(gemini), Ok(opencode)) = (
-            client_paths::claude(),
+            crate::client_dirs::claude(),
             client_paths::gemini(),
             client_paths::opencode_config(),
         ) {

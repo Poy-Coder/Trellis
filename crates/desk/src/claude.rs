@@ -16,7 +16,7 @@ use std::{collections::HashSet, fs, path::Path};
 const AGENT: &str = "claude-code";
 const KIB: usize = 1024;
 pub fn scan() -> Result<(Vec<Session>, Vec<Extracted>)> {
-    scan_home(&trellis_local::client_paths::claude()?)
+    scan_home(&crate::client_dirs::claude()?)
 }
 
 fn scan_home(home: &Path) -> Result<(Vec<Session>, Vec<Extracted>)> {
@@ -28,6 +28,7 @@ fn scan_home(home: &Path) -> Result<(Vec<Session>, Vec<Extracted>)> {
         "无法读取 Claude Code 目录。请将 CLAUDE_CONFIG_DIR 指向本机实际目录，避开软链接或目录联接",
     )?;
     files.sort_unstable_by(|a, b| b.cmp(a));
+    let found=!files.is_empty();
     let mut sessions = vec![];
     let mut rows = vec![];
     let mut seen = HashSet::new();
@@ -61,6 +62,9 @@ fn scan_home(home: &Path) -> Result<(Vec<Session>, Vec<Extracted>)> {
         sessions.push(session);
         rows.extend(list);
     }
+    if found && sessions.is_empty() {
+        anyhow::bail!("找到了 Claude Code 记录，未读到可显示的请求，请核对目录和权限");
+    }
     Ok((sessions, rows))
 }
 
@@ -90,7 +94,7 @@ struct Record<'a> {
 
 #[derive(Deserialize)]
 struct Message<'a> {
-    role: &'a str,
+    role: Option<&'a str>,
     stop_reason: Option<&'a str>,
     #[serde(borrow)]
     content: Option<&'a RawValue>,
@@ -166,7 +170,7 @@ pub(crate) fn review_lines(id: &str) -> Vec<(bool, String)> {
     if uuid::Uuid::try_parse(id).is_err() {
         return lines;
     }
-    let Ok(home) = trellis_local::client_paths::claude() else {
+    let Ok(home) = crate::client_dirs::claude() else {
         return lines;
     };
     let root = home.join("projects");
@@ -221,7 +225,7 @@ fn parse_with_review(
             let Ok(r) = trellis_local::storage::decode_json::<Record>(line) else {
                 continue;
             };
-            if r.session_id.is_some_and(|sid| sid != id)
+            if r.session_id.is_some_and(|sid| !sid.eq_ignore_ascii_case(id))
                 || r.is_sidechain == Some(true)
                 || r.team_name.is_some()
             {
@@ -267,7 +271,7 @@ fn parse_with_review(
         }
         for r in chain.into_iter().rev() {
             let Some(m) = r.message else { continue };
-            if r.kind != m.role {
+            if m.role.is_some_and(|role| r.kind != role) {
                 continue;
             }
             let event_time = r.timestamp;
@@ -275,7 +279,7 @@ fn parse_with_review(
             if at > now + chrono::Duration::seconds(30) {
                 continue;
             }
-            match m.role {
+            match r.kind {
                 "user" => {
                     let Some(text) = m.content.and_then(user_text) else {
                         if let Some(rows) = review.as_mut() {

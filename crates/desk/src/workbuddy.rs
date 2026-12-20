@@ -317,7 +317,6 @@ fn visit_verified_messages(id: &str, mut visit: impl FnMut(bool, Option<String>)
     });
 }
 
-#[cfg(all(feature = "native", not(feature = "web")))]
 pub(crate) fn lesson_messages(id: &str) -> Vec<(bool, String)> {
     let mut rows = vec![];
     visit_verified_messages(id, |user, text| {

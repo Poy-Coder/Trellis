@@ -1066,7 +1066,7 @@ pub(crate) fn tick(app: &App) -> Result<()> {
     review(app, HashSet::new())
 }
 pub(crate) fn rescan(app: &App, p: &Value) -> Result<Value> {
-    ensure!(!app.preview && !app.demo, "只支持本机正式工作台");
+    ensure!(!app.demo, "只支持本机正式工作台");
     let items = rows(&p["sessions"]);
     ensure!(items.len() <= 128, "请分批补查会话");
     let mut requested = HashSet::new();

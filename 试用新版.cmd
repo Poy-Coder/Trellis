@@ -2,8 +2,8 @@
 setlocal
 cd /d "%~dp0"
 if /I "%~1"=="--check" (
-  python -X utf8 scripts\preview_focus.py --check
+  cargo run --release --locked -p xtask -- test
   exit /b
 )
-python -X utf8 scripts\preview_focus.py
+powershell.exe -NoProfile -File "%~dp0run.ps1" -Demo
 if errorlevel 1 pause

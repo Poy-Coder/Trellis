@@ -3,6 +3,8 @@
 use super::*;
 #[path = "native_pages.rs"]
 mod pages;
+#[path = "native_methods.rs"]
+pub(super) mod methods;
 use std::collections::BTreeMap;
 type Options = Vec<(String, String)>;
 fn options(v: &Value, name: &str) -> Options {
@@ -35,6 +37,9 @@ pub(super) struct Form {
     pub fields: Vec<Field>,
     baseline: Option<Value>,
     discard: bool,
+    failed: Option<(Value, String)>,
+    source_method: Option<(String, String)>,
+    source_changed: bool,
 }
 impl Form {
     pub fn new(title: impl Into<String>, op: &'static str, p: Value, fields: Vec<Field>) -> Self {
@@ -45,7 +50,16 @@ impl Form {
             fields,
             baseline: None,
             discard: false,
+            failed: None,
+            source_method: None,
+            source_changed: false,
         }
+    }
+    fn error(&mut self) -> Option<&str> {
+        if self.failed.as_ref().is_some_and(|(p, _)| *p != self.p) {
+            self.failed = None;
+        }
+        self.failed.as_ref().map(|(_, error)| error.as_str())
     }
     fn refresh_handoff(&mut self, d: &Value) -> Option<String> {
         if self.op != "handoff-copy" {
@@ -79,7 +93,6 @@ impl Form {
         &mut self,
         ui: &mut Ui,
         busy: bool,
-        notice: &str,
         d: &Value,
     ) -> (bool, Option<Action>) {
         let mut cancel = false;
@@ -88,6 +101,9 @@ impl Form {
         egui::Modal::new(egui::Id::unique("editor")).show(ui.ctx(), |ui| {
             ui.set_width(490.);
             ui.heading(&self.title);
+            if self.source_changed {
+                ui.colored_label(AMBER, "原方法已有变化，已保留本次编辑。");
+            }
             if let Some(next) = &stale {
                 if next.is_empty() {
                     ui.colored_label(AMBER, "原任务已不可见，请关闭后重新核对。");
@@ -103,6 +119,9 @@ impl Form {
                 .id_salt(self.op)
                 .max_height(ui.ctx().content_rect().height() * 0.57)
                 .show(ui, |ui| {
+                    if busy {
+                        ui.disable();
+                    }
                     for (i, field) in self.fields.iter().enumerate() {
                         ui.push_id(i, |ui| match field {
                             Line(k, caption) | Body(k, caption) => {
@@ -180,8 +199,8 @@ impl Form {
                         });
                     }
                 });
-            if !notice.is_empty() {
-                ui.colored_label(AMBER, notice);
+            if let Some(error) = self.error() {
+                ui.colored_label(AMBER, error);
             }
             let changed = self.baseline.get_or_insert_with(|| self.p.clone()) != &self.p;
             if self.discard && changed {
@@ -214,6 +233,7 @@ impl Form {
                         },
                     )
                 {
+                    self.failed = None;
                     submit = Some((self.op, self.p.clone()));
                 }
             });
@@ -454,7 +474,19 @@ impl Screen {
     pub(super) fn create(&mut self, h: &Value, link: Value) {
         self.edit(new_task(h, link, &self.tools.project))
     }
+    pub(super) fn failed(&mut self, op: &str, message: String) {
+        if let Some(form) = self.tools.form.as_mut().filter(|f| f.op == op) {
+            form.failed = Some((form.p.clone(), message));
+        } else {
+            self.notice = message;
+        }
+    }
     pub(super) fn display(&mut self, op: &'static str, p: Value, mut v: Value) {
+        if op == "work-methods" && p["action"] == "view" {
+            self.refresh_methods(&v);
+            self.tools.results.insert(op, v);
+            return;
+        }
         if op == "discovery" {
             self.tools.results.insert(op, v);
             return;
