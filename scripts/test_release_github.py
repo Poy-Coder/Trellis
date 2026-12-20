@@ -96,6 +96,31 @@ class ReleaseGitHubTests(unittest.TestCase):
                 gh.publish(self.version, self.commit, self.folder, self.notes)
         self.request.assert_not_called()
 
+    def test_release_branch_requires_both_pinned_heads(self):
+        branch, base = "release/v1.2.3-native", "b" * 40
+        for source, main in [(base, base), (self.commit, self.commit)]:
+            with self.subTest(source=source, main=main), patch.object(gh, "releases", return_value=self.release()):
+                self.api.side_effect = [{"object": {"sha": source}}, {"sha": main}]
+                with self.assertRaises(ValueError):
+                    gh.publish(self.version, self.commit, self.folder, self.notes, branch=branch, base=base)
+                self.request.assert_not_called()
+        self.api.side_effect = [{"object": {"sha": self.commit}}, {"sha": base}]
+        with patch.object(gh, "releases", side_effect=[self.release(), self.release(draft=False)]):
+            gh.publish(self.version, self.commit, self.folder, self.notes, branch=branch, base=base)
+        self.assertEqual(self.request.call_count, 1)
+        self.assertEqual(self.request.call_args.args[2], "edit")
+
+    def test_branch_build_matches_commit_branch_and_manual_dispatch(self):
+        branch = "release/v1.2.3-native"
+        run = dict(id=7, head_sha=self.commit, head_branch=branch, event="workflow_dispatch",
+                   html_url="example", status="completed", conclusion="success")
+        self.api.return_value = {"workflow_runs": [dict(run, id=1, head_branch="main"),
+                                                  dict(run, id=2, event="pull_request"),
+                                                  dict(run, id=3, head_sha="b" * 40),
+                                                  dict(run, id=4, event="push"), run]}
+        self.assertEqual(gh.wait_macos(self.commit, branch=branch), 7)
+        self.assertIn("branch=release%2Fv1.2.3-native", self.api.call_args.args[0])
+
     def test_macos_rejects_wrong_commit_and_wrong_digest_before_writing(self):
         path = self.folder / f"Trellis-v{self.version}-macos-arm64.zip"
         original = path.read_bytes()

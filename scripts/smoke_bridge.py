@@ -1,14 +1,12 @@
-"""Authenticated smoke fixtures. Only work with disposable test directories.
-
-The mock writes its own random, per-run bootstrap record. The integration
-client is scoped to the demo child just launched by this test. Neither path
-opens the installed desktop's data directory or stored model credentials.
-"""
+"""Only tests using a disposable local demo Hub under TEMP are allowed."""
+from contextlib import contextmanager
+import socket
+import subprocess
+import time
 import ctypes
 from ctypes import wintypes
 import hmac
 import http.client
-from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -50,47 +48,34 @@ def _signature(key, *fields):
     return hmac.digest(key, "\n".join(map(str, fields)).encode(), "sha256").hex()
 
 
-def prepare_stub(server, folder, *, demo=False):
+@contextmanager
+def service(folder):
     root = _temporary(folder)
-    root.mkdir(exist_ok=True, parents=True)
-    server.fixture_key = secrets.token_bytes(32)
-    name = "demo" if demo else "live"
-    marker = root / f".hub-{name}-{server.server_port}.session"
-    with marker.open("xb") as out:
-        out.write(_fixture_bytes(server.fixture_key, True))
-    marker.chmod(0o600)
-
-
-class FixtureHub(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def parse_request(self):
-        if not super().parse_request():
-            return False
-        nonce = self.headers.get("X-Trellis-Nonce", "")
-        host = f"{HOST}:{self.server.server_port}"
-        if self.headers.get("Host") != host or len(nonce) != 32:
-            self.send_error(400)
-            return False
-        args = (host, self.client_address[1], nonce)
-        if self.path == "/api/health":
-            self.proof = _signature(self.server.fixture_key, "trellis-hub-v1", *args)
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        port = str(sock.getsockname()[1])
+    proc = subprocess.Popen([root / "hubd.exe", "--demo", "--port", port, "--data-dir", root],
+                            cwd=root, creationflags=subprocess.CREATE_NO_WINDOW, stdout=subprocess.DEVNULL)
+    try:
+        client = DemoHub(root, port, proc)
+        deadline = time.monotonic() + 20
+        while proc.poll() is None and time.monotonic() < deadline:
+            try:
+                if client.request("GET", "/api/health")[0] == 200:
+                    break
+            except OSError:
+                time.sleep(0.1)
         else:
-            self.proof = None
-            tag = _signature(self.server.fixture_key, "trellis-desk-v1", *args, self.command, self.path)
-            if not hmac.compare_digest(self.headers.get("X-Trellis-Admin", ""), tag):
-                self.send_error(401)
-                return False
-        return True
-
-    def end_headers(self):
-        if getattr(self, "proof", None):
-            self.send_header("X-Trellis-Proof", self.proof)
-        super().end_headers()
+            raise RuntimeError("Demo Hub did not start")
+        yield client
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=10)
 
 
 class DemoHub(str):
-    """Address returned by smoke_desk.service for a test-owned demo process."""
+    """Address returned by service for a test-owned demo process."""
 
     def __new__(cls, folder, port, child):
         port = int(port)

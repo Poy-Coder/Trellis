@@ -793,7 +793,6 @@ impl App {
             None => json!({}),
         };
         if matches!(op, "artifact-compare" | "artifact-diff") {
-            ensure!(!self.preview || self.demo, "预览模式不读取真实文件");
             let verified = self.artifacts("artifacts", &lookup())?;
             let mut input = p.clone();
             if let Some(obj) = input.as_object_mut() {
@@ -806,7 +805,6 @@ impl App {
             };
         }
         if op == "artifact-keep" {
-            ensure!(!self.preview || self.demo, "预览模式不更改真实保留项");
             let verified = self.artifacts("artifacts", &lookup())?;
             let mut files = rows(&verified["items"])
                 .iter()
@@ -835,8 +833,8 @@ impl App {
         let id = field(p, "id");
         if reveal {
             ensure!(
-                !self.preview && cfg!(any(windows, target_os = "macos")),
-                "预览模式不打开本机文件夹"
+                cfg!(any(windows, target_os = "macos")),
+                "当前系统无法打开本机文件夹"
             );
             ensure!(
                 id.strip_prefix("file-")
@@ -852,11 +850,11 @@ impl App {
             None
         };
         let mut state = self.state(&json!({"capRev":"skip"}))?;
-        if !self.demo && !self.preview {
+        if !self.demo {
             state["activity"]["file_links"] = crate::review::links(self)?;
         }
         let mut index = Index::collect(&state, demo);
-        if !self.demo && !self.preview && roots::add(&self.dir, &mut index).is_err() {
+        if !self.demo && roots::add(&self.dir, &mut index).is_err() {
             index.partial.insert("项目目录配置");
         }
         let mut snapshot = index.snapshot(metadata);
@@ -864,7 +862,6 @@ impl App {
             check::enrich(&mut snapshot, &state);
         }
         if let Some(anchor) = folder {
-            ensure!(!self.preview || self.demo, "预览模式不补查真实目录");
             roots::supplement(&mut snapshot, &state, anchor, demo)?;
         }
         if !reveal {

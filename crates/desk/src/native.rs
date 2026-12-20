@@ -31,8 +31,18 @@ use crate::{
 use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, RichText, Ui};
 pub use lifecycle::claim;
+#[path = "native_visual.rs"]
+mod visual;
+use visual::*;
+#[cfg(test)]
+#[path = "native_interactions.rs"]
+mod interactions;
 #[path = "native_discovery.rs"]
 mod lookup;
+#[path = "native_shell.rs"]
+mod shell;
+#[path = "native_sources.rs"]
+mod sources;
 #[cfg(test)]
 #[path = "native_tests.rs"]
 pub(crate) mod tests;
@@ -77,7 +87,7 @@ pub fn error(message: &str) {
 }
 pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1180., 790.])
+        .with_inner_size([1300., 850.])
         .with_min_inner_size([880., 560.]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icon.png")) {
         viewport = viewport.with_icon(icon)
@@ -91,7 +101,7 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
         if demo {
             "Trellis · 演示"
         } else {
-            "Trellis · 原生预览"
+            concat!("Trellis · v", env!("CARGO_PKG_VERSION"))
         },
         options,
         Box::new(move |cc| {
@@ -132,6 +142,8 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
                 tray,
                 #[cfg(windows)]
                 exit: false,
+                #[cfg(windows)]
+                upgrade: trellis_diagnostics::UpgradeExit::listen(),
                 instance,
                 send,
                 receive,
@@ -144,36 +156,6 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
-}
-fn theme(ctx: &egui::Context) {
-    ctx.set_visuals(egui::Visuals::light());
-    let mut fonts = egui::FontDefinitions::default();
-    #[cfg(windows)]
-    let root = std::env::var_os("WINDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| r"C:\Windows".into())
-        .join("Fonts");
-    #[cfg(target_os = "macos")]
-    let root = std::path::Path::new("/System/Library/Fonts");
-    if let Some(bytes) = [
-        "msyh.ttc",
-        "simhei.ttf",
-        "simsun.ttc",
-        "PingFang.ttc",
-        "STHeiti Light.ttc",
-        "Supplemental/Songti.ttc",
-    ]
-    .iter()
-    .find_map(|name| std::fs::read(root.join(name)).ok())
-    {
-        fonts
-            .font_data
-            .insert("中文".into(), Arc::new(egui::FontData::from_owned(bytes)));
-        for family in fonts.families.values_mut() {
-            family.insert(0, "中文".into())
-        }
-        ctx.set_fonts(fonts);
-    }
 }
 type Action = (&'static str, Value);
 #[derive(Default)]
@@ -283,6 +265,10 @@ fn perform(app: &App, op: &str, mut p: Value) -> Result<Reply> {
             result["prompt"].as_str().context("暂无交接内容")?.into(),
             "已请求复制工单".into(),
         ),
+        "navigate" if result["mode"] == "copy-resume" => Reply::Copy(
+            result["command"].as_str().context("缺少恢复命令")?.into(),
+            "已复制恢复命令，请在原项目目录运行".into(),
+        ),
         "capability-open" | "navigate" => Reply::Message(
             result["message"]
                 .as_str()
@@ -331,6 +317,8 @@ struct Desk {
     tray: Option<lifecycle::Tray>,
     #[cfg(windows)]
     exit: bool,
+    #[cfg(windows)]
+    upgrade: trellis_diagnostics::UpgradeExit,
     instance: lifecycle::Instance,
     send: mpsc::Sender<Action>,
     receive: mpsc::Receiver<(&'static str, Result<Reply, String>)>,
@@ -356,7 +344,16 @@ impl eframe::App for Desk {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         use egui::ViewportCommand as View;
         use lifecycle::Action as Event;
-        let mut show = self.instance.restore_requested();
+        #[cfg(windows)]
+        if self.upgrade.requested() {
+            trellis_diagnostics::event("upgrade_exit_requested");
+            self.exit = true;
+            ctx.send_viewport_cmd(View::Close);
+            return;
+        }
+        let show = self.instance.restore_requested();
+        #[cfg(windows)]
+        let mut show = show;
         #[cfg(windows)]
         if let Some(tray) = self.tray.as_mut() {
             while let Ok(event) = self.events.try_recv() {
@@ -400,9 +397,15 @@ impl eframe::App for Desk {
             self.busy = false;
             self.refresh = Instant::now() + Duration::from_secs(20);
             match result {
-                Ok(Reply::Data(p, v)) => self.screen.display(op, p, v),
+                Ok(Reply::Data(p, v)) => {
+                    self.screen.display(op, p, v);
+                    if op == "work-methods" && self.screen.missing_method_tasks() {
+                        self.request(("state", json!({})));
+                    }
+                }
                 Ok(Reply::Snapshot(snapshot)) => {
                     self.screen.snapshot = snapshot;
+                    self.screen.refreshed = chrono::Local::now().format("%H:%M:%S").to_string();
                     self.screen.problem.clear();
                     if self.screen.page == 13 {
                         self.request(lookup::refresh());
@@ -443,11 +446,11 @@ impl eframe::App for Desk {
                     self.request(("state", json!({})));
                 }
                 Err(e) if op == "state" => self.screen.problem = e,
-                Err(e) => self.screen.notice = e,
+                Err(e) => self.screen.failed(op, e),
             }
         }
         if !self.busy && Instant::now() >= self.refresh {
-            self.request(("state", json!({})))
+            self.request(self.screen.refresh(false))
         }
         ctx.request_repaint_after(Duration::from_millis(650));
     }
@@ -457,17 +460,16 @@ impl eframe::App for Desk {
         }
     }
 }
-const INK: Color32 = Color32::from_rgb(24, 48, 63);
-const GREEN: Color32 = Color32::from_rgb(13, 111, 100);
-const MUTED: Color32 = Color32::from_rgb(89, 109, 125);
-const AMBER: Color32 = Color32::from_rgb(170, 77, 20);
 fn label(s: &str) -> &str {
     match s {
         "todo" => "待办",
-        "active" | "doing" => "执行中",
+        "active" => "执行中",
+        "doing" => "进行中",
         "review" => "待验收",
         "done" => "已完成",
-        "blocked" => "阻塞",
+        "hidden" => "已隐藏",
+        "paused" => "已暂存",
+        "blocked" => "已阻塞",
         "waiting" => "等待输入",
         "idle" => "空闲",
         "failed" => "失败",
@@ -495,27 +497,20 @@ fn time(at: i64) -> String {
         })
         .unwrap_or_default()
 }
-fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
-    egui::Frame::new()
-        .fill(Color32::WHITE)
-        .corner_radius(10)
-        .inner_margin(15)
-        .stroke(egui::Stroke::new(1., Color32::from_rgb(222, 230, 233)))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 7.;
-            content(ui)
-        });
-    ui.add_space(5.);
+fn choose_folder() -> Result<Option<std::path::PathBuf>> {
+    #[cfg(target_os = "macos")]
+    return Ok(lifecycle::choose_folder().map(Into::into));
+    #[cfg(windows)]
+    return trellis_windows_shell::pick(owner(), "选择本地记录目录", true);
 }
-fn action(ui: &mut Ui, name: &str) -> bool {
-    ui.add(
-        egui::Button::new(RichText::new(name).color(Color32::WHITE))
-            .fill(GREEN)
-            .corner_radius(6)
-            .min_size(egui::vec2(72., 30.)),
-    )
-    .clicked()
+
+fn client_name<'a>(hub: &'a Value, id: &'a str) -> &'a str {
+    items(&hub["agents"])
+        .iter()
+        .find(|a| a["id"] == id)
+        .and_then(|a| a["name"].as_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(id)
 }
 fn relation_hints(ui: &mut Ui, d: &Value, q: &str, key: &str) {
     let rows: Vec<_> = items(&d["relations"])
@@ -566,12 +561,32 @@ fn match_query(q: &str, texts: &[&str]) -> bool {
     q.is_empty() || texts.iter().any(|v| v.to_lowercase().contains(q))
 }
 
+struct Origin {
+    page: usize,
+    query: String,
+    filter: String,
+    limit: usize,
+    task: String,
+    session: Option<(String, String)>,
+}
 #[derive(Default)]
 struct Screen {
+    trail: Vec<Origin>,
     snapshot: Arc<Snapshot>,
     page: usize,
     query: String,
     show_children: bool,
+    small_nav: bool,
+    fold_nav: Option<bool>,
+    list_mode: bool,
+    refreshed: String,
+    task_focus: String,
+    session_focus: Option<(String, String)>,
+    source_filter: String,
+    home_tab: usize,
+    show_queue: bool,
+    show_alerts: bool,
+    choice: usize,
     notice: String,
     problem: String,
     tools: work::Tools,
@@ -580,9 +595,9 @@ struct Screen {
     limit: usize,
 }
 const PAGES: [&str; 14] = [
-    "主动跟进",
-    "工作任务",
-    "会话记录",
+    "工作总览",
+    "任务看板",
+    "全部会话",
     "派单记录",
     "记忆与规则",
     "接入来源",
@@ -596,103 +611,103 @@ const PAGES: [&str; 14] = [
     "查询足迹",
 ];
 impl Screen {
+    fn open_task(&mut self, id: &str, send: &mut Option<Action>) {
+        self.enter_detail(1, send);
+        self.task_focus = id.into();
+    }
+    fn open_session(&mut self, agent: &str, id: &str, send: &mut Option<Action>) {
+        self.enter_detail(2, send);
+        self.session_focus = Some((agent.into(), id.into()));
+    }
+    fn enter_detail(&mut self, page: usize, send: &mut Option<Action>) {
+        let mut trail = std::mem::take(&mut self.trail);
+        if trail.len() >= 8 {
+            trail.remove(0);
+        }
+        trail.push(Origin {
+            page: self.page,
+            query: self.query.clone(),
+            filter: self.source_filter.clone(),
+            limit: self.limit,
+            task: std::mem::take(&mut self.task_focus),
+            session: self.session_focus.take(),
+        });
+        if self.page != page {
+            self.visit(page, send);
+        }
+        self.trail = trail;
+    }
+    fn leave_detail(&mut self, ui: &mut Ui) -> bool {
+        let caption = match self.trail.last() {
+            Some(origin) if origin.page == 0 && !origin.query.is_empty() => "返回搜索结果",
+            Some(origin) if origin.page == 0 => "返回工作总览",
+            Some(origin) if origin.session.is_some() => "返回会话详情",
+            Some(origin) if !origin.task.is_empty() => "返回任务详情",
+            _ if self.page == 2 => "返回会话列表",
+            _ if self.list_mode => "返回任务列表",
+            _ => "返回任务看板",
+        };
+        if !back(ui, caption) {
+            return false;
+        }
+        if let Some(origin) = self.trail.pop() {
+            self.page = origin.page;
+            self.query = origin.query;
+            self.source_filter = origin.filter;
+            self.limit = origin.limit;
+            self.task_focus = origin.task;
+            self.session_focus = origin.session;
+        } else {
+            self.clear_details();
+        }
+        true
+    }
+    fn clear_details(&mut self) {
+        self.trail.clear();
+        self.task_focus.clear();
+        self.session_focus = None;
+    }
+    fn visit(&mut self, page: usize, send: &mut Option<Action>) {
+        self.page = page;
+        self.source_filter.clear();
+        self.clear_details();
+        self.query.clear();
+        self.limit = 0;
+        match page {
+            8 => *send = Some(self.refresh(false)),
+            13 => *send = Some(lookup::refresh()),
+            _ => (),
+        }
+    }
+    fn refresh(&self, rescan: bool) -> Action {
+        if self.page == 8 {
+            ("work-methods", json!({"action":"view"}))
+        } else {
+            ("state", json!({"rescan":rescan}))
+        }
+    }
     fn draw(&mut self, ui: &mut Ui, busy: bool) -> Option<Action> {
         let snapshot = self.snapshot.clone();
         let d = &snapshot.data;
         let h = &d["hub"];
-        let sessions = items(&d["sessions"]);
-        let tasks = items(&h["tasks"]);
         let mut send = None;
-        ui.style_mut().visuals.override_text_color = Some(INK);
-        ui.spacing_mut().item_spacing = egui::vec2(10., 9.);
-        ui.spacing_mut().button_padding = egui::vec2(10., 6.);
-        egui::Panel::left("sidebar")
-            .exact_size(190.)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(INK).inner_margin(18))
-            .show(ui, |ui| {
-                ui.add_space(13.);
-                ui.label(
-                    RichText::new("Trellis")
-                        .size(29.)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-                ui.colored_label(
-                    Color32::from_rgb(137, 217, 195),
-                    if h["server"]["demo"] == true {
-                        "演示工作区"
-                    } else {
-                        "本机工作区"
-                    },
-                );
-                ui.add_space(28.);
-                egui::ScrollArea::vertical()
-                    .id_salt("navigation")
-                    .max_height((ui.available_height() - 64.).max(100.))
-                    .show(ui, |ui| {
-                        for (i, page) in PAGES.iter().enumerate() {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(*page).size(16.).color(Color32::WHITE),
-                                    )
-                                    .min_size(egui::vec2(152., 39.))
-                                    .corner_radius(7)
-                                    .fill(if i == self.page { GREEN } else { INK }),
-                                )
-                                .clicked()
-                            {
-                                self.page = i;
-                                if i == 8 {
-                                    send = Some(("work-methods", json!({"action":"view"})));
-                                }
-                                if i == 13 {
-                                    send = Some(lookup::refresh());
-                                }
-                                self.query.clear();
-                                self.limit = 0;
-                            }
-                        }
-                    });
-                ui.add_space(10.);
-                ui.colored_label(
-                    Color32::LIGHT_GRAY,
-                    format!("{} 个会话   ·   {} 个任务", sessions.len(), tasks.len()),
-                );
-            });
+        self.shell(ui, d, busy, &mut send);
+        let margin = if ui.available_width() < 860. {
+            18
+        } else if ui.available_width() < 1120. {
+            28
+        } else {
+            36
+        };
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(244, 247, 248))
-                    .inner_margin(24),
-            )
+            .frame(egui::Frame::NONE.fill(BG).inner_margin(egui::Margin {
+                left: margin,
+                right: margin,
+                top: 28,
+                bottom: 0,
+            }))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(PAGES[self.page]).size(24.).strong());
-                    if busy {
-                        ui.spinner();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!busy, egui::Button::new("刷新")).clicked() {
-                            send = Some(("state", json!({"rescan":true})))
-                        }
-                        if self.page > 0
-                            && ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.query)
-                                        .desired_width(240.)
-                                        .hint_text("搜索当前页"),
-                                )
-                                .changed()
-                        {
-                            self.limit = 0
-                        }
-                        if self.page == 1 && action(ui, "新建任务") {
-                            self.create(h, Value::Null)
-                        }
-                    });
-                });
+                self.heading(ui);
                 if !self.problem.is_empty() {
                     ui.colored_label(AMBER, &self.problem);
                 }
@@ -704,13 +719,24 @@ impl Screen {
                         ui.colored_label(GREEN, &self.notice);
                     });
                 }
-                ui.add_space(5.);
                 self.toolbar(ui, d, &mut send);
                 let q = self.query.trim().to_lowercase();
                 let mut count = 0usize;
+                let mut task_count = 0usize;
                 let limit = self.limit.max(40);
                 egui::ScrollArea::vertical()
-                    .id_salt((self.page, &q))
+                    .id_salt((
+                        self.page,
+                        &q,
+                        &self.source_filter,
+                        &self.task_focus,
+                        &self.session_focus,
+                        &self.tools.project,
+                        &self.tools.status,
+                        &self.tools.origin,
+                        &self.tools.task_agent,
+                        self.list_mode,
+                    ))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let mut fits = || {
@@ -718,6 +744,19 @@ impl Screen {
                             count <= limit
                         };
                         match self.page {
+                            0 if !q.is_empty() => {
+                                self.tasks(
+                                    ui,
+                                    d,
+                                    &q,
+                                    &mut || {
+                                        task_count += 1;
+                                        task_count <= limit
+                                    },
+                                    &mut send,
+                                );
+                                self.sessions(ui, &snapshot, &q, &mut fits, &mut send);
+                            }
                             0 => self.pulse(ui, &snapshot, &mut send),
                             1 => self.tasks(ui, d, &q, &mut fits, &mut send),
                             2 => self.sessions(ui, &snapshot, &q, &mut fits, &mut send),
@@ -726,36 +765,43 @@ impl Screen {
                             5 => self.sources(ui, d, &q, &mut fits, &mut send),
                             _ => self.more(ui, d, &q, &mut send),
                         }
-                        if (1..=5).contains(&self.page) && count == 0 && !busy {
+                        if ((1..=5).contains(&self.page) || (self.page == 0 && !q.is_empty()))
+                            && count == 0
+                            && task_count == 0
+                            && !busy
+                        {
                             ui.label("暂无匹配记录");
                         }
-                        if count > limit
-                            && ui
-                                .button(format!("继续查看剩余 {} 条", count - limit))
-                                .clicked()
+                        let remaining =
+                            count.saturating_sub(limit) + task_count.saturating_sub(limit);
+                        if remaining > 0
+                            && ui.button(format!("继续查看剩余 {remaining} 条")).clicked()
                         {
                             self.limit = limit + 40;
                         }
+                        ui.add_space(24.);
                     });
             });
         if let Some((caption, a)) = self.confirm.clone() {
             send = None;
             egui::Modal::new(egui::Id::unique("confirm")).show(ui.ctx(), |ui| {
-                ui.set_width(380.);
+                let sharing = a.0 == "work-methods" && a.1["action"] == "share";
+                ui.set_width(if sharing { 530. } else { 380. });
                 ui.heading("确认操作");
                 ui.label(caption);
+                let ready = !sharing || self.share_review(ui, &a.1, h, busy, &mut send);
                 ui.horizontal(|ui| {
                     if ui.button("取消").clicked() {
                         self.confirm = None;
                     }
-                    if !busy && action(ui, "确认") {
+                    if ready && !busy && action(ui, "确认") {
                         send = Some(a);
                         self.confirm = None;
                     }
                 });
             });
         } else if let Some(form) = self.tools.form.as_mut() {
-            let (cancel, a) = form.draw(ui, busy, &self.notice, d);
+            let (cancel, a) = form.draw(ui, busy, d);
             send = a;
             if cancel {
                 self.tools.form = None;
@@ -782,143 +828,6 @@ impl Screen {
             }
         }
         send.filter(|_| !busy)
-    }
-    fn tasks(
-        &mut self,
-        ui: &mut Ui,
-        d: &Value,
-        q: &str,
-        fits: &mut impl FnMut() -> bool,
-        send: &mut Option<Action>,
-    ) {
-        let h = &d["hub"];
-        let tasks = items(&h["tasks"]);
-        if self.tools.project.is_empty() {
-            relation_hints(ui, d, q, "follow");
-        }
-        for t in tasks.iter().chain(items(&d["extracted"])) {
-            let agent = t["driver_agent"].as_str().unwrap_or(text(&t["agent"]));
-            let id = crate::identity::auto_id(t);
-            let key = t["id"].as_str().unwrap_or(&id);
-            let flag = text(&d["local"]["flags"][key]);
-            let paused = !d["local"]["pauses"][key].is_null();
-            let status = if flag.is_empty() {
-                text(&t["status"])
-            } else {
-                flag
-            };
-            let filter = &self.tools.status;
-            if (!self.tools.project.is_empty() && t["project_id"] != self.tools.project)
-                || match filter.as_str() {
-                    "" => status == "hidden",
-                    "paused" => !paused,
-                    _ => status != filter,
-                }
-                || !match_query(
-                    q,
-                    &[agent, text(&t["title"]), text(&t["summary"]), label(status)],
-                )
-                || !fits()
-            {
-                continue;
-            }
-            card(ui, |ui| {
-                ui.colored_label(
-                    MUTED,
-                    format!(
-                        "{}    {}    {}    {}",
-                        agent,
-                        label(status),
-                        time(stamp(&t["updated_at"])),
-                        if paused {
-                            "已暂停"
-                        } else {
-                            text(&t["source"])
-                        }
-                    ),
-                );
-                ui.strong(text(&t["title"]));
-                for k in ["summary", "next_action"] {
-                    if let Some(s) = t[k].as_str().filter(|s| !s.is_empty()) {
-                        ui.label(s);
-                    }
-                }
-                ui.push_id(key, |ui| self.task_actions(ui, d, t, send));
-            });
-        }
-    }
-    fn sessions(
-        &mut self,
-        ui: &mut Ui,
-        snapshot: &Snapshot,
-        q: &str,
-        fits: &mut impl FnMut() -> bool,
-        send: &mut Option<Action>,
-    ) {
-        let d = &snapshot.data;
-        let h = &d["hub"];
-        let sessions = items(&d["sessions"]);
-        let list = &snapshot.report.sessions;
-        let children = list.iter().filter(|r| r.background).count();
-        let fold = q.is_empty() && children > 0 && children < list.len();
-        if fold
-            && ui
-                .link(format!(
-                    "{}子会话 {children}",
-                    if self.show_children {
-                        "收起"
-                    } else {
-                        "展开"
-                    }
-                ))
-                .clicked()
-        {
-            self.show_children = !self.show_children;
-            self.limit = 0;
-        }
-        for row in list {
-            if fold && !self.show_children && row.background {
-                continue;
-            }
-            let s = &sessions[row.index];
-            let agent = text(&s["agent"]);
-            if !match_query(q, &[agent, text(&s["workspace"]), text(&s["title"])]) || !fits() {
-                continue;
-            }
-            card(ui, |ui| {
-                ui.colored_label(
-                    MUTED,
-                    format!(
-                        "{}    {}    {}    {}",
-                        agent,
-                        label(text(&s["state"])),
-                        time(stamp(&s["updated_at"])),
-                        crate::delegation::workspace_label(text(&s["workspace"]))
-                    ),
-                );
-                ui.strong(text(&s["title"]));
-                ui.horizontal_wrapped(|ui| {
-                    let pin = row.pinned;
-                    if ui.button(if pin { "取消关注" } else { "关注" }).clicked() {
-                        *send = Some(("pin", json!({"agent":agent,"session":s["id"],"value":!pin})))
-                    }
-                    if h["server"]["demo"] != true && ui.button("打开原端").clicked() {
-                        *send = Some(("navigate", json!({"agent":agent,"session":s["id"]})))
-                    }
-                    if ui.button("关联新任务").clicked() {
-                        self.create(h, json!({"agent":agent,"session":s["id"]}))
-                    }
-                    self.session_actions(ui, d, s, send);
-                });
-                for &index in &row.candidates {
-                    let t = &d["extracted"][index];
-                    ui.horizontal_wrapped(|ui| {
-                        self.dispatch(ui, t, agent, h);
-                        ui.label(text(&t["title"]));
-                    });
-                }
-            });
-        }
     }
     fn orders(
         &mut self,
@@ -1011,128 +920,33 @@ impl Screen {
             });
         }
     }
-    fn sources(
-        &mut self,
-        ui: &mut Ui,
-        d: &Value,
-        q: &str,
-        fits: &mut impl FnMut() -> bool,
-        send: &mut Option<Action>,
-    ) {
-        let h = &d["hub"];
-        let sessions = items(&d["sessions"]);
-        let setup = h["server"]["demo"] == false;
-        if ui.link("查看 Agent 查询足迹与检索范围").clicked() {
-            self.open_audit(send);
-        }
-        if setup {
-            card(ui, |ui| {
-                ui.strong("接入自定义 Agent");
-                ui.colored_label(
-                    MUTED,
-                    "先注册名称，再复制 MCP 配置到客户端。未使用的注册可直接移除。",
-                );
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.agent_name)
-                            .hint_text("Agent 名称")
-                            .char_limit(64),
-                    );
-                    if !self.agent_name.trim().is_empty() && action(ui, "注册") {
-                        *send = Some(("agent-register", json!({"name":self.agent_name.trim()})));
-                    }
-                });
-            });
-        }
-        for m in items(&d["mappings"]) {
-            let name = text(&m["profile"]["name"]);
-            if !match_query(q, &[name, text(&m["agent"])]) || !fits() {
-                continue;
-            }
-            card(ui, |ui| {
-                ui.strong(name);
-                if let Some(e) = m["error"].as_str() {
-                    ui.colored_label(AMBER, e);
-                } else {
-                    ui.label(format!("已读取 {} 条记录", m["count"]));
-                }
-                if ui.button("移除映射").clicked() {
-                    self.confirm = Some((
-                        format!("移除 {name} 的映射，保留原始文件"),
-                        ("source-remove", json!({"id":m["id"]})),
-                    ))
-                }
-            });
-        }
-        let accounts = items(&h["agents"]).iter().map(|a| (a, true));
-        let feeds = items(&d["feeds"]).iter().map(|a| (a, false));
-        for (a, registered) in accounts.chain(feeds) {
-            if a["kind"] == "mapped"
-                || !match_query(q, &[text(&a["name"]), text(&a["id"])])
-                || !fits()
-            {
-                continue;
-            }
-            card(ui, |ui| {
-                ui.strong(text(&a["name"]));
-                ui.colored_label(
-                    MUTED,
-                    format!(
-                        "{}   ·   {} 个会话",
-                        text(&a["id"]),
-                        sessions.iter().filter(|s| s["agent"] == a["id"]).count()
-                    ),
-                );
-                let id = text(&a["id"]);
-                if setup && registered && trellis_local::supports_mcp(id) {
-                    let name = text(&a["name"]);
-                    ui.horizontal_wrapped(|ui| {
-                        for (op, caption, detail) in [
-                            (
-                                "issue",
-                                "复制配置",
-                                "生成私密接入配置并复制到剪贴板，请勿分享",
-                            ),
-                            ("rotate", "重新生成", "原配置立即失效，新配置将复制到剪贴板"),
-                            ("revoke", "撤销接入", "撤销凭据和待交接授权，保留历史工作"),
-                            (
-                                "remove_registration",
-                                "删除注册",
-                                "仅删除未使用的自定义注册和相关凭据",
-                            ),
-                        ] {
-                            if op == "remove_registration" && !trellis_local::custom_mcp(id) {
-                                continue;
-                            }
-                            if ui.button(caption).clicked() {
-                                self.confirm = Some((
-                                    format!("{name} · {detail}"),
-                                    ("agent-setup", json!({"id":id,"action":op})),
-                                ));
-                            }
-                        }
-                    });
-                }
-            });
-        }
-        for e in items(&d["errors"]) {
-            ui.colored_label(AMBER, format!("{}   {}", text(&e["id"]), text(&e["error"])));
+    fn dispatched(h: &Value, id: &str) -> bool {
+        items(&h["work_orders"]).iter().any(|o| {
+            o["target"]["entry"] == id && !matches!(text(&o["status"]), "done" | "cancelled")
+        })
+    }
+    fn prepare_dispatch(&mut self, t: &Value, agent: &str, h: &Value) {
+        let Some(id) = t["desk_ref"].as_str() else {
+            return;
+        };
+        if Self::dispatched(h, id) {
+            self.visit(3, &mut None);
+        } else {
+            self.confirm=Some((format!("派回 {agent} 核对「{}」。只查已有交付和未结项，暂停发布。新工单将复制到剪贴板，唤醒前另行确认。",text(&t["title"])),
+                ("work-dispatch",json!({"id":id,"title":t["title"],"at":t.get("updated_at").unwrap_or(&t["day"]),"hold":true,"conflict":t["conflict"]==true,"request_id":uuid::Uuid::new_v4().simple().to_string(),"expires":chrono::Utc::now().timestamp()+900}))));
         }
     }
     fn dispatch(&mut self, ui: &mut Ui, t: &Value, agent: &str, h: &Value) {
         let Some(id) = t["desk_ref"].as_str() else {
             return;
         };
-        if items(&h["work_orders"]).iter().any(|o| {
-            o["target"]["entry"] == id && !matches!(text(&o["status"]), "done" | "cancelled")
-        }) {
-            if ui.button("查看已派工单").clicked() {
-                self.page = 3;
-                self.query.clear()
-            }
-        } else if action(ui, "派单核对") {
-            self.confirm=Some((format!("派回 {agent} 核对「{}」。只查已有交付和未结项，暂停发布。新工单将复制到剪贴板，唤醒前另行确认。",text(&t["title"])),
-                ("work-dispatch",json!({"id":id,"title":t["title"],"at":t.get("updated_at").unwrap_or(&t["day"]),"hold":true,"conflict":t["conflict"]==true,"request_id":uuid::Uuid::new_v4().simple().to_string(),"expires":chrono::Utc::now().timestamp()+900}))));
+        let clicked = if Self::dispatched(h, id) {
+            ui.button("查看已派工单").clicked()
+        } else {
+            action(ui, "派单核对")
+        };
+        if clicked {
+            self.prepare_dispatch(t, agent, h);
         }
     }
 
@@ -1148,9 +962,20 @@ impl Screen {
         {
             self.open_audit(send);
         }
+        let focus = self.focus_tasks(ui, snapshot, send);
         let closed: usize = report.groups.iter().map(|g| g.closed).sum();
         let open: usize = report.groups.iter().map(|g| g.open).sum();
-        ui.colored_label(MUTED,format!("{} 份原端清单    ·    {closed} 项已勾选    ·    {open} 项未结    ·    回报仅看最近 24 小时",report.groups.len()));
+        if !report.groups.is_empty() {
+            ui.add_space(6.);
+            meta(
+                ui,
+                &[
+                    &format!("{} 份清单", report.groups.len()),
+                    &format!("{closed} 项已勾选"),
+                    &format!("{open} 项未结"),
+                ],
+            );
+        }
         let mut latest = std::collections::HashSet::new();
         let mut alerts = 0;
         for r in report.rounds.iter().rev() {
@@ -1171,6 +996,9 @@ impl Screen {
                 continue;
             }
             alerts += 1;
+            if alerts > 4 && !self.show_alerts {
+                continue;
+            }
             let kind = match r.intent {
                 "" => "本轮请求",
                 "review" => label("review-records"),
@@ -1191,13 +1019,16 @@ impl Screen {
                     if ui.button("复制核对要求").clicked(){
                         ui.ctx().copy_text(format!("请只核对本会话 {} 开始的{}。{}。对照后续记录和实际交付，仅提出仍需取舍的事项。不重复执行、不扩大授权、不代为验收。",time(r.start),kind,gaps.join("，")));
                     }
-                    if ui.button("打开原端").clicked(){*send=Some(("navigate",json!({"agent":s["agent"],"session":s["id"]})))}
+                    if snapshot.data["hub"]["server"]["demo"]!=true && ui.button("打开原端").clicked(){*send=Some(("navigate",json!({"agent":s["agent"],"session":s["id"]})))}
                 });
             });
         }
         for g in report.groups.iter().filter(|g| g.open > 0) {
             let s = &sessions[g.session];
             alerts += 1;
+            if alerts > 4 && !self.show_alerts {
+                continue;
+            }
             card(ui, |ui| {
                 ui.colored_label(
                     if g.blocked > 0 { AMBER } else { GREEN },
@@ -1214,22 +1045,48 @@ impl Screen {
                 ));
                 ui.horizontal(|ui|{
                     if ui.button("复制核对要求").clicked(){ui.ctx().copy_text(format!("请对照 {} 更新的清单，只查未结的 {} 项，优先核对 {} 项阻塞。对照交付物和后续记录，仅列剩余差异及依据。不要代为执行或验收。",time(g.updated),g.open,g.blocked))}
-                    if ui.button("查看会话").clicked(){self.page=2;self.query=text(&s["agent"]).to_owned()}
+                    if ui.button("查看会话").clicked(){self.open_session(text(&s["agent"]),text(&s["id"]),send)}
                 });
             });
         }
-        if alerts == 0 {
-            ui.colored_label(GREEN, "没有需要立即核对的清单或回报");
+        if alerts > 4
+            && ui
+                .link(if self.show_alerts {
+                    "收起核对项".into()
+                } else {
+                    format!("查看其余 {} 个核对项", alerts - 4)
+                })
+                .clicked()
+        {
+            self.show_alerts = !self.show_alerts;
         }
-        ui.add_space(12.);
-        ui.heading("近期核验与可复用经验");
-        for r in report
+        let mut recent = report
             .rounds
             .iter()
             .rev()
             .filter(|r| r.last >= now - 86_400_000 && (r.verified() || !r.carried.is_empty()))
             .take(24)
-        {
+            .peekable();
+        if recent.peek().is_some() {
+            ui.add_space(12.);
+            ui.heading("近期核验与可复用经验");
+        } else if !focus && alerts == 0 && pending == 0 && snapshot.data["hub"].is_object() {
+            card(ui, |ui| {
+                title(ui, "暂无待跟进事项");
+                ui.horizontal(|ui| {
+                    if ui.button("查看会话").clicked() {
+                        self.visit(2, send)
+                    }
+                    if ui.button("接入来源").clicked() {
+                        self.visit(5, send)
+                    }
+                    if action(ui, "新建任务") {
+                        self.create(&snapshot.data["hub"], Value::Null)
+                    }
+                });
+            });
+        }
+        for r in recent {
             card(ui, |ui| {
                 let topic = if r.intent == "review" {
                     "复核工作记录"

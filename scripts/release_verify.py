@@ -21,6 +21,15 @@ MACS = {
     "macos-x86_64": (0x01000007, "x86_64-apple-darwin"),
 }
 PLATFORMS = ("windows-x64", *MACS)
+NATIVE_FILES = ("Trellis.exe", "hubd.exe", "LICENSE", "THIRD_PARTY_LICENSES.txt", "START-HERE.txt")
+RECEIPT = ".trellis-native.sha256"
+NATIVE_FOOTER = b"TRELLIS-NATIVE-02"
+
+
+def native(version):
+    return tuple(map(int, version.split("-")[0].split("."))) >= (0, 18, 0)
+
+
 WINDOWS_FILES = {
     *windows.SUBSYSTEMS, *windows.WEBVIEW2,
     "LICENSE", "THIRD_PARTY_LICENSES.txt", "START-HERE.txt",
@@ -73,6 +82,11 @@ def _members(archive, prefix, names):
 def _windows_file(name, data, version, bin_dir):
     if name in windows.SUBSYSTEMS:
         windows.validate_binary(name, data)
+        if native(version):
+            lower = data.lower()
+            if b"winsqlite3.dll" not in lower or any(item in lower for item in
+                    (b"webview2loader.dll", b"mscoree.dll", b"sqlite3_set_clientdata")):
+                raise ValueError(f"Unexpected native dependencies in {name}")
         if bin_dir is not None:
             original = bin_dir / name
             if original.is_symlink() or original.read_bytes() != data:
@@ -115,7 +129,13 @@ def verify_archive(path: Path, version: str, platform: str, *, bin_dir: Path | N
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         if archive.comment or sum(i.file_size for i in archive.infolist()) > 256 * 1024 * 1024:
             raise ValueError("Unexpected ZIP comment or oversized package")
-        for entry in _members(archive, prefix, WINDOWS_FILES if win else MAC_FILES):
+        names = WINDOWS_FILES if win else MAC_FILES
+        if win and native(version):
+            names = (*NATIVE_FILES, RECEIPT)
+            if archive.namelist() != [prefix + name for name in names]:
+                raise ValueError("Unexpected portable archive layout")
+        hashes = {}
+        for entry in _members(archive, prefix, names):
             name = entry.filename.rsplit("/", 1)[-1]
             data = archive.read(entry)  # Also verifies this file's CRC.
             lower = data.lower()
@@ -130,6 +150,12 @@ def verify_archive(path: Path, version: str, platform: str, *, bin_dir: Path | N
                     raise ValueError(f"Third-party notices do not match {platform}")
             if win:
                 _windows_file(name, data, version, bin_dir)
+                if name == RECEIPT:
+                    expected = "".join(f"{hashes[file]}  {file}\n" for file in NATIVE_FILES)
+                    if data != expected.encode("ascii"):
+                        raise ValueError("Windows file receipt mismatch")
+                else:
+                    hashes[name] = hashlib.sha256(data).hexdigest()
             else:
                 _mac_file(entry, data, version, platform)
     return hashlib.sha256(raw).hexdigest()
@@ -152,10 +178,17 @@ def verify_setup(path: Path, archive: Path, version: str) -> str:
         raise ValueError("Invalid Windows installer or source archive")
     raw, payload = path.read_bytes(), archive.read_bytes()
     windows.validate_binary("TrellisSetup.exe", raw)
-    if (archive.name != f"Trellis-v{version}-windows-x64.zip" or not payload.startswith(b"PK\x03\x04")
-            or raw.count(struct.pack("<I", len(payload)) + payload) != 1
+    if archive.name != f"Trellis-v{version}-windows-x64.zip" or not payload.startswith(b"PK\x03\x04"):
+        raise ValueError("Not the matching portable archive")
+    if native(version):
+        footer = struct.pack("<Q", len(payload)) + hashlib.sha256(payload).digest() + NATIVE_FOOTER
+        offset = len(raw) - len(payload) - len(footer)
+        if (offset <= 0 or not raw.endswith(footer) or raw[offset:offset + len(payload)] != payload
+                or raw.count(payload) != 1 or b"mscoree.dll" in raw[:offset].lower()):
+            raise ValueError("Native installer payload or digest mismatch")
+    elif (raw.count(struct.pack("<I", len(payload)) + payload) != 1
             or b"Trellis.Windows.zip" not in raw or hashlib.sha256(payload).hexdigest().encode("utf-16le") not in raw):
-        raise ValueError("The installer does not contain the exact Windows ZIP and hash")
+        raise ValueError("Legacy installer resource or checksum mismatch")
     lower = raw.lower()
     if PRIVATE.search(raw) or any(p in lower for p in _local_paths()):
         raise ValueError("Potential private data in Windows installer")

@@ -180,45 +180,7 @@ mod platform {
     // Only the native picker can establish this binding. It is not restored
     // from imported workspaces, feeds, web requests or untrusted Hub data.
     fn choose() -> Option<PathBuf> {
-        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-        use windows::Win32::{
-            System::Com::{
-                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-            },
-            UI::Shell::{
-                FileOpenDialog, IFileOpenDialog, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST,
-                FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
-            },
-        };
-        let hwnd = crate::window::owner()?;
-        struct Apartment;
-        impl Drop for Apartment {
-            fn drop(&mut self) {
-                unsafe { CoUninitialize() }
-            }
-        }
-        unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
-            let _guard = Apartment;
-            let picker: IFileOpenDialog =
-                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            picker
-                .SetTitle(w!("选择已安装的 Agent 主程序 (.exe)"))
-                .ok()?;
-            picker
-                .SetOptions(FOS_DONTADDTORECENT | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM)
-                .ok()?;
-            picker.Show(Some(hwnd)).ok()?;
-            let raw = picker
-                .GetResult()
-                .ok()?
-                .GetDisplayName(SIGDN_FILESYSPATH)
-                .ok()?;
-            let path = PathBuf::from(OsString::from_wide(raw.as_wide()));
-            CoTaskMemFree(Some(raw.as_ptr().cast()));
-            Some(path)
-        }
+        trellis_windows_shell::pick(Some(crate::window::owner()?),"选择已安装的 Agent 主程序 (.exe)",false).ok().flatten()
     }
     pub(super) fn local_exe(path: &Path) -> bool {
         use std::path::{Component, Prefix};
@@ -398,7 +360,7 @@ fn manual(message: &str) -> Value {
 
 pub(crate) fn order(app: &App, ticket: &Value, sid: Option<&str>) -> Value {
     let order = &ticket["order"];
-    if app.preview || app.demo || order["status"] != "todo" {
+    if app.demo || order["status"] != "todo" {
         return manual("未打开客户端");
     }
     let agent = order["target"]["agent"].as_str().unwrap_or_default();
@@ -448,7 +410,7 @@ pub(crate) fn order(app: &App, ticket: &Value, sid: Option<&str>) -> Value {
 }
 
 pub(crate) fn after_grant(app: &App, route: &str, access: &Value) {
-    if app.preview || app.demo || access["claim"] != true || access["done"] != false {
+    if app.demo || access["claim"] != true || access["done"] != false {
         return;
     }
     let agent = access["agent"].as_str().unwrap_or_default();

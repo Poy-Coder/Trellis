@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import time
+from urllib.parse import quote
 from zipfile import ZipFile
 
 if __package__:
@@ -65,13 +66,22 @@ def releases():
     return {r["tag_name"]: r for r in api("releases?per_page=100")}
 
 
-def wait_macos(commit, timeout=2700):
+def check_source(commit, *, branch="main", base=None):
+    if branch != "main":
+        check(base and api(f"git/ref/heads/{branch}")["object"]["sha"] == commit,
+              "发行分支已变化，停止发布")
+    check(api("commits/main")["sha"] == (commit if branch == "main" else base),
+          "远端 main 已变化，停止发布")
+
+
+def wait_macos(commit, timeout=2700, *, branch="main"):
     deadline = time.monotonic() + timeout
     previous = None
     while time.monotonic() < deadline:
-        runs = api(f"actions/workflows/macos.yml/runs?branch=main&head_sha={commit}")
+        runs = api(f"actions/workflows/macos.yml/runs?branch={quote(branch, safe='')}&head_sha={commit}")
         run = next((r for r in runs["workflow_runs"] if r["head_sha"] == commit
-                    and r["head_branch"] == "main" and r["event"] in ("push", "workflow_dispatch")), None)
+                    and r["head_branch"] == branch and (r["event"] == "workflow_dispatch"
+                    or (branch == "main" and r["event"] == "push"))), None)
         status = f'{run["status"]}  {run["html_url"]}' if run else "等待 GitHub 启动 macOS 构建"
         if status != previous:
             print(status, flush=True)
@@ -83,8 +93,8 @@ def wait_macos(commit, timeout=2700):
     raise RuntimeError("等待 macOS 构建超时。构建完成后可重跑同一条命令。")
 
 
-def download_macos(commit, version, folder):
-    run_id = wait_macos(commit)
+def download_macos(commit, version, folder, *, branch="main"):
+    run_id = wait_macos(commit, branch=branch)
     artifacts = api(f"actions/runs/{run_id}/artifacts")["artifacts"]
     for platform in PLATFORMS:
         if not platform.startswith("macos-"):
@@ -149,7 +159,7 @@ def verify_public(version, folder, *, commit=None, latest=False):
     return tag_sha, {name: digest for digest, name in (line.split("  ", 1) for line in expected)}
 
 
-def publish(version, commit, folder, notes):
+def publish(version, commit, folder, notes, *, branch="main", base=None):
     tag = "v" + version
     args = [tag, "--repo", REPO]
     last_error = ""
@@ -178,7 +188,7 @@ def publish(version, commit, folder, notes):
                 request("gh", "release", "upload", *args, *(str(folder / n) for n in missing),
                         retry=False, timeout=600)
             else:
-                check(api("commits/main")["sha"] == commit, "远端 main 已变化，保留草稿")
+                check_source(commit, branch=branch, base=base)
                 print("附件校验通过，正在发布", tag, flush=True)
                 request("gh", "release", "edit", *args, "--draft=false", "--latest", retry=False)
         except RuntimeError as exc:

@@ -1,0 +1,400 @@
+//! A choice made in the desktop belongs to this workspace only. Never read
+//! shell startup files, change the environment or follow client symlinks.
+use crate::{doubao, App};
+use anyhow::{bail, ensure, Context, Result};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::RwLock,
+};
+use trellis_local::{client_paths, storage};
+
+static SELECTED: RwLock<BTreeMap<String, PathBuf>> = RwLock::new(BTreeMap::new());
+
+fn load(c: &Connection) -> Result<BTreeMap<String, PathBuf>> {
+    let mut q = c.prepare(
+        "SELECT client,root FROM client_roots_v1 WHERE client IN ('claude-code','doubao')",
+    )?;
+    let rows = q.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            PathBuf::from(r.get::<_, String>(1)?),
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+pub fn restore(c: &Connection) -> Result<()> {
+    *SELECTED.write().unwrap() = load(c)?;
+    Ok(())
+}
+
+pub fn selected(id: &str) -> Option<PathBuf> {
+    SELECTED.read().unwrap().get(id).cloned()
+}
+const DESKTOP_INDEX: &str = "claude-code-sessions";
+pub struct ClaudeRoots {
+    pub projects_home: Option<PathBuf>,
+    pub index: Option<PathBuf>,
+}
+
+// A manual location or a configured CLI home narrows the source to that
+// location. Do not mix an explicit account with a different default one.
+pub fn claude_roots() -> Result<ClaudeRoots> {
+    let selected = selected("claude-code");
+    let automatic =
+        selected.is_none() && std::env::var_os("CLAUDE_CONFIG_DIR").is_none_or(|s| s.is_empty());
+    let path = selected.map_or_else(client_paths::claude, Ok)?;
+    if path.ends_with(DESKTOP_INDEX) {
+        return Ok(ClaudeRoots {
+            projects_home: None,
+            index: Some(path),
+        });
+    }
+    let index = if automatic {
+        #[cfg(windows)]
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        #[cfg(not(windows))]
+        let base = std::env::home_dir().map(|h| h.join("Library/Application Support"));
+        base.map(|p| p.join("Claude").join(DESKTOP_INDEX))
+    } else {
+        None
+    };
+    Ok(ClaudeRoots {
+        projects_home: Some(claude_config(&path)?),
+        index,
+    })
+}
+
+// Accept both the config directory and its documented projects child.
+pub fn claude_config(path: &Path) -> Result<PathBuf> {
+    if path.ends_with("projects") && !storage::directory(&path.join("projects"))? {
+        Ok(path
+            .parent()
+            .context("请选择 Claude Code 的配置目录")?
+            .to_owned())
+    } else {
+        Ok(path.into())
+    }
+}
+
+fn checked(id: &str, path: &Path) -> Result<PathBuf> {
+    ensure!(storage::directory(path)?, "目录不可用，请选择本机实际目录");
+    let root = match id {
+        "claude-code" => {
+            let index = if path.ends_with(DESKTOP_INDEX) {
+                path.to_owned()
+            } else {
+                path.join(DESKTOP_INDEX)
+            };
+            if storage::directory(&index)? {
+                std::fs::read_dir(&index).context("无法读取 Claude 桌面版会话目录")?;
+                index
+            } else {
+                let home = claude_config(path)?;
+                let projects = home.join("projects");
+                ensure!(
+                    storage::directory(&projects)?,
+                    "请选择 Claude 的 claude-code-sessions 或 .claude/projects"
+                );
+                std::fs::read_dir(&projects).context("无法读取 Claude Code 项目目录")?;
+                home
+            }
+        }
+        "doubao" => {
+            let roots = doubao::custom_roots(path.to_owned());
+            ensure!(
+                !roots.is_empty(),
+                "请选择含 .sessions 的工作目录或豆包工作配置目录"
+            );
+            for dir in roots {
+                std::fs::read_dir(dir).context("无法读取豆包工作记录")?;
+            }
+            path.into()
+        }
+        _ => bail!("未知客户端"),
+    };
+    ensure!(
+        root.parent().is_some() && std::env::home_dir().as_ref() != Some(&root),
+        "请选择客户端专用目录"
+    );
+    Ok(root)
+}
+pub fn status(sessions: &[crate::Session], demo: bool) -> Value {
+    let mut counts = BTreeMap::new();
+    for s in sessions {
+        *counts.entry(s.agent.as_str()).or_insert(0usize) += 1;
+    }
+    let mut result = json!({"counts":counts});
+    if demo {
+        return result;
+    }
+    for id in ["claude-code", "doubao"] {
+        let chosen = selected(id);
+        let mut entry = json!({"custom":chosen.is_some()});
+        if let Some(root) = chosen {
+            entry["path"] = json!(root);
+        }
+        if !counts.contains_key(id) {
+            let found = match id {
+                "claude-code" => claude_roots().is_ok_and(|r| {
+                    r.projects_home
+                        .is_some_and(|p| crate::cli::directory(&p.join("projects")))
+                        || r.index.is_some_and(|p| crate::cli::directory(&p))
+                }),
+                _ => !doubao::roots().is_empty(),
+            };
+            entry["missing"] = json!(!found);
+        }
+        result["folders"][id] = entry;
+    }
+    result
+}
+pub fn update(app: &App, id: &str, p: &Value) -> Result<Value> {
+    ensure!(
+        !app.demo && matches!(id, "claude-code" | "doubao"),
+        "请在本机工作区设置来源"
+    );
+    let path = if p["reset"] == true {
+        None
+    } else {
+        let raw = p["path"].as_str().context("请选择客户端目录")?;
+        let path = client_paths::expand_home(Path::new(raw))?;
+        Some(checked(id, &path)?)
+    };
+    {
+        let c = app.local.lock().unwrap();
+        if let Some(root) = path {
+            c.execute(
+                "INSERT OR REPLACE INTO client_roots_v1(client,root) VALUES(?1,?2)",
+                [id, root.to_str().context("路径无法保存")?],
+            )?;
+        } else {
+            c.execute("DELETE FROM client_roots_v1 WHERE client=?1", [id])?;
+        }
+        restore(&c)?;
+    }
+    app.reset_scan();
+    Ok(json!({"message":"已更新本地目录"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, process::Command};
+
+    const ID: &str = "ee751f10-adbf-4afd-ada3-5ab3b57994d4";
+    fn populated(home: &Path) -> Result<()> {
+        let project = home.join(".claude/projects/-Users-example-中文 项目");
+        fs::create_dir_all(&project)?;
+        let raw = json!({"type":"user","sessionId":ID.to_uppercase(),
+            "cwd":"/Users/example/中文 项目",
+            "message":{"content":[{"type":"text","text":"请核对季度工作简报"}]}})
+        .to_string();
+        fs::write(
+            project.join(format!("{ID}.jsonl")),
+            format!("\u{feff}{raw}\n"),
+        )?;
+        let support = home.join("Library/Application Support");
+        for (client, profile, dot, session, agent) in [
+            ("DoubaoWork", "Default", ".doubaowork", "901", "m_120"),
+            ("Doubao", "办公账户", ".doubao", ID, "main"),
+        ] {
+            let dir = support
+                .join(client)
+                .join(profile)
+                .join(dot)
+                .join("agent_mode/workspace/.sessions")
+                .join(session)
+                .join("agents")
+                .join(agent)
+                .join("system");
+            fs::create_dir_all(&dir)?;
+            fs::write(
+                dir.join("assignment.md"),
+                "## [2026-01-02T13:10:00Z] 需求\n请核对财务月报\n",
+            )?;
+        }
+        Ok(())
+    }
+
+    // A fresh process is important here. Do not change HOME, per-workspace
+    // overrides or any client's environment in the concurrent test process.
+    #[tokio::test]
+    async fn local_client_paths_in_finder_and_custom_workspaces() -> Result<()> {
+        let Some(home) = std::env::var_os("TRELLIS_TEST_CLIENT_HOME").map(PathBuf::from) else {
+            let home = std::env::temp_dir()
+                .canonicalize()?
+                .join(format!("trellis-mac-{}", uuid::Uuid::new_v4()));
+            populated(&home)?;
+            let support = home.join("Library/Application Support");
+            let mut cmd = Command::new(std::env::current_exe()?);
+            cmd.args([
+                "--exact",
+                "client_dirs::tests::local_client_paths_in_finder_and_custom_workspaces",
+                "--nocapture",
+            ])
+            .env("TRELLIS_TEST_CLIENT_HOME", &home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("LOCALAPPDATA", &support)
+            .env("APPDATA", &support)
+            .env_remove("CODEX_HOME")
+            .env_remove("MYAGENTS_HOME")
+            .env_remove("TRELLIS_DSH_HOME")
+            .env_remove("GEMINI_CLI_HOME")
+            .env_remove("TRELLIS_WORKBUDDY_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("OPENCODE_DB")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("TRELLIS_DOUBAO_HOME");
+            let status = cmd.status()?;
+            fs::remove_dir_all(home)?;
+            ensure!(status.success(), "客户端路径回归失败");
+            return Ok(());
+        };
+        assert_eq!(std::env::home_dir().as_deref(), Some(home.as_path()));
+        let app = App {
+            runtime: tokio::runtime::Handle::current(),
+            port: 0,
+            dir: home.clone(),
+            demo: false,
+            local: std::sync::Mutex::new(crate::local::open(&home, false)?),
+            cache: Default::default(),
+            turns: Default::default(),
+            review: Default::default(),
+            capabilities: Default::default(),
+        };
+        let scan = || {
+            crate::sources::scan(
+                &home,
+                &json!({"tasks":[{"driver_agent":"claude-code",
+            "session_ref":"ref-only","title":"工单引用"}]}),
+                false,
+                &app.cache,
+            )
+        };
+        let initial = scan();
+        assert_eq!(initial["client_roots"]["counts"]["claude-code"], 1);
+        assert_eq!(initial["client_roots"]["counts"]["doubao"], 2);
+        let projects = home.join(".claude/projects");
+        let original = projects
+            .join("-Users-example-中文 项目")
+            .join(format!("{ID}.jsonl"));
+        let bytes = fs::read(&original)?;
+        assert_eq!(crate::claude::scan()?.0[0].title, "请核对季度工作简报");
+        assert_eq!(crate::doubao::scan()?.0.len(), 2);
+        assert!(crate::doubao::standalone("901"));
+        assert!(!crate::doubao::standalone(ID));
+        let root = home.join("另一个配置");
+        fs::rename(home.join(".claude"), &root)?;
+        assert!(crate::claude::scan()?.0.is_empty());
+        app.reset_scan();
+        let missing = scan();
+        assert_eq!(
+            missing["client_roots"]["folders"]["claude-code"]["missing"],
+            true
+        );
+        assert!(missing["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "ref-only"));
+        assert!(missing["client_roots"]["counts"]["claude-code"].is_null());
+        app.command(
+            "client-root",
+            json!({"id":"claude-code","path":"~/另一个配置/projects"}),
+        )?;
+        let support = home.join("Library/Application Support/DoubaoWork");
+        app.command("client-root", json!({"id":"doubao","path":support}))?;
+        restore(&crate::local::open(&home, false)?)?;
+        assert_eq!(claude_roots()?.projects_home.as_ref(), Some(&root));
+        let custom = scan();
+        assert_eq!(custom["client_roots"]["counts"]["claude-code"], 1);
+        assert_eq!(custom["client_roots"]["counts"]["doubao"], 1);
+        assert_eq!(custom["client_roots"]["folders"]["doubao"]["custom"], true);
+        assert!(custom["client_roots"]["folders"]["claude-code"]["missing"].is_null());
+        assert_eq!(crate::claude::scan()?.0.len(), 1);
+        assert_eq!(crate::doubao::scan()?.0.len(), 1);
+        assert!(app
+            .command("client-root", json!({"id":"doubao","path":projects}))
+            .is_err());
+        assert_eq!(selected("doubao").as_ref(), Some(&support));
+        let workspace = support.join("Default/.doubaowork/agent_mode/workspace");
+        for path in [&workspace, &workspace.join(".sessions")] {
+            app.command("client-root", json!({"id":"doubao","path":path}))?;
+            assert_eq!(scan()["client_roots"]["counts"]["doubao"], 1);
+        }
+        assert_eq!(
+            fs::read(root.join(original.strip_prefix(home.join(".claude"))?))?,
+            bytes
+        );
+        #[cfg(unix)]
+        {
+            let link = home.join("别名");
+            std::os::unix::fs::symlink(&root, &link)?;
+            assert!(checked("claude-code", &link).is_err());
+        }
+        for id in ["claude-code", "doubao"] {
+            app.command("client-root", json!({"id":id,"reset":true}))?;
+            assert!(selected(id).is_none());
+        }
+        assert_eq!(crate::doubao::scan()?.0.len(), 2);
+        // The actual desktop clients can have no projects store at all.
+        let claude = home.join("Library/Application Support/Claude");
+        let index = claude.join("claude-code-sessions");
+        let org = index.join("account-1/org_2");
+        fs::create_dir_all(&org)?;
+        let local = format!("local_{}", uuid::Uuid::new_v4());
+        let record = org.join(format!("{local}.json"));
+        let metadata = json!({"sessionId":local,"cliSessionId":ID.to_uppercase(),"title":"核对月报",
+            "createdAt":1726000000000i64,"lastActivityAt":1726100000000i64,
+            "cwd":"/Users/private","originCwd":"/not/a/search/root","prompt":"raw","settings":{"a":"private"}});
+        fs::write(&record, format!("\u{feff}{metadata}"))?;
+        fs::write(org.join("local_bad-id.json"), metadata.to_string())?;
+        for update in [
+            json!({"isArchived":true}),
+            json!({"cliSessionId":"../outside"}),
+            json!({"sessionId":"local_wrong"}),
+        ] {
+            let id = format!("local_{}", uuid::Uuid::new_v4());
+            let mut m = json!({"sessionId":id,"cliSessionId":uuid::Uuid::new_v4().to_string(),"title":"忽略此条"});
+            m.as_object_mut()
+                .unwrap()
+                .extend(update.as_object().unwrap().clone());
+            fs::write(org.join(format!("{id}.json")), m.to_string())?;
+        }
+        let (headers, tasks) = crate::claude::scan()?;
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].id, ID);
+        assert_eq!(headers[0].title, "核对月报");
+        assert_eq!(headers[0].workspace, "");
+        assert!(tasks.is_empty());
+        assert_eq!(crate::claude::desktop_id(ID), Some(local.clone()));
+        assert!(!json!(headers).to_string().contains("private"));
+        assert!(!json!(headers).to_string().contains("raw"));
+        fs::rename(&root, home.join(".claude"))?;
+        let (merged, _) = crate::claude::scan()?;
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].title, "请核对季度工作简报");
+        for location in [&claude, &index] {
+            app.command("client-root", json!({"id":"claude-code","path":location}))?;
+            assert_eq!(selected("claude-code").as_ref(), Some(&index));
+            assert_eq!(crate::claude::scan()?.0[0].title, "核对月报");
+            assert!(crate::claude::review_lines(ID).is_empty());
+        }
+        let doubao = home.join("Library/Application Support/Doubao");
+        app.command("client-root", json!({"id":"doubao","path":doubao}))?;
+        let only_desktop = scan();
+        assert_eq!(only_desktop["client_roots"]["counts"]["claude-code"], 1);
+        assert_eq!(only_desktop["client_roots"]["counts"]["doubao"], 1);
+        assert!(!crate::doubao::standalone(ID));
+        assert_eq!(crate::doubao::scan()?.0[0].id, ID);
+        assert_eq!(fs::read_to_string(record)?, format!("\u{feff}{metadata}"));
+        Ok(())
+    }
+}

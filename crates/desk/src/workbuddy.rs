@@ -317,7 +317,6 @@ fn visit_verified_messages(id: &str, mut visit: impl FnMut(bool, Option<String>)
     });
 }
 
-#[cfg(all(feature = "native", not(feature = "web")))]
 pub(crate) fn lesson_messages(id: &str) -> Vec<(bool, String)> {
     let mut rows = vec![];
     visit_verified_messages(id, |user, text| {
@@ -543,12 +542,9 @@ mod tests {
         assert_eq!(items[1].status, "doing");
         assert_eq!(items[2].title, "部署公司主页");
         assert!(items[2].status.is_empty() && items[2].topic_order > items[0].topic_order);
-        drop(db);
-        let before = fs::read(&db_path).unwrap();
-        assert_eq!(read_at(&root).unwrap().1[2].key, items[2].key);
-        assert_eq!(fs::read(&db_path).unwrap(), before);
-        assert!(!root.join("workbuddy.db-wal").exists());
-        assert!(!root.join("workbuddy.db-shm").exists());
+        crate::wal_test::check_closed(db, &db_path, || {
+            assert_eq!(read_at(&root).unwrap().1[2].key, items[2].key);
+        });
         fs::remove_dir_all(root).unwrap();
     }
 

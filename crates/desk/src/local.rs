@@ -26,6 +26,7 @@ fn init(c: &Connection) -> Result<()> {
     c.execute_batch(
         "
         PRAGMA foreign_keys = ON;
+        CREATE TABLE IF NOT EXISTS client_roots_v1(client TEXT PRIMARY KEY, root TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS desktop_preferences(name TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS classification(id TEXT PRIMARY KEY, state TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS mapped_sources(id TEXT PRIMARY KEY, config TEXT NOT NULL);

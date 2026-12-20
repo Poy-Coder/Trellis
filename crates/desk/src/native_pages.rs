@@ -1,41 +1,11 @@
 //! Local workspace panels. Keep review, activation and deletion as separate choices.
 use super::*;
-fn agents(h: &Value) -> Options {
+pub(super) fn agents(h: &Value) -> Options {
     items(&h["agents"])
         .iter()
         .filter(|a| trellis_local::supports_mcp(text(&a["id"])) && a["id"] == a["kind"])
         .map(|a| (text(&a["id"]).into(), text(&a["name"]).into()))
         .collect()
-}
-fn recipe(h: &Value, r: Option<&Value>) -> Form {
-    let mut fields = vec![
-        Choice("owner", "试用端", agents(h)),
-        Line("recipe.title", "方法名称"),
-        Line("recipe.keyword", "适用关键词"),
-        Choice(
-            "recipe.metric",
-            "效果指标",
-            names(&[("seconds", "耗时秒数"), ("rework", "返工次数")]),
-        ),
-        Body("recipe.steps", "实施步骤"),
-        Body("recipe.verify", "验证方法"),
-        Body("recipe.avoid", "不适用情形"),
-    ];
-    let p = if let Some(r) = r {
-        json!({"action":"adopt","id":r["id"],"version":r["version"],"recipe":r["response"]["proposal"]})
-    } else {
-        fields.insert(
-            0,
-            Choice("project", "项目", options(&h["projects"], "name")),
-        );
-        json!({"action":"create"})
-    };
-    Form::new(
-        "保存工作方法 · 仅供选定执行端试用",
-        "work-methods",
-        p,
-        fields,
-    )
 }
 fn mapping(name: &str, path: &Value, plan: &Value) -> Form {
     let cols = items(&plan["columns"]);
@@ -162,12 +132,7 @@ impl Screen {
         let h = &d["hub"];
         ui.horizontal(|ui| {
             if action(ui, "新建项目") {
-                self.edit(Form::new(
-                    "新建项目",
-                    "new-project",
-                    json!({}),
-                    vec![Line("name", "名称"), Body("description", "说明")],
-                ))
+                self.new_project()
             }
             if ui.button("新增维护项").clicked() {
                 self.edit(upkeep(None))
@@ -236,10 +201,11 @@ impl Screen {
                     count("done")
                 ));
                 if ui.button("进入项目任务").clicked() {
+                    self.visit(1, send);
                     self.tools.project = text(&p["id"]).into();
                     self.tools.status.clear();
-                    self.page = 1;
-                    self.query.clear();
+                    self.tools.origin.clear();
+                    self.tools.task_agent.clear();
                 }
             });
         }
@@ -342,216 +308,6 @@ impl Screen {
         }
         if count > self.limit.max(40) && ui.button("继续加载文件").clicked() {
             self.limit = self.limit.max(40) + 40
-        }
-    }
-    fn methods(&mut self, ui: &mut Ui, h: &Value, q: &str, send: &mut Option<Action>) {
-        if action(ui, "刷新方法和本机模型") {
-            *send = Some(("work-methods", json!({"action":"view"})))
-        }
-        let Some(view) = self.tools.results.get("work-methods").cloned() else {
-            return;
-        };
-        let on = view["enabled"] == true;
-        let active = view["learning"]["enabled"] == true;
-        if view["choices"].is_array() {
-            card(ui, |ui| {
-                ui.strong("工作经验助手");
-                ui.weak("只在原项目、原客户端试用。助手不能执行任务、代你验收或自行共享。");
-                let current = &view["learning"]["profile"];
-                if active {
-                    if current.is_object() {
-                        ui.label(format!(
-                            "正在使用 {} · {}    {}",
-                            text(&current["name"]),
-                            text(&current["model"]),
-                            text(&current["base_url"])
-                        ));
-                    }
-                    if view["learning"]["paused"] == true || !current.is_object() {
-                        ui.label("调用已暂停，请核对并重新选择模型。");
-                    }
-                    if view["learning"]["transfer"] != true {
-                        ui.label("当前只复盘已验收任务。重新选择模型并确认后才会分析新派任务。");
-                    }
-                    let checks = &view["learning"]["checks"];
-                    if view["learning"]["preflight"] == true {
-                        ui.label(format!(
-                            "交付前检查 · 待补查 {} · 补查后有回报 {} · 仍无依据 {} · 调用失败 {}",
-                            checks["asked"].as_u64().unwrap_or(0),
-                            checks["supplied"].as_u64().unwrap_or(0),
-                            checks["unconfirmed"].as_u64().unwrap_or(0),
-                            checks["failed"].as_u64().unwrap_or(0)
-                        ));
-                    }
-                    let counts = &view["learning"]["counts"];
-                    let stats = &view["learning"]["recognition_stats"];
-                    if view["learning"]["recognition"] == true {
-                        ui.label(format!(
-                            "辅助识别 · 已核对 {} 项 · 失败 {} 项",
-                            stats["checked"].as_u64().unwrap_or_default(),
-                            stats["failed"].as_u64().unwrap_or_default()
-                        ));
-                    }
-                    let n = |key: &str| counts[key].as_u64().unwrap_or(0);
-                    if n("unavailable") > 0
-                        || checks["unavailable"].as_u64().unwrap_or(0) > 0
-                        || stats["unavailable"].as_u64().unwrap_or(0) > 0
-                    {
-                        ui.label(
-                            "模型配置无效或未通过身份验证。请检查原客户端配置，停用后重新选择。",
-                        );
-                    }
-                    ui.label(format!(
-                        "近 7 天    等待 {}    已提炼 {}    跨场景建议 {}    复用线索 {}    跳过 {}    调用失败 {}",
-                        n("pending") + n("running")+n("waiting")+n("searching"),
-                        n("trial"),n("suggested"),
-                        n("matched"),
-                        n("skipped") + n("rejected")+n("abstained"),
-                        n("failed")
-                    ));
-                    if ui.button("停用助手并清空队列").clicked() {
-                        *send =
-                            Some(("work-methods", json!({"action":"learning","enabled":false})));
-                    }
-                }
-                let choices = items(&view["choices"]);
-                let key = egui::Id::unique("recognition-opt-in");
-                let mut recognition = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
-                if ui
-                    .checkbox(&mut recognition, "辅助识别任务、项目与规则冲突")
-                    .changed()
-                {
-                    ui.data_mut(|d| d.insert_temp(key, recognition));
-                }
-                let extra = if recognition {
-                    "额外发送开启后 Codex 新请求短句，每条最多附同工作区 4 条过滤后的旧请求。规则仅发送动作类别。每天最多 2 批，计入总限额。只给线索，不修改归属和原文。"
-                } else {
-                    ""
-                };
-                if recognition {
-                    ui.weak(extra);
-                }
-                let ready = choices.iter().filter(|m| m["available"] == true).count();
-                ui.label(format!("找到 {} 个配置，{} 个可选择。只检查本机配置，未联网验证。可用顶部搜索筛选模型。",choices.len(),ready));
-                if ready == 0 {
-                    ui.label("可在管理助手中添加并授权兼容的模型。");
-                }
-                egui::ScrollArea::vertical().id_salt("learning_models").max_height(210.).show(ui,|ui|{
-                    for m in choices{
-                        let (model,name,base)=(text(&m["model"]),text(&m["name"]),text(&m["base_url"]));
-                        if !match_query(q,&[model,name,base]){continue;}
-                        ui.horizontal_wrapped(|ui|{
-                            if current["id"]==m["id"] && view["learning"]["preflight"] == true && (view["learning"]["recognition"]==true)==recognition {ui.colored_label(GREEN,"已选");}
-                            else if m["available"]!=true {ui.weak(text(&m["reason"]));}
-                            else if ui.button("选用").clicked(){
-                                self.confirm=Some((format!("启用工作经验助手，使用 {name} 的 {model}？\n{base}\n新派任务会发送过滤后的任务摘要和本端方法原则。交付前还将对照启用后同项目原端最多 24 条已验收任务的过滤摘要，缺少证据时请原执行端补查一次。验收后会发送过滤后的摘要、执行回报、核验短句及适用方法。可能包含业务细节并产生费用。每 24 小时合计最多 12 次。只在原项目原端试用，不自动共享。切换将清空旧队列。{extra}"),("work-methods",json!({"action":"learning","enabled":true,"transfer":true,"recognition":recognition,"preflight":true,"id":m["id"],"revision":m["revision"]}))));
-                            }
-                            ui.strong(model);ui.label(name);ui.weak(base);
-                        });
-                    }
-                });
-            });
-        }
-        ui.horizontal_wrapped(|ui|{
-            if ui.button(if on{"关闭方法试用"}else{"开启方法试用"}).clicked(){self.confirm=Some(("修改工作方法试用开关".into(),("work-methods",json!({"action":"toggle","enabled":!on}))))}
-            if !on{return}
-            if !active && ui.button(if view["automatic"]==true{"关闭执行端复盘"}else{"开启执行端复盘"}).clicked(){self.confirm=Some(("切换执行端复盘。允许按摘要匹配已授权的摘录，执行端随交付提炼。验收后仅同项目原端试用。".into(),("work-methods",json!({"action":"toggle","enabled":true,"automatic":view["automatic"]!=true}))))}
-            if ui.button("新增方法").clicked(){self.edit(recipe(h,None))}
-            if ui.button("发起复盘").clicked(){
-                self.edit(Form::new("复盘 · 只填写允许交给复盘端的摘录","work-methods",json!({"action":"review"}),vec![Choice("project","项目",options(&h["projects"],"name")),Choice("reviewer","复盘端",agents(h)),Body("excerpt_lines","工作摘录，每行一条"),Bool("dispatch","派给指定端，下次查询时可见")]))
-            }
-        });
-        if !on {
-            return;
-        }
-        for r in items(&view["reviews"]) {
-            card(ui, |ui| {
-                ui.strong(format!("复盘   ·   {}", text(&r["reviewer"])));
-                describe(ui, &r["excerpts"]);
-                describe(ui, &r["response"]);
-                if r["method"].is_null()
-                    && r["response"]["proposal"].is_object()
-                    && ui.button("编辑并采纳").clicked()
-                {
-                    self.edit(recipe(h, Some(r)))
-                }
-                if r["method"].is_null() && ui.button("移除复盘").clicked() {
-                    self.confirm = Some((
-                        "移除该复盘及摘录".into(),
-                        (
-                            "work-methods",
-                            json!({"action":"dismiss","id":r["id"],"version":r["version"]}),
-                        ),
-                    ))
-                }
-            });
-        }
-        for m in items(&view["items"]) {
-            let r = &m["recipe"];
-            if !match_query(
-                q,
-                &[text(&r["title"]), text(&r["keyword"]), text(&r["steps"])],
-            ) {
-                continue;
-            }
-            card(ui, |ui| {
-                ui.strong(text(&r["title"]));
-                ui.colored_label(
-                    GREEN,
-                    format!(
-                        "{}    {}    验收后复用（无对照）{} 次    有效改善 {} 次",
-                        text(&m["owner"]),
-                        text(&m["mode"]),
-                        m["verified_uses"].as_u64().unwrap_or(0),
-                        m["wins"]
-                    ),
-                );
-                for (key, n) in [
-                    ("steps", "步骤"),
-                    ("verify", "核验"),
-                    ("avoid", "不适用情形"),
-                ] {
-                    ui.label(format!("{n}   {}", text(&r[key])));
-                }
-                if let Some(plan) = r["transfer"].as_object() {
-                    for (key, label) in [
-                        ("when", "何时有用"),
-                        ("principle", "可复用原则"),
-                        ("boundary", "不能照搬"),
-                    ] {
-                        if let Some(s) = plan.get(key).and_then(Value::as_str) {
-                            ui.label(format!("{label}   {s}"));
-                        }
-                    }
-                }
-                if ui.button("复制步骤与核验要求").clicked() {
-                    ui.ctx().copy_text(format!(
-                        "{}\n{}\n{}",
-                        text(&r["steps"]),
-                        text(&r["verify"]),
-                        text(&r["avoid"])
-                    ))
-                }
-                ui.collapsing("试用对照", |ui| describe(ui, &m["samples"]));
-                ui.horizontal_wrapped(|ui| {
-                    for (op, name, ok) in [
-                        ("share", "共享给同项目的匹配任务", m["ready"] == true),
-                        ("pause", "暂停", m["mode"] != "paused"),
-                        ("retry", "重新试用", m["mode"] == "paused"),
-                        ("remove", "永久移除方法和对照记录", true),
-                    ] {
-                        if ok && ui.button(name).clicked() {
-                            self.confirm = Some((
-                                format!("{name} · {}", text(&r["title"])),
-                                (
-                                    "work-methods",
-                                    json!({"action":op,"id":m["id"],"version":m["version"]}),
-                                ),
-                            ))
-                        }
-                    }
-                });
-            });
         }
     }
     fn capabilities(&mut self, ui: &mut Ui, d: &Value, q: &str, send: &mut Option<Action>) {

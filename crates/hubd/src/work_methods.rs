@@ -235,6 +235,34 @@ struct Sample {
     gain: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    Invalid,
+    Failed,
+    Missed,
+    Pending,
+    Verified,
+    Improved,
+}
+impl Sample {
+    fn outcome(&self) -> Outcome {
+        if self.invalid {
+            Outcome::Invalid
+        } else if !self.checked {
+            Outcome::Failed
+        } else if !self.gain && (self.baseline.is_some() || self.actual.is_some()) {
+            Outcome::Missed
+        } else if !self.accepted {
+            Outcome::Pending
+        } else if self.gain {
+            Outcome::Improved
+        } else {
+            Outcome::Verified
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct Card {
     id: String,
@@ -283,7 +311,7 @@ impl Card {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let wins = samples.iter().filter(|x| x.accepted && x.gain).count();
+        let wins = samples.iter().filter(|x| x.outcome() == Outcome::Improved).count();
         Ok(Self {
             id: id.into(),
             project,
@@ -297,9 +325,7 @@ impl Card {
     }
     fn ready(&self) -> bool {
         self.wins >= REQUIRED
-            && self.samples.iter().all(|s| {
-                s.gain || (s.checked && !s.invalid && s.baseline.is_none() && s.actual.is_none())
-            })
+            && self.samples.iter().all(|s| matches!(s.outcome(), Outcome::Pending | Outcome::Verified | Outcome::Improved))
     }
     fn visible(&self, agent: &str) -> bool {
         match self.mode.as_str() {
@@ -523,15 +549,16 @@ fn dashboard(c: &Connection) -> Result<Value> {
             let mut row = serde_json::to_value(&item)?;
             row["version"] = json!(item.version()?);
             row["ready"] = json!(item.ready());
-            row["verified_uses"] = json!(item
-                .samples
-                .iter()
-                .filter(|s| s.accepted
-                    && s.checked
-                    && !s.invalid
-                    && s.baseline.is_none()
-                    && s.actual.is_none())
-                .count());
+            let mut verified = 0;
+            let mut pending = 0;
+            for (i, sample) in item.samples.iter().enumerate() {
+                let outcome = sample.outcome();
+                row["samples"][i]["outcome"] = json!(outcome);
+                verified += usize::from(outcome == Outcome::Verified);
+                pending += usize::from(outcome == Outcome::Pending);
+            }
+            row["verified_uses"] = json!(verified);
+            row["pending"] = json!(pending);
             list.push(row)
         }
     }

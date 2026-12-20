@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>io.github.poy-coder.trellis</string>
+  <key>CFBundleName</key><string>Trellis</string>
+  <key>CFBundleDisplayName</key><string>Trellis</string>
+  <key>CFBundleExecutable</key><string>Trellis</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>@VERSION@</string>
+  <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+  <key>CFBundleIconFile</key><string>Trellis.icns</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSDocumentsFolderUsageDescription</key><string>按你的设置读取任务来源，并核对记录中引用的文件。</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>核对会话和记忆中引用的下载文件。</string>
+  <key>NSDesktopFolderUsageDescription</key><string>核对任务记录中引用的桌面文件。</string>
+</dict>
+</plist>

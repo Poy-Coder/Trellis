@@ -539,15 +539,20 @@ fn unique_title<'a>(titles: impl Iterator<Item = &'a str>, title: &str) -> bool 
 // never interpolated into a shell command or placed on the clipboard here.
 fn office_client(agent: &str, id: &str, title: &str) -> Result<Value> {
     let workbuddy = agent == "workbuddy";
-    let link = if workbuddy { Some(workbuddy_url(id)?) } else { None };
+    let link = if workbuddy {
+        Some(workbuddy_url(id)?)
+    } else {
+        None
+    };
     let standalone = !workbuddy && crate::doubao::standalone(id);
     #[cfg(windows)]
     let opened = {
         let program = if workbuddy {
             registered_app(w!("workbuddy\\shell\\open\\command"), "WorkBuddy.exe")
         } else if standalone {
-            registered_app(w!("doubaoworkapp\\shell\\open\\command"), "DoubaoWork.exe")
-                .or_else(|_| registered_app(w!("doubaowork\\shell\\open\\command"), "DoubaoWork.exe"))
+            registered_app(w!("doubaoworkapp\\shell\\open\\command"), "DoubaoWork.exe").or_else(
+                |_| registered_app(w!("doubaowork\\shell\\open\\command"), "DoubaoWork.exe"),
+            )
         } else {
             registered_app(w!("doubaoapp\\shell\\open\\command"), "Doubao.exe")
         };
@@ -573,13 +578,63 @@ fn office_client(agent: &str, id: &str, title: &str) -> Result<Value> {
     if workbuddy && opened {
         return Ok(json!({"mode":"invoked","message":"已请求 WorkBuddy 打开原会话"}));
     }
-    let term = if !title.is_empty() && crate::extract::safe_text(title)
-        && !title.chars().any(char::is_control) { title } else { id };
+    let term = if !title.is_empty()
+        && crate::extract::safe_text(title)
+        && !title.chars().any(char::is_control)
+    {
+        title
+    } else {
+        id
+    };
     Ok(if opened {
         json!({"mode":"activated","term":term,"message":"已请求打开客户端，请按原标题查找工作任务"})
     } else {
         json!({"mode":"manual","term":term,"message":"未找到匹配的桌面客户端，请在原客户端查找"})
     })
+}
+
+fn resume_command(agent: &str, id: &str) -> Option<String> {
+    let prefix = match agent {
+        "claude-code" | "gemini-cli" if id.len() == 36 && uuid::Uuid::try_parse(id).is_ok() => {
+            if agent == "claude-code" {
+                "claude --resume"
+            } else {
+                "gemini --resume"
+            }
+        }
+        "opencode"
+            if id.starts_with("ses_")
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) =>
+        {
+            "opencode -s"
+        }
+        _ => return None,
+    };
+    Some(format!("{prefix} {id}"))
+}
+
+fn open_claude(local: &str) -> Result<Value> {
+    let id = local
+        .strip_prefix("local_")
+        .context("Claude 桌面会话标识无效")?;
+    ensure!(
+        id.len() == 36 && uuid::Uuid::try_parse(id).is_ok(),
+        "Claude 桌面会话标识无效"
+    );
+    let url = format!("claude://claude.ai/epitaxy/{local}");
+    #[cfg(target_os = "macos")]
+    let ok = std::process::Command::new("/usr/bin/open")
+        .args(["-a", "Claude", &url])
+        .status()
+        .is_ok_and(|s| s.success());
+    #[cfg(windows)]
+    let ok = shell_open(&url).is_ok();
+    Ok(
+        json!({"mode":if ok{"invoked"}else{"manual"},"message":if ok{"已请求 Claude 桌面版打开会话"}else{"请在 Claude 桌面版按标题查找"}}),
+    )
 }
 
 pub fn jump(p: &Value) -> Result<Value> {
@@ -595,10 +650,24 @@ pub fn jump(p: &Value) -> Result<Value> {
         "myagents" => crate::myagents::scan()?,
         "workbuddy" => crate::workbuddy::scan()?.0,
         "doubao" => crate::doubao::scan()?.0,
+        "claude-code" => crate::claude::scan()?.0,
+        "gemini-cli" => crate::gemini::scan()?.0,
+        "opencode" => crate::opencode::scan()?.0,
         _ => return Err(anyhow!("该来源未提供桌面跳转")),
     };
-    let source = sessions.iter().find(|s| s.id == sid)
+    let source = sessions
+        .iter()
+        .find(|s| s.id == sid)
         .context("客户端索引没有匹配此会话，请复制会话 ID 手动查找")?;
+    if agent == "claude-code" {
+        if let Some(local) = crate::claude::desktop_id(sid) {
+            return open_claude(&local);
+        }
+    }
+    if matches!(agent, "claude-code" | "gemini-cli" | "opencode") {
+        let command = resume_command(agent, sid).context("请在原客户端按标题查找")?;
+        return Ok(json!({"mode":"copy-resume","command":command}));
+    }
     if matches!(agent, "workbuddy" | "doubao") {
         return office_client(agent, sid, &source.title);
     }
@@ -652,6 +721,17 @@ pub fn jump(p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_native_cli_ids_are_copied_as_commands() {
+        let id = uuid::Uuid::new_v4().to_string();
+        for client in ["claude-code", "gemini-cli"] {
+            assert!(resume_command(client, &id).is_some());
+            assert!(resume_command(client, "local_bad").is_none());
+        }
+        assert!(resume_command("opencode", "ses_ab12").is_some());
+        assert!(resume_command("opencode", "ses_x && exit").is_none());
+        assert!(open_claude("local_untrusted").is_err());
+    }
     #[test]
     fn order_draft_is_a_single_encoded_query_parameter() {
         let url = draft_url("Trellis 工单 cap-000 · 字段 &path=C:/outside #?%").unwrap();

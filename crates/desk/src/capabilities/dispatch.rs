@@ -107,7 +107,7 @@ pub(super) fn handle(app: &App, op: &str, p: &Value) -> Result<Value> {
             result["order"]["status"] == "todo",
             "该工单已关闭或等待验收"
         );
-        if app.demo || app.preview {
+        if app.demo {
             return Ok(json!({"mode":"demo"}));
         }
         #[cfg(any(windows, target_os = "macos"))]

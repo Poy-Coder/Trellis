@@ -302,7 +302,7 @@ fn append_page(
 
 impl Batch<'_> {
     pub(super) fn extend_codex(&mut self, app: &App, state: &Value) -> Result<()> {
-        if app.demo || app.preview {
+        if app.demo {
             return Ok(());
         }
         self.db.coverage.total_unknown |= !rows(&state["errors"]).is_empty();

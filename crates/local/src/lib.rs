@@ -9,6 +9,8 @@ pub mod experience;
 pub mod model_endpoint;
 pub mod privacy;
 pub mod storage;
+#[cfg(test)]
+mod wal_test;
 
 pub const ACTIVITY_WINDOW_MS: i64 = 15 * 60 * 1000;
 

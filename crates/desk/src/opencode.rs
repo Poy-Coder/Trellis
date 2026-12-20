@@ -252,7 +252,7 @@ impl Tasks<'_> {
         // Query only actual, visible user text; never promote a tool or attachment.
         let mut q = db.prepare_cached(
             "WITH tail AS MATERIALIZED (
-              SELECT id,time_created,CASE WHEN octet_length(data)<=65536 THEN data END AS data
+              SELECT id,time_created,CASE WHEN length(CAST(data AS BLOB))<=65536 THEN data END AS data
               FROM message WHERE session_id=?1 AND (?2 IS NULL OR id < ?2)
               ORDER BY time_created DESC, id DESC LIMIT 256),
              recent AS MATERIALIZED (
@@ -260,7 +260,7 @@ impl Tasks<'_> {
               ORDER BY time_created DESC, id DESC LIMIT 64)
              SELECT m.id,m.time_created,json_extract(p.data,'$.text')
              FROM recent m CROSS JOIN part p ON p.message_id=m.id AND p.session_id=?1
-             WHERE CASE WHEN octet_length(p.data)<=16384 AND json_valid(p.data)
+             WHERE CASE WHEN length(CAST(p.data AS BLOB))<=16384 AND json_valid(p.data)
                THEN json_extract(p.data,'$.type')='text'
                 AND json_type(p.data,'$.text')='text' AND coalesce(json_extract(p.data,'$.synthetic'),0)=0
                 AND coalesce(json_extract(p.data,'$.ignored'),0)=0 END
@@ -301,7 +301,7 @@ impl Tasks<'_> {
             i64::MAX
         };
         let mut q = db.prepare_cached(
-            "SELECT time_created, CASE WHEN octet_length(data)<=65536 AND json_valid(data)
+            "SELECT time_created, CASE WHEN length(CAST(data AS BLOB))<=65536 AND json_valid(data)
               THEN json_extract(data,'$.text') END,seq FROM session_message
              WHERE session_id=?1 AND type='user' AND seq<?2 ORDER BY seq DESC LIMIT 64",
         )?;
@@ -318,13 +318,13 @@ impl Tasks<'_> {
         let separate = if parts {
             "UNION ALL SELECT m.seq,p.ordinal,m.time_created,p.data
              FROM recent m CROSS JOIN session_part p ON p.message_id=m.id AND p.session_id=?1
-             WHERE p.type='tool' AND octet_length(p.data)<=131072"
+             WHERE p.type='tool' AND length(CAST(p.data AS BLOB))<=131072"
         } else {
             ""
         };
         let sql = format!(
             "WITH recent AS MATERIALIZED (
-                SELECT id,seq,time_created, CASE WHEN octet_length(data)<=131072 AND json_valid(data)
+                SELECT id,seq,time_created, CASE WHEN length(CAST(data AS BLOB))<=131072 AND json_valid(data)
                     THEN CASE WHEN json_type(data,'$.content')='array' THEN json_extract(data,'$.content') END END AS content
                 FROM session_message WHERE session_id=?1 AND type='assistant' AND seq<?2
                 ORDER BY seq DESC LIMIT 96),
@@ -503,21 +503,14 @@ mod tests {
         #[cfg(not(windows))]
         let base = base.canonicalize().unwrap();
         let path = base.join(format!("opencode-#%-{}.db", uuid::Uuid::new_v4()));
-        let sidecar =
-            |suffix: &str| std::path::PathBuf::from(format!("{}{suffix}", path.display()));
         assert!(read_at(&path).unwrap().0.is_empty());
         assert!(!path.exists());
-        {
-            let db = Connection::open(&path).unwrap();
-            db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
-            db.execute_batch(V2).unwrap();
-            assert_eq!(read_at(&path).unwrap().1.len(), 2);
-        }
-        let before = fs::read(&path).unwrap();
-        assert_eq!(read_at(&path).unwrap().1.len(), 2);
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert!(!sidecar("-shm").exists());
-        assert!(!sidecar("-wal").exists());
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        db.execute_batch(V2).unwrap();
+        let check = || assert_eq!(read_at(&path).unwrap().1.len(), 2);
+        check();
+        crate::wal_test::check_closed(db, &path, check);
         fs::remove_file(path).unwrap();
     }
 }

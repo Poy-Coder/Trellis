@@ -8,7 +8,6 @@ pub(crate) struct Signal {
     at: i64,
     kind: &'static str,
     flags: Vec<&'static str>,
-    #[cfg(all(feature = "native", not(feature = "web")))]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     topics: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -22,7 +21,6 @@ fn has(text: &str, terms: &str) -> bool {
 }
 // Retain only literal terms from a closed vocabulary. These are mentions,
 // never evidence of an action, intent to delegate or completion.
-#[cfg(all(feature = "native", not(feature = "web")))]
 fn topics(s: &str, flags: &[&str]) -> Vec<&'static str> {
     if !trellis_local::privacy::discovery_caption(s.trim())
         || flags
@@ -222,13 +220,11 @@ pub(super) fn read(
     sampled_step: &mut bool,
 ) -> Option<Signal> {
     let mut version = None;
-    #[cfg(all(feature = "native", not(feature = "web")))]
     let mut terms = Vec::new();
     let (kind, flags) = match h.kind {
         "user_message" | "item_completed" if request => {
             let text = user_text(raw, h.kind == "user_message").unwrap_or_default();
             let flags = user(&text);
-            #[cfg(all(feature = "native", not(feature = "web")))]
             {
                 terms = topics(&text, &flags);
             }
@@ -270,7 +266,6 @@ pub(super) fn read(
         at,
         kind,
         flags,
-        #[cfg(all(feature = "native", not(feature = "web")))]
         topics: terms,
         version,
         turn: h
@@ -282,7 +277,6 @@ pub(super) fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(all(feature = "native", not(feature = "web")))]
     #[test]
     fn topics_keep_no_names_or_sensitive_phrases() {
         let s = "帮小王核对第二季度预算";

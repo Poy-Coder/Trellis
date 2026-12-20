@@ -5,13 +5,13 @@
 | 需要什么 | 入口 | 写入位置 |
 | --- | --- | --- |
 | 查看已有对话、清单和任务 | 启动正式工作台，查看「全部会话」和「任务看板」 | 工作台本地状态，可选采集经过过滤的 Hub 快照 |
-| 读取其他客户端的历史 | 「接入设置 → 接入助手」 | 只在工作台保存经确认的字段映射 |
+| 读取其他客户端的历史 | 「文件映射」 | 只在工作台保存经确认的字段映射 |
 | 通过脚本报告会话和任务变化 | [会话上报协议](SESSION_FEED.md) | 客户端或脚本写入 `data/feeds/`，工作台读取 |
 | 让 Agent 领取中枢任务、报告进度、提出记忆建议 | 本机 MCP 服务 | Agent 主动调用工具，Hub 保存变更 |
 
 ## 主动检索与查询足迹
 
-使用配套的 [Rust 原生工作台](RUST_MIGRATION.md) 和 Hub。在「接入来源 → 查看 Agent 查询足迹与检索范围」中，按接收方选择范围。每次普通查询都由 Hub 按已保存的范围处理，无需回到工作台确认。已有客户端默认仅能搜索有权查看的活动任务。
+使用配套的 [Rust 原生工作台](RUST_MIGRATION.md) 和 Hub。在「接入来源 → 查询足迹与检索范围」中，按接收方选择范围。每次普通查询都由 Hub 按已保存的范围处理，无需回到工作台确认。已有客户端默认仅能搜索有权查看的活动任务。
 
 | 范围 | 允许发现的内容 |
 | --- | --- |
@@ -45,13 +45,20 @@
 
 ## 只读查看
 
-MyAgents、DSH、Codex、Claude Code、Gemini CLI、OpenCode、WorkBuddy 和豆包工作已内置适配器。它们在「接入设置」中默认可见，首次本地识别不需要 MCP，也不会启动客户端。第一次使用可打开一段已知会话，在工作台核对标题、来源与更新时间。新客户端可指定本地文件或目录，在接入助手中试读 JSON、JSONL、标准 SQLite 或 UTF-8 文本。核对标题、编号、状态与所属会话，再保存映射。本地读取 JSON、JSONL 时兼容带或不带 BOM 的 UTF-8 文件，不会改写原件。
+MyAgents、DSH、Codex、Claude Code、Gemini CLI、OpenCode、WorkBuddy 和豆包工作已内置适配器。它们在「接入来源」中默认可见，首次本地识别不需要 MCP，也不会启动客户端。第一次使用可打开一段已知会话，在工作台核对标题、来源与更新时间。新客户端可指定本地文件或目录，在接入助手中试读 JSON、JSONL、标准 SQLite 或 UTF-8 文本。核对标题、编号、状态与所属会话，再保存映射。本地读取 JSON、JSONL 时兼容带或不带 BOM 的 UTF-8 文件，不会改写原件。
 
 把识别出的任务关联到中枢任务后，后续查询和交接可以沿关联返回源记录。字段不全、同名会话或客户端格式变更时，先核对任务详情里的依据。详见[读取范围、映射和原会话定位](DESKTOP.md)。
 
 ### 自定义目录
 
-Trellis 按启动进程的环境变量选择数据目录。改动后从托盘或程序坞退出工作台，连同后台 Hub 一起重启。优先使用绝对路径。留空沿用默认位置，指定路径不可读时不会再尝试其他账号。
+从程序坞或 Finder 打开的工作台可能没有继承终端里的环境变量。**Claude Code 和豆包工作** 可以直接在「接入来源」选择本地目录。选择保存在当前工作区，优先于进程环境变量和默认路径。点「恢复自动识别」即可取消。工作台会重新读取来源，不改客户端配置，也不改变 MCP 授权。
+
+- **Claude 桌面版的 Code 页**　自动检查 Mac 的 `~/Library/Application Support/Claude/claude-code-sessions` 或 Windows 的 `%APPDATA%\Claude\claude-code-sessions`。也可手选该目录或其应用目录。只读两级配置下的 `local_<UUID>.json`，通过 `cliSessionId` 与本地记录去重。只有索引时保留会话入口，不推导用户请求、进度或验收结论。不会读取通用对话或 Cowork 记录。[桌面索引格式的社区反馈](https://github.com/anthropics/claude-code/issues/85209)
+- **Claude Code 本地正文**　自动检查 `~/.claude/projects/<项目>/<会话编号>.jsonl`。使用同一记录格式的终端和编辑器会话可一起显示。手选 `.claude`、`projects` 或自定义配置目录后只查该配置。手选桌面索引则只查索引。点「恢复自动识别」可回到默认组合。指定 `CLAUDE_CONFIG_DIR` 时仅用该目录。[Claude Code 本地记录](https://code.claude.com/docs/en/how-claude-code-works) · [配置](https://code.claude.com/docs/en/settings)
+- **豆包工作**　先选下表中的应用目录。也可选择实际的 `workspace` 或其 `.sessions` 子目录。独立版和豆包内的工作模式使用不同的配置目录。只选一个配置时，仅扫描该配置。
+- **Mac 排查**　在文件选择框按 `⌘⇧G` 输入路径。使用当前账号实际可读的本机目录，避开软链接。先确认客户端已有保存在本机的工作记录，在 Trellis 点「刷新」。未找到目录、没有可显示的会话、读取出错会分别提示。请勿发送会话正文、数据库或访问令牌。
+
+其他来源和命令行也可按下表设置启动进程的环境变量。更改环境变量后退出工作台，连同后台 Hub 一起重启。优先使用绝对路径。留空沿用默认位置，指定路径不可读时不会再尝试其他账号。
 
 | 客户端 | 环境变量 | 指向的位置 |
 | --- | --- | --- |
@@ -68,7 +75,7 @@ OpenCode 可用 `OPENCODE_DB` 指定数据库绝对路径，或给出相对数�
 
 ## WorkBuddy 和豆包工作
 
-在客户端里完成一次本地操作，等记录落盘后在 Trellis 点同步。进入「全部会话」按来源筛选，旧标题和当前任务都可用于搜索。进入「产物与清理」查看客户端明确记录且仍存在的文件。普通请求需要确认，执行轮次结束不会自动完成旧任务。
+在客户端里完成一次本地操作，等记录落盘后在 Trellis 点「刷新」。进入「全部会话」按标题搜索，在「交付物」查看客户端明确记录且仍存在的文件。普通请求需要确认，执行轮次结束不会自动完成旧任务。
 
 | 来源 | Windows 常见数据根目录 | macOS 常见数据根目录 |
 | --- | --- | --- |
@@ -76,9 +83,9 @@ OpenCode 可用 `OPENCODE_DB` 指定数据库绝对路径，或给出相对数�
 | 豆包工作独立客户端 | `%LOCALAPPDATA%\DoubaoWork\User Data` 或 `%APPDATA%\DoubaoWork` | `~/Library/Application Support/DoubaoWork` |
 | 豆包电脑版的工作模式 | `%LOCALAPPDATA%\Doubao\User Data` 或 `%APPDATA%\Doubao` | `~/Library/Application Support/Doubao` |
 
-**WorkBuddy** 会话以 `workbuddy.db` 为准。点「打开原会话」时，Trellis 会先核对本地索引，再请求客户端打开 `workbuddy://chat/<会话编号>`。此链接取决于客户端版本和注册情况。如果没有定位成功，可在 [WorkBuddy 全局搜索](https://www.workbuddy.cn/docs/workbuddy/Task-Management)中查找原标题。
+**WorkBuddy** 会话以 `workbuddy.db` 为准。点「打开原端」时，Trellis 会先核对本地索引，再请求客户端打开 `workbuddy://chat/<会话编号>`。此链接取决于客户端版本和注册情况。如果没有定位成功，可在 [WorkBuddy 全局搜索](https://www.workbuddy.cn/docs/workbuddy/Task-Management)中查找原标题。
 
-**豆包工作** 覆盖[官方介绍的两种桌面入口](https://www.bytedance.com/newsroom/introducing-doubao-work?locale=zh)。按[火山引擎目录说明](https://docs.volcengine.com/docs/agent-toolkit/force-skill-installation-guide?lang=zh)，独立端从配置目录下的 `.doubaowork/agent_mode/workspace/.sessions` 读取。在豆包内使用工作模式时，对应目录是 `.doubao/agent_mode/workspace/.sessions`。支持默认配置、`Profile 2` 等编号配置和数字目录。多个本地配置可能同时出现在工作台。相同会话编号取最近更新的一份。
+**豆包工作** 覆盖[官方介绍的两种桌面入口](https://www.bytedance.com/newsroom/introducing-doubao-work?locale=zh)。按[火山引擎目录说明](https://docs.volcengine.com/docs/agent-toolkit/force-skill-installation-guide?lang=zh)，独立端从配置目录下的 `.doubaowork/agent_mode/workspace/.sessions` 读取。在豆包内使用工作模式时，对应目录是 `.doubao/agent_mode/workspace/.sessions`。支持默认、数字和命名配置，也会检查 `User Data` 下的配置。独立版还会检查 `Doubao Work`、`豆包工作`，工作模式还会检查 `豆包`。多个本地配置可能同时出现在工作台。相同会话编号取最近更新的一份。
 
 豆包工作只读取本地工作记录。普通聊天、仅在云端或飞书中的记录不在读取范围内。点击原会话会尝试打开来源客户端，请切换到创建任务的账号，用界面提供的原标题查找。交接时使用文本工单。Trellis 不会把工单自动发给客户端。
 
@@ -87,7 +94,7 @@ OpenCode 可用 `OPENCODE_DB` 指定数据库绝对路径，或给出相对数�
 ## 连接 MCP
 
 1. 启动 Trellis。正式地址默认为 `http://127.0.0.1:17873/mcp`，演示地址为 `http://127.0.0.1:17874/mcp`。协议为 Streamable HTTP。无需 MCP 时可以跳过以下全部步骤。
-2. 正式版在「接入设置」选择对应来源的「接入说明」，点「复制私密 MCP 配置」。复制操作会使用系统剪贴板，请注意剪贴板历史和跨设备同步。配置只用于选定的客户端。若后台仍是旧版 Hub，请先重新启动配套的新版 Hub。
+2. 正式版在「接入来源」找到对应客户端，点「MCP → 复制配置」并确认。复制操作会使用系统剪贴板，请注意剪贴板历史和跨设备同步。配置只用于选定的客户端。若后台仍是旧版 Hub，请先重新启动配套的新版 Hub。
    每个客户端使用自己的令牌。Hub 保存摘要，签发时只提供一次配置。再次获取需要确认重新生成，旧令牌随即失效。撤销接入后，未认领的授权会取消，已认领的任务可在看板单独释放。
 3. 保存前备份客户端设置，保留其他已启用的 MCP 服务。重新载入配置或启动新会话。请用精确的回环地址 `127.0.0.1`。Hub 只接受本机原生客户端，浏览器来源的请求会被拒绝。
 
@@ -107,11 +114,11 @@ Hub 接受 `/mcp` 和 `/mcp/`。使用 [`initialize` 握手](https://modelcontex
 
 ## 注册自定义 MCP 客户端
 
-正式桌面版打开「接入设置 → 接入 Agent → 添加自定义 Agent」，输入独立名称并点「注册 Agent」。核对选中的名称和编号，点「复制私密 MCP 配置」。再次配置时从客户端列表选择原身份。每台 Hub 最多保留 64 个自定义身份。
+正式桌面版打开「接入来源 → 接入自定义 Agent」，输入独立名称并点「注册」。核对名称和编号，点「MCP → 复制配置」。再次配置时从客户端列表选择原身份。每台 Hub 最多保留 64 个自定义身份。
 
-接入失败时，可在「接入设置」点对应自定义身份旁的「删除」，也可在接入面板点「删除注册」。确认后旧凭据和未认领授权失效，名称可重新使用。已有任务、工单、记忆或复盘的身份需使用「撤销接入」保留历史。读取异常的只读映射可单独移除，源文件保留。
+接入失败时，可在「接入来源」点对应自定义身份旁的「MCP → 删除注册」。确认后旧凭据和未认领授权失效，名称可重新使用。已有任务、工单、记忆或复盘的身份需使用「撤销接入」保留历史。读取异常的只读映射可单独移除，源文件保留。
 
-客户端须支持访问本机 Streamable HTTP 服务并设置 Authorization 请求头。生成的 JSON 使用 `mcpServers.trellis`，若客户端使用其他配置格式，按其要求填写 URL 和请求头。重启客户端后用 `get_context` 核对连接。注册时没有任务权限，在「生成交接工单」选择已注册的接手方，再选择 MCP 并明确授权查看或认领。输入自由文本名称只生成文本工单。撤销凭据后保留身份和历史，可为同一身份重新生成配置。
+客户端须支持访问本机 Streamable HTTP 服务并设置 Authorization 请求头。生成的 JSON 使用 `mcpServers.trellis`，若客户端使用其他配置格式，按其要求填写 URL 和请求头。重启客户端后用 `get_context` 核对连接。注册时没有任务权限，在目标任务的「更多 → 授权移交」选择已注册的接手方，再明确授权查看或认领。撤销凭据后保留身份和历史，可为同一身份重新生成配置。
 
 读取本机历史仍可单独使用[接入助手](DESKTOP.md#用接入助手添加其他客户端)。只读映射、JSON 文件和 MCP 身份互相独立，同名不会自动合并。
 
@@ -132,7 +139,7 @@ Hub 接受 `/mcp` 和 `/mcp/`。使用 [`initialize` 握手](https://modelcontex
 
 ## 从任务到交接
 
-1. 在工作台打开目标任务的「工单 → MCP 短指令」，选择目标 Agent。点「仅允许查看」可只读交接，点「允许认领」可授权接手。新授权会替换同一任务的旧授权。复制文字本身不授权。已由他人负责时，请先释放任务再授权接手。
+1. 在工作台打开目标任务的「更多 → 授权移交」，选择目标 Agent。点「只读」可只读交接，点「允许认领」可授权接手。新授权会替换同一任务的旧授权。复制文字本身不授权。已由他人负责时，请先释放任务再授权接手。
 2. 接手方调用 `get_context` 或 `get_resume_packet` 核对可见的任务。只有获得认领权限后才能调用 `claim_task`，只有当前执行者能用 `report_progress` 上报。上报 `done` 后进入待验收。
 3. 未认领的授权可随时撤销。已认领的任务可在看板释放，执行者也可以调用 `release_task`。释放后再接手需要重新授权。
 4. 新工作用 `propose_task` 提议。长期决定可通过 `submit_memory` 提交，等待核对。查询已有记录使用 `memory_search` 和 `memory_read`。

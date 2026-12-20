@@ -5,10 +5,10 @@ build = "src/resources.rs"
 edition.workspace = true
 license.workspace = true
 
+# Keep the previous native-only build command compatible.
 [features]
-default = ["web"]
-web = ["dep:axum", "dep:webview2-com", "dep:wry"]
-native = ["dep:eframe"]
+default = ["native"]
+native = []
 
 [dependencies]
 trellis-diagnostics = { path = "../diagnostics" }
@@ -18,20 +18,18 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 uuid.workspace = true
 sha2.workspace = true
-zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip.workspace = true
 siphasher = "=1.0.5"
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
-axum = { version = "0.8", optional = true }
 trellis-local = { path = "../local" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
 
 [target.'cfg(windows)'.dependencies]
-webview2-com = { version = "0.39.1", optional = true }
-
+trellis-windows-shell = { path = "../windows-shell" }
 windows = { version="0.62.2", features=["Win32_Foundation","Win32_Security","Win32_System_Com","Win32_System_Ole","Win32_System_Threading","Win32_System_Variant","Win32_UI_Accessibility","Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_System_Registry","Win32_Storage_FileSystem"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 
@@ -39,12 +37,12 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-eframe = { version = "0.38.1", optional = true, default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+skrifa = { version = "0.49", default-features = false, features = ["std"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
-wry = { version = "0.58", default-features = false, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 objc2 = "0.5.3"
-objc2-app-kit = { version = "0.2.2", features = ["NSAlert", "NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder"] }
+objc2-app-kit = { version = "0.2.2", features = ["NSAlert", "NSApplication", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder"] }
 objc2-foundation = { version = "0.2.2", features = ["NSString", "NSThread"] }

@@ -35,10 +35,15 @@ fn learning_stays_with_the_claim_and_does_not_count_unmeasured_savings() -> Resu
     assert_eq!(db.report_progress(&a, &bad)?.1.unwrap()["recorded"], false);
     assert_eq!(db.report_progress(&a, &msg)?.1.unwrap()["measured"], false);
     assert_eq!(db.report_progress(&a, &msg)?.1.unwrap()["duplicate"], true);
-    assert_eq!(card(&db)?["verified_uses"], 0);
+    let pending = card(&db)?;
+    assert_eq!(pending["verified_uses"], 0);
+    assert_eq!(pending["pending"], 1);
+    assert_eq!(pending["samples"][0]["outcome"], "pending");
     db.move_task(&u.id, TaskStatus::Done)?;
     let c = card(&db)?;
     assert_eq!(c["verified_uses"], 1);
+    assert_eq!(c["pending"], 0);
+    assert_eq!(c["samples"][0]["outcome"], "verified");
     assert_eq!(c["wins"], 0);
     assert_eq!(c["ready"], false);
     assert!(db.method_context(&b, &other.id)?.0.is_none());
@@ -330,6 +335,7 @@ fn accepted_pair(db: &Store, a: &Agent) -> Result<(Task, Task, Value)> {
     assert!(act(db, &stale, "share").is_err());
     let ready = card(db)?;
     assert_eq!(ready["ready"], true);
+    assert_eq!(ready["samples"][0]["outcome"], "improved");
     Ok((t, next, ready))
 }
 
@@ -435,6 +441,7 @@ fn duplicate_trials_never_multiply_and_negative_results_go_on_hold() -> Result<(
     let second = assign(&db, &b, "核对预算 3", None)?;
     let bad = json!({"id":saved["id"],"round":1,"checked":false});
     assert_eq!(report(&db, &b, &second, bad)?["paused"], true);
+    assert_eq!(card(&db)?["samples"][0]["outcome"], "failed");
     let t = assign(&db, &a, "核对预算 4", None)?;
     assert!(db.method_for(&a, &t.id)?.is_none());
     act(&db, &card(&db)?, "retry")?;

@@ -73,10 +73,8 @@ trait PublicText {
     }
     fn timestamp(&mut self, _at: Option<&str>) {}
 }
-#[cfg(all(feature = "native", not(feature = "web")))]
 #[path = "handoff_experience.rs"]
 mod experience;
-#[cfg(all(feature = "native", not(feature = "web")))]
 #[path = "handoff_lessons.rs"]
 pub(crate) mod lessons;
 

@@ -238,6 +238,9 @@ pub fn scan(
             },
         )
     };
+    // Count only records read from clients. An MCP reference still belongs in
+    // the timeline, but it cannot establish access to a local transcript.
+    let local_count = sessions.len();
     // Preserve explicit MCP references even when the native client has no public index.
     let mut known: HashSet<_> = sessions
         .iter()
@@ -272,10 +275,12 @@ pub fn scan(
             .into(),
         });
     }
+    let indexed = if demo { &sessions[..] } else { &sessions[..local_count] };
+    let client_roots = crate::client_dirs::status(indexed, demo);
     if !demo {
         merge_activity(&mut sessions, hub, chrono::Utc::now().timestamp_millis());
     }
-    json!({"sessions":sessions,"work_signals":work_signals,"extracted":extracted,"jobs":jobs,"feed_docs":extras,"feeds":feeds,"errors":errors,"directory":path})
+    json!({"sessions":sessions,"client_roots":client_roots,"work_signals":work_signals,"extracted":extracted,"jobs":jobs,"feed_docs":extras,"feeds":feeds,"errors":errors,"directory":path})
 }
 
 // Opt-in diagnostic. Only export ordinal references, native states and times.

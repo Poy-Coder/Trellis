@@ -374,7 +374,6 @@ async fn native_demo_smoke() -> Result<()> {
         cache: Default::default(),
         turns: Default::default(),
         demo: true,
-        preview: false,
         review: Default::default(),
         capabilities: Default::default(),
     };
@@ -526,6 +525,7 @@ fn exercise_workspace(app: &App, s: &Snapshot) -> Result<()> {
         data: snapshot,
     });
     let ctx = egui::Context::default();
+    theme(&ctx);
     for i in 0..PAGES.len() {
         screen.page = i;
         let output = ctx.run_ui(Default::default(), |ui| {

@@ -1,29 +1,11 @@
-Trellis @VERSION@  ·  Windows x64
+Trellis @VERSION@ · Windows x64
 
-首次启动
+完整解压后打开 Trellis.exe。无需安装浏览器组件、Node.js 或 .NET。
+首次运行会读取本机支持的 Agent 记录。只想体验示例时，请用 Trellis.exe --demo。
+窗口关闭后保留在托盘，从托盘菜单可退出。Hub 继续提供本机 Agent 接入。
 
-使用安装包时，按提示选择安装位置。使用 ZIP 时，完整解压到个人可写目录。双击 Trellis.exe 打开工作台，hubd.exe 会在后台启动。
-程序使用 Microsoft Edge WebView2 Runtime 显示界面。若缺少该组件，请从微软官网下载并安装运行时，再启动 Trellis。
-https://developer.microsoft.com/microsoft-edge/webview2/
+个人数据默认在程序旁的 data 文件夹。请勿将它或接入配置发给他人。
+升级前保存工作，备份 data，再运行安装器并选择原程序所在目录。
+便携版请保留同目录的 hubd.exe 和 .trellis-native.sha256。
 
-Windows 版 Trellis 尚未签名。请从项目发布页下载，并核对 SHA256SUMS.txt 中的校验值。
-要先体验演示库，可在解压目录的 PowerShell 中运行 .\Trellis.exe --demo。从系统托盘退出后双击 Trellis.exe 即可进入正式模式。
-
-使用和升级
-
-在「任务看板」拖动卡片即可改变状态，按 Esc 可取消拖动。自动识别的任务可在标记后 8 秒内撤销。
-在「接入设置 → 接入说明」查看各来源的默认位置。在「管理助手 → 模型配置」添加或切换自己的模型。
-正式模式会读取支持的本机记录并保存部分记忆。请勿分享 data 文件夹或含访问令牌的 MCP 配置。
-关闭窗口会收起到系统托盘。从托盘退出后，hubd.exe 仍可接收本机 MCP 上报。
-升级不用先删除旧版。运行新版 -setup.exe 安装包，选择原 Trellis.exe 所在文件夹，保存工作后点「升级并打开」。
-安装器会关闭该目录的工作台和 Hub，备份数据库，保留 data 文件夹和快捷方式。遇到旧版进程时，请确认已保存工作再继续。
-使用 ZIP 手动升级时，先退出工作台和对应的 Hub，备份整个 data 文件夹，再覆盖原目录中的程序和 DLL。
-从 0.9.0 之前的版本升级时，如果旧 JSON 上报使用 workbuddy 或 doubao，请先更换来源标识和文件名。
-
-项目主页  https://github.com/Poy-Coder/Trellis
-使用手册  https://github.com/Poy-Coder/Trellis/blob/v@VERSION@/docs/DESKTOP.md
-隐私说明  https://github.com/Poy-Coder/Trellis/blob/v@VERSION@/SECURITY.md
-
-The UI is in Simplified Chinese. Try .\Trellis.exe --demo before using live mode.
-If WebView2 Runtime is missing, download it from Microsoft and install it before launching Trellis.
-Keep data/ private. See https://github.com/Poy-Coder/Trellis/blob/v@VERSION@/README.en.md
+https://github.com/Poy-Coder/Trellis

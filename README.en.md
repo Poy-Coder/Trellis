@@ -25,10 +25,6 @@ Trellis runs on Windows and macOS. Its interface is in Simplified Chinese.
 | Repeating yourself | Put the decision and next step into an [editable handoff](docs/DESKTOP.md#用交接工单换-agent). Agents can use [MCP](docs/INTEGRATION.md#按任务取回上下文) to check authorized tasks and accepted notes they can access. You review the result when an agent reports `done`. |
 | Finding tools again | Trellis can [recommend skills and plugins](docs/AGENT_CAPABILITIES.md#找回以前用过的能力) that succeeded on similar completed tasks. Handoff suggestions reflect the receiving client's own capabilities. |
 
-> **One real workspace.** We replayed 527 sessions from six sources before and after updating the [grouping rules](docs/FOCUS.md#哪些信息值得占用注意力). The default view in 继续工作 showed **15 pending cards, down from 21**. Three were duplicates and three were folded into an expandable thread. All 66 manual labels stayed intact. We measured visible cards. We still need longer-term evidence of time and attention saved.
-
-![A settled reporting rule and an outstanding checklist in the demo workspace](docs/screenshots/desk-project-thread.png)
-
 ## Our ultimate goal
 
 **Help people get better results with agents while spending less mental energy.**
@@ -49,7 +45,7 @@ When you deliver a budget, the spreadsheet is only part of what you gained. You 
 
 **Without this record, what would you or your agent have to do again, or risk getting wrong?** That's our starting point for [deciding what to keep and when to reuse it (in Chinese)](docs/REUSE.md).
 
-**Development build, opt-in experiment.** Under 技能与插件 → 工作方法 · 实验, choose [开启随任务积累](docs/AGENT_CAPABILITIES.md#随任务积累). Your MCP agent can submit a method it checked as part of delivery. Accept the task as usual and the same client can try that method on matching tasks in the same project. Sharing across clients still requires your approval. Trellis needs no model configuration.
+**Optional experiment.** Under 工作方法, enable 开启执行端复盘 to let a connected agent suggest checks it used. Once accepted, they can inform later tasks for that client and project. You decide whether to share them with other clients.
 
 ## Download and try the demo
 
@@ -62,40 +58,21 @@ When you deliver a budget, the spreadsheet is only part of what you gained. You 
 | Apple Silicon, macOS 14 or later | [Trellis-v0.18.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.18.0/Trellis-v0.18.0-macos-arm64.zip) |
 | Intel, macOS 14 or later | [Trellis-v0.18.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.18.0/Trellis-v0.18.0-macos-x86_64.zip) |
 
-**Try a handoff.** Run `.\Trellis.exe --demo` in the application folder on Windows or `open -a Trellis --args --demo` on macOS. Open 任务看板, choose a task and select 生成交接工单. Demo mode skips real client data.
+[Native overview](docs/screenshots/desk-overview.png) · [Task board](docs/screenshots/desk-board.png) · [Local clients](docs/screenshots/desk-clients.png)
 
-**Before upgrading** update the desktop app and the Hub together. The Windows installer can upgrade an existing folder. Windows builds are unsigned and macOS builds are ad-hoc signed without Apple notarization. Verify the checksum first.
+The desktop, local Hub and Windows installer are written in Rust. Trellis uses system SQLite and graphics libraries. Update Windows before installing. Windows binaries are unsigned. Mac builds are ad hoc signed and have no Apple notarization.
 
-**Privacy**　The desktop reads supported local session indexes and selected conversation fragments. Automatic Hub memory collection is off by default. Collected snapshots are filtered, but old snapshots and backups can contain original text. Keep `data/` private. Exact duplicates share storage, and consecutive identical versions of the same document are compacted by default. Deleting distinct older versions is opt-in.
+- **Windows** — Run the installer and verify the destination. Choose No to select an existing installation. Complete v0.13 through v0.17 installations can be upgraded in place. For a portable installation, extract the entire ZIP into a writable folder.
+- **macOS** — Drag `Trellis.app` into Applications. Quit both the desktop and the matching Hub and back up your data before replacing an older copy.
+- **Try the demo first** — Quit any running desktop instance. Run `.\Trellis.exe --demo` on Windows or `open -a Trellis --args --demo` on macOS. Open a task under 任务看板 and select 交接草稿. Demo mode uses separate databases and skips real client scans.
 
-Other local agents that support Streamable HTTP and custom headers can [register a separate MCP identity](docs/INTEGRATION.md#注册自定义-mcp-客户端) in 接入设置 → 接入 Agent, claim authorized tasks, and report progress. During long runs, send `report_session` with the same session ID every five minutes. Activity expires after 15 minutes without a new signal.
+**Missing Claude Code or Doubao Work sessions on Mac?** In 接入来源, choose 选择本地目录 under the affected client. For Claude Desktop select `~/Library/Application Support/Claude/claude-code-sessions`. For work mode inside Doubao select `~/Library/Application Support/Doubao`. Use `⌘⇧G` to enter a hidden path. [Directory guide](docs/INTEGRATION.md#自定义目录)
 
-Keep the desktop and Hub together when upgrading. The desktop verifies the local Hub before sending data. Each MCP client needs a separate token and explicit task access. Local queries need no model. Re-enter the key for legacy shared model settings and approve the service in 管理助手 → 模型配置. After approval, questions and scoped results can be sent to that model. Prior chat is opt-in. Task edits require confirmation.
-
-<details>
-<summary>Installation, upgrades and switching out of demo mode</summary>
-
-**Windows upgrades keep your current folder.** When the download list includes a file ending in `-setup.exe`, run it and confirm the folder that contains your existing `Trellis.exe`. This also works with an extracted ZIP. If the installer can't find it, click “选择文件夹” to locate it. Save your work and choose “升级并打开” to upgrade and reopen Trellis. Your data and existing shortcuts stay in place.
-
-Windows releases through v0.12.0 shipped as ZIPs only. For manual upgrades, quit Trellis and its Hub, back up `data/`, then replace the application files together in the original folder. Keep `data/` there. If upgrading from before 0.9.0, rename any custom JSON feeds using `workbuddy` or `doubao`, including both the source ID and the file name. See the [integration guide](docs/INTEGRATION.md#workbuddy-和豆包工作).
-
-**macOS 14 or later** — Choose the `macos-arm64` archive for Apple Silicon or `macos-x86_64` for Intel. Verify the checksum in the release and drag `Trellis.app` to Applications. The bundles are ad-hoc signed and have no Apple notarization. See [Apple’s guide](https://support.apple.com/102445) or build from source.
-
-Run `open -a Trellis --args --demo` to try it. Closing the window keeps the app in the Dock. Quit with ⌘Q before switching modes. Local data lives in `~/Library/Application Support/Trellis/data/`. Model keys use Keychain. Session links can open Codex directly. For MyAgents and DSH, copy the suggested search term into the client.
-
-**Windows x64**
-
-1. To try the demo first, uncheck “完成后打开工作台” in the installer. If using a ZIP, extract it into a writable, private directory. Keep the executables and DLL together. Windows builds are unsigned and require the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
-2. Open PowerShell there and run `.\Trellis.exe --demo`. Demo mode skips scanning your real clients.
-3. Exit Trellis from the system tray before switching modes. Closing the window keeps the app running. Double-click `Trellis.exe` for normal use.
-
-On first launch in normal mode, you can add a desktop or Start menu shortcut. Settings also lets you create shortcuts and open local diagnostic logs. After an interrupted run, the next launch records the last known time and process ID.
-
-</details>
+The desktop reads local indexes and selected message fragments. Automatic Hub collection is off by default. Keep your data directory, snapshots and backups private. [Security](SECURITY.md)
 
 ## Supported clients
 
-Trellis reads local records from MyAgents, DeepSeek Harness, Codex, Claude Code, Gemini CLI, OpenCode, WorkBuddy and Doubao Work. Built-in icons work offline. See [local directory overrides](docs/INTEGRATION.md#自定义目录) for non-default profiles. For the three CLI adapters, copy the session resume command and run it from the original project directory.
+Trellis reads local records from MyAgents, DeepSeek Harness, Codex, Claude Code, Gemini CLI, OpenCode, WorkBuddy and Doubao Work. See [local directory overrides](docs/INTEGRATION.md#自定义目录) for non-default profiles. For the three CLI adapters, copy the session resume command and run it from the original project directory.
 
 Open WorkBuddy session links, configure optional MCP reporting or follow local tasks from Doubao Work and Doubao desktop. For custom data folders, set `TRELLIS_WORKBUDDY_HOME` to the directory containing `workbuddy.db` or `TRELLIS_DOUBAO_HOME` to the work mode's `workspace` or `.sessions` directory. Restart Trellis after changing these. Ordinary Doubao chats, cloud-only sessions and Feishu data are outside this reader's scope.
 
@@ -107,9 +84,7 @@ Open WorkBuddy session links, configure optional MCP reporting or follow local t
 
 ## Build
 
-On macOS, install Xcode Command Line Tools, stable Rust, Python 3.11+ and Node.js 24, then run `bash scripts/build-macos.sh --test`. The native archive is written to `target/macos/`.
-
-For Windows x64, use stable Rust with Visual Studio C++ Build Tools and the Windows SDK, and Node.js 24. From the repository root run `.\scripts\build-desk.ps1 -RebuildWeb`, then `.\run.ps1 -Demo`. The Rust executable embeds the React frontend.
+Use stable Rust with the system development tools. On macOS run `bash scripts/build-macos.sh --test`. On Windows run `.\scripts\build-desk.ps1` and `.\run.ps1 -Demo`. To run the Rust tests on either platform use `cargo run --locked --release -p xtask -- test`.
 
 [Build and tests](docs/BUILD.md) · [Desktop guide](docs/DESKTOP.md) · [Agent integration](docs/INTEGRATION.md) · [Security](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES.md). Detailed guides are in Chinese.
 

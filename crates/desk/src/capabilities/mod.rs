@@ -159,12 +159,6 @@ fn profiles(roots: &BTreeMap<String, PathBuf>) -> Result<Vec<Profile>> {
             scope: String::new(),
         },
         Profile {
-            agent: "claude-code".into(),
-            home: client_paths::claude()?,
-            shared: None,
-            scope: String::new(),
-        },
-        Profile {
             agent: "myagents".into(),
             home: client_paths::myagents()?,
             shared: None,
@@ -177,6 +171,17 @@ fn profiles(roots: &BTreeMap<String, PathBuf>) -> Result<Vec<Profile>> {
             scope: String::new(),
         },
     ];
+    if let Some(home) = crate::client_dirs::claude_roots()?.projects_home {
+        all.insert(
+            1,
+            Profile {
+                agent: "claude-code".into(),
+                home,
+                shared: None,
+                scope: String::new(),
+            },
+        );
+    }
     for (scope, dir) in roots {
         for (agent, sub) in [("codex", ".codex"), ("claude-code", ".claude")] {
             all.push(Profile {
@@ -266,7 +271,7 @@ fn update_source<F: FnOnce(&Source) -> Result<Source>>(
 }
 
 pub(crate) fn refresh(app: &App, force: bool) -> Result<()> {
-    if app.demo || app.preview {
+    if app.demo {
         return Ok(());
     }
     let _guard = app.capabilities.lock().unwrap();
@@ -458,12 +463,11 @@ fn project(c: &mut Connection, p: &Value) -> Result<()> {
 }
 
 pub(crate) fn command(app: &App, op: &str, p: &Value) -> Result<Value> {
-    ensure!(!app.preview || app.demo, "浏览器预览不读取客户端能力");
     match op {
         "capability-rule" => rule(&mut app.local.lock().unwrap(), p, app.demo)?,
         "capability-scan" => refresh(app, true)?,
         "capability-project" => {
-            ensure!(!app.preview && !app.demo, "演示与预览不允许读取真实项目");
+            ensure!(!app.demo, "演示模式不允许读取真实项目");
             let _guard = app.capabilities.lock().unwrap();
             project(&mut app.local.lock().unwrap(), p)?;
             if scan(app, true).is_err() {

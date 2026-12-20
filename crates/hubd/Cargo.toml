@@ -17,7 +17,7 @@ chrono.workspace = true
 hub-core = { path = "../hub-core" }
 trellis-local = { path = "../local" }
 keyring = { version = "3.6.3", default-features = false, features = ["windows-native", "apple-native"] }
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

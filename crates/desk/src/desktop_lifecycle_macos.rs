@@ -38,15 +38,31 @@ pub fn wake_dialog(text: &str, question: bool) -> bool {
     }
 }
 
+pub fn choose_folder() -> Option<String> {
+    let mtm = MainThreadMarker::new()?;
+    // AppKit must own the modal on the UI thread. Validate the selected
+    // folder again in the normal source reader before remembering it.
+    unsafe {
+        let picker = objc2_app_kit::NSOpenPanel::openPanel(mtm);
+        picker.setCanChooseDirectories(true);
+        picker.setCanChooseFiles(false);
+        picker.setAllowsMultipleSelection(false);
+        picker.setShowsHiddenFiles(true);
+        picker.setResolvesAliases(false);
+        picker.setCanCreateDirectories(false);
+        picker.setPrompt(Some(ns_string!("选择目录")));
+        if picker.runModal() != 1 {
+            return None;
+        }
+        picker.URL()?.path().map(|s|s.to_string())
+    }
+}
+
 pub struct Instance(File);
 
 pub fn claim() -> Result<Option<Instance>> {
     let home = std::env::home_dir().context("无法找到 macOS 主目录")?;
-    let dir = home.join(if cfg!(feature = "web") {
-        "Library/Application Support/Trellis"
-    } else {
-        "Library/Application Support/TrellisNative"
-    });
+    let dir = home.join("Library/Application Support/Trellis");
     DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     claim_at(&dir.join("desktop.lock"))
 }
@@ -71,7 +87,7 @@ fn claim_at(path: &Path) -> Result<Option<Instance>> {
         Ok(()) => Ok(Some(Instance(file))),
         Err(TryLockError::WouldBlock) => {
             // Coalesce concurrent requests in one byte. No arguments, data
-            // directories or WebView addresses cross the process boundary.
+            // directories cross the process boundary.
             file.write_all(&[1])?;
             Ok(None)
         }
@@ -92,7 +108,6 @@ pub fn unhide() {
     }
 }
 
-// WKWebView resolves standard shortcuts through AppKit's responder chain.
 // Keep the application menu (including Command-Q) installed by winit.
 pub fn install_menus() -> Result<()> {
     let mtm = MainThreadMarker::new().context("桌面窗口需要在主线程启动")?;

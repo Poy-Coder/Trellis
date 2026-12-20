@@ -7,6 +7,23 @@ use std::{
     time::Duration,
 };
 
+/// Check the SQL primitives before either process touches a workspace.
+pub fn check_runtime() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    let available: bool = db
+        .query_row("SELECT unixepoch() > 0 AND json_valid('[]')", [], |r| {
+            r.get(0)
+        })
+        .with_context(|| {
+            format!(
+                "系统 SQLite {} 缺少时间或 JSON 支持，请先更新系统",
+                rusqlite::version()
+            )
+        })?;
+    ensure!(available, "系统 SQLite 不支持本地数据库");
+    Ok(())
+}
+
 pub fn regular(path: &Path, directory: bool) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -305,26 +322,19 @@ mod tests {
         #[cfg(unix)]
         let root = root.canonicalize()?;
         let file = root.join("a # name.sqlite");
-        {
-            let db = Connection::open(&file)?;
-            db.execute_batch(
-                "PRAGMA journal_mode=WAL;CREATE TABLE x(v);INSERT INTO x VALUES(10);",
-            )?;
-            let view = open_local(&file)?.unwrap();
+        let db = Connection::open(&file)?;
+        db.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE x(v);INSERT INTO x VALUES(10);")?;
+        let check = || {
+            let view = open_local(&file).unwrap().unwrap();
             assert_eq!(
-                view.query_row("SELECT v FROM x", [], |r| r.get::<_, i64>(0))?,
-                10
-            );
-        }
-        assert_eq!(fs::read_dir(&root)?.count(), 1);
-        {
-            let view = open_local(&file)?.unwrap();
-            assert_eq!(
-                view.query_row("SELECT v FROM x", [], |r| r.get::<_, i64>(0))?,
+                view.query_row("SELECT v FROM x", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
                 10
             );
             assert!(view.execute("INSERT INTO x VALUES (1)", []).is_err());
-        }
+        };
+        check();
+        crate::wal_test::check_closed(db, &file, check);
         assert_eq!(fs::read_dir(&root)?.count(), 1);
         fs::remove_file(file)?;
         fs::remove_dir(root)?;

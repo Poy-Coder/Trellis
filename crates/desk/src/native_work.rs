@@ -1,8 +1,12 @@
 //! Native editors. Commands are fixed by the view. Fields from agents are
 //! untrusted display values and cannot supply an operation or change a target.
 use super::*;
+#[path = "native_methods.rs"]
+pub(super) mod methods;
 #[path = "native_pages.rs"]
 mod pages;
+#[path = "native_tasks.rs"]
+mod tasks;
 use std::collections::BTreeMap;
 type Options = Vec<(String, String)>;
 fn options(v: &Value, name: &str) -> Options {
@@ -16,7 +20,7 @@ fn names(rows: &[(&str, &str)]) -> Options {
         .map(|(v, k)| (v.to_string(), k.to_string()))
         .collect()
 }
-fn at<'a>(v: &'a mut Value, key: &str) -> &'a mut Value {
+fn field_value<'a>(v: &'a mut Value, key: &str) -> &'a mut Value {
     key.split('.').fold(v, |v, k| &mut v[k])
 }
 pub(super) enum Field {
@@ -35,6 +39,9 @@ pub(super) struct Form {
     pub fields: Vec<Field>,
     baseline: Option<Value>,
     discard: bool,
+    failed: Option<(Value, String)>,
+    source_method: Option<(String, String)>,
+    source_changed: bool,
 }
 impl Form {
     pub fn new(title: impl Into<String>, op: &'static str, p: Value, fields: Vec<Field>) -> Self {
@@ -45,7 +52,16 @@ impl Form {
             fields,
             baseline: None,
             discard: false,
+            failed: None,
+            source_method: None,
+            source_changed: false,
         }
+    }
+    fn error(&mut self) -> Option<&str> {
+        if self.failed.as_ref().is_some_and(|(p, _)| *p != self.p) {
+            self.failed = None;
+        }
+        self.failed.as_ref().map(|(_, error)| error.as_str())
     }
     fn refresh_handoff(&mut self, d: &Value) -> Option<String> {
         if self.op != "handoff-copy" {
@@ -75,19 +91,16 @@ impl Form {
         self.baseline = Some(self.p.clone());
         None
     }
-    pub fn draw(
-        &mut self,
-        ui: &mut Ui,
-        busy: bool,
-        notice: &str,
-        d: &Value,
-    ) -> (bool, Option<Action>) {
+    pub fn draw(&mut self, ui: &mut Ui, busy: bool, d: &Value) -> (bool, Option<Action>) {
         let mut cancel = false;
         let mut submit = None;
         let stale = self.refresh_handoff(d);
         egui::Modal::new(egui::Id::unique("editor")).show(ui.ctx(), |ui| {
             ui.set_width(490.);
             ui.heading(&self.title);
+            if self.source_changed {
+                ui.colored_label(AMBER, "原方法已有变化，已保留本次编辑。");
+            }
             if let Some(next) = &stale {
                 if next.is_empty() {
                     ui.colored_label(AMBER, "原任务已不可见，请关闭后重新核对。");
@@ -103,10 +116,13 @@ impl Form {
                 .id_salt(self.op)
                 .max_height(ui.ctx().content_rect().height() * 0.57)
                 .show(ui, |ui| {
+                    if busy {
+                        ui.disable();
+                    }
                     for (i, field) in self.fields.iter().enumerate() {
                         ui.push_id(i, |ui| match field {
                             Line(k, caption) | Body(k, caption) => {
-                                let dst = at(&mut self.p, k);
+                                let dst = field_value(&mut self.p, k);
                                 let mut s = text(dst).to_string();
                                 ui.label(*caption);
                                 let edit = if matches!(field, Body(..)) {
@@ -121,7 +137,7 @@ impl Form {
                                 }
                             }
                             Choice(k, caption, list) => {
-                                let dst = at(&mut self.p, k);
+                                let dst = field_value(&mut self.p, k);
                                 if dst.is_null() {
                                     if let Some((id, _)) = list.first() {
                                         *dst = json!(id)
@@ -144,7 +160,7 @@ impl Form {
                             }
                             Multi(k, caption, list) => {
                                 ui.label(*caption);
-                                let dst = at(&mut self.p, k);
+                                let dst = field_value(&mut self.p, k);
                                 if !dst.is_array() {
                                     *dst = json!([])
                                 }
@@ -161,14 +177,14 @@ impl Form {
                                 }
                             }
                             Bool(k, caption) => {
-                                let dst = at(&mut self.p, k);
+                                let dst = field_value(&mut self.p, k);
                                 let mut on = dst.as_bool().unwrap_or(false);
                                 if ui.checkbox(&mut on, *caption).changed() || !dst.is_boolean() {
                                     *dst = json!(on)
                                 }
                             }
                             Number(k, caption) => {
-                                let dst = at(&mut self.p, k);
+                                let dst = field_value(&mut self.p, k);
                                 let mut n = dst.as_i64().unwrap_or(0);
                                 ui.horizontal(|ui| {
                                     ui.label(*caption);
@@ -180,8 +196,8 @@ impl Form {
                         });
                     }
                 });
-            if !notice.is_empty() {
-                ui.colored_label(AMBER, notice);
+            if let Some(error) = self.error() {
+                ui.colored_label(AMBER, error);
             }
             let changed = self.baseline.get_or_insert_with(|| self.p.clone()) != &self.p;
             if self.discard && changed {
@@ -214,6 +230,7 @@ impl Form {
                         },
                     )
                 {
+                    self.failed = None;
                     submit = Some((self.op, self.p.clone()));
                 }
             });
@@ -228,6 +245,8 @@ pub(super) struct Tools {
     pub files: Vec<Value>,
     pub project: String,
     pub status: String,
+    pub task_agent: String,
+    pub origin: String,
     pub source: String,
     pub path: String,
     pub history: Option<(&'static str, Value)>,
@@ -268,14 +287,12 @@ fn priority() -> Field {
         ]),
     )
 }
-fn states() -> Options {
-    names(&[
-        ("todo", "待办"),
-        ("doing", "执行中"),
-        ("review", "待验收"),
-        ("done", "已完成"),
-    ])
-}
+const TASK_STATES: &[(&str, &str)] = &[
+    ("todo", "待办"),
+    ("doing", "进行中"),
+    ("review", "待验收"),
+    ("done", "已完成"),
+];
 fn task_fields() -> Vec<Field> {
     vec![
         Line("title", "任务标题"),
@@ -299,7 +316,7 @@ fn new_task(h: &Value, link: Value, project: &str) -> Form {
         1,
         Choice("project_id", "所属项目", options(&h["projects"], "name")),
     );
-    fields.insert(2, Choice("status", "状态", states()));
+    fields.insert(2, Choice("status", "状态", names(TASK_STATES)));
     let mut p = json!({"link":link});
     if !project.is_empty() {
         p["project_id"] = json!(project)
@@ -451,10 +468,30 @@ impl Screen {
         self.notice.clear();
         self.tools.form = Some(form)
     }
+    fn new_project(&mut self) {
+        self.edit(Form::new(
+            "新建项目",
+            "new-project",
+            json!({}),
+            vec![Line("name", "名称"), Body("description", "说明")],
+        ))
+    }
     pub(super) fn create(&mut self, h: &Value, link: Value) {
         self.edit(new_task(h, link, &self.tools.project))
     }
+    pub(super) fn failed(&mut self, op: &str, message: String) {
+        if let Some(form) = self.tools.form.as_mut().filter(|f| f.op == op) {
+            form.failed = Some((form.p.clone(), message));
+        } else {
+            self.notice = message;
+        }
+    }
     pub(super) fn display(&mut self, op: &'static str, p: Value, mut v: Value) {
+        if op == "work-methods" && p["action"] == "view" {
+            self.refresh_methods(&v);
+            self.tools.results.insert(op, v);
+            return;
+        }
         if op == "discovery" {
             self.tools.results.insert(op, v);
             return;
@@ -487,145 +524,6 @@ impl Screen {
             _ => (),
         }
         self.tools.results.insert(op, v);
-    }
-    pub(super) fn task_actions(
-        &mut self,
-        ui: &mut Ui,
-        d: &Value,
-        t: &Value,
-        send: &mut Option<Action>,
-    ) {
-        let h = &d["hub"];
-        let hub = t["id"].is_string();
-        let auto = crate::identity::auto_id(t);
-        let id = t["id"].as_str().unwrap_or(&auto);
-        let agent = text(&t[if hub { "driver_agent" } else { "agent" }]);
-        let sid = text(&t[if hub { "session_ref" } else { "session" }]);
-        let flag = text(&d["local"]["flags"][id]);
-        let pause = &d["local"]["pauses"][id];
-        let status = if flag.is_empty() {
-            text(&t["status"])
-        } else {
-            flag
-        };
-        ui.horizontal_wrapped(|ui|{
-            if !pause.is_null(){
-                ui.colored_label(AMBER,format!("接续 {}    {}",text(&pause["resume"]),text(&pause["note"])));
-                if ui.button("恢复任务").clicked(){*send=Some(("pause",json!({"id":id,"clear":true,"at":pause["at"],"keep":!text(&pause["note"]).is_empty(),"note":pause["note"]})))}
-            }else{
-                if status!="done"{self.dispatch(ui,t,agent,h)}
-                if hub && ui.button("编辑").clicked(){self.edit(edit_task(t,h))}
-                if status!="done" && ui.button("暂存").clicked(){self.edit(Form::new("暂存并安排接续","pause",
-                    json!({"id":id,"title":t["title"],"agent":agent,"session":sid}),vec![Line("resume","接续日 YYYY-MM-DD，可留空"),Body("note","接续说明")]))}
-                if ui.button("写笔记").clicked(){self.edit(note(&Value::Null,if agent.is_empty(){"本机"}else{agent},sid,id))}
-                if ui.button("交接草稿").clicked(){let draft=snippet(t);self.edit(Form::new("交接前核对公开范围","handoff-copy",json!({"text":draft,"original":draft,"source":id}),vec![Body("text","只复制选定正文，不发送或授予权限")]))}
-                if hub && ui.button("授权移交").clicked(){
-                    self.tools.results.remove("mcp-access");
-                    *send=Some(("mcp-access",json!({"id":id,"action":"query"})))
-                }
-                if hub && !agent.is_empty()&&ui.button("释放执行端").clicked(){
-                    self.confirm=Some((format!("解除 {agent} 的执行权限，保留工作记录"),("release",json!({"id":id}))))
-                }
-            }
-        });
-        if pause.is_null() {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(MUTED, if hub { "进度" } else { "本地标记" });
-                let mut choices = states();
-                if !hub {
-                    choices.push(("hidden".into(), "隐藏".into()));
-                    if !flag.is_empty() {
-                        choices.push(("".into(), "跟随原端".into()))
-                    }
-                }
-                for (next, caption) in choices {
-                    if next == status {
-                        continue;
-                    }
-                    if ui
-                        .small_button(if hub && next == "done" {
-                            "验收完成"
-                        } else {
-                            &caption
-                        })
-                        .clicked()
-                    {
-                        let a = if hub {
-                            ("move", json!({"id":id,"status":next}))
-                        } else {
-                            ("classify", json!({"id":id,"expected":flag,"state":next}))
-                        };
-                        self.confirm = Some((format!("{} · {}", caption, text(&t["title"])), a));
-                    }
-                }
-            });
-        }
-        if hub {
-            if self.tools.current_task == id {
-                if let Some(access) = self.tools.results.get("mcp-access") {
-                    ui.colored_label(
-                        GREEN,
-                        format!(
-                            "当前授权   {}   {}",
-                            text(&access["agent"]),
-                            if access["claim"] == true {
-                                "可认领"
-                            } else {
-                                "只读或尚未授权"
-                            }
-                        ),
-                    );
-                    ui.horizontal_wrapped(|ui|{
-                        for a in items(&h["agents"]).iter().filter(|a|trellis_local::supports_mcp(text(&a["id"]))){
-                            ui.menu_button(text(&a["name"]),|ui|{
-                                for (op,name) in [("read","只读"),("claim","允许认领")]{
-                                    if ui.button(name).clicked(){
-                                        self.confirm=Some((format!("{name} · {} · {}",text(&a["name"]),text(&t["title"])),("mcp-access",json!({"action":op,"id":id,"agent":a["id"],"version":access["version"]}))));
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        }
-                        if access["agent"].is_string()&&ui.button("撤销授权").clicked(){self.confirm=Some(("撤销该任务的待接手授权".into(),("mcp-access",json!({"id":id,"agent":access["agent"],"action":"revoke","version":access["version"]}))))}
-                    });
-                }
-            }
-            ui.collapsing("依赖、关联会话与回报", |ui| {
-                for dep in items(&h["task_dependencies"])
-                    .iter()
-                    .filter(|x| x["task_id"] == id)
-                {
-                    if let Some(other) = items(&h["tasks"])
-                        .iter()
-                        .find(|x| x["id"] == dep["depends_on_task_id"])
-                    {
-                        ui.label(format!(
-                            "前置  {}  ·  {}",
-                            text(&other["title"]),
-                            label(text(&other["status"]))
-                        ));
-                    }
-                }
-                for l in items(&d["local"]["links"])
-                    .iter()
-                    .filter(|l| l["task"] == id)
-                {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{}   {}", text(&l["agent"]), text(&l["session"])));
-                        if ui.button("解除关联").clicked() {
-                            self.confirm =
-                                Some(("解除会话关联，不删除原始内容".into(), ("unlink", l.clone())))
-                        }
-                    });
-                }
-                for e in items(&h["task_events"])
-                    .iter()
-                    .filter(|e| e["subject"] == id)
-                {
-                    describe(ui, e);
-                }
-            });
-        }
     }
     pub(super) fn document_actions(
         &mut self,
@@ -693,50 +591,11 @@ impl Screen {
                 )],
             ))
         }
-        if ui.button("查看请求与上下文").clicked() {
-            *send = Some(("handoff-context", json!({"agent":agent,"session":id})))
-        }
     }
     pub(super) fn toolbar(&mut self, ui: &mut Ui, d: &Value, send: &mut Option<Action>) {
         let h = &d["hub"];
         match self.page {
-            1 => {
-                ui.horizontal_wrapped(|ui| {
-                    egui::ComboBox::from_id_salt("project")
-                        .selected_text(
-                            items(&h["projects"])
-                                .iter()
-                                .find(|p| p["id"] == self.tools.project)
-                                .map(|p| text(&p["name"]))
-                                .unwrap_or("全部项目"),
-                        )
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.tools.project, String::new(), "全部项目");
-                            for (id, n) in options(&h["projects"], "name") {
-                                ui.selectable_value(&mut self.tools.project, id, n);
-                            }
-                        });
-                    for (k, n) in [
-                        ("", "全部"),
-                        ("todo", "待办"),
-                        ("doing", "执行中"),
-                        ("review", "待验收"),
-                        ("done", "已完成"),
-                        ("hidden", "已隐藏"),
-                        ("paused", "暂存"),
-                    ] {
-                        ui.selectable_value(&mut self.tools.status, k.into(), n);
-                    }
-                    if ui.button("新建项目").clicked() {
-                        self.edit(Form::new(
-                            "新建项目",
-                            "new-project",
-                            json!({}),
-                            vec![Line("name", "名称"), Body("description", "说明")],
-                        ))
-                    }
-                });
-            }
+            1 if self.task_focus.is_empty() => self.board_filters(ui, d),
             4 => {
                 ui.horizontal(|ui| {
                     if action(ui, "新建笔记") {
@@ -786,25 +645,6 @@ impl Screen {
                         }
                     });
                 }
-            }
-            5 => {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("打开接入目录").clicked() {
-                        *send = Some(("open-feeds", json!({})))
-                    }
-                    #[cfg(windows)]
-                    if h["server"]["demo"] == false {
-                        for (k, n) in [("desktop", "桌面快捷方式"), ("start", "添加到开始菜单")]
-                        {
-                            if ui.button(n).clicked() {
-                                *send = Some(("shortcut", json!({"target":k})))
-                            }
-                        }
-                        if ui.button("运行记录").clicked() {
-                            *send = Some(("open-diagnostics", json!({})))
-                        }
-                    }
-                });
             }
             _ => (),
         }

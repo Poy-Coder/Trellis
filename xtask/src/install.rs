@@ -1,17 +1,27 @@
-//! Only the two signed-by-digest payloads and our receipt participate in
-//! replacement. No directory tree is copied, traversed or deleted.
+//! Transactional program replacement. Only known files are moved and only
+//! verified backups can be retired. User data never participates in rollback.
 use super::*;
-pub const RECEIPT: &str = ".trellis-native.sha256";
+mod backup;
 const PREVIOUS: &str = ".trellis-previous";
-const FILES: [&str; 3] = [NAMES[0], NAMES[1], RECEIPT];
-pub fn receipt(programs: [&[u8]; 2]) -> Vec<u8> {
-    programs
-        .into_iter()
-        .zip(NAMES)
-        .map(|(data, name)| format!("{:x}  {name}\n", Sha256::digest(data)))
-        .collect::<String>()
-        .into_bytes()
-}
+const LEGACY: [&str; 8] = [
+    NAMES[0],
+    NAMES[1],
+    NAMES[2],
+    NAMES[3],
+    NAMES[4],
+    "WebView2Loader.dll",
+    "Microsoft-WebView2-LICENSE.txt",
+    "Microsoft-WebView2-NOTICE.txt",
+];
+// SHA256 of the ordered file receipts of the eight original ZIP members.
+// No execution, external lookups, or overwrites of partially matching copies.
+const LEGACY_SUMS: [&str; 5] = [
+    "725b470ba5a46656bcc28178411b3ee1d47de54305dcad2d8aa5e6ddeca681e5", // 0.13.0
+    "fcc01ecbc4221cabcf21f7e79eb54d861b9cce4d480b950380641445dbcbaf35", // 0.14.0
+    "f75c5b09d62ad6c8fca7fb16e6dea20b042eb8d89bcca140e335204f76721227", // 0.15.0
+    "9b678d125dd4f32bdcf4b15122975c40bf70bd97bba1af0209ff023f99272858", // 0.16.0
+    "d3628d94eb979634f0c1c39c074a72e30655d4d90003e8205bd99abf870479b9", // 0.17.0
+];
 fn regular(path: &Path, dir: bool) -> Result<()> {
     let meta = path.symlink_metadata()?;
     ensure!(
@@ -25,42 +35,57 @@ fn regular(path: &Path, dir: bool) -> Result<()> {
     }
     Ok(())
 }
-fn verify(dir: &Path) -> Result<()> {
+fn verify(dir: &Path) -> Result<&'static [&'static str]> {
     regular(dir, true)?;
-    for name in FILES {
-        regular(&dir.join(name), false)?;
+    let native = dir.join(RECEIPT).try_exists()?;
+    let names: &[&str] = if native { &NAMES } else { &LEGACY };
+    let mut actual = vec![];
+    for name in names {
+        let path = dir.join(name);
+        regular(&path, false).with_context(|| format!("请检查安装目录中的 {name}"))?;
+        ensure!(fs::metadata(&path)?.len() <= MAX_BYTES, "程序文件过大");
+        actual.extend(receipt([(*name, fs::read(path)?.as_slice())]));
     }
-    let bytes = receipt([
-        &fs::read(dir.join(NAMES[0]))?,
-        &fs::read(dir.join(NAMES[1]))?,
-    ]);
-    ensure!(
-        bytes == fs::read(dir.join(RECEIPT))?,
-        "程序完整性校验失败，保留现有文件"
-    );
-    Ok(())
+    if native {
+        let path = dir.join(RECEIPT);
+        regular(&path, false)?;
+        ensure!(
+            fs::metadata(&path)?.len() == actual.len() as u64 && fs::read(path)? == actual,
+            "程序完整性校验失败，已保留现有文件"
+        );
+        Ok(&FILES)
+    } else {
+        let digest = format!("{:x}", Sha256::digest(&actual));
+        ensure!(
+            LEGACY_SUMS.contains(&digest.as_str()),
+            "无法确认旧版来源，已保留现有文件"
+        );
+        Ok(&LEGACY)
+    }
+}
+pub fn check_install(dir: &Path) -> Result<()> {
+    verify(dir).map(drop)
 }
 fn cleanup(dir: &Path) -> Result<()> {
-    verify(dir)?;
-    for name in FILES {
+    for name in verify(dir)? {
         fs::remove_file(dir.join(name))?;
     }
     fs::remove_dir(dir)?;
     Ok(())
 }
 fn transfer(src: &Path, dst: &Path) -> Result<()> {
-    verify(src)?;
-    for name in FILES {
+    let files = verify(src)?;
+    for name in files {
         ensure!(!dst.join(name).try_exists()?, "目标文件已存在")
     }
     let mut moved = Vec::new();
     let result = (|| -> Result<()> {
-        for name in FILES {
+        for name in files {
             fs::rename(src.join(name), dst.join(name))
                 .with_context(|| format!("请退出桌面和 Hub 后重试 · {name}"))?;
             moved.push(name);
         }
-        verify(dst)
+        check_install(dst)
     })();
     if result.is_err() {
         for name in moved.into_iter().rev() {
@@ -87,18 +112,21 @@ fn replace(root: &Path, op: &str, bytes: &[u8]) -> Result<()> {
     let previous = root.join(PREVIOUS);
     let had_previous = previous.try_exists()?;
     if had_previous {
-        verify(&previous)?;
+        let files = verify(&previous)?;
         ensure!(
-            fs::read_dir(&previous)?.count() == FILES.len(),
+            fs::read_dir(&previous)?.count() == files.len(),
             "旧版备份中存在其他文件，请核对"
         );
     }
-    if op == "--rollback" && !root.join(RECEIPT).try_exists()? {
+    if op == "--rollback" && !root.join(NAMES[0]).try_exists()? {
         transfer(&previous, root)?;
         fs::remove_dir(previous)?;
         return Ok(());
     }
     verify(root)?;
+    if op == "--upgrade" || op == "--rollback" {
+        backup::create(root)?;
+    }
     let staged = unused(root);
     let source = match op {
         "--upgrade" => {
@@ -168,8 +196,8 @@ mod tests {
     #[test]
     fn replace_restore_remove_and_reinstall_keep_work() -> Result<()> {
         let dir = unused(&env::temp_dir());
-        let a = bundle(vec![], [b"old", b"old-hub"]);
-        let b = bundle(vec![], [b"new", b"new-hub"]);
+        let a = example(b"old", b"old-hub");
+        let b = example(b"new", b"new-hub");
         install(&a, &dir)?;
         fs::create_dir(dir.join("data"))?;
         let work = dir.join("data/work.db");

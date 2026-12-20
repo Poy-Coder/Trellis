@@ -12,7 +12,7 @@ if ($Demo -and -not $PSBoundParameters.ContainsKey('Port')) { $Port = 17874 }
 $desk = Join-Path $root 'Trellis\Trellis.exe'
 if (-not (Test-Path -LiteralPath $desk) -or
     -not (Test-Path -LiteralPath (Join-Path $root 'Trellis\hubd.exe')) -or
-    -not (Test-Path -LiteralPath (Join-Path $root 'Trellis\WebView2Loader.dll'))) {
+    -not (Test-Path -LiteralPath (Join-Path $root 'Trellis\.trellis-native'))) {
     & (Join-Path $root 'scripts\build-desk.ps1')
 }
 $deskArgs = @('--port', "$Port")

@@ -2,11 +2,26 @@
 //! client's home. Resolution never probes an alternate account or reads files.
 //! Callers use storage::directory/open_regular before accessing the result.
 use anyhow::{Context, Result};
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
+
+pub fn expand_home(path: &Path) -> Result<PathBuf> {
+    if let Ok(rest) = path.strip_prefix("~") {
+        anyhow::ensure!(
+            rest.components()
+                .all(|p| matches!(p, std::path::Component::Normal(_))),
+            "请填写本机目录"
+        );
+        return Ok(env::home_dir().context("找不到用户目录")?.join(rest));
+    }
+    Ok(path.to_owned())
+}
 
 fn home(key: &str, default: &str) -> Result<PathBuf> {
     if let Some(value) = env::var_os(key).filter(|v| !v.is_empty()) {
-        return Ok(value.into());
+        return expand_home(Path::new(&value));
     }
     Ok(env::home_dir().context("找不到本机用户目录")?.join(default))
 }

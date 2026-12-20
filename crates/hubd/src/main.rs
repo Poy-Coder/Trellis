@@ -105,6 +105,7 @@ async fn main() {
 
 async fn run() -> Result<()> {
     let options = parse_options()?;
+    trellis_local::storage::check_runtime()?;
     let db_file = options.data_dir.join(if options.demo {
         "demo.db"
     } else {

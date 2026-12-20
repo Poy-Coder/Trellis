@@ -83,12 +83,7 @@ fn legacy(d: &Value, scopes: &[Value]) -> Vec<Value> {
             s if follow::checklist(a, s) => "session_task",
             _ => continue,
         };
-        let local = crate::identity::auto_id(t);
-        let skip = t["missing"] == true
-            || t["status"] == "hidden"
-            || !t["continuation"].is_null()
-            || !d["local"]["flags"][&local].is_null()
-            || !d["local"]["pauses"][&local].is_null();
+        let skip = excluded_task(d, t);
         if a == "codex" {
             covered.insert((id, t["topic_order"].as_i64().unwrap_or(0)));
             if skip {
@@ -162,17 +157,19 @@ fn legacy(d: &Value, scopes: &[Value]) -> Vec<Value> {
     }
     rows
 }
+fn excluded_task(d: &Value, t: &Value) -> bool {
+    let local = crate::identity::auto_id(t);
+    t["missing"] == true
+        || t["status"] == "hidden"
+        || !t["continuation"].is_null()
+        || !d["local"]["flags"][&local].is_null()
+        || !d["local"]["pauses"][&local].is_null()
+}
+
 pub(super) fn excluded_sessions(d: &Value) -> HashSet<(&str, &str)> {
     items(&d["extracted"])
         .iter()
-        .filter(|t| {
-            let local = crate::identity::auto_id(t);
-            t["missing"] == true
-                || t["status"] == "hidden"
-                || !t["continuation"].is_null()
-                || !d["local"]["flags"][&local].is_null()
-                || !d["local"]["pauses"][&local].is_null()
-        })
+        .filter(|t| excluded_task(d, t))
         .map(|t| (text(&t["agent"]), text(&t["session"])))
         .collect()
 }
@@ -290,10 +287,7 @@ fn scope(s: &str) -> &str {
 }
 impl Screen {
     pub(super) fn open_audit(&mut self, send: &mut Option<Action>) {
-        self.page = 13;
-        self.query.clear();
-        self.limit = 0;
-        *send = Some(refresh());
+        self.visit(13, send);
     }
     pub(super) fn audit(&mut self, ui: &mut Ui, d: &Value, q: &str, send: &mut Option<Action>) {
         let h = &d["hub"];
