@@ -159,12 +159,6 @@ fn profiles(roots: &BTreeMap<String, PathBuf>) -> Result<Vec<Profile>> {
             scope: String::new(),
         },
         Profile {
-            agent: "claude-code".into(),
-            home: crate::client_dirs::claude()?,
-            shared: None,
-            scope: String::new(),
-        },
-        Profile {
             agent: "myagents".into(),
             home: client_paths::myagents()?,
             shared: None,
@@ -177,6 +171,17 @@ fn profiles(roots: &BTreeMap<String, PathBuf>) -> Result<Vec<Profile>> {
             scope: String::new(),
         },
     ];
+    if let Some(home) = crate::client_dirs::claude_roots()?.projects_home {
+        all.insert(
+            1,
+            Profile {
+                agent: "claude-code".into(),
+                home,
+                shared: None,
+                scope: String::new(),
+            },
+        );
+    }
     for (scope, dir) in roots {
         for (agent, sub) in [("codex", ".codex"), ("claude-code", ".claude")] {
             all.push(Profile {

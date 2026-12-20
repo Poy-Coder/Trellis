@@ -130,7 +130,6 @@ impl App {
             window::search_scope(self, &out).unwrap_or_else(|_| json!({"unavailable":true}));
         if !self.demo {
             out["rule_docs"] = json!(memory_checks::global_rules());
-            out["client_roots"] = client_dirs::status(out["sessions"].as_array().map(Vec::as_slice).unwrap_or(&[]));
         }
         let rules = self
             .cache

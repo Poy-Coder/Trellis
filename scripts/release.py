@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from zipfile import BadZipFile
 
@@ -128,8 +129,8 @@ def new_sources():
     return sources
 
 
-def inspect_changes():
-    check(git("branch", "--show-current") == "main", "请在 main 上运行，脚本不会自动切换或合并分支")
+def inspect_changes(branch="main"):
+    check(git("branch", "--show-current") == branch, f"请在 {branch} 上运行，脚本不会自动切换或合并分支")
     for option in ([], ["--push"]):
         remote = git("remote", "get-url", *option, "--all", "origin").removesuffix(".git")
         check(remote in (github.URL, f"git@github.com:{github.REPO}"), "origin 必须指向 Trellis 官方仓库")
@@ -298,7 +299,7 @@ def verify_delivery(version, folder, *, commit=None, latest=False):
         record_delivery(version, tag_sha, "published" if latest else "verified", assets)
 
 
-def preflight(version):
+def preflight(version, *, branch="main"):
     tag = f"v{version}"
     for command in ("gh", "curl", "cargo"):
         check(shutil.which(command), f"缺少命令 {command}")
@@ -306,12 +307,12 @@ def preflight(version):
     check(github.api("")["permissions"]["push"], "当前 GitHub CLI 账号没有推送权限")
     existing = github.releases().get(tag)
     if existing and not existing["draft"]:
-        check(existing["target_commitish"] == git("rev-parse", "HEAD") and not inspect_changes(),
+        check(existing["target_commitish"] == git("rev-parse", "HEAD") and not inspect_changes(branch),
               f"{tag} 已发布，不能覆盖。核对现有版本可运行 --verify。")
         verify_delivery(version, OUT / tag / "downloaded", commit=git("rev-parse", "HEAD"))
         return False
     if existing:
-        check(existing["target_commitish"] == git("rev-parse", "HEAD") and not inspect_changes(),
+        check(existing["target_commitish"] == git("rev-parse", "HEAD") and not inspect_changes(branch),
               "已有其他提交的同名草稿，已停止")
     latest = github.api("releases/latest")["tag_name"].removeprefix("v")
     check(version_key(version) > version_key(latest), f"当前最新版本为 {latest}，请提高版本号")
@@ -322,13 +323,24 @@ def preflight(version):
     return True
 
 
-def deliver(version, edits, changed, previous, before, *, candidate=False):
+def deliver(version, edits, changed, previous, before, *, candidate=False, branch="main"):
+    if branch != "main":
+        check(re.fullmatch(rf"release/v{re.escape(version)}(?:-[a-z0-9-]+)?", branch),
+              "发行分支名与版号不符")
+        check(not edits and not changed and desktop_version() == version,
+              "发行分支必须已提交、版号一致且工作区干净")
     if candidate:
         check(sys.platform == "win32", "候选包需要 Windows x64 构建环境")
         check(not git("tag", "--list", f"v{version}"), "同名标签已存在，请提高版本号")
-    elif not preflight(version):
+    elif not preflight(version, branch=branch):
         return
-    check(git("rev-parse", "HEAD") == previous and inspect_changes() == changed
+    base = None
+    if branch != "main":
+        base = git("rev-parse", "origin/main")
+        run("git", "merge-base", "--is-ancestor", base, previous)
+        if not candidate:
+            github.check_source(previous, branch=branch, base=base)
+    check(git("rev-parse", "HEAD") == previous and inspect_changes(branch) == changed
           and snapshot(before) == before,
           "工作区已变化，请重新核对")
     for name, data in edits.items():
@@ -345,7 +357,7 @@ def deliver(version, edits, changed, previous, before, *, candidate=False):
         check(not git("diff", "--name-only"), "文件在暂存后发生变化")
         run("git", "commit", "-m", f"Release Trellis v{version}")
     commit = git("rev-parse", "HEAD")
-    check(not inspect_changes(), "提交后工作区有其他变化")
+    check(not inspect_changes(branch), "提交后工作区有其他变化")
     for name in paths("diff", "--no-renames", "--diff-filter=ACMRT", "--name-only", "origin/main", "HEAD"):
         screen(name, subprocess.check_output(["git", "show", f"{commit}:{name}"], cwd=ROOT))
     folder = OUT / f"v{version}" / commit
@@ -354,7 +366,7 @@ def deliver(version, edits, changed, previous, before, *, candidate=False):
     write_asset(note_file, notes(version, (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")).encode())
     try:
         build_windows(version, folder)
-        check(not inspect_changes() and git("rev-parse", "HEAD") == commit, "构建期间代码有变动，已停止推送")
+        check(not inspect_changes(branch) and git("rev-parse", "HEAD") == commit, "构建期间代码有变动，已停止推送")
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, BadZipFile):
         record_delivery(version, commit, "build_failed")
         raise
@@ -366,13 +378,17 @@ def deliver(version, edits, changed, previous, before, *, candidate=False):
         print(f"本地候选包已通过测试  {folder / github.filenames(version)[0]}")
         if has_setup(version):
             print(f"Windows 安装与升级  {folder / setup_name(version)}")
-        print(f"尚未推送。确认后可用 python -X utf8 scripts/release.py {version} --publish 发布同一提交。")
+        suffix = f" --release-branch {branch}" if branch != "main" else ""
+        print(f"本次未推送。确认后可用 python -X utf8 scripts/release.py {version} --publish{suffix} 发布同一提交。")
         return
     try:
-        push_main(commit)
-        github.download_macos(commit, version, folder)
+        if branch == "main":
+            push_main(commit)
+        else:
+            github.check_source(commit, branch=branch, base=base)
+        github.download_macos(commit, version, folder, branch=branch)
         write_checksums(folder, version, bin_dir=folder / "bin")
-        github.publish(version, commit, folder, note_file)
+        github.publish(version, commit, folder, note_file, branch=branch, base=base)
         verify_delivery(version, folder / "downloaded", commit=commit, latest=True)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, BadZipFile, KeyError):
         record_delivery(version, commit, "publication_unverified")
@@ -384,9 +400,10 @@ def main():
     parser = argparse.ArgumentParser(description="Trellis 一键发布。默认只预览，不写入版本或推送。")
     parser.add_argument("version", nargs="?", help="例如 0.11.0 或 v0.11.0")
     parser.add_argument("-m", "--message", action="append", default=[], help="一条更新说明，可重复")
+    parser.add_argument("--release-branch", help="指定已推送且版号匹配的 release/v… 分支，不提交或推送 main")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--candidate", action="store_true", help="在本地提交并测试 Windows 候选包，不推送或发布")
-    mode.add_argument("--publish", action="store_true", help="提交并推送 main，测试后公开发布")
+    mode.add_argument("--publish", action="store_true", help="测试并公开发布。默认提交并推送 main，发行分支模式只读取已推送的提交")
     mode.add_argument("--verify", action="store_true", help="只下载并核验现有版本")
     mode.add_argument("--interactive", action="store_true", help="交互式输入版本和说明")
     args = parser.parse_args()
@@ -406,7 +423,11 @@ def main():
         return
     if args.interactive and version != old:
         args.message = [input("更新说明 > ").strip()]
-    changed = inspect_changes()
+    branch = args.release_branch or "main"
+    if args.release_branch:
+        check(not args.interactive and branch.startswith("release/") and version == old,
+              "请在已提交的对应发行分支上指定当前版号")
+    changed = inspect_changes(branch)
     head = git("rev-parse", "HEAD")
     before = snapshot(changed | set(FILES))
     edits = prepare(ROOT, old, version, args.message) if version != old else {}
@@ -414,8 +435,8 @@ def main():
         text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split("\n## ", 2)[1]
         check(all(f"- {m.strip()}" in text.splitlines() for m in args.message),
               "相同版本仅可续传。请使用原更新说明或省略 -m。")
-    print(f"目标  {github.REPO}  main  v{version}")
-    print("尚未推送的提交")
+    print(f"目标  {github.REPO}  {branch}  v{version}")
+    print("相对 origin/main 的提交")
     print(git("log", "--oneline", "origin/main..HEAD") or "无")
     print("本次提交文件")
     for name in sorted(changed | edits.keys()):
@@ -431,7 +452,7 @@ def main():
     elif not args.publish and not args.candidate:
         print("仅预览。追加 --candidate 在本地提交并测试，或 --publish 直接执行完整发布。")
         return
-    deliver(version, edits, changed, head, before, candidate=args.candidate)
+    deliver(version, edits, changed, head, before, candidate=args.candidate, branch=branch)
 
 
 if __name__ == "__main__":

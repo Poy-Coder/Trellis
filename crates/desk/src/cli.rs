@@ -48,11 +48,16 @@ impl Cache {
         }
         use trellis_local::client_paths;
         if let (Ok(claude), Ok(gemini), Ok(opencode)) = (
-            crate::client_dirs::claude(),
+            crate::client_dirs::claude_roots(),
             client_paths::gemini(),
             client_paths::opencode_config(),
         ) {
-            result.docs = memory(&claude, &gemini, &opencode, &mut result.errors);
+            result.docs = memory(
+                claude.projects_home.as_deref(),
+                &gemini,
+                &opencode,
+                &mut result.errors,
+            );
         }
         result.docs.extend(crate::workbuddy::memory());
         result.docs.extend(crate::doubao::memory());
@@ -136,22 +141,27 @@ fn custom_folder(setting: &str) -> Option<PathBuf> {
     Some(folder)
 }
 
-fn memory(claude: &Path, gemini: &Path, opencode: &Path, errors: &mut Vec<Value>) -> Vec<Value> {
+fn memory(
+    claude: Option<&Path>,
+    gemini: &Path,
+    opencode: &Path,
+    errors: &mut Vec<Value>,
+) -> Vec<Value> {
     let mut docs = Vec::new();
     for (agent, root, file) in [
         ("claude-code", claude, "CLAUDE.md"),
-        ("gemini-cli", gemini, "GEMINI.md"),
-        ("opencode", opencode, "AGENTS.md"),
+        ("gemini-cli", Some(gemini), "GEMINI.md"),
+        ("opencode", Some(opencode), "AGENTS.md"),
     ] {
-        if directory(root) {
+        if let Some(root) = root.filter(|p| directory(p)) {
             if let Some(doc) = read_doc(agent, &root.join(file), "全局指令") {
                 docs.push(doc);
             }
         }
     }
-    if !directory(claude) {
+    let Some(claude) = claude.filter(|p| directory(p)) else {
         return docs;
-    }
+    };
     let config = claude.join("settings.json");
     let settings = if regular_path(&config, false) {
         crate::file_cache::read(&config, "claude-settings", (), || {
@@ -316,7 +326,7 @@ mod tests {
         fs::write(gemini.join("GEMINI.md"), "交付周报").unwrap();
         fs::write(opencode.join("AGENTS.md"), "发布前请验证").unwrap();
         let docs = memory(
-            &root.join("claude"),
+            Some(&root.join("claude")),
             &root.join("gemini"),
             &root.join("opencode"),
             &mut Vec::new(),
@@ -343,7 +353,7 @@ mod tests {
         )
         .unwrap();
         let mut errors = Vec::new();
-        let docs = memory(&root.join("claude"), &gemini, &opencode, &mut errors);
+        let docs = memory(Some(&root.join("claude")), &gemini, &opencode, &mut errors);
         assert!(errors.is_empty());
         let text = docs.iter().find(|d| d["title"] == "自定义备忘").unwrap()["content"]
             .as_str()

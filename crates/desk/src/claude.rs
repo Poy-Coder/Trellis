@@ -1,6 +1,8 @@
-//! Local Claude Code transcripts, including the CLI and the IDE clients that
-//! share its store. Only the project transcripts and session task files are
-//! opened. A message's cwd is a display value, never a new search root.
+//! Claude Code project transcripts and the independent Claude Desktop Code
+//! session index. Client paths and titles never supply new search roots.
+#[path = "claude_desktop.rs"]
+mod desktop;
+
 use crate::{
     extract::{ordinary_request, request_label as label, request_titles, safe_text},
     myagents::regular_path,
@@ -16,7 +18,37 @@ use std::{collections::HashSet, fs, path::Path};
 const AGENT: &str = "claude-code";
 const KIB: usize = 1024;
 pub fn scan() -> Result<(Vec<Session>, Vec<Extracted>)> {
-    scan_home(&crate::client_dirs::claude()?)
+    let roots = crate::client_dirs::claude_roots()?;
+    let bodies = roots.projects_home.as_deref().map(scan_home).transpose();
+    let metadata = desktop::read(roots.index.as_deref());
+    // If one store is missing or not readable, keep valid rows from the other.
+    let (mut sessions, tasks) = match bodies {
+        Ok(pair) => pair.unwrap_or_default(),
+        Err(_) if metadata.as_ref().is_ok_and(|r| !r.is_empty()) => Default::default(),
+        Err(e) => return Err(e),
+    };
+    let records = match metadata {
+        Ok(records) => records,
+        Err(_) if !sessions.is_empty() => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let mut seen: HashSet<_> = sessions.iter().map(|s| s.id.to_ascii_lowercase()).collect();
+    for row in records {
+        if seen.insert(row.session.id.to_ascii_lowercase()) {
+            sessions.push(row.session);
+        }
+    }
+    sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok((sessions, tasks))
+}
+
+pub fn desktop_id(id: &str) -> Option<String> {
+    let root = crate::client_dirs::claude_roots().ok()?.index?;
+    desktop::read(Some(&root))
+        .ok()?
+        .into_iter()
+        .find(|e| e.session.id.eq_ignore_ascii_case(id))
+        .map(|e| e.local_id)
 }
 
 fn scan_home(home: &Path) -> Result<(Vec<Session>, Vec<Extracted>)> {
@@ -28,7 +60,7 @@ fn scan_home(home: &Path) -> Result<(Vec<Session>, Vec<Extracted>)> {
         "无法读取 Claude Code 目录。请将 CLAUDE_CONFIG_DIR 指向本机实际目录，避开软链接或目录联接",
     )?;
     files.sort_unstable_by(|a, b| b.cmp(a));
-    let found=!files.is_empty();
+    let found = !files.is_empty();
     let mut sessions = vec![];
     let mut rows = vec![];
     let mut seen = HashSet::new();
@@ -170,7 +202,7 @@ pub(crate) fn review_lines(id: &str) -> Vec<(bool, String)> {
     if uuid::Uuid::try_parse(id).is_err() {
         return lines;
     }
-    let Ok(home) = crate::client_dirs::claude() else {
+    let Ok(Some(home)) = crate::client_dirs::claude_roots().map(|r| r.projects_home) else {
         return lines;
     };
     let root = home.join("projects");
@@ -225,7 +257,8 @@ fn parse_with_review(
             let Ok(r) = trellis_local::storage::decode_json::<Record>(line) else {
                 continue;
             };
-            if r.session_id.is_some_and(|sid| !sid.eq_ignore_ascii_case(id))
+            if r.session_id
+                .is_some_and(|sid| !sid.eq_ignore_ascii_case(id))
                 || r.is_sidechain == Some(true)
                 || r.team_name.is_some()
             {

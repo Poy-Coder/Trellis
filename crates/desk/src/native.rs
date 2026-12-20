@@ -91,7 +91,7 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
         if demo {
             "Trellis · 演示"
         } else {
-            concat!("Trellis · v",env!("CARGO_PKG_VERSION"))
+            concat!("Trellis · v", env!("CARGO_PKG_VERSION"))
         },
         options,
         Box::new(move |cc| {
@@ -149,6 +149,16 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
 }
 fn theme(ctx: &egui::Context) {
     ctx.set_visuals(egui::Visuals::light());
+    ctx.global_style_mut(|style| {
+        for role in [egui::TextStyle::Body, egui::TextStyle::Button] {
+            if let Some(font) = style.text_styles.get_mut(&role) {
+                font.size = 14.;
+            }
+        }
+        style.visuals.selection.bg_fill = Color32::from_rgb(207, 235, 229);
+        style.visuals.hyperlink_color = GREEN;
+        style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(239, 244, 245);
+    });
     let mut fonts = egui::FontDefinitions::default();
     #[cfg(windows)]
     let root = std::env::var_os("WINDIR")
@@ -284,6 +294,10 @@ fn perform(app: &App, op: &str, mut p: Value) -> Result<Reply> {
         "capability-copy" => Reply::Copy(
             result["prompt"].as_str().context("暂无交接内容")?.into(),
             "已请求复制工单".into(),
+        ),
+        "navigate" if result["mode"] == "copy-resume" => Reply::Copy(
+            result["command"].as_str().context("缺少恢复命令")?.into(),
+            "已复制恢复命令，请在原项目目录运行".into(),
         ),
         "capability-open" | "navigate" => Reply::Message(
             result["message"]
@@ -485,6 +499,8 @@ fn label(s: &str) -> &str {
         "active" | "doing" => "执行中",
         "review" => "待验收",
         "done" => "已完成",
+        "hidden" => "已隐藏",
+        "paused" => "已暂存",
         "blocked" => "阻塞",
         "waiting" => "等待输入",
         "idle" => "空闲",
@@ -512,6 +528,35 @@ fn time(at: i64) -> String {
                 .to_string()
         })
         .unwrap_or_default()
+}
+fn choose_folder() -> Result<Option<std::path::PathBuf>> {
+    #[cfg(target_os = "macos")]
+    return Ok(lifecycle::choose_folder().map(Into::into));
+    #[cfg(windows)]
+    return trellis_windows_shell::pick(owner(), "选择本地记录目录", true);
+}
+
+fn client_name<'a>(hub: &'a Value, id: &'a str) -> &'a str {
+    items(&hub["agents"])
+        .iter()
+        .find(|a| a["id"] == id)
+        .and_then(|a| a["name"].as_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(id)
+}
+fn title(ui: &mut Ui, s: &str) {
+    ui.label(RichText::new(s).size(17.).strong().color(INK));
+}
+fn meta(ui: &mut Ui, parts: &[&str]) {
+    let line = parts
+        .iter()
+        .copied()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("    ·    ");
+    if !line.is_empty() {
+        ui.label(RichText::new(line).color(MUTED).size(13.));
+    }
 }
 fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
@@ -614,6 +659,16 @@ const PAGES: [&str; 14] = [
     "查询足迹",
 ];
 impl Screen {
+    fn visit(&mut self, page: usize, send: &mut Option<Action>) {
+        self.page = page;
+        self.query.clear();
+        self.limit = 0;
+        match page {
+            8 => *send = Some(self.refresh(false)),
+            13 => *send = Some(lookup::refresh()),
+            _ => (),
+        }
+    }
     fn refresh(&self, rescan: bool) -> Action {
         if self.page == 8 {
             ("work-methods", json!({"action":"view"}))
@@ -651,32 +706,28 @@ impl Screen {
                         "本机工作区"
                     },
                 );
-                ui.add_space(28.);
+                ui.add_space(16.);
                 egui::ScrollArea::vertical()
                     .id_salt("navigation")
                     .max_height((ui.available_height() - 64.).max(100.))
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.;
                         for (i, page) in PAGES.iter().enumerate() {
+                            if matches!(i, 5 | 10) {
+                                ui.add_space(7.);
+                            }
                             if ui
                                 .add(
                                     egui::Button::new(
                                         RichText::new(*page).size(16.).color(Color32::WHITE),
                                     )
-                                    .min_size(egui::vec2(152., 39.))
+                                    .min_size(egui::vec2(152., 35.))
                                     .corner_radius(7)
                                     .fill(if i == self.page { GREEN } else { INK }),
                                 )
                                 .clicked()
                             {
-                                self.page = i;
-                                if i == 8 {
-                                    send = Some(self.refresh(false));
-                                }
-                                if i == 13 {
-                                    send = Some(lookup::refresh());
-                                }
-                                self.query.clear();
-                                self.limit = 0;
+                                self.visit(i, &mut send);
                             }
                         }
                     });
@@ -810,70 +861,6 @@ impl Screen {
         }
         send.filter(|_| !busy)
     }
-    fn tasks(
-        &mut self,
-        ui: &mut Ui,
-        d: &Value,
-        q: &str,
-        fits: &mut impl FnMut() -> bool,
-        send: &mut Option<Action>,
-    ) {
-        let h = &d["hub"];
-        let tasks = items(&h["tasks"]);
-        if self.tools.project.is_empty() {
-            relation_hints(ui, d, q, "follow");
-        }
-        for t in tasks.iter().chain(items(&d["extracted"])) {
-            let agent = t["driver_agent"].as_str().unwrap_or(text(&t["agent"]));
-            let id = crate::identity::auto_id(t);
-            let key = t["id"].as_str().unwrap_or(&id);
-            let flag = text(&d["local"]["flags"][key]);
-            let paused = !d["local"]["pauses"][key].is_null();
-            let status = if flag.is_empty() {
-                text(&t["status"])
-            } else {
-                flag
-            };
-            let filter = &self.tools.status;
-            if (!self.tools.project.is_empty() && t["project_id"] != self.tools.project)
-                || match filter.as_str() {
-                    "" => status == "hidden",
-                    "paused" => !paused,
-                    _ => status != filter,
-                }
-                || !match_query(
-                    q,
-                    &[agent, text(&t["title"]), text(&t["summary"]), label(status)],
-                )
-                || !fits()
-            {
-                continue;
-            }
-            card(ui, |ui| {
-                ui.colored_label(
-                    MUTED,
-                    format!(
-                        "{}    {}    {}    {}",
-                        agent,
-                        label(status),
-                        time(stamp(&t["updated_at"])),
-                        if paused {
-                            "已暂停"
-                        } else {
-                            text(&t["source"])
-                        }
-                    ),
-                );
-                ui.strong(text(&t["title"]));
-                for k in ["summary", "next_action"] {
-                    if let Some(s) = t[k].as_str().filter(|s| !s.is_empty()) {
-                        ui.label(s);
-                    }
-                }
-                ui.push_id(key, |ui| self.task_actions(ui, d, t, send));
-            });
-        }
-    }
     fn sessions(
         &mut self,
         ui: &mut Ui,
@@ -909,33 +896,56 @@ impl Screen {
             }
             let s = &sessions[row.index];
             let agent = text(&s["agent"]);
-            if !match_query(q, &[agent, text(&s["workspace"]), text(&s["title"])]) || !fits() {
+            if !match_query(
+                q,
+                &[
+                    agent,
+                    client_name(h, agent),
+                    text(&s["workspace"]),
+                    text(&s["title"]),
+                ],
+            ) || !fits()
+            {
                 continue;
             }
             card(ui, |ui| {
-                ui.colored_label(
-                    MUTED,
-                    format!(
-                        "{}    {}    {}    {}",
-                        agent,
-                        label(text(&s["state"])),
-                        time(stamp(&s["updated_at"])),
-                        crate::delegation::workspace_label(text(&s["workspace"]))
-                    ),
+                let status = text(&s["state"]);
+                let space = crate::delegation::workspace_label(text(&s["workspace"]));
+                meta(
+                    ui,
+                    &[
+                        client_name(h, agent),
+                        if status == "unknown" {
+                            ""
+                        } else {
+                            label(status)
+                        },
+                        &time(stamp(&s["updated_at"])),
+                        &space,
+                    ],
                 );
-                ui.strong(text(&s["title"]));
+                title(ui, text(&s["title"]));
                 ui.horizontal_wrapped(|ui| {
+                    if h["server"]["demo"] != true && ui.button("打开原端").clicked() {
+                        *send = Some(("navigate", json!({"agent":agent,"session":s["id"]})))
+                    }
+                    if ui.button("请求与上下文").clicked() {
+                        *send = Some(("handoff-context", json!({"agent":agent,"session":s["id"]})))
+                    }
                     let pin = row.pinned;
                     if ui.button(if pin { "取消关注" } else { "关注" }).clicked() {
                         *send = Some(("pin", json!({"agent":agent,"session":s["id"],"value":!pin})))
                     }
-                    if h["server"]["demo"] != true && ui.button("打开原端").clicked() {
-                        *send = Some(("navigate", json!({"agent":agent,"session":s["id"]})))
-                    }
-                    if ui.button("关联新任务").clicked() {
-                        self.create(h, json!({"agent":agent,"session":s["id"]}))
-                    }
-                    self.session_actions(ui, d, s, send);
+                    ui.menu_button("更多", |ui| {
+                        if ui.button("关联新任务").clicked() {
+                            self.create(h, json!({"agent":agent,"session":s["id"]}));
+                            ui.close();
+                        }
+                        self.session_actions(ui, d, s, send);
+                        if send.is_some() || self.tools.form.is_some() {
+                            ui.close();
+                        }
+                    });
                 });
                 for &index in &row.candidates {
                     let t = &d["extracted"][index];
@@ -1047,19 +1057,10 @@ impl Screen {
         send: &mut Option<Action>,
     ) {
         let h = &d["hub"];
-        let sessions = items(&d["sessions"]);
         let setup = h["server"]["demo"] == false;
-        if ui.link("查看 Agent 查询足迹与检索范围").clicked() {
-            self.open_audit(send);
-        }
-        if setup {
-            card(ui, |ui| {
-                ui.strong("接入自定义 Agent");
-                ui.colored_label(
-                    MUTED,
-                    "先注册名称，再复制 MCP 配置到客户端。未使用的注册可直接移除。",
-                );
-                ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if setup {
+                ui.menu_button("接入自定义 Agent", |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.agent_name)
                             .hint_text("Agent 名称")
@@ -1067,8 +1068,101 @@ impl Screen {
                     );
                     if !self.agent_name.trim().is_empty() && action(ui, "注册") {
                         *send = Some(("agent-register", json!({"name":self.agent_name.trim()})));
+                        ui.close();
                     }
                 });
+            }
+            if ui.link("查询足迹与检索范围").clicked() {
+                self.open_audit(send);
+            }
+        });
+        let accounts = items(&h["agents"]).iter().map(|a| (a, true));
+        let feeds = items(&d["feeds"]).iter().map(|a| (a, false));
+        for (a, registered) in accounts.chain(feeds) {
+            let id = text(&a["id"]);
+            let name = text(&a["name"]);
+            if a["kind"] == "mapped" || !match_query(q, &[name, id]) || !fits() {
+                continue;
+            }
+            let count = d["client_roots"]["counts"][id].as_u64().unwrap_or_default();
+            let location = &d["client_roots"]["folders"][id];
+            let local = setup && location.is_object();
+            card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(145., 27.),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(145.);
+                            title(ui, name);
+                        },
+                    );
+                    ui.colored_label(
+                        if count > 0 { GREEN } else { MUTED },
+                        format!("{count} 个会话"),
+                    );
+                    if local {
+                        if ui.button("选择本地目录").clicked() {
+                            match choose_folder() {
+                                Ok(Some(path)) => {
+                                    *send = Some(("client-root", json!({"id":id,"path":path})))
+                                }
+                                Err(e) => self.notice = e.to_string(),
+                                Ok(None) => (),
+                            }
+                        }
+                        if location["custom"] == true && ui.button("恢复自动识别").clicked() {
+                            *send = Some(("client-root", json!({"id":id,"reset":true})));
+                        }
+                    }
+                    if setup && registered && trellis_local::supports_mcp(id) {
+                        ui.menu_button("MCP", |ui| {
+                            ui.weak(id);
+                            for (op, caption, detail) in [
+                                (
+                                    "issue",
+                                    "复制配置",
+                                    "生成私密接入配置并复制到剪贴板，请勿分享",
+                                ),
+                                ("rotate", "重新生成", "原配置立即失效，新配置将复制到剪贴板"),
+                                ("revoke", "撤销接入", "撤销凭据和待交接授权，保留历史工作"),
+                                (
+                                    "remove_registration",
+                                    "删除注册",
+                                    "仅删除未使用的自定义注册和相关凭据",
+                                ),
+                            ] {
+                                if op == "remove_registration" && !trellis_local::custom_mcp(id) {
+                                    continue;
+                                }
+                                if ui.button(caption).clicked() {
+                                    self.confirm = Some((
+                                        format!("{name} · {detail}"),
+                                        ("agent-setup", json!({"id":id,"action":op})),
+                                    ));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                    if local && !items(&d["errors"]).iter().any(|e| e["id"] == id) {
+                        if let Some(missing) = location["missing"].as_bool() {
+                            ui.weak(if missing {
+                                "未找到本地记录目录"
+                            } else {
+                                "暂无可显示的会话"
+                            });
+                        }
+                    }
+                });
+                if local && location["custom"] == true {
+                    ui.weak(text(&location["path"]));
+                }
+                if local {
+                    for e in items(&d["errors"]).iter().filter(|e| e["id"] == id) {
+                        ui.colored_label(AMBER, text(&e["error"]));
+                    }
+                }
             });
         }
         for m in items(&d["mappings"]) {
@@ -1091,88 +1185,8 @@ impl Screen {
                 }
             });
         }
-        let accounts = items(&h["agents"]).iter().map(|a| (a, true));
-        let feeds = items(&d["feeds"]).iter().map(|a| (a, false));
-        for (a, registered) in accounts.chain(feeds) {
-            if a["kind"] == "mapped"
-                || !match_query(q, &[text(&a["name"]), text(&a["id"])])
-                || !fits()
-            {
-                continue;
-            }
-            card(ui, |ui| {
-                ui.strong(text(&a["name"]));
-                ui.colored_label(
-                    MUTED,
-                    format!(
-                        "{}   ·   {} 个会话",
-                        text(&a["id"]),
-                        sessions.iter().filter(|s| s["agent"] == a["id"]).count()
-                    ),
-                );
-                let id = text(&a["id"]);
-                if setup && matches!(id, "claude-code" | "doubao") {
-                    let location = &d["client_roots"][id];
-                    let error = items(&d["errors"]).iter().find(|e| e["id"] == id);
-                    if let Some(e) = error {
-                        ui.colored_label(AMBER, text(&e["error"]));
-                    } else if let Some(missing) = location["missing"].as_bool() {
-                        ui.weak(if missing { "未找到本地记录目录" } else { "目录中暂无可显示的会话" });
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("选择本地目录").clicked() {
-                            #[cfg(target_os = "macos")]
-                            if let Some(path) = lifecycle::choose_folder() {
-                                *send = Some(("client-root",json!({"id":id,"path":path})));
-                            }
-                            #[cfg(windows)]
-                            match trellis_windows_shell::pick(owner(),"选择本地记录目录",true) {
-                                Ok(Some(path)) => *send=Some(("client-root",json!({"id":id,"path":path}))),
-                                Err(e) => self.notice=e.to_string(),
-                                Ok(None) => (),
-                            }
-                        }
-                        if location["custom"] == true {
-                            if ui.button("恢复自动识别").clicked() {
-                                *send = Some(("client-root", json!({"id":id,"reset":true})));
-                            }
-                            ui.weak(text(&location["path"]));
-                        }
-                    });
-                }
-                if setup && registered && trellis_local::supports_mcp(id) {
-                    let name = text(&a["name"]);
-                    ui.horizontal_wrapped(|ui| {
-                        for (op, caption, detail) in [
-                            (
-                                "issue",
-                                "复制配置",
-                                "生成私密接入配置并复制到剪贴板，请勿分享",
-                            ),
-                            ("rotate", "重新生成", "原配置立即失效，新配置将复制到剪贴板"),
-                            ("revoke", "撤销接入", "撤销凭据和待交接授权，保留历史工作"),
-                            (
-                                "remove_registration",
-                                "删除注册",
-                                "仅删除未使用的自定义注册和相关凭据",
-                            ),
-                        ] {
-                            if op == "remove_registration" && !trellis_local::custom_mcp(id) {
-                                continue;
-                            }
-                            if ui.button(caption).clicked() {
-                                self.confirm = Some((
-                                    format!("{name} · {detail}"),
-                                    ("agent-setup", json!({"id":id,"action":op})),
-                                ));
-                            }
-                        }
-                    });
-                }
-            });
-        }
         for e in items(&d["errors"]) {
-            if setup && matches!(text(&e["id"]), "claude-code" | "doubao") {
+            if setup && d["client_roots"]["folders"][text(&e["id"])].is_object() {
                 continue;
             }
             ui.colored_label(AMBER, format!("{}   {}", text(&e["id"]), text(&e["error"])));
@@ -1207,9 +1221,20 @@ impl Screen {
         {
             self.open_audit(send);
         }
+        let focus = self.focus_tasks(ui, &snapshot.data, send);
         let closed: usize = report.groups.iter().map(|g| g.closed).sum();
         let open: usize = report.groups.iter().map(|g| g.open).sum();
-        ui.colored_label(MUTED,format!("{} 份原端清单    ·    {closed} 项已勾选    ·    {open} 项未结    ·    回报仅看最近 24 小时",report.groups.len()));
+        if !report.groups.is_empty() {
+            ui.add_space(6.);
+            meta(
+                ui,
+                &[
+                    &format!("{} 份清单", report.groups.len()),
+                    &format!("{closed} 项已勾选"),
+                    &format!("{open} 项未结"),
+                ],
+            );
+        }
         let mut latest = std::collections::HashSet::new();
         let mut alerts = 0;
         for r in report.rounds.iter().rev() {
@@ -1250,7 +1275,7 @@ impl Screen {
                     if ui.button("复制核对要求").clicked(){
                         ui.ctx().copy_text(format!("请只核对本会话 {} 开始的{}。{}。对照后续记录和实际交付，仅提出仍需取舍的事项。不重复执行、不扩大授权、不代为验收。",time(r.start),kind,gaps.join("，")));
                     }
-                    if ui.button("打开原端").clicked(){*send=Some(("navigate",json!({"agent":s["agent"],"session":s["id"]})))}
+                    if snapshot.data["hub"]["server"]["demo"]!=true && ui.button("打开原端").clicked(){*send=Some(("navigate",json!({"agent":s["agent"],"session":s["id"]})))}
                 });
             });
         }
@@ -1277,18 +1302,33 @@ impl Screen {
                 });
             });
         }
-        if alerts == 0 {
-            ui.colored_label(GREEN, "没有需要立即核对的清单或回报");
-        }
-        ui.add_space(12.);
-        ui.heading("近期核验与可复用经验");
-        for r in report
+        let mut recent = report
             .rounds
             .iter()
             .rev()
             .filter(|r| r.last >= now - 86_400_000 && (r.verified() || !r.carried.is_empty()))
             .take(24)
-        {
+            .peekable();
+        if recent.peek().is_some() {
+            ui.add_space(12.);
+            ui.heading("近期核验与可复用经验");
+        } else if !focus && alerts == 0 && pending == 0 && snapshot.data["hub"].is_object() {
+            card(ui, |ui| {
+                title(ui, "暂无待跟进事项");
+                ui.horizontal(|ui| {
+                    if ui.button("查看会话").clicked() {
+                        self.visit(2, send)
+                    }
+                    if ui.button("接入来源").clicked() {
+                        self.visit(5, send)
+                    }
+                    if action(ui, "新建任务") {
+                        self.create(&snapshot.data["hub"], Value::Null)
+                    }
+                });
+            });
+        }
+        for r in recent {
             card(ui, |ui| {
                 let topic = if r.intent == "review" {
                     "复核工作记录"

@@ -213,3 +213,78 @@ pub fn run(zip: &[u8]) -> Result<()> {
         .context("已安装，请手动启动 Trellis.exe")?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Child, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const CHILD: &str = "TRELLIS_SETUP_TEST_CHILD";
+
+    #[test]
+    fn simulated_program() {
+        if env::var_os(CHILD).is_none() {
+            return;
+        }
+        let signal = trellis_diagnostics::UpgradeExit::listen();
+        let start = Instant::now();
+        while !signal.requested() {
+            assert!(start.elapsed() < Duration::from_secs(45));
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn start(path: &Path) -> Result<Child> {
+        fs::copy(env::current_exe()?, path)?;
+        let mut child = Command::new(path)
+            .args(["--exact", "gui::tests::simulated_program"])
+            .env(CHILD, "1")
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .stdout(Stdio::null())
+            .spawn()?;
+        let start = Instant::now();
+        let name = HSTRING::from(trellis_diagnostics::upgrade_event_name(child.id()));
+        loop {
+            if let Ok(event) = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &name) } {
+                drop(Handle(event));
+                return Ok(child);
+            }
+            ensure!(
+                child.try_wait()?.is_none(),
+                "test process stopped before listening"
+            );
+            ensure!(
+                start.elapsed() < Duration::from_secs(15),
+                "test process did not start"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn upgrade_only_exits_programs_in_selected_folder() -> Result<()> {
+        let temp = env::temp_dir().join(format!("trellis-exit-{}", uuid::Uuid::new_v4()));
+        let selected = temp.join("升级 测试");
+        let other = temp.join("另一个目录");
+        fs::create_dir_all(&selected)?;
+        fs::create_dir(&other)?;
+        let mut desk = start(&selected.join("Trellis.exe"))?;
+        let mut hub = start(&selected.join("hubd.exe"))?;
+        let mut unrelated = start(&other.join("hubd.exe"))?;
+        fs::write(other.join("Trellis.exe"), [])?;
+        request_exit(&selected)?;
+        assert!(desk.try_wait()?.is_some_and(|s| s.success()));
+        assert!(hub.try_wait()?.is_some_and(|s| s.success()));
+        assert!(unrelated.try_wait()?.is_none());
+        request_exit(&other)?;
+        assert!(unrelated.try_wait()?.is_some_and(|s| s.success()));
+        drop((desk, hub, unrelated));
+        fs::remove_dir_all(temp)?;
+        Ok(())
+    }
+}

@@ -1,10 +1,12 @@
 //! Native editors. Commands are fixed by the view. Fields from agents are
 //! untrusted display values and cannot supply an operation or change a target.
 use super::*;
-#[path = "native_pages.rs"]
-mod pages;
 #[path = "native_methods.rs"]
 pub(super) mod methods;
+#[path = "native_pages.rs"]
+mod pages;
+#[path = "native_tasks.rs"]
+mod tasks;
 use std::collections::BTreeMap;
 type Options = Vec<(String, String)>;
 fn options(v: &Value, name: &str) -> Options {
@@ -89,12 +91,7 @@ impl Form {
         self.baseline = Some(self.p.clone());
         None
     }
-    pub fn draw(
-        &mut self,
-        ui: &mut Ui,
-        busy: bool,
-        d: &Value,
-    ) -> (bool, Option<Action>) {
+    pub fn draw(&mut self, ui: &mut Ui, busy: bool, d: &Value) -> (bool, Option<Action>) {
         let mut cancel = false;
         let mut submit = None;
         let stale = self.refresh_handoff(d);
@@ -288,14 +285,12 @@ fn priority() -> Field {
         ]),
     )
 }
-fn states() -> Options {
-    names(&[
-        ("todo", "待办"),
-        ("doing", "执行中"),
-        ("review", "待验收"),
-        ("done", "已完成"),
-    ])
-}
+const TASK_STATES: &[(&str, &str)] = &[
+    ("todo", "待办"),
+    ("doing", "执行中"),
+    ("review", "待验收"),
+    ("done", "已完成"),
+];
 fn task_fields() -> Vec<Field> {
     vec![
         Line("title", "任务标题"),
@@ -319,7 +314,7 @@ fn new_task(h: &Value, link: Value, project: &str) -> Form {
         1,
         Choice("project_id", "所属项目", options(&h["projects"], "name")),
     );
-    fields.insert(2, Choice("status", "状态", states()));
+    fields.insert(2, Choice("status", "状态", names(TASK_STATES)));
     let mut p = json!({"link":link});
     if !project.is_empty() {
         p["project_id"] = json!(project)
@@ -520,145 +515,6 @@ impl Screen {
         }
         self.tools.results.insert(op, v);
     }
-    pub(super) fn task_actions(
-        &mut self,
-        ui: &mut Ui,
-        d: &Value,
-        t: &Value,
-        send: &mut Option<Action>,
-    ) {
-        let h = &d["hub"];
-        let hub = t["id"].is_string();
-        let auto = crate::identity::auto_id(t);
-        let id = t["id"].as_str().unwrap_or(&auto);
-        let agent = text(&t[if hub { "driver_agent" } else { "agent" }]);
-        let sid = text(&t[if hub { "session_ref" } else { "session" }]);
-        let flag = text(&d["local"]["flags"][id]);
-        let pause = &d["local"]["pauses"][id];
-        let status = if flag.is_empty() {
-            text(&t["status"])
-        } else {
-            flag
-        };
-        ui.horizontal_wrapped(|ui|{
-            if !pause.is_null(){
-                ui.colored_label(AMBER,format!("接续 {}    {}",text(&pause["resume"]),text(&pause["note"])));
-                if ui.button("恢复任务").clicked(){*send=Some(("pause",json!({"id":id,"clear":true,"at":pause["at"],"keep":!text(&pause["note"]).is_empty(),"note":pause["note"]})))}
-            }else{
-                if status!="done"{self.dispatch(ui,t,agent,h)}
-                if hub && ui.button("编辑").clicked(){self.edit(edit_task(t,h))}
-                if status!="done" && ui.button("暂存").clicked(){self.edit(Form::new("暂存并安排接续","pause",
-                    json!({"id":id,"title":t["title"],"agent":agent,"session":sid}),vec![Line("resume","接续日 YYYY-MM-DD，可留空"),Body("note","接续说明")]))}
-                if ui.button("写笔记").clicked(){self.edit(note(&Value::Null,if agent.is_empty(){"本机"}else{agent},sid,id))}
-                if ui.button("交接草稿").clicked(){let draft=snippet(t);self.edit(Form::new("交接前核对公开范围","handoff-copy",json!({"text":draft,"original":draft,"source":id}),vec![Body("text","只复制选定正文，不发送或授予权限")]))}
-                if hub && ui.button("授权移交").clicked(){
-                    self.tools.results.remove("mcp-access");
-                    *send=Some(("mcp-access",json!({"id":id,"action":"query"})))
-                }
-                if hub && !agent.is_empty()&&ui.button("释放执行端").clicked(){
-                    self.confirm=Some((format!("解除 {agent} 的执行权限，保留工作记录"),("release",json!({"id":id}))))
-                }
-            }
-        });
-        if pause.is_null() {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(MUTED, if hub { "进度" } else { "本地标记" });
-                let mut choices = states();
-                if !hub {
-                    choices.push(("hidden".into(), "隐藏".into()));
-                    if !flag.is_empty() {
-                        choices.push(("".into(), "跟随原端".into()))
-                    }
-                }
-                for (next, caption) in choices {
-                    if next == status {
-                        continue;
-                    }
-                    if ui
-                        .small_button(if hub && next == "done" {
-                            "验收完成"
-                        } else {
-                            &caption
-                        })
-                        .clicked()
-                    {
-                        let a = if hub {
-                            ("move", json!({"id":id,"status":next}))
-                        } else {
-                            ("classify", json!({"id":id,"expected":flag,"state":next}))
-                        };
-                        self.confirm = Some((format!("{} · {}", caption, text(&t["title"])), a));
-                    }
-                }
-            });
-        }
-        if hub {
-            if self.tools.current_task == id {
-                if let Some(access) = self.tools.results.get("mcp-access") {
-                    ui.colored_label(
-                        GREEN,
-                        format!(
-                            "当前授权   {}   {}",
-                            text(&access["agent"]),
-                            if access["claim"] == true {
-                                "可认领"
-                            } else {
-                                "只读或尚未授权"
-                            }
-                        ),
-                    );
-                    ui.horizontal_wrapped(|ui|{
-                        for a in items(&h["agents"]).iter().filter(|a|trellis_local::supports_mcp(text(&a["id"]))){
-                            ui.menu_button(text(&a["name"]),|ui|{
-                                for (op,name) in [("read","只读"),("claim","允许认领")]{
-                                    if ui.button(name).clicked(){
-                                        self.confirm=Some((format!("{name} · {} · {}",text(&a["name"]),text(&t["title"])),("mcp-access",json!({"action":op,"id":id,"agent":a["id"],"version":access["version"]}))));
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        }
-                        if access["agent"].is_string()&&ui.button("撤销授权").clicked(){self.confirm=Some(("撤销该任务的待接手授权".into(),("mcp-access",json!({"id":id,"agent":access["agent"],"action":"revoke","version":access["version"]}))))}
-                    });
-                }
-            }
-            ui.collapsing("依赖、关联会话与回报", |ui| {
-                for dep in items(&h["task_dependencies"])
-                    .iter()
-                    .filter(|x| x["task_id"] == id)
-                {
-                    if let Some(other) = items(&h["tasks"])
-                        .iter()
-                        .find(|x| x["id"] == dep["depends_on_task_id"])
-                    {
-                        ui.label(format!(
-                            "前置  {}  ·  {}",
-                            text(&other["title"]),
-                            label(text(&other["status"]))
-                        ));
-                    }
-                }
-                for l in items(&d["local"]["links"])
-                    .iter()
-                    .filter(|l| l["task"] == id)
-                {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{}   {}", text(&l["agent"]), text(&l["session"])));
-                        if ui.button("解除关联").clicked() {
-                            self.confirm =
-                                Some(("解除会话关联，不删除原始内容".into(), ("unlink", l.clone())))
-                        }
-                    });
-                }
-                for e in items(&h["task_events"])
-                    .iter()
-                    .filter(|e| e["subject"] == id)
-                {
-                    describe(ui, e);
-                }
-            });
-        }
-    }
     pub(super) fn document_actions(
         &mut self,
         ui: &mut Ui,
@@ -725,9 +581,6 @@ impl Screen {
                 )],
             ))
         }
-        if ui.button("查看请求与上下文").clicked() {
-            *send = Some(("handoff-context", json!({"agent":agent,"session":id})))
-        }
     }
     pub(super) fn toolbar(&mut self, ui: &mut Ui, d: &Value, send: &mut Option<Action>) {
         let h = &d["hub"];
@@ -748,15 +601,11 @@ impl Screen {
                                 ui.selectable_value(&mut self.tools.project, id, n);
                             }
                         });
-                    for (k, n) in [
-                        ("", "全部"),
-                        ("todo", "待办"),
-                        ("doing", "执行中"),
-                        ("review", "待验收"),
-                        ("done", "已完成"),
-                        ("hidden", "已隐藏"),
-                        ("paused", "暂存"),
-                    ] {
+                    for (k, n) in [("", "全部")]
+                        .into_iter()
+                        .chain(TASK_STATES.iter().copied())
+                        .chain([("hidden", "已隐藏"), ("paused", "暂存")])
+                    {
                         ui.selectable_value(&mut self.tools.status, k.into(), n);
                     }
                     if ui.button("新建项目").clicked() {
