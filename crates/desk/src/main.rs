@@ -18,6 +18,7 @@ mod gemini;
 mod handoff;
 mod history;
 mod identity;
+mod inbox;
 mod jobs;
 mod local;
 mod manager;
@@ -69,6 +70,7 @@ struct App {
     demo: bool,
     review: Mutex<review::View>,
     capabilities: Mutex<()>,
+    prompts: std::sync::OnceLock<window::PromptSender>,
 }
 
 impl App {
@@ -229,11 +231,13 @@ impl App {
             "edit-task" if valid_id => self.hub_request(&format!("tasks/{id}"), Some(&p)),
             "mcp-access" if valid_id => {
                 let route = format!("tasks/{id}/access");
-                let access = self.hub_request(&route, Some(&p))?;
+                let mut access = self.hub_request(&route, Some(&p))?;
                 #[cfg(any(windows, target_os = "macos"))]
                 if !self.demo && p["action"] == "claim" {
                     // Access was committed. A cancelled launch never undoes it.
-                    wake::after_grant(self, &route, &access);
+                    if let Some(message) = wake::after_grant(self, &route, &access) {
+                        access["message"] = json!(message);
+                    }
                 }
                 Ok(access)
             }
@@ -418,6 +422,7 @@ async fn run() -> Result<()> {
         demo,
         review: Mutex::new(review::View::default()),
         capabilities: Mutex::default(),
+        prompts: Default::default(),
     });
     diagnostics::event("connecting_hub");
     start_hub(&app, port, &root)?;

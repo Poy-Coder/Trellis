@@ -268,6 +268,7 @@ mod tests {
             turns: Default::default(),
             review: Default::default(),
             capabilities: Default::default(),
+            prompts: Default::default(),
         };
         let scan = || {
             crate::sources::scan(

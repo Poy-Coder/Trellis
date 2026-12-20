@@ -6,6 +6,40 @@ use std::sync::Mutex;
 
 static DELIVERING: Mutex<()> = Mutex::new(());
 
+/// Only display data crosses to the window. The worker retains the destination,
+/// the selected program and the final authorization check.
+pub(crate) struct Prompt {
+    pub agent: String,
+    pub title: String,
+    pub note: &'static str,
+    pub action: String,
+    pub path: Option<String>,
+}
+
+impl Prompt {
+    pub(crate) fn open(agent: &str, client: &str, grant: bool) -> Self {
+        Self {
+            agent: agent.into(),
+            title: if grant {
+                "已允许认领任务"
+            } else {
+                "工单已保存"
+            }
+            .into(),
+            note: if grant {
+                "打开后仍需在客户端认领任务。"
+            } else {
+                "打开后不会自动发送消息或认领任务。"
+            },
+            action: format!("打开 {client}"),
+            path: None,
+        }
+    }
+    fn ask(self, app: &App) -> bool {
+        app.prompts.get().is_some_and(|ui| ui.ask(self))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Client {
     Codex,
@@ -42,14 +76,6 @@ impl Client {
             Self::DoubaoWork => "豆包工作",
         }
     }
-    fn question(self, grant: bool) -> String {
-        let saved = if grant {
-            "已允许该客户端认领任务。"
-        } else {
-            "工单已保存在本机。"
-        };
-        format!("未检测到可用的 {} 窗口，是否现在唤醒？\n\n{saved}选择「否」可稍后打开。唤醒不会自动发送消息或认领任务。",self.name())
-    }
 }
 
 #[cfg(windows)]
@@ -57,17 +83,14 @@ mod platform {
     use super::*;
     use std::path::{Path, PathBuf};
     use windows::{
-        core::{w, BOOL, HSTRING, PCWSTR, PWSTR},
+        core::{w, BOOL, PCWSTR, PWSTR},
         Win32::{
             Foundation::{CloseHandle, HWND, LPARAM},
             System::Threading::{
                 OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
                 PROCESS_QUERY_LIMITED_INFORMATION,
             },
-            UI::WindowsAndMessaging::{
-                EnumWindows, GetWindowThreadProcessId, IsWindowVisible, MessageBoxW, IDYES,
-                MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO,
-            },
+            UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible},
         },
     };
     impl Client {
@@ -180,7 +203,13 @@ mod platform {
     // Only the native picker can establish this binding. It is not restored
     // from imported workspaces, feeds, web requests or untrusted Hub data.
     fn choose() -> Option<PathBuf> {
-        trellis_windows_shell::pick(Some(crate::window::owner()?),"选择已安装的 Agent 主程序 (.exe)",false).ok().flatten()
+        trellis_windows_shell::pick(
+            Some(crate::window::owner()?),
+            "选择已安装的 Agent 主程序 (.exe)",
+            false,
+        )
+        .ok()
+        .flatten()
     }
     pub(super) fn local_exe(path: &Path) -> bool {
         use std::path::{Component, Prefix};
@@ -195,7 +224,7 @@ mod platform {
                 })
             })
     }
-    pub(super) fn other(agent: &str, valid: impl FnOnce() -> bool) -> Value {
+    pub(super) fn other(app: &App, agent: &str, valid: impl FnOnce() -> bool) -> Value {
         use std::{collections::HashMap, sync::LazyLock};
         static PROGRAMS: LazyLock<Mutex<HashMap<String, PathBuf>>> =
             LazyLock::new(Default::default);
@@ -203,7 +232,7 @@ mod platform {
             "claude-code" => "Claude Code",
             "gemini-cli" => "Gemini CLI",
             "opencode" => "OpenCode",
-            id if trellis_local::custom_mcp(id) => id,
+            id if trellis_local::custom_mcp(id) => "客户端",
             _ => return manual("请手动打开客户端"),
         };
         let existing = PROGRAMS
@@ -218,10 +247,14 @@ mod platform {
             }
             program
         } else {
-            let question = format!(
-                "尚未绑定 {label} 的本机程序。要选择程序并唤醒吗？\n\n本次运行期间记住选择。若已在终端使用，可选「否」。"
-            );
-            if !dialog(&question, true) {
+            let choose_program = Prompt {
+                agent: agent.into(),
+                title: format!("选择{label}的启动程序"),
+                note: "仅在本次运行期间记住选择。",
+                action: "选择程序".into(),
+                path: None,
+            };
+            if !choose_program.ask(app) {
                 return manual("未唤醒");
             }
             let Some(path) = choose() else {
@@ -232,13 +265,14 @@ mod platform {
         if !local_exe(&path) || !path.is_file() {
             return manual("仅支持本机安装的 .exe 主程序");
         }
-        if !dialog(
-            &format!(
-                "确认唤醒 {label}？\n\n{}\n\n只启动此程序，不传递命令、工作目录或工单内容。",
-                path.display()
-            ),
-            true,
-        ) {
+        let launch = Prompt {
+            agent: agent.into(),
+            title: format!("打开{label}？"),
+            note: "只启动所选程序，不传入命令、目录或工单内容。",
+            action: "打开程序".into(),
+            path: Some(path.display().to_string()),
+        };
+        if !launch.ask(app) {
             return manual("未唤醒");
         }
         if !valid() {
@@ -258,30 +292,12 @@ mod platform {
         PROGRAMS.lock().unwrap().insert(agent.into(), path);
         json!({"mode":"activated"})
     }
-    pub(super) fn dialog(message: &str, question: bool) -> bool {
-        let Some(hwnd) = crate::window::owner() else {
-            return false;
-        };
-        let style = if question {
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION
-        } else {
-            MB_OK | MB_ICONWARNING
-        };
-        unsafe {
-            MessageBoxW(
-                Some(hwnd),
-                &HSTRING::from(message),
-                w!("Trellis · 派单"),
-                style,
-            ) == IDYES
-        }
-    }
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
-    pub(super) fn other(_agent: &str, _valid: impl FnOnce() -> bool) -> Value {
+    pub(super) fn other(_app: &App, _agent: &str, _valid: impl FnOnce() -> bool) -> Value {
         manual("请在目标客户端手动接手")
     }
     impl Client {
@@ -315,9 +331,6 @@ mod platform {
                 .iter()
                 .any(|name| navigate::activate_mac(name) == "activated")
         }
-    }
-    pub(super) fn dialog(text: &str, question: bool) -> bool {
-        crate::window::wake_dialog(text, question)
     }
 }
 
@@ -375,15 +388,15 @@ pub(crate) fn order(app: &App, ticket: &Value, sid: Option<&str>) -> Value {
         .is_ok_and(|fresh| same_pending(order, &fresh["order"]))
     };
     let Some(client) = Client::resolve(agent, sid) else {
-        return platform::other(agent, valid);
+        return platform::other(app, agent, valid);
     };
     let choice = decide(
         client.running(),
-        || platform::dialog(&client.question(false), true),
+        || Prompt::open(agent, client.name(), false).ask(app),
         valid,
     );
     match choice {
-        Choice::Declined => return manual("未唤醒，工单已保留"),
+        Choice::Declined => return manual("工单已保存"),
         Choice::Changed => {
             return json!({"mode":"changed","message":"工单已变化或无法核实，请刷新后核对"})
         }
@@ -409,41 +422,34 @@ pub(crate) fn order(app: &App, ticket: &Value, sid: Option<&str>) -> Value {
     }
 }
 
-pub(crate) fn after_grant(app: &App, route: &str, access: &Value) {
+pub(crate) fn after_grant(app: &App, route: &str, access: &Value) -> Option<String> {
     if app.demo || access["claim"] != true || access["done"] != false {
-        return;
+        return None;
     }
     let agent = access["agent"].as_str().unwrap_or_default();
-    let Ok(_guard) = DELIVERING.try_lock() else {
-        return;
-    };
+    let _guard = DELIVERING.try_lock().ok()?;
     let valid = || {
         app.hub_request(route, Some(&json!({"action":"query"})))
             .is_ok_and(|v| v == *access)
     };
     let Some(client) = Client::resolve(agent, None) else {
-        let result = platform::other(agent, valid);
-        if let Some(msg) = result["message"]
+        let result = platform::other(app, agent, valid);
+        return result["message"]
             .as_str()
             .filter(|m| !matches!(*m, "未唤醒" | "客户端已打开" | "未选择启动程序"))
-        {
-            platform::dialog(msg, false);
-        }
-        return;
+            .map(str::to_owned);
     };
     let choice = decide(
         client.running(),
-        || platform::dialog(&client.question(true), true),
+        || Prompt::open(agent, client.name(), true).ask(app),
         valid,
     );
     match choice {
-        Choice::Changed => {
-            platform::dialog("任务或授权已变化，未唤醒。请刷新后核对。", false);
-        }
+        Choice::Changed => Some("任务或授权已变化，请刷新后核对。".into()),
         Choice::Wake if !client.running() && !client.launch() => {
-            platform::dialog("授权已保存，但未能启动客户端，请手动打开。", false);
+            Some("授权已保存，请手动打开客户端。".into())
         }
-        _ => {}
+        _ => None,
     }
 }
 

@@ -37,24 +37,24 @@ fn lane(t: &Task<'_>) -> usize {
         .unwrap_or(0)
 }
 
-fn fill_for(state: &str) -> Color32 {
+fn fill_for(ui: &Ui, state: &str) -> Color32 {
     match state {
-        "doing" => PURPLE,
+        "doing" => colors(ui).accent,
         "done" => rgb(0x1eb88b),
         "review" => rgb(0xe2a133),
-        "blocked" => RED,
-        _ => SOFT,
+        "blocked" => colors(ui).danger,
+        _ => colors(ui).soft,
     }
 }
 
 fn meter(ui: &Ui, area: Rect, task: &Task<'_>) {
     let Some(value) = task.progress() else { return };
     let bar = Rect::from_min_size(
-        area.left_center() - vec2(0., 3.),
-        vec2((area.width() - 40.).max(0.), 6.),
+        area.left_center() - vec2(0., 2.),
+        vec2((area.width() - 40.).max(0.), 4.),
     );
-    let color = fill_for(task.state());
-    ui.painter().rect_filled(bar, 4, rgb(0xeff0f5));
+    let color = fill_for(ui, task.state());
+    ui.painter().rect_filled(bar, 4, colors(ui).inset);
     if value > 0 {
         ui.painter().rect_filled(
             Rect::from_min_max(
@@ -70,7 +70,7 @@ fn meter(ui: &Ui, area: Rect, task: &Task<'_>) {
         area.right_center(),
         &format!("{value}%"),
         regular(12.),
-        tint(task.state()).0,
+        tint(ui, task.state()).0,
     );
 }
 
@@ -92,12 +92,12 @@ fn paragraph(
     ui.painter().layout_job(job)
 }
 
-fn priority(t: &Task<'_>) -> Option<(&'static str, Color32, Color32)> {
+fn priority(ui: &Ui, t: &Task<'_>) -> Option<(&'static str, Color32, Color32)> {
     match text(&t.raw["priority"]) {
-        "urgent" => Some(("紧急", RED, tint("blocked").1)),
-        "high" => Some(("高优先级", AMBER, tint("review").1)),
-        "medium" => Some(("中优先级", MUTED, BG)),
-        "low" => Some(("低优先级", MUTED, BG)),
+        "urgent" => Some(("紧急", colors(ui).danger, tint(ui, "blocked").1)),
+        "high" => Some(("高优先级", colors(ui).warn, tint(ui, "review").1)),
+        "medium" => Some(("中优先级", colors(ui).muted, colors(ui).canvas)),
+        "low" => Some(("低优先级", colors(ui).muted, colors(ui).canvas)),
         _ => None,
     }
 }
@@ -113,13 +113,9 @@ impl Screen {
         let h = &d["hub"];
         let mut agents = options(&h["agents"], "name");
         agents.extend(options(&d["feeds"], "name"));
-        let mut states = names(TASK_STATES);
-        states.extend(names(&[
-            ("blocked", "已阻塞"),
-            ("paused", "已暂存"),
-            ("hidden", "已隐藏"),
-            ("unsure", "待确认"),
-        ]));
+        let states = filter_states()
+            .map(|state| (state.into(), label(state).into()))
+            .collect::<Options>();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 12.;
             ui.spacing_mut().interact_size.y = 35.;
@@ -127,51 +123,38 @@ impl Screen {
                 ui,
                 "全部项目",
                 152.,
-                &mut self.tools.project,
+                &mut self.route.board.project,
                 &options(&h["projects"], "name"),
             );
-            changed |= filter(ui, "全部 Agent", 140., &mut self.tools.task_agent, &agents);
-            changed |= filter(ui, "全部状态", 115., &mut self.tools.status, &states);
+            changed |= filter(
+                ui,
+                "全部 Agent",
+                140.,
+                &mut self.route.board.task_agent,
+                &agents,
+            );
+            if filter(ui, "全部状态", 115., &mut self.route.board.status, &states) {
+                self.route.show_status();
+                changed = true;
+            }
             if !items(&d["extracted"]).is_empty() {
                 changed |= filter(
                     ui,
                     "全部来源",
                     115.,
-                    &mut self.tools.origin,
+                    &mut self.route.board.origin,
                     &names(&[("hub", "中枢任务"), ("local", "会话任务")]),
                 );
             }
             if changed {
-                self.limit = 0;
+                self.filter_changed();
             }
             let add = ui.allocate_space(vec2(105., 35.)).1;
-            let res = hit(ui, add, "new-project", "新建项目");
-            ui.painter().rect(
-                add,
-                8,
-                WHITE,
-                Stroke::new(1., if res.hovered() { PURPLE } else { BORDER }),
-                StrokeKind::Inside,
-            );
-            icon(
-                ui,
-                add.left_center() + vec2(21., 0.),
-                Glyph::Folder,
-                16.,
-                BODY,
-            );
-            at(
-                ui,
-                add.left_center() + vec2(36., 0.),
-                "新建项目",
-                regular(13.5),
-                BODY,
-            );
-            if res.clicked() {
+            if secondary(ui, add, "new-project", "新建项目", Glyph::Folder) {
                 self.new_project();
             }
         });
-        ui.add_space(7.);
+        ui.add_space(2.);
     }
 
     pub(in crate::window) fn tasks(
@@ -183,36 +166,45 @@ impl Screen {
         send: &mut Option<Action>,
     ) {
         let h = &d["hub"];
-        let mut all = items(&h["tasks"])
-            .iter()
-            .chain(items(&d["extracted"]))
-            .map(|raw| Task::read(d, raw));
-        if !self.task_focus.is_empty() {
+        if !self.route.task_focus.is_empty() {
             fits();
             if self.leave_detail(ui) {
                 return;
             }
-            if let Some(task) = all.find(|t| t.id == self.task_focus) {
+            let focused = self.route.tasks(d, q).next();
+            if let Some(task) = focused {
                 self.task_detail(ui, d, &task, send);
             } else {
                 ui.label("任务已不可用");
             }
             return;
         }
-        let global = self.page == 0;
-        if !global && self.tools.project.is_empty() {
+        let global = self.route.page == 0;
+        if !global && self.route.board.project.is_empty() {
             relation_hints(ui, d, q, "follow");
         }
-        let unrestricted = Tools::default();
-        let filters = if global { &unrestricted } else { &self.tools };
-        let as_list = global || self.list_mode || !self.tools.status.is_empty();
+        let as_list = global || self.route.list_mode;
         let mut counts = [0_usize; 4];
         let mut visible = Vec::new();
         let mut limit = 0;
-        // A long stream from one client must not crowd all the other lanes
-        // off the first page. Only keep a page per lane, then interleave.
+        // Preserve manual order in the Hub and show the most recent work from
+        // clients before older imports, even across the first page boundary.
+        let mut rows: Vec<_> = self.route.tasks(d, q).collect();
+        rows.sort_by_cached_key(|t| {
+            (
+                t.state() != "blocked",
+                matches!(t.state(), "paused" | "unsure"),
+                !t.hub,
+                std::cmp::Reverse(if t.hub {
+                    0
+                } else {
+                    stamp(&t.raw["updated_at"])
+                }),
+            )
+        });
+        let pending = rows.iter().any(|t| t.status == "unsure");
         let mut lanes: [Vec<Task<'_>>; 4] = Default::default();
-        for t in all.filter(|t| t.matches(filters, q, h)) {
+        for t in rows {
             let current = lane(&t);
             counts[current] += 1;
             let include = fits();
@@ -237,10 +229,8 @@ impl Screen {
             }
             return;
         }
-        let mut lanes = lanes.map(|mut tasks| {
-            tasks.sort_by_key(|t| t.state() != "blocked");
-            tasks.into_iter()
-        });
+        // Interleave to keep every nonempty lane visible on the first page.
+        let mut lanes = lanes.map(Vec::into_iter);
         while visible.len() < limit {
             let previous = visible.len();
             for tasks in &mut lanes {
@@ -255,8 +245,7 @@ impl Screen {
                 break;
             }
         }
-        // All four lanes stay usable in a compact window. With an explicitly
-        // expanded sidebar the board can scroll without shrinking card titles.
+        // Keep titles legible when the window cannot fit four lanes.
         egui::ScrollArea::horizontal()
             .id_salt("lanes")
             .auto_shrink([false, true])
@@ -266,25 +255,42 @@ impl Screen {
                 ui.columns(TASK_STATES.len(), |columns| {
                     for (i, ui) in columns.iter_mut().enumerate() {
                         let (state, name) = TASK_STATES[i];
-                        let color = tint(state).0;
+                        let name = if i == 0 && pending {
+                            "待办与待确认"
+                        } else {
+                            name
+                        };
+                        let c = colors(ui);
+                        let (color, background) = tint(ui, state);
                         let head = ui.allocate_space(vec2(ui.available_width(), 40.)).1;
-                        ui.painter()
-                            .circle_filled(head.left_center() + vec2(8., 0.), 4.5, color);
-                        at(
+                        let mark = head.left_center() + vec2(14., 0.);
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(mark, vec2(26., 26.)),
+                            8,
+                            background,
+                        );
+                        icon(
                             ui,
-                            head.left_center() + vec2(22., 0.),
-                            name,
-                            weight(15.),
+                            mark,
+                            [Glyph::Tray, Glyph::Clock, Glyph::Tasks, Glyph::Check][i],
+                            16.,
                             color,
                         );
-                        badge(
+                        at(
                             ui,
-                            head.left_center() + vec2(50. + 15. * name.chars().count() as f32, 0.),
-                            &counts[i].to_string(),
-                            MUTED,
-                            rgb(0xebedf4),
+                            head.left_center() + vec2(36., 0.),
+                            name,
+                            weight(15.),
+                            c.ink,
                         );
-                        ui.spacing_mut().item_spacing.y = 14.;
+                        at(
+                            ui,
+                            head.left_center() + vec2(46. + 15. * name.chars().count() as f32, 0.),
+                            &counts[i].to_string(),
+                            regular(13.),
+                            c.muted,
+                        );
+                        ui.spacing_mut().item_spacing.y = 12.;
                         for t in visible.iter().filter(|t| lane(t) == i) {
                             self.task_tile(ui, h, t, send);
                         }
@@ -293,6 +299,8 @@ impl Screen {
                             head.min,
                             pos2(head.right(), min.max(ui.min_rect().bottom())),
                         );
+                        #[cfg(test)]
+                        crate::window::interactions::track(ui, &("lane", state), target);
                         let drop = ui.interact(
                             target,
                             ui.scope_id().with(("lane", i)),
@@ -303,7 +311,7 @@ impl Screen {
                                 ui.painter().rect_stroke(
                                     target.expand(3.),
                                     10,
-                                    Stroke::new(1.5, PURPLE),
+                                    Stroke::new(1.5, colors(ui).accent),
                                     StrokeKind::Inside,
                                 );
                             }
@@ -325,28 +333,26 @@ impl Screen {
     fn task_tile(&mut self, ui: &mut Ui, h: &Value, t: &Task<'_>, send: &mut Option<Action>) {
         let id = t.id.as_ref();
         let width = ui.available_width();
-        let pad = if width >= 232. { 18. } else { 13. };
+        let pad = if width >= 225. { 17. } else { 13. };
         let w = width - 2. * pad;
-        let heading = paragraph(ui, w, t.title(), weight(15.), INK);
-        let note = t.note();
-        let hint = if t.state() == "blocked" { RED } else { BODY };
-        let sub = paragraph(ui, w, note, regular(13.), hint);
-        let labels = items(&t.raw["labels"]);
+        let c = colors(ui);
         let project = t.project(h);
-        let info = priority(t).is_some() || !project.is_empty();
-        let mut height = 57. + heading.size().y + 102.;
-        if info {
-            height += 32.;
-        }
-        if !labels.is_empty() {
-            height += 33.;
-        }
-        if !note.is_empty() && note != project {
-            height += sub.size().y + 12.;
-        }
-        if t.progress().is_some() {
-            height += 23.;
-        }
+        let heading = paragraph(ui, w, t.title(), weight(15.5), c.ink);
+        let state = t.state();
+        let note = t.note();
+        let hint = if state == "blocked" {
+            c.danger
+        } else {
+            c.muted
+        };
+        let sub = (!note.is_empty() && note != project)
+            .then(|| paragraph(ui, w, note, regular(13.), hint));
+        let progress = matches!(t.progress(), Some(1..=99));
+        let height = 47.
+            + heading.size().y
+            + sub.as_ref().map_or(0., |g| g.size().y + 8.)
+            + if progress { 29. } else { 0. }
+            + 58.;
         let r = ui.allocate_space(vec2(width, height.ceil())).1;
         if !ui.is_rect_visible(r.expand(2.)) {
             return;
@@ -354,16 +360,15 @@ impl Screen {
         let p = ui.painter();
         let x = r.left() + pad;
         let end = r.right() - pad;
-        let head_y = r.top() + 32.;
-        let body = Rect::from_min_max(
-            pos2(r.left(), r.top() + 50.),
-            r.right_bottom() - vec2(0., 48.),
-        );
+        let head_y = r.top() + 24.;
+        let body = Rect::from_min_max(r.min + vec2(3., 40.), r.max - vec2(3., 40.));
         let detail = hit(ui, body, ("task", id), t.title());
-        surface(ui, r, 12, detail.hovered());
+        surface(ui, r, 14, detail.hovered());
         let active = t.pause.is_null();
         let grip = Rect::from_center_size(pos2(x + 6., head_y), vec2(22., 30.));
         if active {
+            #[cfg(test)]
+            crate::window::interactions::track(ui, &("drag", id), grip);
             let drag = ui
                 .interact(grip, ui.scope_id().with(("drag", id)), egui::Sense::drag())
                 .on_hover_cursor(egui::CursorIcon::Grab);
@@ -372,7 +377,11 @@ impl Screen {
                 grip.center(),
                 Glyph::Grip,
                 15.,
-                if drag.hovered() { PURPLE } else { SOFT },
+                if drag.hovered() {
+                    colors(ui).accent
+                } else {
+                    colors(ui).soft
+                },
             );
             if drag.drag_started() {
                 drag.dnd_set_drag_payload(DragTask {
@@ -387,112 +396,122 @@ impl Screen {
                         .ctx()
                         .layer_painter(egui::LayerId::new(egui::Order::Tooltip, drag.id));
                     let halo = Rect::from_center_size(point - vec2(0., 26.), vec2(166., 36.));
-                    overlay.rect(halo, 8, WHITE, Stroke::new(1., PURPLE), StrokeKind::Inside);
+                    overlay.rect(
+                        halo,
+                        8,
+                        colors(ui).surface,
+                        Stroke::new(1., colors(ui).accent),
+                        StrokeKind::Inside,
+                    );
                     let short: String = t.title().chars().take(10).collect();
                     overlay.text(
                         halo.center(),
                         Align2::CENTER_CENTER,
                         short,
                         weight(13.),
-                        INK,
+                        colors(ui).ink,
                     );
                 }
             }
         } else {
-            icon(ui, grip.center(), Glyph::Pause, 14., MUTED);
+            icon(ui, grip.center(), Glyph::Pause, 14., colors(ui).muted);
         }
-        let state = t.state();
-        let caption = if state.is_empty() {
-            "待确认"
-        } else {
-            label(state)
-        };
-        let status_box = Rect::from_center_size(pos2(x + 63., head_y), vec2(86., 30.));
-        status_mark(ui, status_box.center(), caption, state, active);
+        let menu = Rect::from_center_size(pos2(end - 7., head_y), vec2(28., 28.));
+        let exceptional = !matches!(state, "todo" | "doing" | "review" | "done");
         if active {
-            let response = hit(ui, status_box, ("status", id), "更新状态");
-            egui::Popup::menu(&response).show(|ui| self.status_choices(ui, t));
+            let res = arrow(ui, menu, ("status", id), "更新状态", Glyph::More);
+            egui::Popup::menu(&res).show(|ui| self.status_choices(ui, t));
         }
-        let mut y = r.top() + 59.;
-        if info {
-            let mut start = x;
-            if let Some((caption, color, bg)) = priority(t) {
-                badge(ui, pos2(x + 30., y + 10.), caption, color, bg);
-                start += 68.;
-            }
-            let max = end - start;
-            let galley = p.layout_no_wrap(project.into(), regular(11.5), MUTED);
-            if galley.size().x <= max {
-                right(ui, pos2(end, y + 10.), project, regular(11.5), MUTED);
+        let left = x + 22.;
+        let mut last = menu.left() - 5.;
+        if let Some((caption, fg, bg)) =
+            priority(ui, t).filter(|_| matches!(text(&t.raw["priority"]), "urgent" | "high"))
+        {
+            let short = if caption == "紧急" {
+                "紧急"
             } else {
-                line(ui, pos2(start, y + 10.), max, project, regular(11.5), MUTED);
-            }
-            y += 32.;
+                "优先"
+            };
+            badge(ui, pos2(last - 18., head_y), short, fg, bg);
+            last -= 44.;
         }
-        let h0 = heading.size().y;
-        p.galley(pos2(x, y), heading, INK);
-        y += h0 + 12.;
-        if !labels.is_empty() {
-            let mut left = x;
-            for value in labels {
-                let tag = text(value);
-                let width = p.layout_no_wrap(tag.into(), regular(11.5), PURPLE).size().x + 13.;
-                if left + width > end {
-                    break;
-                }
-                badge(
-                    ui,
-                    pos2(left + width * 0.5, y + 10.),
-                    tag,
-                    PURPLE,
-                    rgb(0xf1efff),
-                );
-                left += width + 6.;
-            }
-            y += 33.;
-        }
-        if !note.is_empty() && note != project {
-            let h1 = sub.size().y;
-            p.galley(pos2(x, y), sub, hint);
-            y += h1 + 12.;
-        }
-        if t.progress().is_some() {
-            meter(ui, Rect::from_min_size(pos2(x, y), vec2(w, 14.)), t);
-        }
-        let foot = r.bottom() - 46.;
-        let row = foot - 22.;
-        logo(ui, pos2(x + 9., row), 20., t.agent);
+        let (context, fg) = if exceptional {
+            (label(state), tint(ui, state).0)
+        } else if !project.is_empty() {
+            (project, c.muted)
+        } else if let Some(value) = items(&t.raw["labels"]).first() {
+            (text(value), c.muted)
+        } else {
+            (t.agent_name(h), c.muted)
+        };
         line(
             ui,
-            pos2(x + 26., row),
-            w - 95.,
-            t.agent_name(h),
+            pos2(left, head_y),
+            last - left,
+            context,
             regular(12.),
-            MUTED,
+            fg,
         );
+        let mut y = r.top() + 46.;
+        let title_h = heading.size().y;
+        p.galley(pos2(x, y), heading, c.ink);
+        y += title_h;
+        if let Some(sub) = sub {
+            y += 8.;
+            let h = sub.size().y;
+            p.galley(pos2(x, y), sub, hint);
+            y += h;
+        }
+        if progress {
+            meter(ui, Rect::from_min_size(pos2(x, y + 12.), vec2(w, 14.)), t);
+        }
+        let row = r.bottom() - 25.;
+        let linked = !t.agent.is_empty() && !t.sid.is_empty();
+        let client = Rect::from_min_max(pos2(x - 4., row - 14.), pos2(end - 57., row + 14.));
+        let clickable = linked || active;
+        let hover = clickable && ui.rect_contains_pointer(client);
+        if clickable {
+            let caption = if linked {
+                "打开关联会话"
+            } else {
+                "交接草稿"
+            };
+            let res = hit(ui, client, ("task-context", id), caption);
+            if res.on_hover_text(caption).clicked() {
+                if linked {
+                    self.open_session(t.agent, t.sid, send);
+                } else {
+                    self.handoff(t);
+                }
+            }
+        }
+        logo(ui, pos2(x + 10., row), 21., t.agent);
+        let name = t.agent_name(h);
+        let room = client.right() - (x + 27.) - if linked { 17. } else { 0. };
+        line(
+            ui,
+            pos2(x + 27., row),
+            room,
+            name,
+            regular(12.5),
+            if hover { c.accent } else { c.body },
+        );
+        if linked {
+            let size = p
+                .layout_no_wrap(name.into(), regular(12.5), c.body)
+                .size()
+                .x
+                .min(room);
+            icon(ui, pos2(x + 37. + size, row), Glyph::Link, 13., c.soft);
+        }
         right(
             ui,
             pos2(end, row),
             &ago(&t.raw["updated_at"]),
-            regular(11.5),
-            MUTED,
+            regular(12.),
+            c.muted,
         );
-        rule(ui, pos2(x, foot), pos2(end, foot));
-        let btn = |x: f32, w: f32| Rect::from_center_size(pos2(x, foot + 23.), vec2(w, 29.));
-        if !t.agent.is_empty() && !t.sid.is_empty() {
-            if text_link(
-                ui,
-                btn(x + 33., 77.),
-                ("open-task-session", id),
-                "打开会话",
-                Some(Glyph::Arrow),
-            ) {
-                self.open_session(t.agent, t.sid, send);
-            }
-        } else if active && text_link(ui, btn(x + 26., 66.), ("brief", id), "交接草稿", None) {
-            self.handoff(t);
-        }
-        if text_link(ui, btn(end - 15., 42.), ("details", id), "详情", None) || detail.clicked() {
+        if detail.clicked() {
             self.open_task(id, send);
         }
     }
@@ -513,7 +532,14 @@ impl Screen {
         let y = r.center().y;
         logo(ui, pos2(x - 29., y), 23., t.agent);
         let goal = r.right() - if r.width() > 810. { 380. } else { 220. };
-        line(ui, pos2(x, y - 11.), goal - x, t.title(), weight(14.5), INK);
+        line(
+            ui,
+            pos2(x, y - 11.),
+            goal - x,
+            t.title(),
+            weight(14.5),
+            colors(ui).ink,
+        );
         let subtitle = [t.agent_name(h), t.project(h), t.note()]
             .into_iter()
             .filter(|s| !s.is_empty())
@@ -525,7 +551,7 @@ impl Screen {
             goal - x,
             &subtitle,
             regular(12.5),
-            MUTED,
+            colors(ui).muted,
         );
         if r.width() > 810. {
             meter(
@@ -545,14 +571,14 @@ impl Screen {
             r.right_center() - vec2(46., 0.),
             &ago(&t.raw["updated_at"]),
             regular(12.),
-            MUTED,
+            colors(ui).muted,
         );
         icon(
             ui,
             r.right_center() - vec2(21., 0.),
             Glyph::Right,
             15.,
-            SOFT,
+            colors(ui).soft,
         );
         if res.clicked() {
             self.open_task(&t.id, send);
@@ -562,28 +588,15 @@ impl Screen {
         let h = &d["hub"];
         ui.push_id(&t.id, |ui| {
             card(ui, |ui| {
-                let r = ui.allocate_space(vec2(ui.available_width(), 30.)).1;
-                logo(ui, r.left_center() + vec2(12., 0.), 24., t.agent);
-                line(
-                    ui,
-                    r.left_center() + vec2(35., 0.),
-                    r.width() - 142.,
-                    t.agent_name(h),
-                    weight(14.),
-                    BODY,
-                );
-                pill(
-                    ui,
-                    r.right_center() - vec2(47., 0.),
-                    label(t.state()),
-                    t.state(),
-                );
-                ui.label(strong(t.title(), 20.));
+                record_header(ui, t.agent, t.agent_name(h), t.state());
+                ui.label(strong(ui, t.title(), 21.));
+                let tags: Vec<_> = items(&t.raw["labels"]).iter().map(text).collect();
+                meta(ui, &tags);
                 meta(
                     ui,
                     &[
                         t.project(h),
-                        priority(t).map(|v| v.0).unwrap_or_default(),
+                        priority(ui, t).map(|v| v.0).unwrap_or_default(),
                         &time(stamp(&t.raw["updated_at"])),
                         text(&t.raw["due"]),
                     ],
@@ -596,9 +609,9 @@ impl Screen {
                 }
                 let mut shown = vec![t.title()];
                 for (k, caption, color) in [
-                    ("blocked_reason", "阻塞原因", RED),
-                    ("summary", "摘要", BODY),
-                    ("next_action", "下一步", PURPLE),
+                    ("blocked_reason", "阻塞原因", colors(ui).danger),
+                    ("summary", "摘要", colors(ui).body),
+                    ("next_action", "下一步", colors(ui).accent),
                 ] {
                     let v = text(&t.raw[k]).trim();
                     if v.is_empty()
@@ -608,11 +621,19 @@ impl Screen {
                         continue;
                     }
                     shown.push(v);
-                    ui.label(RichText::new(format!("{caption}    {v}")).color(color));
+                    labeled_text(ui, caption, v, color);
                 }
-                if !t.sid.is_empty() && !t.agent.is_empty() && ui.link("打开关联会话").clicked()
-                {
-                    self.open_session(t.agent, t.sid, send);
+                let snapshot = self.snapshot.clone();
+                for s in sessions::related_sessions(&snapshot, t) {
+                    let agent = text(&s["agent"]);
+                    let title = sessions::session_title(s);
+                    let name = client_name(h, agent);
+                    if ui
+                        .link(format!("打开关联会话 · {name} · {title}"))
+                        .clicked()
+                    {
+                        self.open_session(agent, text(&s["id"]), send);
+                    }
                 }
                 ui.separator();
                 self.task_actions(ui, d, t, send);

@@ -8,20 +8,20 @@ mod board;
 #[path = "native_overview.rs"]
 mod overview;
 #[path = "native_sessions.rs"]
-mod sessions;
+pub(in crate::window) mod sessions;
 
-struct Task<'a> {
-    raw: &'a Value,
-    id: Cow<'a, str>,
+pub(in crate::window) struct Task<'a> {
+    pub(in crate::window) raw: &'a Value,
+    pub(in crate::window) id: Cow<'a, str>,
     hub: bool,
-    agent: &'a str,
-    sid: &'a str,
+    pub(in crate::window) agent: &'a str,
+    pub(in crate::window) sid: &'a str,
     flag: &'a str,
     status: &'a str,
     pause: &'a Value,
 }
 impl<'a> Task<'a> {
-    fn read(d: &'a Value, t: &'a Value) -> Self {
+    pub(in crate::window) fn read(d: &'a Value, t: &'a Value) -> Self {
         let id = t["id"]
             .as_str()
             .map(Cow::Borrowed)
@@ -37,15 +37,13 @@ impl<'a> Task<'a> {
             id,
             flag,
             pause,
-            status: if flag.is_empty() {
-                text(&t["status"])
-            } else {
-                flag
-            },
+            status: crate::local::task_status(t, flag),
         }
     }
-    fn state(&self) -> &str {
-        if !self.pause.is_null() {
+    pub(in crate::window) fn state(&self) -> &'a str {
+        if self.status == "hidden" {
+            "hidden"
+        } else if !self.pause.is_null() {
             "paused"
         } else if self.raw["blocked"] == true && !matches!(self.status, "done" | "hidden") {
             "blocked"
@@ -53,13 +51,13 @@ impl<'a> Task<'a> {
             self.status
         }
     }
-    fn title(&self) -> &str {
+    pub(in crate::window) fn title(&self) -> &str {
         self.raw["title"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("未命名任务")
     }
-    fn note(&self) -> &str {
+    pub(in crate::window) fn note(&self) -> &str {
         let keys = if self.state() == "blocked" {
             ["blocked_reason", "next_action", "summary"]
         } else {
@@ -70,7 +68,7 @@ impl<'a> Task<'a> {
             .find(|s| !s.is_empty() && *s != self.title())
             .unwrap_or_default()
     }
-    fn progress(&self) -> Option<u64> {
+    pub(in crate::window) fn progress(&self) -> Option<u64> {
         self.raw["progress"].as_u64().filter(|v| *v <= 100)
     }
     fn agent_name<'b>(&'b self, h: &'b Value) -> &'b str {
@@ -90,7 +88,7 @@ impl<'a> Task<'a> {
             .map(|p| text(&p["name"]))
             .unwrap_or("")
     }
-    fn matches(&self, filters: &Tools, q: &str, h: &Value) -> bool {
+    fn matches(&self, filters: &TaskFilter, q: &str, h: &Value) -> bool {
         (filters.project.is_empty() || self.raw["project_id"] == filters.project)
             && (filters.task_agent.is_empty() || self.agent == filters.task_agent)
             && match filters.origin.as_str() {
@@ -100,10 +98,9 @@ impl<'a> Task<'a> {
             }
             && match filters.status.as_str() {
                 "" => self.status != "hidden",
-                "paused" | "blocked" => self.state() == filters.status,
-                filter => self.status == filter,
+                filter => self.state() == filter,
             }
-            && match_query(
+            && (match_query(
                 q,
                 &[
                     self.agent,
@@ -113,12 +110,11 @@ impl<'a> Task<'a> {
                     text(&self.raw["blocked_reason"]),
                     text(&self.raw["source"]),
                     text(&self.raw["next_action"]),
-                    label(self.status),
                     label(self.state()),
                 ],
-            )
+            ) || self.hub && match_query(q, &[self.project(h)]))
     }
-    fn rank(&self) -> Option<(u8, std::cmp::Reverse<i64>)> {
+    pub(in crate::window) fn rank(&self) -> Option<(u8, std::cmp::Reverse<i64>)> {
         let priority = match self.state() {
             "blocked" => 0,
             "review" => 1,
@@ -138,7 +134,52 @@ fn move_caption<'a>(task: &Task<'_>, next: &'a str) -> &'a str {
         _ => label(next),
     }
 }
-fn priorities(d: &Value) -> Vec<Task<'_>> {
+fn filter_states() -> impl Iterator<Item = &'static str> {
+    TASK_STATES
+        .iter()
+        .map(|(state, _)| *state)
+        .chain(["blocked", "paused", "unsure", "hidden"])
+}
+
+/// Count exactly the records supplied by the current view. Blocked and paused
+/// work are separate categories, never counted again under the previous state.
+pub(in crate::window) fn state_totals<'a>(
+    tasks: impl Iterator<Item = Task<'a>>,
+) -> Vec<(&'a str, usize)> {
+    let mut counts = std::collections::BTreeMap::new();
+    for t in tasks {
+        *counts.entry(t.state()).or_default() += 1;
+    }
+    let mut totals: Vec<_> = counts.into_iter().collect();
+    totals.sort_by_key(|(state, _)| {
+        filter_states()
+            .position(|s| s == *state)
+            .unwrap_or(usize::MAX)
+    });
+    totals
+}
+
+pub(in crate::window) fn project_totals<'a>(
+    d: &'a Value,
+    project: &Value,
+) -> Vec<(&'a str, usize)> {
+    state_totals(
+        items(&d["hub"]["tasks"])
+            .iter()
+            .filter(|raw| raw["project_id"] == *project)
+            .map(|raw| Task::read(d, raw))
+            .filter(|task| task.state() != "hidden"),
+    )
+}
+
+pub(in crate::window) fn task_rows(d: &Value) -> impl Iterator<Item = Task<'_>> {
+    items(&d["hub"]["tasks"])
+        .iter()
+        .chain(items(&d["extracted"]))
+        .map(|t| Task::read(d, t))
+}
+
+pub(in crate::window) fn priorities(d: &Value) -> Vec<Task<'_>> {
     let mut tasks: Vec<_> = items(&d["hub"]["tasks"])
         .iter()
         .filter_map(|t| {
@@ -150,7 +191,55 @@ fn priorities(d: &Value) -> Vec<Task<'_>> {
     tasks.into_iter().map(|(_, t)| t).collect()
 }
 
+impl Route {
+    /// Search, board counters and scoped assistant reads share this predicate.
+    pub(in crate::window) fn tasks<'a, 'b>(
+        &'b self,
+        d: &'a Value,
+        q: &'b str,
+    ) -> impl Iterator<Item = Task<'a>> + 'b
+    where
+        'a: 'b,
+    {
+        let global = TaskFilter::default();
+        task_rows(d).filter(move |t| {
+            if !self.task_focus.is_empty() {
+                return t.id == self.task_focus;
+            }
+            t.matches(
+                if self.page == 0 { &global } else { &self.board },
+                q,
+                &d["hub"],
+            )
+        })
+    }
+    fn show_status(&mut self) {
+        self.list_mode = !self.board.status.is_empty();
+    }
+}
+
 impl Screen {
+    pub(in crate::window) fn project_tasks(&mut self, project: &str, send: &mut Option<Action>) {
+        self.filter_tasks("", false, send);
+        self.route.board.project = project.to_owned();
+    }
+    pub(in crate::window) fn filter_tasks(
+        &mut self,
+        state: &str,
+        keep_scope: bool,
+        send: &mut Option<Action>,
+    ) {
+        if !keep_scope {
+            self.visit(1, send);
+            self.route.board = TaskFilter::default();
+        } else {
+            self.clear_details();
+            self.route.limit = 0;
+        }
+        self.route.board.status = state.to_owned();
+        self.route.show_status();
+    }
+
     fn handoff(&mut self, task: &Task<'_>) {
         let draft = snippet(task.raw);
         self.edit(Form::new(
@@ -211,7 +300,7 @@ impl Screen {
         let id = task.id.as_ref();
         ui.horizontal_wrapped(|ui|{
             if !pause.is_null() {
-                ui.colored_label(AMBER,format!("接续 {}    {}",text(&pause["resume"]),text(&pause["note"])));
+                ui.colored_label(colors(ui).warn,format!("接续 {}    {}",text(&pause["resume"]),text(&pause["note"])));
                 if ui.button("恢复任务").clicked(){
                     *send=Some(("pause",json!({"id":id,"clear":true,"at":pause["at"],"keep":!text(&pause["note"]).is_empty(),"note":pause["note"]})));
                 }
@@ -242,7 +331,7 @@ impl Screen {
             if self.tools.current_task == id {
                 if let Some(access) = self.tools.results.get("mcp-access") {
                     ui.colored_label(
-                        GREEN,
+                        colors(ui).success,
                         format!(
                             "当前授权   {}   {}",
                             text(&access["agent"]),
@@ -335,11 +424,11 @@ mod tests {
             tasks.iter().map(|t| t.id.as_ref()).collect::<Vec<_>>(),
             ["r", "new", "old", "todo"]
         );
-        assert!(tasks[0].matches(&Tools::default(), "汇率", &d["hub"]));
+        assert!(tasks[0].matches(&TaskFilter::default(), "汇率", &d["hub"]));
         let t = Task::read(&d, &d["hub"]["tasks"][2]);
-        assert!(!t.matches(&Tools::default(), "", &d["hub"]));
+        assert!(!t.matches(&TaskFilter::default(), "", &d["hub"]));
         assert!(t.matches(
-            &Tools {
+            &TaskFilter {
                 status: "hidden".into(),
                 ..Default::default()
             },

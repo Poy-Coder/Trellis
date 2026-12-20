@@ -1,34 +1,21 @@
 //! The overview is a read-only projection of this desktop snapshot.
 use super::*;
-use sessions::{home_rows, session_title};
-
-fn banner(ui: &Ui, r: Rect) {
-    let pale = rgb(0xf5f4ff);
-    let mut shape = egui::epaint::RectShape::filled(r, 15, pale);
-    if let Some(gradient) = texture(ui, "focus-ink", || {
-        let colors = (0..64)
-            .map(|i| pale.lerp_to_gamma(WHITE, (i as f32 / 49.).min(1.)))
-            .collect();
-        Some(egui::ColorImage::new([64, 1], colors))
-    }) {
-        shape = egui::epaint::RectShape::filled(r, 15, WHITE).with_texture(
-            gradient.id(),
-            Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
-        );
-    }
-    ui.painter().add(shape);
-    ui.painter()
-        .rect_stroke(r, 15, Stroke::new(1., rgb(0xded9ff)), StrokeKind::Inside);
-}
+use sessions::{recent, session_title};
 
 fn group_header(ui: &Ui, r: Rect, title: &str, count: usize) {
-    at(ui, r.left_center() + vec2(22., 0.), title, weight(16.), INK);
+    at(
+        ui,
+        r.left_center() + vec2(22., 0.),
+        title,
+        weight(16.),
+        colors(ui).ink,
+    );
     badge(
         ui,
         r.left_center() + vec2(41. + 16. * title.chars().count() as f32, 0.),
         &count.to_string(),
-        AMBER,
-        rgb(0xfff0e1),
+        colors(ui).warn,
+        colors(ui).warn_bg,
     );
 }
 
@@ -41,130 +28,156 @@ impl Screen {
     ) -> bool {
         let tasks = priorities(&s.data);
         let upcoming = tasks.get(self.choice % tasks.len().max(1));
-        let fallback = s
-            .report
-            .sessions
-            .iter()
-            .find(|row| !row.background)
-            .or_else(|| s.report.sessions.first())
-            .map(|row| &s.data["sessions"][row.index]);
+        let mut shown: Vec<_> = recent(s, self.route.home_tab).take(6).collect();
+        let fallback = shown.first().map(|row| &s.data["sessions"][row.index]);
         let inbox = items(&s.data["hub"]["inbox"])
             .iter()
             .any(|e| e["status"] == "pending");
-        if upcoming.is_none() && fallback.is_none() && !inbox {
+        if upcoming.is_none() && s.report.sessions.is_empty() && !inbox {
             return false;
         }
         let width = ui.available_width();
         if upcoming.is_some() || fallback.is_some() {
-            let r = ui.allocate_space(vec2(width, 122.)).1;
-            banner(ui, r);
-            let origin = r.min + vec2(25., 30.);
-            icon(ui, origin + vec2(7., 0.), Glyph::Spark, 16., PURPLE);
-            let (lead, name, summary, status) = if let Some(t) = upcoming {
-                ("建议先看", t.title(), t.note(), t.state())
+            let c = colors(ui);
+            let dense = ui.ctx().content_rect().height() < 670.;
+            let r = ui
+                .allocate_space(vec2(width, if dense { 100. } else { 122. }))
+                .1;
+            surface(ui, r, 16, false);
+            let origin = r.min + vec2(if dense { 19. } else { 25. }, if dense { 23. } else { 26. });
+            let hub = &s.data["hub"];
+            let session_meta;
+            let (lead, name, summary, context) = if let Some(t) = upcoming {
+                let lead = match t.state() {
+                    "blocked" => "等你决定",
+                    "review" => "等你验收",
+                    "todo" => "待开始",
+                    _ => "继续工作",
+                };
+                (lead, t.title(), t.note(), t.project(hub))
             } else {
                 let source = fallback.unwrap();
+                let workspace = text(&source["workspace"]);
+                let updated = time(shown[0].updated);
+                session_meta = joined(&[
+                    if workspace.trim().is_empty() {
+                        ""
+                    } else {
+                        crate::delegation::workspace_label(workspace)
+                    },
+                    updated.as_str(),
+                ]);
                 (
-                    "最近会话",
+                    "接着上次",
                     session_title(source),
-                    client_name(&s.data["hub"], text(&source["agent"])),
-                    text(&source["state"]),
+                    session_meta.as_str(),
+                    client_name(hub, text(&source["agent"])),
                 )
             };
-            at(ui, origin + vec2(22., 0.), lead, weight(13.), PURPLE);
-            if !matches!(status, "" | "unknown" | "idle") {
-                at(
-                    ui,
-                    origin + vec2(88., 0.),
-                    label(status),
-                    regular(13.),
-                    MUTED,
-                );
-            }
-            let mut end = r.right() - 22.;
-            let y = r.center().y;
-            if tasks.len() > 1 {
-                let change = Rect::from_center_size(pos2(end - 36., y), vec2(76., 35.));
-                if text_link(ui, change, "another", "换一项", Some(Glyph::Right)) {
-                    self.choice = (self.choice + 1) % tasks.len();
-                }
-                end -= 86.;
-            }
-            if let Some(t) = upcoming.filter(|_| width >= 805.) {
-                let later = Rect::from_center_size(pos2(end - 38., y), vec2(76., 34.));
-                let res = hit(ui, later, "later", "稍后接续");
-                ui.painter().rect(
-                    later,
-                    8,
-                    if res.hovered() { LILAC } else { WHITE },
-                    Stroke::new(1., BORDER),
-                    StrokeKind::Inside,
-                );
-                icon(
-                    ui,
-                    later.left_center() + vec2(19., 0.),
-                    Glyph::Clock,
-                    16.,
-                    MUTED,
-                );
-                at(
-                    ui,
-                    later.left_center() + vec2(34., 0.),
-                    "稍后",
-                    regular(13.),
-                    BODY,
-                );
-                if res.clicked() {
-                    self.pause_task(t);
-                }
-                end -= 88.;
-            }
-            if let Some(t) = upcoming.filter(|_| width >= 735.) {
-                let open = Rect::from_center_size(pos2(end - 42., y), vec2(86., 34.));
-                if text_link(ui, open, "read-task", "查看任务", Some(Glyph::Arrow)) {
-                    self.open_task(&t.id, send);
-                }
-                end -= 99.;
-            }
-            let primary = Rect::from_center_size(pos2(end - 53., y), vec2(106., 36.));
-            let caption = if upcoming.is_none() {
-                "查看会话"
-            } else if width >= 735. {
-                "接续简报"
-            } else {
-                "查看任务"
-            };
-            let res = hit(ui, primary, "brief", caption);
-            solid(ui, primary, &res, caption, Some(Glyph::Book));
+            let max = width
+                - if upcoming.is_none() {
+                    186.
+                } else if tasks.len() > 1 {
+                    437.
+                } else {
+                    349.
+                };
             let area = Rect::from_min_max(
                 origin - vec2(6., 14.),
-                pos2(primary.left() - 20., r.bottom() - 14.),
+                pos2(origin.x + max, r.bottom() - 9.),
             );
             let body = hit(ui, area, "open-focus", name);
-            let max = area.width() - 12.;
+            icon(ui, origin + vec2(8., 0.), Glyph::Spark, 18., c.accent);
+            at(ui, origin + vec2(24., 0.), lead, weight(13.5), c.accent);
+            if !context.is_empty() && context != summary {
+                let dx = 24. + 14. * lead.chars().count() as f32 + 13.;
+                rule(ui, origin + vec2(dx, -6.), origin + vec2(dx, 6.));
+                line(
+                    ui,
+                    origin + vec2(dx + 11., 0.),
+                    max - dx - 12.,
+                    context,
+                    regular(13.),
+                    c.muted,
+                );
+            }
+            let title_y = if summary.is_empty() {
+                34.
+            } else if dense {
+                27.
+            } else {
+                32.
+            };
             line(
                 ui,
-                origin + vec2(0., if summary.is_empty() { 41. } else { 31. }),
+                origin + vec2(0., title_y),
                 max,
                 name,
-                weight(18.),
-                if body.hovered() { PURPLE } else { INK },
+                weight(if dense { 18. } else { 20. }),
+                if body.hovered() { c.accent } else { c.ink },
             );
-            if !summary.is_empty() {
-                line(ui, origin + vec2(0., 59.), max, summary, regular(14.), BODY);
-            }
-            if res.clicked() || body.clicked() {
-                if let Some(t) = upcoming {
-                    if res.clicked() && width >= 735. {
-                        self.handoff(t);
+            line(
+                ui,
+                origin + vec2(0., if dense { 53. } else { 62. }),
+                max,
+                summary,
+                regular(14.),
+                c.body,
+            );
+            let start = pos2(
+                r.right()
+                    - if upcoming.is_none() {
+                        138.
+                    } else if tasks.len() > 1 {
+                        394.
                     } else {
-                        self.open_task(&t.id, send);
-                    }
+                        307.
+                    },
+                r.center().y,
+            );
+            let button = |x, w| Rect::from_center_size(start + vec2(x + w / 2., 0.), vec2(w, 35.));
+            let primary = button(0., 112.);
+            let caption = if upcoming.is_some() {
+                "查看任务"
+            } else {
+                "查看会话"
+            };
+            let open = hit(ui, primary, "read-task", caption);
+            solid(ui, primary, &open, caption, Some(Glyph::Arrow));
+            if let Some(t) = upcoming {
+                let briefing = button(123., 112.);
+                if secondary(ui, briefing, "brief", "接续简报", Glyph::Book) {
+                    self.handoff(t);
+                }
+                let later = button(246., 35.);
+                if arrow(ui, later, "later", "稍后接续", Glyph::Clock).clicked() {
+                    self.pause_task(t);
+                }
+            }
+            if tasks.len() > 1
+                && text_link(
+                    ui,
+                    button(292., 82.),
+                    "another",
+                    "换一项",
+                    Some(Glyph::Right),
+                )
+            {
+                self.choice = (self.choice + 1) % tasks.len();
+            }
+            if open.clicked() || body.clicked() {
+                if let Some(t) = upcoming {
+                    self.open_task(&t.id, send);
                 } else if let Some(v) = fallback {
                     self.open_session(text(&v["agent"]), text(&v["id"]), send);
                 }
+            } else if body.hovered()
+                && (name.chars().count() as f32 * 23. > max
+                    || summary.chars().count() as f32 * 14. > max)
+            {
+                body.on_hover_text(format!("{name}\n{summary}"));
             }
-            ui.add_space(10.);
+            ui.add_space(if dense { 4. } else { 10. });
         }
         let pending = tasks.iter().filter(|t| {
             matches!(t.state(), "blocked" | "review") && !upcoming.is_some_and(|a| a.id == t.id)
@@ -176,27 +189,33 @@ impl Screen {
                 .filter(|e| e["status"] == "pending")
                 .map(Pending::Inbox),
         );
-        let side = if width >= 755. {
-            (width / 3.).clamp(269., 410.)
+        let counts = if queue.is_empty() {
+            state_totals(self.route.tasks(&s.data, ""))
         } else {
-            0.
+            Vec::new()
         };
-        let left = if side == 0. {
-            width
+        let has_side = !counts.is_empty() || !queue.is_empty();
+        let (left, side) = if has_side {
+            overview_widths(width)
         } else {
-            width - side - 20.
+            (width, 0.)
         };
-        let shown = home_rows(s, self.home_tab);
-        let main_height = 117. + (shown.len().max(1) as f32 * 75.).max(150.);
+        if upcoming.is_none() && self.route.home_tab == 0 && shown.len() > 1 {
+            shown.remove(0);
+        }
+        shown.truncate(5);
+        let main_height = 110. + (shown.len().max(1) as f32 * 74.).max(148.);
         let queue_limit = self.queue_limit(queue.len());
         let extra = queue.len() > 5;
         let right_height = if queue.is_empty() {
-            208.
+            66. + counts.len() as f32 * 36.
         } else {
-            65. + 63. * queue_limit as f32 + if extra { 40. } else { 0. }
+            68. + 75. * queue_limit as f32 + if extra { 40. } else { 0. }
         };
         let wide = side > 0.;
-        let height = if wide {
+        let height = if !has_side {
+            main_height
+        } else if wide {
             main_height.max(right_height)
         } else {
             main_height + 16. + right_height
@@ -212,9 +231,9 @@ impl Screen {
             vec2(if wide { side } else { width }, right_height),
         );
         self.recent_sessions(ui, main, s, &shown, send);
-        if queue.is_empty() {
-            self.progress_panel(ui, aside, &s.data, send);
-        } else {
+        if !counts.is_empty() {
+            self.progress_panel(ui, aside, &counts, send);
+        } else if !queue.is_empty() {
             self.inbox_panel(ui, aside, &queue, &s.data, send);
         }
         self.activity(ui, s, send);
@@ -230,27 +249,29 @@ impl Screen {
         send: &mut Option<Action>,
     ) {
         surface(ui, r, 15, false);
-        let edge = r.top() + 66.;
+        let edge = r.top() + 59.;
         let head = Rect::from_min_max(r.min, pos2(r.right(), edge));
         at(
             ui,
             head.left_center() + vec2(23., 0.),
-            "会话动态",
+            "近期会话",
             weight(16.),
-            INK,
+            colors(ui).ink,
         );
-        tabs(
+        if tabs(
             ui,
             Rect::from_center_size(head.right_center() - vec2(162., 0.), vec2(276., 33.)),
             "sessions",
             &["最近更新", "执行中", "关联任务", "已关注"],
-            &mut self.home_tab,
-        );
+            &mut self.route.home_tab,
+        ) {
+            self.filter_changed();
+        }
         rule(ui, head.left_bottom(), head.right_bottom());
         for (i, row) in rows.iter().enumerate() {
             let area = Rect::from_min_size(
-                head.left_bottom() + vec2(0., 75. * i as f32),
-                vec2(r.width(), 75.),
+                head.left_bottom() + vec2(0., 74. * i as f32),
+                vec2(r.width(), 74.),
             );
             if i > 0 {
                 rule(
@@ -270,9 +291,9 @@ impl Screen {
                     "暂无执行中的会话",
                     "暂无关联任务的会话",
                     "暂无关注的会话",
-                ][self.home_tab],
+                ][self.route.home_tab],
                 regular(13.),
-                MUTED,
+                colors(ui).muted,
             );
         }
         let foot = Rect::from_min_max(pos2(r.left(), r.bottom() - 51.), r.max);
@@ -304,8 +325,8 @@ impl Screen {
         send: &mut Option<Action>,
     ) {
         surface(ui, r, 15, false);
-        let head = Rect::from_min_size(r.min, vec2(r.width(), 57.));
-        group_header(ui, head, "其他待处理", items.len());
+        let head = Rect::from_min_size(r.min, vec2(r.width(), 59.));
+        group_header(ui, head, "待处理", items.len());
         if arrow(
             ui,
             Rect::from_center_size(head.right_center() - vec2(32., 0.), vec2(28., 28.)),
@@ -319,11 +340,18 @@ impl Screen {
         }
         for (i, item) in items.iter().take(self.queue_limit(items.len())).enumerate() {
             let area = Rect::from_min_size(
-                head.left_bottom() + vec2(11., 63. * i as f32),
-                vec2(r.width() - 22., 63.),
+                head.left_bottom() + vec2(11., 75. * i as f32),
+                vec2(r.width() - 22., 75.),
             );
             if !ui.is_rect_visible(area) {
                 continue;
+            }
+            if i > 0 {
+                rule(
+                    ui,
+                    area.left_top() + vec2(10., 0.),
+                    area.right_top() - vec2(10., 0.),
+                );
             }
             let (title, agent, time, state, caption, glyph) = match item {
                 Pending::Task(t) => (
@@ -356,15 +384,22 @@ impl Screen {
             };
             let res = hit(ui, area, ("queued", i), title);
             if res.hovered() {
-                ui.painter().rect_filled(area, 8, BG);
+                ui.painter().rect_filled(area, 8, colors(ui).hover);
             }
-            let (fg, bg) = tint(state);
+            let (fg, bg) = tint(ui, state);
             let mark = Rect::from_center_size(area.left_center() + vec2(28., 0.), vec2(36., 36.));
             ui.painter().rect_filled(mark, 10, bg);
             icon(ui, mark.center(), glyph, 18., fg);
             let start = mark.right_center() + vec2(11., 0.);
             let w = area.right() - start.x - 26.;
-            line(ui, start - vec2(0., 11.), w, title, regular(13.5), INK);
+            line(
+                ui,
+                start - vec2(0., 11.),
+                w,
+                title,
+                weight(14.),
+                colors(ui).ink,
+            );
             at(ui, start + vec2(0., 11.), caption, regular(12.), fg);
             let label_width = caption.chars().count() as f32 * 12. + 5.;
             let desc = [agent, &ago(time)]
@@ -379,7 +414,7 @@ impl Screen {
                     w - label_width,
                     &format!("·  {desc}"),
                     regular(12.),
-                    MUTED,
+                    colors(ui).muted,
                 );
             }
             icon(
@@ -387,14 +422,14 @@ impl Screen {
                 area.right_center() - vec2(17., 0.),
                 Glyph::Right,
                 14.,
-                SOFT,
+                colors(ui).soft,
             );
             if res.clicked() {
                 match item {
                     Pending::Task(t) => self.open_task(&t.id, send),
                     Pending::Inbox(_) => {
                         self.visit(6, send);
-                        self.query = title.to_string();
+                        self.route.query = title.to_string();
                     }
                 }
             }
@@ -415,57 +450,56 @@ impl Screen {
             self.show_queue = !self.show_queue;
         }
     }
-    fn progress_panel(&mut self, ui: &Ui, r: Rect, d: &Value, send: &mut Option<Action>) {
+    fn progress_panel(
+        &mut self,
+        ui: &Ui,
+        r: Rect,
+        counts: &[(&str, usize)],
+        send: &mut Option<Action>,
+    ) {
         surface(ui, r, 15, false);
-        at(ui, r.min + vec2(22., 29.), "任务进度", weight(16.), INK);
-        let mut counts = [0; 4];
-        for raw in items(&d["hub"]["tasks"]) {
-            let t = Task::read(d, raw);
-            if t.status == "hidden" {
-                continue;
-            }
-            if let Some(i) = TASK_STATES.iter().position(|v| v.0 == t.status) {
-                counts[i] += 1;
-            }
-        }
-        for (i, (state, name)) in TASK_STATES.iter().enumerate() {
+        at(
+            ui,
+            r.min + vec2(22., 29.),
+            "任务进度",
+            weight(16.),
+            colors(ui).ink,
+        );
+        for (i, &(state, count)) in counts.iter().enumerate() {
+            let name = label(state);
             let b = Rect::from_min_size(
                 r.min + vec2(13., 54. + 36. * i as f32),
                 vec2(r.width() - 26., 35.),
             );
             let link = hit(ui, b, ("progress", state), name);
             if link.hovered() {
-                ui.painter().rect_filled(b, 7, BG);
+                ui.painter().rect_filled(b, 7, colors(ui).canvas);
             }
             ui.painter()
-                .circle_filled(b.left_center() + vec2(13., 0.), 4., tint(state).0);
+                .circle_filled(b.left_center() + vec2(13., 0.), 4., tint(ui, state).0);
             at(
                 ui,
                 b.left_center() + vec2(27., 0.),
                 name,
                 regular(13.),
-                BODY,
+                colors(ui).body,
             );
             right(
                 ui,
                 b.right_center() - vec2(31., 0.),
-                &counts[i].to_string(),
+                &count.to_string(),
                 weight(13.),
-                INK,
+                colors(ui).ink,
             );
             icon(
                 ui,
                 b.right_center() - vec2(13., 0.),
                 Glyph::Right,
                 14.,
-                SOFT,
+                colors(ui).soft,
             );
             if link.clicked() {
-                self.visit(1, send);
-                self.tools.origin = "hub".into();
-                self.tools.task_agent.clear();
-                self.tools.project.clear();
-                self.tools.status = (*state).into();
+                self.filter_tasks(state, false, send);
             }
         }
     }
@@ -478,8 +512,20 @@ impl Screen {
         }
         ui.add_space(11.);
         let r = ui.allocate_space(vec2(ui.available_width(), 37.)).1;
-        at(ui, r.left_center(), "Agent 动态", weight(16.), INK);
-        right(ui, r.right_center(), "近 7 天", regular(13.), MUTED);
+        at(
+            ui,
+            r.left_center(),
+            "Agent 动态",
+            weight(16.),
+            colors(ui).ink,
+        );
+        right(
+            ui,
+            r.right_center(),
+            "近 7 天",
+            regular(13.),
+            colors(ui).muted,
+        );
         let cols = rows.len().min(if r.width() >= 900. { 3 } else { 2 });
         for group in rows.chunks(cols) {
             let band = ui.allocate_space(vec2(r.width(), 83.)).1;
@@ -508,7 +554,7 @@ impl Screen {
                     b.width() - 108.,
                     name,
                     weight(14.),
-                    INK,
+                    colors(ui).ink,
                 );
                 line(
                     ui,
@@ -516,18 +562,17 @@ impl Screen {
                     b.width() - 90.,
                     &format!("{count} 个会话  ·  {} 执行中  ·  {}", active, time(*last)),
                     regular(12.),
-                    MUTED,
+                    colors(ui).muted,
                 );
                 icon(
                     ui,
                     b.right_center() - vec2(24., 0.),
                     Glyph::Right,
                     15.,
-                    SOFT,
+                    colors(ui).soft,
                 );
                 if res.clicked() {
-                    self.visit(2, send);
-                    self.source_filter = (*agent).to_string();
+                    self.show_source(agent, send);
                 }
             }
         }

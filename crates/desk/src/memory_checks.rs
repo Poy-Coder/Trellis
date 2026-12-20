@@ -250,12 +250,14 @@ fn compare(data: &Value, today: NaiveDate) -> Findings {
         if let Some(docs) = data.pointer(path).and_then(Value::as_array) {
             for (idx, doc) in docs.iter().enumerate() {
                 let agent = field(doc, "source_id");
-                let body = field(doc, "content");
-                if body.len() > budget {
+                // Count the original bytes, but report lines in the text the reader sees.
+                let size = field(doc, "content").len();
+                if size > budget {
                     findings.partial = true;
                     continue;
                 }
-                budget -= body.len();
+                budget -= size;
+                let body = crate::inbox::memory_body(doc);
                 let workspace = field(doc, "workspace");
                 let n = entries.len();
                 let scope = if workspace.is_empty() || agent.is_empty() {
@@ -295,18 +297,25 @@ fn compare(data: &Value, today: NaiveDate) -> Findings {
                         );
                         continue;
                     }
+                    let parsed = claim(line);
                     if findings.comparisons.len() < 12 && directives.len() < 4096 {
                         if let Some((when, object, required, op)) = directive(line) {
-                            let key = (agent, scope.clone(), when, object, required);
+                            let key = |polarity| {
+                                (
+                                    agent,
+                                    scope.clone(),
+                                    when.to_owned(),
+                                    object.to_owned(),
+                                    polarity,
+                                )
+                            };
                             let here = (path, idx, i + 1);
-                            if let Some(&(other, loc, raw)) =
-                                directives.get(&(agent, scope.clone(), when, object, !required))
+                            let exact = parsed.as_ref().map(|(k, _)| k.clone());
+                            if let Some(&(other, loc, ref previous)) =
+                                directives.get(&key(!required))
                             {
                                 // Preserve the existing exact comparison when it applies.
-                                if !when.is_empty()
-                                    || op != other
-                                    || claim(line).map(|v| v.0) != claim(raw).map(|v| v.0)
-                                {
+                                if !when.is_empty() || op != other || &exact != previous {
                                     let (require, forbid) =
                                         if required { (op, other) } else { (other, op) };
                                     findings.comparisons.push(Comparison {
@@ -315,10 +324,10 @@ fn compare(data: &Value, today: NaiveDate) -> Findings {
                                     });
                                 }
                             }
-                            directives.insert(key, (op, here, line));
+                            directives.insert(key(required), (op, here, exact));
                         }
                     }
-                    if let Some((k, v)) = claim(line) {
+                    if let Some((k, v)) = parsed {
                         let key = (agent.to_string(), scope.clone(), k);
                         if let Some((other, m, j)) = seen.get(&key) {
                             if *other != v {
@@ -392,6 +401,18 @@ mod tests {
         pairs[0].flag(&mut d);
         assert_eq!(d["feed_docs"][0]["flags"].as_array().unwrap().len(), 2);
         assert!(d["feed_docs"][1]["flags"].is_null());
+    }
+    #[test]
+    fn inbox_alerts_point_to_visible_lines_and_keep_the_original_snapshot() {
+        let body = format!(
+            "# 检查\n\n有效至 2025-01-01\n\n{}\n\n---\n来源：Codex\n",
+            json!({"agent":"Codex","decisions":[],"session_ref":null})
+        );
+        let mut d = json!({"hub":{"memory_docs":[{"title":"检查","workspace":"Hub 收件箱","rel_path":"hub-inbox/one.md","content":body}]}});
+        inspect(&mut d, NaiveDate::from_ymd_opt(2026, 12, 19).unwrap());
+        let doc = &d["hub"]["memory_docs"][0];
+        assert_eq!(doc["flags"][0]["line"], 1);
+        assert_eq!(doc["content"], body);
     }
     #[test]
     fn read_only_conflicting_expired_and_scoped() {

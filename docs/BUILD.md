@@ -2,6 +2,8 @@
 
 使用稳定版 Rust 和 Cargo，在仓库根目录执行。桌面程序、Hub、Windows 安装器和打包工具均由 Cargo 构建。运行时使用操作系统的 SQLite（3.38 或更新，需 JSON 支持）和图形接口。桌面版号以 [trellis 包](../crates/desk/Cargo.toml)为准。
 
+[Inter 和 Noto Sans SC](../crates/desk/fonts/README.md) 随源码提供，编译时直接嵌入桌面程序。运行时无需下载或安装字体。打包时会把两份字体许可写入 `THIRD_PARTY_LICENSES.txt`。
+
 ## 在 Windows 上构建
 
 使用 x64 Windows。先安装系统更新、Rust 稳定工具链和对应的链接工具。常规 MSVC 环境使用 Visual Studio C++ Build Tools 与 Windows SDK。也可使用已配置链接器的 `x86_64-pc-windows-gnullvm` 工具链。

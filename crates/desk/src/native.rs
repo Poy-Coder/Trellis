@@ -6,34 +6,21 @@
 mod lifecycle;
 #[cfg(target_os = "macos")]
 pub use lifecycle::error;
-#[cfg(target_os = "macos")]
-static DIALOG: std::sync::OnceLock<(mpsc::Sender<lifecycle::Action>, egui::Context)> =
-    std::sync::OnceLock::new();
-#[cfg(target_os = "macos")]
-pub(crate) fn wake_dialog(message: &str, question: bool) -> bool {
-    let Some((proxy, ctx)) = DIALOG.get() else {
-        return false;
-    };
-    let (tx, rx) = mpsc::channel();
-    if proxy
-        .send(lifecycle::Action::Wake(message.into(), question, tx))
-        .is_err()
-    {
-        return false;
-    }
-    ctx.request_repaint();
-    rx.recv().unwrap_or(false)
-}
+#[path = "native_dialog.rs"]
+mod dialog;
 use crate::{
     follow::{self, items, stamp, text, Report, Watch},
     App,
 };
 use anyhow::{Context, Result};
+pub(crate) use dialog::PromptSender;
 use eframe::egui::{self, Color32, RichText, Ui};
 pub use lifecycle::claim;
 #[path = "native_visual.rs"]
 mod visual;
 use visual::*;
+#[path = "native_assistant.rs"]
+mod assistant;
 #[cfg(test)]
 #[path = "native_interactions.rs"]
 mod interactions;
@@ -110,6 +97,8 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
                 OWNER.store(raw.hwnd.get(), Ordering::Release);
             }
             let ctx = cc.egui_ctx.clone();
+            let prompts = PromptSender::attach(&app, &ctx);
+            #[cfg(windows)]
             let (proxy, events) = mpsc::channel();
             #[cfg(windows)]
             let tray = if demo {
@@ -118,11 +107,13 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
                 lifecycle::Tray::attach(cc, &lifecycle::Sink(proxy, ctx.clone()), demo)
             };
             #[cfg(target_os = "macos")]
-            {
-                let _ = DIALOG.set((proxy, ctx.clone()));
-                lifecycle::install_menus()?;
-            }
+            lifecycle::install_menus()?;
             theme(&ctx);
+            if crate::local::dark_mode(&app.local.lock().unwrap()).unwrap_or(false) {
+                ctx.set_theme(egui::Theme::Dark);
+            }
+            let display_name =
+                crate::local::display_name(&app.local.lock().unwrap()).unwrap_or_default();
             let (send, requests) = mpsc::channel::<Action>();
             let (replies, receive) = mpsc::channel();
             std::thread::Builder::new()
@@ -137,17 +128,23 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
                     }
                 })?;
             let mut desk = Desk {
+                prompts,
+                #[cfg(windows)]
                 events,
                 #[cfg(windows)]
                 tray,
                 #[cfg(windows)]
                 exit: false,
+                hidden: false,
                 #[cfg(windows)]
                 upgrade: trellis_diagnostics::UpgradeExit::listen(),
                 instance,
                 send,
                 receive,
-                screen: Screen::default(),
+                screen: Screen {
+                    display_name,
+                    ..Default::default()
+                },
                 busy: false,
                 refresh: Instant::now(),
             };
@@ -164,6 +161,8 @@ struct Snapshot {
     report: Report,
 }
 enum Reply {
+    Appearance(egui::Theme),
+    DisplayName(String),
     Data(Value, Value),
     Snapshot(Arc<Snapshot>),
     Message(String),
@@ -189,6 +188,22 @@ fn normalize_due(p: &mut Value) -> Result<()> {
     Ok(())
 }
 fn perform(app: &App, op: &str, mut p: Value) -> Result<Reply> {
+    if op == "display-name" {
+        let name = p["name"].as_str().context("请填写名称")?;
+        return Ok(Reply::DisplayName(crate::local::set_display_name(
+            &app.local.lock().unwrap(),
+            name,
+        )?));
+    }
+    if op == "appearance" {
+        let dark = p["dark"].as_bool().context("请选择外观")?;
+        crate::local::set_dark_mode(&app.local.lock().unwrap(), dark)?;
+        return Ok(Reply::Appearance(if dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        }));
+    }
     if op == "work-methods" {
         p["list_models"] = json!(true);
     }
@@ -312,11 +327,14 @@ fn setup_reply(mut result: Value) -> Result<Reply> {
     anyhow::bail!("未收到有效的接入配置")
 }
 struct Desk {
+    prompts: mpsc::Receiver<dialog::Pending>,
+    #[cfg(windows)]
     events: mpsc::Receiver<lifecycle::Action>,
     #[cfg(windows)]
     tray: Option<lifecycle::Tray>,
     #[cfg(windows)]
     exit: bool,
+    hidden: bool,
     #[cfg(windows)]
     upgrade: trellis_diagnostics::UpgradeExit,
     instance: lifecycle::Instance,
@@ -343,6 +361,7 @@ impl Desk {
 impl eframe::App for Desk {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         use egui::ViewportCommand as View;
+        #[cfg(windows)]
         use lifecycle::Action as Event;
         #[cfg(windows)]
         if self.upgrade.requested() {
@@ -377,14 +396,18 @@ impl eframe::App for Desk {
             if !self.exit && ctx.input(|i| i.viewport().close_requested()) && tray.ensure_icon() {
                 ctx.send_viewport_cmd(View::CancelClose);
                 ctx.send_viewport_cmd(View::Visible(false));
+                self.hidden = true;
                 tray.explain_once();
             }
         }
-        #[cfg(target_os = "macos")]
-        while let Ok(event) = self.events.try_recv() {
-            if let Event::Wake(message, question, reply) = event {
-                let _ = reply.send(lifecycle::wake_dialog(&message, question));
-            }
+        if show {
+            self.hidden = false;
+        }
+        if self.screen.prompt.is_none() {
+            self.screen.prompt = self.prompts.try_recv().ok();
+        }
+        if self.hidden || ctx.input(|i| i.viewport().close_requested()) {
+            self.screen.prompt.take();
         }
         if show {
             #[cfg(target_os = "macos")]
@@ -397,6 +420,14 @@ impl eframe::App for Desk {
             self.busy = false;
             self.refresh = Instant::now() + Duration::from_secs(20);
             match result {
+                Ok(Reply::DisplayName(name)) => {
+                    self.screen.display_name = name;
+                    self.screen.tools.form = None;
+                }
+                Ok(Reply::Appearance(theme)) => {
+                    ctx.set_theme(theme);
+                    ctx.request_repaint();
+                }
                 Ok(Reply::Data(p, v)) => {
                     self.screen.display(op, p, v);
                     if op == "work-methods" && self.screen.missing_method_tasks() {
@@ -407,14 +438,14 @@ impl eframe::App for Desk {
                     self.screen.snapshot = snapshot;
                     self.screen.refreshed = chrono::Local::now().format("%H:%M:%S").to_string();
                     self.screen.problem.clear();
-                    if self.screen.page == 13 {
+                    if self.screen.route.page == 13 {
                         self.request(lookup::refresh());
                     }
                 }
                 Ok(Reply::Ticket(prompt, id)) => {
                     self.screen.tools.form = None;
                     ctx.copy_text(prompt);
-                    self.screen.notice = "已保存工单，正在打开原端。请确认交接内容后发送。".into();
+                    self.screen.notice.clear();
                     self.request(("capability-open", json!({"id":id})));
                 }
                 Ok(Reply::Copy(prompt, msg)) => {
@@ -435,13 +466,14 @@ impl eframe::App for Desk {
                     }
                     if op == "manager-cancel" {
                         self.screen.tools.results.remove("manager-ask");
+                        self.screen.assistant.finish_model();
                     }
                     if op == "source-save" {
                         self.screen.tools.results.remove("source-preview");
                     }
                     if op == "agent-register" {
                         self.screen.agent_name.clear();
-                        self.screen.query.clear();
+                        self.screen.route.query.clear();
                     }
                     self.request(("state", json!({})));
                 }
@@ -463,6 +495,8 @@ impl eframe::App for Desk {
 fn label(s: &str) -> &str {
     match s {
         "todo" => "待办",
+        "ready" => "已启用",
+        "inactive" => "未启用",
         "active" => "执行中",
         "doing" => "进行中",
         "review" => "待验收",
@@ -484,6 +518,9 @@ fn label(s: &str) -> &str {
         "upgrade" => "本机升级",
         "review-records" => "复核工作记录",
         "default" => "界面默认行为",
+        "text" => "文本",
+        "office" => "办公文档",
+        "same" => "内容相同",
         _ => s,
     }
 }
@@ -557,33 +594,67 @@ fn relation_hints(ui: &mut Ui, d: &Value, q: &str, key: &str) {
         },
     );
 }
+fn matching_projects<'a, 'q>(h: &'a Value, q: &'q str) -> impl Iterator<Item = &'a Value> + 'q
+where
+    'a: 'q,
+{
+    items(&h["projects"])
+        .iter()
+        .filter(move |p| match_query(q, &[text(&p["name"]), text(&p["description"])]))
+}
+
+fn matching_clients<'a, 'q>(
+    d: &'a Value,
+    q: &'q str,
+) -> impl Iterator<Item = (&'a Value, bool)> + 'q
+where
+    'a: 'q,
+{
+    let accounts = items(&d["hub"]["agents"]).iter().map(|a| (a, true));
+    let feeds = items(&d["feeds"]).iter().map(|a| (a, false));
+    accounts.chain(feeds).filter(move |(a, _)| {
+        a["kind"] != "mapped" && match_query(q, &[text(&a["name"]), text(&a["id"])])
+    })
+}
+
 fn match_query(q: &str, texts: &[&str]) -> bool {
     q.is_empty() || texts.iter().any(|v| v.to_lowercase().contains(q))
 }
 
-struct Origin {
+// Back and assistant history restore the same route. A route owns no
+// snapshot, editor, credentials or action that can be replayed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct TaskFilter {
+    project: String,
+    status: String,
+    task_agent: String,
+    origin: String,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct Route {
     page: usize,
     query: String,
-    filter: String,
+    board: TaskFilter,
+    source_filter: String,
+    task_focus: String,
+    session_focus: Option<(String, String)>,
+    home_tab: usize,
+    session_tab: usize,
+    docs_tab: usize,
+    orders_tab: usize,
+    show_children: bool,
+    list_mode: bool,
     limit: usize,
-    task: String,
-    session: Option<(String, String)>,
 }
 #[derive(Default)]
 struct Screen {
-    trail: Vec<Origin>,
+    trail: Vec<Route>,
+    route: Route,
+    deferred_read: Option<usize>,
     snapshot: Arc<Snapshot>,
-    page: usize,
-    query: String,
-    show_children: bool,
-    small_nav: bool,
-    fold_nav: Option<bool>,
-    list_mode: bool,
+    display_name: String,
+    assistant: assistant::Assistant,
     refreshed: String,
-    task_focus: String,
-    session_focus: Option<(String, String)>,
-    source_filter: String,
-    home_tab: usize,
     show_queue: bool,
     show_alerts: bool,
     choice: usize,
@@ -592,7 +663,7 @@ struct Screen {
     tools: work::Tools,
     agent_name: String,
     confirm: Option<(String, Action)>,
-    limit: usize,
+    prompt: Option<dialog::Pending>,
 }
 const PAGES: [&str; 14] = [
     "工作总览",
@@ -613,26 +684,24 @@ const PAGES: [&str; 14] = [
 impl Screen {
     fn open_task(&mut self, id: &str, send: &mut Option<Action>) {
         self.enter_detail(1, send);
-        self.task_focus = id.into();
+        self.route.task_focus = id.into();
+    }
+    fn show_source(&mut self, agent: &str, send: &mut Option<Action>) {
+        self.visit(2, send);
+        self.route.source_filter = agent.to_owned();
     }
     fn open_session(&mut self, agent: &str, id: &str, send: &mut Option<Action>) {
         self.enter_detail(2, send);
-        self.session_focus = Some((agent.into(), id.into()));
+        self.route.session_focus = Some((agent.into(), id.into()));
     }
     fn enter_detail(&mut self, page: usize, send: &mut Option<Action>) {
         let mut trail = std::mem::take(&mut self.trail);
         if trail.len() >= 8 {
             trail.remove(0);
         }
-        trail.push(Origin {
-            page: self.page,
-            query: self.query.clone(),
-            filter: self.source_filter.clone(),
-            limit: self.limit,
-            task: std::mem::take(&mut self.task_focus),
-            session: self.session_focus.take(),
-        });
-        if self.page != page {
+        trail.push(self.route.clone());
+        self.clear_details();
+        if self.route.page != page {
             self.visit(page, send);
         }
         self.trail = trail;
@@ -641,46 +710,62 @@ impl Screen {
         let caption = match self.trail.last() {
             Some(origin) if origin.page == 0 && !origin.query.is_empty() => "返回搜索结果",
             Some(origin) if origin.page == 0 => "返回工作总览",
-            Some(origin) if origin.session.is_some() => "返回会话详情",
-            Some(origin) if !origin.task.is_empty() => "返回任务详情",
-            _ if self.page == 2 => "返回会话列表",
-            _ if self.list_mode => "返回任务列表",
+            Some(origin) if origin.session_focus.is_some() => "返回会话详情",
+            Some(origin) if !origin.task_focus.is_empty() => "返回任务详情",
+            Some(origin) if origin.page == 11 => "返回管理助手",
+            Some(origin) if origin.page == 2 => "返回会话列表",
+            Some(origin) if origin.page == 1 && origin.list_mode => "返回任务列表",
+            Some(origin) if origin.page == 1 => "返回任务看板",
+            Some(_) => "返回上一页",
+            _ if self.route.page == 2 => "返回会话列表",
+            _ if self.route.list_mode => "返回任务列表",
             _ => "返回任务看板",
         };
         if !back(ui, caption) {
             return false;
         }
+        self.assistant.peek = false;
         if let Some(origin) = self.trail.pop() {
-            self.page = origin.page;
-            self.query = origin.query;
-            self.source_filter = origin.filter;
-            self.limit = origin.limit;
-            self.task_focus = origin.task;
-            self.session_focus = origin.session;
+            self.route = origin;
         } else {
             self.clear_details();
         }
         true
     }
+    fn filter_changed(&mut self) {
+        self.route.limit = 0;
+        self.assistant.peek = false;
+    }
     fn clear_details(&mut self) {
+        self.assistant.peek = false;
         self.trail.clear();
-        self.task_focus.clear();
-        self.session_focus = None;
+        self.route.task_focus.clear();
+        self.route.session_focus = None;
     }
     fn visit(&mut self, page: usize, send: &mut Option<Action>) {
-        self.page = page;
-        self.source_filter.clear();
+        self.route.page = page;
+        self.route.session_tab = 0;
+        self.route.source_filter.clear();
         self.clear_details();
-        self.query.clear();
-        self.limit = 0;
-        match page {
-            8 => *send = Some(self.refresh(false)),
-            13 => *send = Some(lookup::refresh()),
-            _ => (),
+        self.route.query.clear();
+        self.route.limit = 0;
+        self.deferred_read = None;
+        if let Some(action) = self.page_read() {
+            *send = Some(action);
+        }
+    }
+    fn page_read(&self) -> Option<Action> {
+        match self.route.page {
+            8 => Some(self.refresh(false)),
+            11 if self.snapshot.data["hub"]["server"]["demo"] == false => {
+                Some(("manager-info", json!({})))
+            }
+            13 => Some(lookup::refresh()),
+            _ => None,
         }
     }
     fn refresh(&self, rescan: bool) -> Action {
-        if self.page == 8 {
+        if self.route.page == 8 {
             ("work-methods", json!({"action":"view"}))
         } else {
             ("state", json!({"rescan":rescan}))
@@ -692,50 +777,52 @@ impl Screen {
         let h = &d["hub"];
         let mut send = None;
         self.shell(ui, d, busy, &mut send);
-        let margin = if ui.available_width() < 860. {
-            18
-        } else if ui.available_width() < 1120. {
-            28
-        } else {
-            36
-        };
+        let margin = shell::gutter(ui.available_width()).min(120.) as i8;
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG).inner_margin(egui::Margin {
-                left: margin,
-                right: margin,
-                top: 28,
-                bottom: 0,
-            }))
+            .frame(
+                egui::Frame::NONE
+                    .fill(colors(ui).canvas)
+                    .inner_margin(egui::Margin {
+                        left: margin,
+                        right: margin,
+                        top: if ui.available_height() < 610. { 12 } else { 22 },
+                        bottom: 0,
+                    }),
+            )
             .show(ui, |ui| {
+                if busy && d.is_null() {
+                    startup(ui);
+                    return;
+                }
                 self.heading(ui);
                 if !self.problem.is_empty() {
-                    ui.colored_label(AMBER, &self.problem);
+                    ui.colored_label(colors(ui).warn, &self.problem);
                 }
                 if !self.notice.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         if ui.small_button("关闭提示").clicked() {
                             self.notice.clear()
                         }
-                        ui.colored_label(GREEN, &self.notice);
+                        ui.colored_label(colors(ui).success, &self.notice);
                     });
                 }
                 self.toolbar(ui, d, &mut send);
-                let q = self.query.trim().to_lowercase();
+                let q = self.route.query.trim().to_lowercase();
                 let mut count = 0usize;
                 let mut task_count = 0usize;
-                let limit = self.limit.max(40);
+                let limit = self.route.limit.max(40);
                 egui::ScrollArea::vertical()
                     .id_salt((
-                        self.page,
+                        &self.route.page,
                         &q,
-                        &self.source_filter,
-                        &self.task_focus,
-                        &self.session_focus,
-                        &self.tools.project,
-                        &self.tools.status,
-                        &self.tools.origin,
-                        &self.tools.task_agent,
-                        self.list_mode,
+                        &self.route.source_filter,
+                        self.route.session_tab,
+                        self.route.docs_tab,
+                        self.route.orders_tab,
+                        &self.route.task_focus,
+                        &self.route.session_focus,
+                        &self.route.board,
+                        self.route.list_mode,
                     ))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -743,7 +830,7 @@ impl Screen {
                             count += 1;
                             count <= limit
                         };
-                        match self.page {
+                        match self.route.page {
                             0 if !q.is_empty() => {
                                 self.tasks(
                                     ui,
@@ -765,41 +852,73 @@ impl Screen {
                             5 => self.sources(ui, d, &q, &mut fits, &mut send),
                             _ => self.more(ui, d, &q, &mut send),
                         }
-                        if ((1..=5).contains(&self.page) || (self.page == 0 && !q.is_empty()))
+                        if ((1..=5).contains(&self.route.page)
+                            || (self.route.page == 0 && !q.is_empty()))
                             && count == 0
                             && task_count == 0
                             && !busy
                         {
-                            ui.label("暂无匹配记录");
+                            empty(
+                                ui,
+                                Glyph::Search,
+                                if q.is_empty() {
+                                    "暂无记录"
+                                } else {
+                                    "未找到匹配记录"
+                                },
+                            );
                         }
                         let remaining =
                             count.saturating_sub(limit) + task_count.saturating_sub(limit);
                         if remaining > 0
                             && ui.button(format!("继续查看剩余 {remaining} 条")).clicked()
                         {
-                            self.limit = limit + 40;
+                            self.route.limit = limit + 40;
                         }
                         ui.add_space(24.);
                     });
             });
+        if let Some(prompt) = &self.prompt {
+            if let Some(answer) = prompt.show(ui.ctx()) {
+                self.prompt.take().unwrap().answer(answer);
+            }
+            return None;
+        }
         if let Some((caption, a)) = self.confirm.clone() {
             send = None;
-            egui::Modal::new(egui::Id::unique("confirm")).show(ui.ctx(), |ui| {
+            let mut close = false;
+            let response = modal(ui.ctx(), "confirm").show(ui.ctx(), |ui| {
                 let sharing = a.0 == "work-methods" && a.1["action"] == "share";
-                ui.set_width(if sharing { 530. } else { 380. });
-                ui.heading("确认操作");
-                ui.label(caption);
-                let ready = !sharing || self.share_review(ui, &a.1, h, busy, &mut send);
-                ui.horizontal(|ui| {
-                    if ui.button("取消").clicked() {
-                        self.confirm = None;
-                    }
-                    if ready && !busy && action(ui, "确认") {
-                        send = Some(a);
-                        self.confirm = None;
-                    }
-                });
+                ui.set_width(if sharing { 530. } else { 388. });
+                let (title, symbol, accept) = match a.0 {
+                    "resolve" if a.1["accepted"] == false => ("不采纳建议", Glyph::Tray, "不采纳"),
+                    "resolve" => ("采纳建议", Glyph::Tray, "确认采纳"),
+                    "move" if a.1["status"] == "done" => ("任务验收", Glyph::Check, "验收完成"),
+                    "move" | "classify" => ("更新任务", Glyph::Tasks, "确认更新"),
+                    "mcp-access" | "release" => ("变更授权", Glyph::Link, "确认变更"),
+                    "source-remove" => ("移除映射", Glyph::Map, "确认移除"),
+                    "work-methods" if sharing => ("分享前核对", Glyph::Send, "确认分享"),
+                    _ => ("确认操作", Glyph::Alert, "确认"),
+                };
+                close = dialog_header(ui, title, Mark::Symbol(symbol));
+                let mut ready = !sharing;
+                egui::ScrollArea::vertical()
+                    .max_height(ui.ctx().content_rect().height() * 0.53)
+                    .show(ui, |ui| {
+                        ui.label(caption);
+                        if sharing {
+                            ready = self.share_review(ui, &a.1, h, busy, &mut send);
+                        }
+                    });
+                let (cancel, confirmed) = dialog_footer(ui, "取消", ready.then_some(accept), busy);
+                close |= cancel || confirmed;
+                if confirmed {
+                    send = Some(a);
+                }
             });
+            if close || response.should_close() {
+                self.confirm = None;
+            }
         } else if let Some(form) = self.tools.form.as_mut() {
             let (cancel, a) = form.draw(ui, busy, d);
             send = a;
@@ -809,25 +928,93 @@ impl Screen {
         } else if let Some((op, data)) = &self.tools.history {
             send = None;
             let mut close = false;
-            egui::Modal::new(egui::Id::unique("details")).show(ui.ctx(), |ui| {
+            let response = modal(ui.ctx(), "details").show(ui.ctx(), |ui| {
                 ui.set_width(625.);
-                ui.heading(match *op {
-                    "history" => "历史快照",
-                    "handoff-context" => "请求与上下文",
-                    "review-evidence" => "复盘依据",
-                    "artifact-diff" => "版本差异",
-                    _ => "交付物核对",
-                });
+                close = dialog_header(
+                    ui,
+                    match *op {
+                        "history" => "历史快照",
+                        "handoff-context" => "请求与上下文",
+                        "review-evidence" => "复盘依据",
+                        "artifact-diff" => "版本差异",
+                        _ => "交付物核对",
+                    },
+                    Mark::Symbol(Glyph::Files),
+                );
                 egui::ScrollArea::vertical()
                     .max_height(ui.ctx().content_rect().height() * 0.65)
-                    .show(ui, |ui| work::describe(ui, data));
-                close = ui.button("关闭").clicked();
+                    .show(ui, |ui| {
+                        if *op == "history" {
+                            for doc in items(data) {
+                                meta(
+                                    ui,
+                                    &[
+                                        text(&doc["snapshot_label"]),
+                                        &time(stamp(&doc["captured_at"])),
+                                    ],
+                                );
+                                ui.label(crate::inbox::memory_body(doc).as_ref());
+                                ui.separator();
+                            }
+                        } else if *op == "handoff-context" {
+                            let messages = items(&data["messages"]);
+                            if messages.is_empty() {
+                                empty(ui, Glyph::Chat, "没有可用的上下文");
+                            }
+                            for message in messages {
+                                inset(ui, |ui| {
+                                    ui.add(egui::Label::new(text(message)).wrap().selectable(true));
+                                });
+                            }
+                        } else if *op == "artifact-compare" {
+                            let names = self
+                                .tools
+                                .results
+                                .get("artifacts")
+                                .map(|v| items(&v["items"]))
+                                .unwrap_or_default();
+                            let groups = items(&data["sets"]);
+                            if groups.is_empty() {
+                                empty(ui, Glyph::Files, "没有内容相同的文件");
+                            }
+                            for (i, group) in groups.iter().enumerate() {
+                                title(ui, &format!("相同文件 · 第 {} 组", i + 1));
+                                for id in items(group) {
+                                    if let Some(entry) = names.iter().find(|f| f["id"] == *id) {
+                                        ui.label(text(&entry["path"]));
+                                    } else {
+                                        ui.label("文件已不在当前清单");
+                                    }
+                                }
+                            }
+                        } else if *op == "artifact-diff" && data["kind"] == "same" {
+                            empty(ui, Glyph::Check, "两份文件内容相同");
+                        } else {
+                            work::describe(ui, data);
+                        }
+                    });
+                close |= dialog_footer(ui, "关闭", None, false).0;
             });
-            if close {
+            if close || response.should_close() {
                 self.tools.history = None
             }
         }
-        send.filter(|_| !busy)
+        self.ready_action(send, busy)
+    }
+    // Page changes are immediate during a refresh. Only the current page's
+    // read can be deferred. Never queue a launch, write or model submission.
+    fn ready_action(&mut self, send: Option<Action>, busy: bool) -> Option<Action> {
+        if busy {
+            if send.is_some() && send == self.page_read() {
+                self.deferred_read = Some(self.route.page);
+            }
+            return None;
+        }
+        if send.is_none() && self.modal_free() && self.deferred_read.take() == Some(self.route.page)
+        {
+            return self.page_read();
+        }
+        send
     }
     fn orders(
         &mut self,
@@ -838,33 +1025,71 @@ impl Screen {
         send: &mut Option<Action>,
     ) {
         let h = &d["hub"];
-        for o in items(&h["work_orders"])
+        let orders: Vec<_> = items(&h["work_orders"])
             .iter()
             .chain(items(&h["capability_orders"]))
-        {
+            .filter(|o| {
+                let status = text(&o["status"]);
+                let closed = matches!(status, "done" | "cancelled");
+                let agent = text(&o["target"]["agent"]);
+                (self.route.orders_tab == 0 || closed == (self.route.orders_tab == 2))
+                    && match_query(
+                        q,
+                        &[
+                            text(&o["target"]["name"]),
+                            agent,
+                            client_name(h, agent),
+                            text(&o["summary"]),
+                            label(status),
+                        ],
+                    )
+                    && fits()
+            })
+            .collect();
+        for o in orders {
             let name = text(&o["target"]["name"]);
             let agent = text(&o["target"]["agent"]);
             let status = text(&o["status"]);
-            if !match_query(q, &[name, agent, text(&o["summary"]), label(status)]) || !fits() {
-                continue;
-            }
-            card(ui, |ui| {
-                ui.colored_label(
-                    GREEN,
-                    format!(
-                        "{}    {}    {}",
-                        agent,
-                        label(status),
-                        time(stamp(&o["updated_at"]))
-                    ),
-                );
-                ui.strong(name);
-                if let Some(body) = o["summary"].as_str() {
-                    ui.label(body);
-                }
-                self.order_buttons(ui, o, send);
+            ui.push_id(("order", text(&o["id"])), |ui| {
+                card(ui, |ui| {
+                    record_header(ui, agent, client_name(h, agent), status);
+                    title(ui, name);
+                    let summary = text(&o["summary"]).trim();
+                    if !summary.is_empty() && summary != name {
+                        ui.label(summary);
+                    }
+                    meta(ui, &[&time(stamp(&o["updated_at"]))]);
+                    self.order_buttons(ui, o, send);
+                });
             });
         }
+    }
+    fn documents<'a, 'b>(
+        &self,
+        d: &'a Value,
+        q: &'b str,
+    ) -> impl Iterator<Item = (&'a Value, usize, std::borrow::Cow<'a, str>)> + 'b
+    where
+        'a: 'b,
+    {
+        let h = &d["hub"];
+        let tab = self.route.docs_tab;
+        [
+            (&d["local"]["notes"], 1),
+            (&d["rule_docs"], 2),
+            (&d["feed_docs"], 0),
+            (&h["memory_docs"], 0),
+        ]
+        .into_iter()
+        .filter(move |(_, kind)| tab == 0 || *kind == tab)
+        .flat_map(|(v, kind)| items(v).iter().map(move |doc| (doc, kind)))
+        .filter_map(move |(doc, kind)| {
+            let name = text(&doc["title"]);
+            let body = crate::inbox::memory_body(doc);
+            let source = text(&doc["source_id"]);
+            (match_query(q, &[name, &body, source, client_name(h, source)]))
+                .then_some((doc, kind, body))
+        })
     }
     fn docs(
         &mut self,
@@ -878,47 +1103,67 @@ impl Screen {
         if d["checks_partial"] == true {
             ui.label("本轮已到检查上限，部分内容未核对。");
         }
-        for doc in items(&d["local"]["notes"])
-            .iter()
-            .chain(items(&d["rule_docs"]))
-            .chain(items(&d["feed_docs"]))
-            .chain(items(&h["memory_docs"]))
-        {
-            let title = text(&doc["title"]);
-            let body = text(&doc["content"]);
-            if !match_query(q, &[title, body, text(&doc["source_id"])]) || !fits() {
-                continue;
-            }
-            card(ui, |ui| {
-                ui.colored_label(
-                    MUTED,
-                    format!(
-                        "{}    {}",
-                        text(&doc["source_id"]),
-                        time(stamp(&doc["captured_at"]))
-                    ),
-                );
-                ui.push_id((text(&doc["id"]), text(&doc["source_id"]), title), |ui| {
-                    if doc["layer"] == "全局指令" {
-                        ui.strong(format!("规则文件 · {}", text(&doc["rel_path"])));
-                    }
-                    for alert in items(&doc["flags"]) {
-                        ui.label(format!(
-                            "第 {} 行 · {}",
-                            alert["line"],
-                            text(&alert["reason"])
-                        ));
-                    }
-                    ui.collapsing(title, |ui| {
-                        ui.label(body);
-                        self.document_actions(ui, d, doc, send);
-                        if ui.button("复制正文").clicked() {
-                            ui.ctx().copy_text(body.into())
-                        }
-                    });
-                });
-            });
+        let docs: Vec<_> = self.documents(d, q).filter(|_| fits()).collect();
+        if docs.is_empty() {
+            return;
         }
+        records(ui, |ui| {
+            for (i, (doc, kind, body)) in docs.into_iter().enumerate() {
+                if i > 0 {
+                    divider(ui);
+                }
+                let title = text(&doc["title"]);
+                let source = text(&doc["source_id"]);
+                let name = client_name(h, source);
+                let marker = if kind == 1 {
+                    Mark::Symbol(Glyph::Book)
+                } else if kind == 2 {
+                    Mark::Symbol(Glyph::Files)
+                } else {
+                    Mark::Client(source)
+                };
+                let kind = match kind {
+                    1 => "本机笔记",
+                    2 => "规则文件",
+                    _ => "记忆",
+                };
+                let detail = if name.is_empty() || name == "本机" {
+                    kind.to_owned()
+                } else {
+                    format!("{name}  ·  {kind}")
+                };
+                let date = time(stamp(&doc["captured_at"]));
+                let flags = items(&doc["flags"]);
+                let flag = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!("{} 项待核对", flags.len())
+                };
+                ui.push_id(
+                    (text(&doc["id"]), source, text(&doc["rel_path"]), title),
+                    |ui| {
+                        record(ui, marker, title, &detail, &date, &flag, |ui| {
+                            if doc["layer"] == "全局指令" {
+                                meta(ui, &[text(&doc["rel_path"])]);
+                            }
+                            for alert in flags {
+                                ui.colored_label(
+                                    colors(ui).warn,
+                                    format!("第 {} 行 · {}", alert["line"], text(&alert["reason"])),
+                                );
+                            }
+                            ui.add(egui::Label::new(body.as_ref()).wrap().selectable(true));
+                            ui.horizontal_wrapped(|ui| {
+                                if link_button(ui, "复制正文") {
+                                    ui.ctx().copy_text(body.into_owned());
+                                }
+                                self.document_actions(ui, d, doc, send);
+                            });
+                        });
+                    },
+                );
+            }
+        });
     }
     fn dispatched(h: &Value, id: &str) -> bool {
         items(&h["work_orders"]).iter().any(|o| {
@@ -1006,7 +1251,7 @@ impl Screen {
             };
             card(ui, |ui| {
                 ui.colored_label(
-                    AMBER,
+                    colors(ui).warn,
                     format!(
                         "{}    {}    {}",
                         kind,
@@ -1031,7 +1276,11 @@ impl Screen {
             }
             card(ui, |ui| {
                 ui.colored_label(
-                    if g.blocked > 0 { AMBER } else { GREEN },
+                    if g.blocked > 0 {
+                        colors(ui).warn
+                    } else {
+                        colors(ui).success
+                    },
                     format!(
                         "{}    {}    {}",
                         text(&s["agent"]),

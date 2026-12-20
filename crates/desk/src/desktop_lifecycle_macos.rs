@@ -14,30 +14,6 @@ use std::{
     path::Path,
 };
 
-pub enum Action {
-    Attention,
-    Wake(String, bool, std::sync::mpsc::Sender<bool>),
-}
-
-pub fn wake_dialog(text: &str, question: bool) -> bool {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return false;
-    };
-    // Run on the AppKit event loop. The first (default) button never launches.
-    unsafe {
-        let alert = NSAlert::new(mtm);
-        alert.setMessageText(ns_string!("Trellis · 派单"));
-        alert.setInformativeText(&NSString::from_str(text));
-        if question {
-            let _: *mut objc2::runtime::AnyObject =
-                objc2::msg_send![&*alert,addButtonWithTitle: ns_string!("否")];
-            let _: *mut objc2::runtime::AnyObject =
-                objc2::msg_send![&*alert,addButtonWithTitle: ns_string!("是，唤醒")];
-        }
-        alert.runModal() == 1001 && question
-    }
-}
-
 pub fn choose_folder() -> Option<String> {
     let mtm = MainThreadMarker::new()?;
     // AppKit must own the modal on the UI thread. Validate the selected
@@ -54,7 +30,7 @@ pub fn choose_folder() -> Option<String> {
         if picker.runModal() != 1 {
             return None;
         }
-        picker.URL()?.path().map(|s|s.to_string())
+        picker.URL()?.path().map(|s| s.to_string())
     }
 }
 

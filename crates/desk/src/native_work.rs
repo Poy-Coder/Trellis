@@ -1,12 +1,14 @@
 //! Native editors. Commands are fixed by the view. Fields from agents are
 //! untrusted display values and cannot supply an operation or change a target.
 use super::*;
+#[path = "native_inbox.rs"]
+mod inbox;
 #[path = "native_methods.rs"]
 pub(super) mod methods;
 #[path = "native_pages.rs"]
 mod pages;
 #[path = "native_tasks.rs"]
-mod tasks;
+pub(super) mod tasks;
 use std::collections::BTreeMap;
 type Options = Vec<(String, String)>;
 fn options(v: &Value, name: &str) -> Options {
@@ -32,6 +34,121 @@ pub(super) enum Field {
     Number(&'static str, &'static str),
 }
 use Field::*;
+impl Field {
+    fn draw(&self, ui: &mut Ui, p: &mut Value) {
+        ui.spacing_mut().item_spacing.y = 5.;
+        ui.spacing_mut().interact_size.y = 33.;
+        match self {
+            Line(k, caption) | Body(k, caption) => {
+                let dst = field_value(p, k);
+                let mut s = text(dst).to_string();
+                ui.label(
+                    RichText::new(*caption)
+                        .font(weight(13.))
+                        .color(colors(ui).body),
+                );
+                let edit = if matches!(self, Body(..)) {
+                    egui::TextEdit::multiline(&mut s).desired_rows(if *k == "summary" {
+                        2
+                    } else {
+                        4
+                    })
+                } else {
+                    egui::TextEdit::singleline(&mut s)
+                        .password(*k == "api_key")
+                        .hint_text(match *k {
+                            "due" => "YYYY-MM-DD",
+                            _ => "",
+                        })
+                };
+                if ui
+                    .add(
+                        edit.margin(egui::Margin::symmetric(10, 7))
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                    || !dst.is_string()
+                {
+                    *dst = Value::String(s)
+                }
+            }
+            Choice(k, caption, list) => {
+                let dst = field_value(p, k);
+                if dst.is_null() {
+                    if let Some((id, _)) = list.first() {
+                        *dst = json!(id)
+                    }
+                }
+                let title = list
+                    .iter()
+                    .find(|(id, _)| dst.as_str() == Some(id))
+                    .map(|(_, n)| n.as_str())
+                    .unwrap_or("请选择");
+                ui.label(
+                    RichText::new(*caption)
+                        .font(weight(13.))
+                        .color(colors(ui).body),
+                );
+                egui::ComboBox::from_id_salt(k)
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(title.to_owned())
+                    .show_ui(ui, |ui| {
+                        for (id, name) in list {
+                            ui.selectable_value(dst, json!(id), name);
+                        }
+                    });
+            }
+            Multi(k, caption, list) => {
+                if list.is_empty() {
+                    return;
+                }
+                ui.label(
+                    RichText::new(*caption)
+                        .font(weight(13.))
+                        .color(colors(ui).body),
+                );
+                let dst = field_value(p, k);
+                if !dst.is_array() {
+                    *dst = json!([])
+                }
+                let values = dst.as_array_mut().unwrap();
+                for (id, name) in list {
+                    let mut pick = values.iter().any(|v| v.as_str() == Some(id));
+                    if ui.checkbox(&mut pick, name).changed() {
+                        if pick {
+                            values.push(json!(id))
+                        } else {
+                            values.retain(|v| v.as_str() != Some(id))
+                        }
+                    }
+                }
+            }
+            Bool(k, caption) => {
+                let dst = field_value(p, k);
+                let mut on = dst.as_bool().unwrap_or(false);
+                if ui.checkbox(&mut on, *caption).changed() || !dst.is_boolean() {
+                    *dst = json!(on)
+                }
+            }
+            Number(k, caption) => {
+                let dst = field_value(p, k);
+                let mut n = dst.as_i64().unwrap_or(0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(*caption)
+                            .font(weight(13.))
+                            .color(colors(ui).body),
+                    );
+                    if ui.add(egui::DragValue::new(&mut n)).changed() {
+                        *dst = json!(n)
+                    }
+                });
+            }
+        }
+    }
+}
+
 pub(super) struct Form {
     pub title: String,
     pub op: &'static str,
@@ -95,146 +212,106 @@ impl Form {
         let mut cancel = false;
         let mut submit = None;
         let stale = self.refresh_handoff(d);
-        egui::Modal::new(egui::Id::unique("editor")).show(ui.ctx(), |ui| {
-            ui.set_width(490.);
-            ui.heading(&self.title);
-            if self.source_changed {
-                ui.colored_label(AMBER, "原方法已有变化，已保留本次编辑。");
-            }
-            if let Some(next) = &stale {
-                if next.is_empty() {
-                    ui.colored_label(AMBER, "原任务已不可见，请关闭后重新核对。");
-                } else {
-                    ui.colored_label(AMBER, "原任务已更新。已保留你的改动，核对后再复制。");
-                    ui.label(next);
-                    if ui.button("已对照最新内容，继续编辑").clicked() {
-                        self.p["original"] = json!(next);
-                    }
-                }
-            }
+        let mut dismiss = false;
+        let response = modal(ui.ctx(), "editor").show(ui.ctx(), |ui| {
+            ui.set_width((ui.ctx().content_rect().width() - 96.).clamp(310., 548.));
+            let icon = match self.op {
+                "new-task" | "edit-task" => Glyph::Tasks,
+                "new-project" => Glyph::Folder,
+                "display-name" => Glyph::Person,
+                "note" | "handoff-copy" => Glyph::Book,
+                "pause" => Glyph::Clock,
+                "manager-ask" | "dispatch" => Glyph::Send,
+                "source-preview" => Glyph::Map,
+                "work-methods" => Glyph::Idea,
+                _ => Glyph::Settings,
+            };
+            dismiss = dialog_header(ui, &self.title, Mark::Symbol(icon));
+            let height = ui.ctx().content_rect().height();
             egui::ScrollArea::vertical()
                 .id_salt(self.op)
-                .max_height(ui.ctx().content_rect().height() * 0.57)
+                .max_height((height - 235.).clamp(180., 610.))
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     if busy {
                         ui.disable();
                     }
-                    for (i, field) in self.fields.iter().enumerate() {
-                        ui.push_id(i, |ui| match field {
-                            Line(k, caption) | Body(k, caption) => {
-                                let dst = field_value(&mut self.p, k);
-                                let mut s = text(dst).to_string();
-                                ui.label(*caption);
-                                let edit = if matches!(field, Body(..)) {
-                                    egui::TextEdit::multiline(&mut s).desired_rows(4)
-                                } else {
-                                    egui::TextEdit::singleline(&mut s).password(*k == "api_key")
-                                };
-                                if ui.add(edit.desired_width(f32::INFINITY)).changed()
-                                    || !dst.is_string()
-                                {
-                                    *dst = Value::String(s)
-                                }
-                            }
-                            Choice(k, caption, list) => {
-                                let dst = field_value(&mut self.p, k);
-                                if dst.is_null() {
-                                    if let Some((id, _)) = list.first() {
-                                        *dst = json!(id)
-                                    }
-                                }
-                                let title = list
-                                    .iter()
-                                    .find(|(id, _)| dst.as_str() == Some(id))
-                                    .map(|(_, n)| n.as_str())
-                                    .unwrap_or("请选择");
-                                ui.label(*caption);
-                                egui::ComboBox::from_id_salt(k)
-                                    .width(410.)
-                                    .selected_text(title.to_owned())
-                                    .show_ui(ui, |ui| {
-                                        for (id, name) in list {
-                                            ui.selectable_value(dst, json!(id), name);
-                                        }
-                                    });
-                            }
-                            Multi(k, caption, list) => {
-                                ui.label(*caption);
-                                let dst = field_value(&mut self.p, k);
-                                if !dst.is_array() {
-                                    *dst = json!([])
-                                }
-                                let values = dst.as_array_mut().unwrap();
-                                for (id, name) in list {
-                                    let mut pick = values.iter().any(|v| v.as_str() == Some(id));
-                                    if ui.checkbox(&mut pick, name).changed() {
-                                        if pick {
-                                            values.push(json!(id))
-                                        } else {
-                                            values.retain(|v| v.as_str() != Some(id))
-                                        }
-                                    }
-                                }
-                            }
-                            Bool(k, caption) => {
-                                let dst = field_value(&mut self.p, k);
-                                let mut on = dst.as_bool().unwrap_or(false);
-                                if ui.checkbox(&mut on, *caption).changed() || !dst.is_boolean() {
-                                    *dst = json!(on)
-                                }
-                            }
-                            Number(k, caption) => {
-                                let dst = field_value(&mut self.p, k);
-                                let mut n = dst.as_i64().unwrap_or(0);
-                                ui.horizontal(|ui| {
-                                    ui.label(*caption);
-                                    if ui.add(egui::DragValue::new(&mut n)).changed() {
-                                        *dst = json!(n)
-                                    }
-                                });
-                            }
-                        });
+                    if self.source_changed {
+                        ui.colored_label(colors(ui).warn, "原方法已有变化，已保留本次编辑。");
                     }
+                    if let Some(next) = &stale {
+                        if next.is_empty() {
+                            ui.colored_label(colors(ui).warn, "原任务已不可见，请关闭后重新核对。");
+                        } else {
+                            ui.colored_label(
+                                colors(ui).warn,
+                                "原任务已更新。已保留你的改动，核对后再复制。",
+                            );
+                            ui.label(next);
+                            if ui.button("已对照最新内容，继续编辑").clicked() {
+                                self.p["original"] = json!(next);
+                            }
+                        }
+                    }
+                    let mut i = 0;
+                    while i < self.fields.len() {
+                        let pair = matches!(
+                            self.fields.get(i..i + 2),
+                            Some([Choice(..), Choice(..) | Line("due", _)])
+                        );
+                        if pair {
+                            ui.columns(2, |columns| {
+                                for (column, ui) in columns.iter_mut().enumerate() {
+                                    ui.push_id(i + column, |ui| {
+                                        self.fields[i + column].draw(ui, &mut self.p)
+                                    });
+                                }
+                            });
+                            i += 2;
+                        } else {
+                            ui.push_id(i, |ui| self.fields[i].draw(ui, &mut self.p));
+                            i += 1;
+                        }
+                    }
+                    ui.add_space(2.);
                 });
             if let Some(error) = self.error() {
-                ui.colored_label(AMBER, error);
+                ui.colored_label(colors(ui).warn, error);
             }
             let changed = self.baseline.get_or_insert_with(|| self.p.clone()) != &self.p;
             if self.discard && changed {
-                ui.colored_label(AMBER, "有未保存的修改，要放弃吗？");
-                ui.horizontal(|ui| {
-                    if ui.button("继续编辑").clicked() {
-                        self.discard = false;
-                    }
-                    cancel = ui.button("放弃修改").clicked();
-                });
+                ui.colored_label(colors(ui).warn, "有未保存的修改，要放弃吗？");
+                let (back, keep) = dialog_footer(ui, "放弃修改", Some("继续编辑"), busy);
+                if keep {
+                    self.discard = false;
+                }
+                cancel = back;
                 return;
             }
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!busy, egui::Button::new("取消")).clicked()
-                    || (!busy && ui.input(|i| i.key_pressed(egui::Key::Escape)))
-                {
-                    self.discard = changed;
-                    cancel = !changed;
-                }
-                if !busy
-                    && stale.is_none()
-                    && action(
-                        ui,
-                        match self.op {
-                            "source-preview" => "预览映射",
-                            "manager-ask" => "确认发送",
-                            "new-task" => "创建",
-                            "handoff-copy" => "复制草稿",
-                            _ => "确认保存",
-                        },
-                    )
-                {
-                    self.failed = None;
-                    submit = Some((self.op, self.p.clone()));
-                }
-            });
+            let caption = match self.op {
+                "source-preview" => "预览映射",
+                "manager-ask" => "确认发送",
+                "new-task" | "new-project" => "创建",
+                "handoff-copy" => "复制草稿",
+                "resolve" => "采纳为任务",
+                _ => "保存",
+            };
+            let (back, save) = dialog_footer(ui, "取消", stale.is_none().then_some(caption), busy);
+            dismiss |= back;
+            if save {
+                self.failed = None;
+                submit = Some((self.op, self.p.clone()));
+            }
         });
+        if !busy && (dismiss || response.should_close()) {
+            if self.discard {
+                self.discard = false;
+            } else {
+                self.discard = self.baseline.as_ref().is_some_and(|p| p != &self.p);
+                cancel = !self.discard;
+            }
+            submit = None;
+        }
         (cancel, submit)
     }
 }
@@ -243,10 +320,6 @@ pub(super) struct Tools {
     pub form: Option<Form>,
     pub results: BTreeMap<&'static str, Value>,
     pub files: Vec<Value>,
-    pub project: String,
-    pub status: String,
-    pub task_agent: String,
-    pub origin: String,
     pub source: String,
     pub path: String,
     pub history: Option<(&'static str, Value)>,
@@ -297,7 +370,7 @@ fn task_fields() -> Vec<Field> {
     vec![
         Line("title", "任务标题"),
         priority(),
-        Line("due", "截止日期 YYYY-MM-DD"),
+        Line("due", "截止日期"),
         Body("summary", "工作摘要"),
         Line("next_action", "下一步"),
     ]
@@ -399,18 +472,9 @@ pub(super) fn describe(ui: &mut Ui, v: &Value) {
             Value::Object(obj) => {
                 for (k, x) in obj {
                     if x.is_null()
-                        || x == ""
-                        || matches!(
-                            k.as_str(),
-                            "token"
-                                | "secret"
-                                | "api_key"
-                                | "apiKey"
-                                | "key"
-                                | "authorization"
-                                | "snippet"
-                                | "password"
-                        )
+                        || x.as_str().is_some_and(|s| s.trim().is_empty())
+                        || x.as_array().is_some_and(Vec::is_empty)
+                        || x.as_object().is_some_and(|v| v.is_empty())
                     {
                         continue;
                     }
@@ -418,7 +482,7 @@ pub(super) fn describe(ui: &mut Ui, v: &Value) {
                         "title" => "标题",
                         "content" => "正文",
                         "summary" => "摘要",
-                        "status" => "状态",
+                        "status" | "state" => "状态",
                         "at" | "updated_at" => "时间",
                         "reply" => "回复",
                         "messages" => "请求记录",
@@ -433,29 +497,88 @@ pub(super) fn describe(ui: &mut Ui, v: &Value) {
                         "reason" => "原因",
                         "next_action" => "下一步",
                         "result" => "结果",
-                        "revision" => "版本",
+                        "version" => "版本",
                         "source" => "来源",
                         "instruction" => "说明",
                         "changes" => "变更",
                         "history" => "历史",
                         "owner" => "负责人",
-                        _ => k,
+                        "kind" | "type" => "类型",
+                        "goal" | "objective" => "目标",
+                        "scope" => "范围",
+                        "outcome" => "结果",
+                        "day" | "date" => "日期",
+                        "action" => "操作",
+                        "decision" | "decisions" => "决定",
+                        "open_questions" => "待确认",
+                        "text" | "message" => "内容",
+                        "context" => "上下文",
+                        "due" => "截止日期",
+                        "last" | "last_at" => "最近记录",
+                        "blocked_reason" => "阻塞原因",
+                        "rules" => "规则",
+                        "created_at" => "创建时间",
+                        "completed_at" => "完成时间",
+                        "count" => "数量",
+                        "items" | "entries" => "记录",
+                        "files" => "文件",
+                        "note" | "notes" => "备注",
+                        "role" => "角色",
+                        "duration" => "用时",
+                        "request" | "prompt" => "请求",
+                        "workspace" => "工作目录",
+                        "events" => "记录",
+                        "constraints" => "约束",
+                        "proposal" => "方法建议",
+                        "keyword" => "关键词",
+                        "response" => "回报",
+                        "progress" => "进度",
+                        "boundary" => "适用边界",
+                        "principle" => "原则",
+                        "when" => "适用场景",
+                        "next" => "下一步",
+                        "warning" | "error" => "提醒",
+                        "project" => "项目",
+                        "schedule" => "计划",
+                        "conflict" => "存在冲突",
+                        "times" => "次数",
+                        "mode" => "方式",
+                        "changed" => "有变化",
+                        "areas" => "变更区域",
+                        "left" => "仅第一份",
+                        "right" => "仅第二份",
+                        "shared" => "共有",
+                        "details" => "详情",
+                        "before" => "变更前",
+                        "after" => "变更后",
+                        "added" => "新增",
+                        "removed" => "移除",
+                        _ => continue,
                     };
                     ui.push_id(k, |ui| {
                         if x.is_array() || x.is_object() {
                             ui.collapsing(name, |ui| line(ui, x, depth + 1));
                         } else {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.colored_label(MUTED, name);
-                                line(ui, x, depth + 1);
-                            });
+                            let formatted = match x {
+                                Value::String(v)
+                                    if matches!(k.as_str(), "kind" | "state" | "status") =>
+                                {
+                                    label(v).to_string()
+                                }
+                                Value::String(v) => v.clone(),
+                                Value::Bool(true) => "是".into(),
+                                Value::Bool(false) => "否".into(),
+                                _ => x.to_string(),
+                            };
+                            labeled_text(ui, name, &formatted, colors(ui).body);
                         }
                     });
                 }
             }
-            Value::String(s) => {
-                ui.label(s);
+            Value::String(s) if !s.trim().is_empty() => {
+                ui.add(egui::Label::new(s).wrap().selectable(true));
             }
+            Value::String(_) | Value::Null => (),
             _ => {
                 ui.label(v.to_string());
             }
@@ -477,7 +600,19 @@ impl Screen {
         ))
     }
     pub(super) fn create(&mut self, h: &Value, link: Value) {
-        self.edit(new_task(h, link, &self.tools.project))
+        self.draft_task(h, link, "")
+    }
+    pub(super) fn draft_task(&mut self, h: &Value, link: Value, title: &str) {
+        let project = if self.route.page == 1 && self.route.task_focus.is_empty() {
+            &self.route.board.project[..]
+        } else {
+            ""
+        };
+        let mut form = new_task(h, link, project);
+        if !title.is_empty() {
+            form.p["title"] = json!(title);
+        }
+        self.edit(form)
     }
     pub(super) fn failed(&mut self, op: &str, message: String) {
         if let Some(form) = self.tools.form.as_mut().filter(|f| f.op == op) {
@@ -492,7 +627,7 @@ impl Screen {
             self.tools.results.insert(op, v);
             return;
         }
-        if op == "discovery" {
+        if matches!(op, "discovery" | "manager-info") {
             self.tools.results.insert(op, v);
             return;
         }
@@ -501,11 +636,31 @@ impl Screen {
         match op {
             "manager-profile-save" | "manager-profile-remove" | "manager-trust" => {
                 self.tools.results.remove("manager-ask");
+                self.assistant.finish_model();
+                self.assistant.model.clear();
                 self.tools.results.insert("manager-info", v);
                 return;
             }
-            "manager-ask" if v["ticket"].is_string() => {
-                v["continuation"] = json!({"model":p["model"],"identity":p["identity"],"profile_id":p["profile_id"],"ticket":v["ticket"]});
+            "manager-ask" => {
+                if let Some(question) = p["question"].as_str() {
+                    self.assistant.pending = question.to_owned();
+                    self.assistant.draft.clear();
+                }
+                if v["ticket"].is_string() {
+                    let scope = self.assistant.scope.as_ref();
+                    let previews = items(&v["calls"])
+                        .iter()
+                        .map(|c| assistant::scope::preview(&self.snapshot.data, scope, c))
+                        .collect::<Vec<_>>();
+                    v["previews"] = json!(previews);
+                    v["continuation"] = json!({"model":p["model"],"identity":p["identity"],"profile_id":p["profile_id"],"ticket":v["ticket"]});
+                    self.visit(11, &mut None);
+                } else {
+                    let question = std::mem::take(&mut self.assistant.pending);
+                    self.assistant
+                        .push(&question, text(&v["reply"]), text(&p["model"]), None);
+                    self.assistant.finish_model();
+                }
             }
             "source-search" | "source-inspect" => {
                 self.tools.results.remove("source-preview");
@@ -594,21 +749,46 @@ impl Screen {
     }
     pub(super) fn toolbar(&mut self, ui: &mut Ui, d: &Value, send: &mut Option<Action>) {
         let h = &d["hub"];
-        match self.page {
-            1 if self.task_focus.is_empty() => self.board_filters(ui, d),
+        match self.route.page {
+            1 if self.route.task_focus.is_empty() => self.board_filters(ui, d),
+            2 if self.route.session_focus.is_none() => self.session_controls(ui, d),
+            3 => {
+                let r = ui.allocate_space(egui::vec2(290., 35.)).1;
+                if tabs(
+                    ui,
+                    r,
+                    "order-type",
+                    &["全部工单", "进行中", "已结束"],
+                    &mut self.route.orders_tab,
+                ) {
+                    self.filter_changed();
+                }
+            }
             4 => {
                 ui.horizontal(|ui| {
-                    if action(ui, "新建笔记") {
-                        self.edit(note(&Value::Null, "本机", "", ""))
+                    let r = ui.allocate_space(egui::vec2(282., 35.)).1;
+                    if tabs(
+                        ui,
+                        r,
+                        "document-type",
+                        &["全部", "本机笔记", "规则文件"],
+                        &mut self.route.docs_tab,
+                    ) {
+                        self.filter_changed();
                     }
-                    if h["server"]["demo"] == false {
-                        if ui.button("扫描记忆").clicked() {
-                            *send = Some(("scan", json!({})))
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if primary(ui, "新建笔记", Some(Glyph::Plus)) {
+                            self.edit(note(&Value::Null, "本机", "", ""))
                         }
-                        if ui.button("快照策略").clicked() {
-                            *send = Some(("memory-policy", json!({"action":"query"})))
+                        if h["server"]["demo"] == false {
+                            if ui.button("扫描记忆").clicked() {
+                                *send = Some(("scan", json!({})))
+                            }
+                            if ui.button("快照策略").clicked() {
+                                *send = Some(("memory-policy", json!({"action":"query"})))
+                            }
                         }
-                    }
+                    });
                 });
                 if let Some(v) = self.tools.results.get("memory-policy").cloned() {
                     ui.horizontal_wrapped(|ui| {

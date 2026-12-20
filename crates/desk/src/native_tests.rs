@@ -246,29 +246,32 @@ pub(crate) fn render_records(mut data: Value, report: Report) {
 fn render(snapshot: Arc<Snapshot>) {
     let ctx = egui::Context::default();
     theme(&ctx);
-    let mut screen = Screen {
-        snapshot,
-        ..Screen::default()
-    };
-    for page in 0..PAGES.len() + 2 {
-        screen.page = page.min(PAGES.len() - 1);
-        if page == PAGES.len() {
-            screen.create(&Value::Null, Value::Null);
+    for (mode, size) in [
+        (egui::Theme::Light, egui::vec2(1024., 680.)),
+        (egui::Theme::Dark, egui::vec2(880., 560.)),
+    ] {
+        ctx.set_theme(mode);
+        let mut screen = Screen {
+            snapshot: snapshot.clone(),
+            ..Screen::default()
+        };
+        for page in 0..PAGES.len() + 2 {
+            screen.route.page = page.min(PAGES.len() - 1);
+            if page == PAGES.len() {
+                screen.create(&Value::Null, Value::Null);
+            }
+            if page == PAGES.len() + 1 {
+                screen.confirm = Some(("确认派单".into(), ("work-dispatch", json!({}))));
+            }
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| assert!(screen.draw(ui, false).is_none()),
+            );
+            assert!(!output.shapes.is_empty());
         }
-        if page == PAGES.len() + 1 {
-            screen.confirm = Some(("确认派单".into(), ("work-dispatch", json!({}))));
-        }
-        let output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1024., 680.),
-                )),
-                ..Default::default()
-            },
-            |ui| assert!(screen.draw(ui, false).is_none()),
-        );
-        assert!(!output.shapes.is_empty());
     }
 }
 #[test]
@@ -321,6 +324,17 @@ fn configuration_is_never_a_notice() {
         assert!(matches!(setup_reply(result), Ok(Reply::Message(_))));
     }
     assert!(setup_reply(json!({})).is_err())
+}
+#[test]
+fn bundled_fonts_cover_the_interface_without_system_fonts() {
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let labels = format!("Trellis 小满，接着上次 · 下一步… {}", PAGES.concat());
+        for font in [regular(14.), weight(16.)] {
+            assert!(ui.fonts_mut(|fonts| fonts.has_glyphs(&font, &labels)));
+        }
+    });
 }
 #[test]
 fn no_actions_on_render() {
@@ -376,6 +390,7 @@ async fn native_demo_smoke() -> Result<()> {
         demo: true,
         review: Default::default(),
         capabilities: Default::default(),
+        prompts: Default::default(),
     };
     for _ in 0..80 {
         if app.hub_request("health", None).is_ok() {
@@ -390,6 +405,18 @@ async fn native_demo_smoke() -> Result<()> {
     assert_eq!(h["server"]["demo"], true);
     assert!(!items(&first.data["sessions"]).is_empty());
     render(first.clone());
+    assert!(
+        matches!(perform(&app,"display-name",json!({"name":"  小满  "}))?,Reply::DisplayName(s) if s=="小满")
+    );
+    assert!(matches!(
+        perform(&app, "appearance", json!({"dark":true}))?,
+        Reply::Appearance(egui::Theme::Dark)
+    ));
+    {
+        let local = app.local.lock().unwrap();
+        assert!(crate::local::dark_mode(&local)?);
+        assert_eq!(crate::local::display_name(&local)?, "小满");
+    }
     let session = &first.data["sessions"][0];
     let link = json!({"agent":session["agent"],"session":session["id"]});
     perform(
@@ -508,6 +535,23 @@ fn exercise_workspace(app: &App, s: &Snapshot) -> Result<()> {
     run("move", json!({"id":id,"status":"review"}))?;
     let done = run("move", json!({"id":id,"status":"done"}))?;
     assert_eq!(done["status"], "done");
+    // A memory needs no project. Only a task proposal should create a task.
+    let memory = run("resolve", json!({"id":"in-pref","accepted":true}))?;
+    let project = &h["projects"][0]["id"];
+    let proposal = run(
+        "resolve",
+        json!({"id":"in-split","accepted":true,"project_id":project}),
+    )?;
+    let after = run("state", json!({}))?;
+    let tasks = items(&after["hub"]["tasks"]);
+    assert_eq!(tasks.len(), items(&snapshot["hub"]["tasks"]).len() + 1);
+    assert!(tasks
+        .iter()
+        .any(|t| t["id"] == proposal["task_id"] && t["project_id"] == *project));
+    assert!(items(&after["hub"]["memory_docs"]).iter().any(|m| {
+        m["rel_path"] == "hub-inbox/in-pref.md"
+            && crate::inbox::memory_body(m).contains(text(&memory["summary"]))
+    }));
     run("new-project", json!({"name":"隔离核验"}))?;
     let mut screen = Screen::default();
     for (op, p) in [
@@ -527,7 +571,7 @@ fn exercise_workspace(app: &App, s: &Snapshot) -> Result<()> {
     let ctx = egui::Context::default();
     theme(&ctx);
     for i in 0..PAGES.len() {
-        screen.page = i;
+        screen.route.page = i;
         let output = ctx.run_ui(Default::default(), |ui| {
             assert!(screen.draw(ui, false).is_none())
         });

@@ -85,7 +85,7 @@ def notes(version, history):
     if has_setup(version):
         titles.insert(0, "Windows x64 安装与升级（推荐）")
         files[0], files[1] = files[1], files[0]
-        windows = ("双击安装包。升级 v0.13–v0.17 完整发行包或新版时，保存工作，选择原程序目录。"
+        windows = ("双击安装包。升级 v0.13 至 v0.17 的完整发行包或 v0.18 起带校验清单的原生版时，请先保存工作，选择原程序目录。"
                    "安装器会先备份数据库。更早或改动过的版本请备份 data 后使用便携版。")
     links = "\n".join(f"- [{title}]({base}/releases/download/v{version}/{name})"
                       for title, name in zip(titles, files, strict=True))

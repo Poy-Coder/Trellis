@@ -5,6 +5,57 @@ use serde_json::{json, Value};
 use std::path::Path;
 use uuid::Uuid;
 
+pub(crate) fn dark_mode(c: &Connection) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM desktop_preferences WHERE name='dark_mode')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn set_dark_mode(c: &Connection, enabled: bool) -> Result<()> {
+    c.execute(
+        if enabled {
+            "INSERT OR IGNORE INTO desktop_preferences(name) VALUES('dark_mode')"
+        } else {
+            "DELETE FROM desktop_preferences WHERE name='dark_mode'"
+        },
+        [],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn display_name(c: &Connection) -> Result<String> {
+    Ok(c.query_row(
+        "SELECT value FROM desktop_preferences WHERE name='display_name'",
+        [],
+        |row| row.get(0),
+    )
+    .optional()?
+    .unwrap_or_default())
+}
+
+pub(crate) fn set_display_name(c: &Connection, name: &str) -> Result<String> {
+    let name = name.trim();
+    ensure!(
+        name.chars().count() <= 24 && !name.chars().any(|c| c.is_control()),
+        "名称最多 24 个字，请使用单行文字"
+    );
+    if name.is_empty() {
+        c.execute(
+            "DELETE FROM desktop_preferences WHERE name='display_name'",
+            [],
+        )?;
+    } else {
+        c.execute(
+            "INSERT INTO desktop_preferences(name,value) VALUES('display_name',?1)
+            ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+            [name],
+        )?;
+    }
+    Ok(name.to_owned())
+}
+
 pub fn open(dir: &Path, demo: bool) -> Result<Connection> {
     let c = Connection::open(dir.join(if demo { "desk-demo.db" } else { "desk.db" }))?;
     c.busy_timeout(std::time::Duration::from_secs(3))?;
@@ -27,7 +78,7 @@ fn init(c: &Connection) -> Result<()> {
         "
         PRAGMA foreign_keys = ON;
         CREATE TABLE IF NOT EXISTS client_roots_v1(client TEXT PRIMARY KEY, root TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS desktop_preferences(name TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS desktop_preferences(name TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS classification(id TEXT PRIMARY KEY, state TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS mapped_sources(id TEXT PRIMARY KEY, config TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS pauses(id TEXT PRIMARY KEY, record TEXT NOT NULL);
@@ -50,6 +101,17 @@ fn init(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS note_tasks(
             note TEXT PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE, task TEXT NOT NULL);",
     )?;
+    // Older desks used this table for presence flags only. Existing shortcuts
+    // and their decisions must survive the first run with a local profile.
+    if !c
+        .prepare("SELECT * FROM desktop_preferences LIMIT 0")?
+        .column_names()
+        .contains(&"value")
+    {
+        c.execute_batch(
+            "ALTER TABLE desktop_preferences ADD COLUMN value TEXT NOT NULL DEFAULT ''",
+        )?;
+    }
     crate::projects::init(c)?;
     crate::capabilities::init(c)?;
     storage::migrate(c, steps)
@@ -446,6 +508,18 @@ pub fn pause(c: &Connection, p: &Value) -> Result<Value> {
     Ok(json!({"ok":true}))
 }
 
+/// Client tasks can lack an explicit state. The board and the confirmation
+/// check must agree about what the user saw before making a change.
+pub(crate) fn task_status<'a>(source: &'a Value, flag: &'a str) -> &'a str {
+    if !flag.trim().is_empty() {
+        return flag;
+    }
+    source["status"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("unsure")
+}
+
 /// Only the human confirmation path reaches here. Check both source revision
 /// and the latest local overrides before committing the exact previewed change.
 pub fn change(c: &mut Connection, source: &Value, p: &Value) -> Result<Value> {
@@ -457,14 +531,7 @@ pub fn change(c: &mut Connection, source: &Value, p: &Value) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let current = read(&tx)?;
     let flag = current["flags"][id].as_str().unwrap_or_default();
-    let status = if !flag.is_empty() {
-        flag
-    } else {
-        source["status"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .unwrap_or("unsure")
-    };
+    let status = task_status(source, flag);
     let mut priority = current["meta"][id]["priority"]
         .as_str()
         .unwrap_or("medium")
@@ -672,6 +739,56 @@ pub fn update(c: &Connection, op: &str, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_name_survives_upgrade_but_never_joins_shared_data() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(
+            "CREATE TABLE desktop_preferences(name TEXT PRIMARY KEY);
+            INSERT INTO desktop_preferences VALUES('shortcut_prompt');",
+        )?;
+        init(&c)?;
+        assert!(display_name(&c)?.is_empty());
+        set_display_name(&c, "  星河  ")?;
+        init(&c)?;
+        assert_eq!(display_name(&c)?, "星河");
+        assert!(!read(&c)?.to_string().contains("星河"));
+        assert!(set_display_name(&c, "a\nb").is_err());
+        assert!(set_display_name(&c, &"长".repeat(25)).is_err());
+        set_display_name(&c, "")?;
+        assert!(display_name(&c)?.is_empty());
+        assert_eq!(
+            c.query_row("SELECT name FROM desktop_preferences", [], |row| row
+                .get::<_, String>(0))?,
+            "shortcut_prompt"
+        );
+        Ok(())
+    }
+    #[test]
+    fn appearance_survives_reopen_without_affecting_demo_or_shortcuts() -> Result<()> {
+        let folder = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&folder)?;
+        {
+            let c = open(&folder, false)?;
+            assert!(!dark_mode(&c)?);
+            c.execute(
+                "INSERT INTO desktop_preferences(name) VALUES('shortcut_prompt')",
+                [],
+            )?;
+            set_dark_mode(&c, true)?;
+        }
+        {
+            let c = open(&folder, false)?;
+            assert!(dark_mode(&c)?);
+            assert!(!dark_mode(&open(&folder, true)?)?);
+            set_dark_mode(&c, false)?;
+            assert!(!dark_mode(&c)?);
+            let remaining: String =
+                c.query_row("SELECT name FROM desktop_preferences", [], |r| r.get(0))?;
+            assert_eq!(remaining, "shortcut_prompt");
+        }
+        std::fs::remove_dir_all(folder)?;
+        Ok(())
+    }
 
     #[test]
     fn timers_only_keep_fingerprints_and_stop_stale_clicks() -> Result<()> {

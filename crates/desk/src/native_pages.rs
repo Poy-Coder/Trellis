@@ -115,13 +115,13 @@ impl Screen {
         send: &mut Option<Action>,
     ) {
         let h = &d["hub"];
-        match self.page {
+        match self.route.page {
             6 => self.projects(ui, d, q, send),
             7 => self.artifacts(ui, q, send),
             8 => self.methods(ui, h, q, send),
             9 => self.capabilities(ui, d, q, send),
             10 => self.discovery(ui, d, send),
-            11 => self.manager(ui, h, send),
+            11 => self.manager(ui, h, q, send),
             12 => self.review(ui, d, q, send),
             13 => self.audit(ui, d, q, send),
             _ => (),
@@ -129,125 +129,172 @@ impl Screen {
     }
     fn projects(&mut self, ui: &mut Ui, d: &Value, q: &str, send: &mut Option<Action>) {
         relation_hints(ui, d, q, "project");
-        let h = &d["hub"];
-        ui.horizontal(|ui| {
-            if action(ui, "新建项目") {
-                self.new_project()
-            }
-            if ui.button("新增维护项").clicked() {
-                self.edit(upkeep(None))
+        panes(ui, |ui, main| {
+            if main {
+                self.inbox(ui, &d["hub"], q);
+            } else {
+                self.project_list(ui, d, q, send);
             }
         });
-        ui.heading("待处理建议");
-        let mut pending = 0;
-        for entry in items(&h["inbox"])
-            .iter()
-            .filter(|e| e["status"] == "pending")
-        {
-            if !match_query(q, &[text(&entry["title"]), text(&entry["summary"])]) {
-                continue;
-            }
-            pending += 1;
-            card(ui, |ui| {
-                ui.strong(text(&entry["title"]));
-                ui.label(text(&entry["summary"]));
-                if let Some(detail) = entry["detail"].as_str() {
-                    ui.label(detail);
+    }
+
+    fn project_list(&mut self, ui: &mut Ui, d: &Value, q: &str, send: &mut Option<Action>) {
+        let h = &d["hub"];
+        let c = colors(ui);
+        let projects: Vec<_> = matching_projects(h, q).collect();
+        section(
+            ui,
+            Glyph::Folder,
+            "项目进展",
+            Some(projects.len()),
+            |ui| {
+                if primary(ui, "新建项目", Some(Glyph::Plus)) {
+                    self.new_project();
                 }
-                describe(ui, &entry["evidence"]);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("采纳").clicked() {
-                        let mut choices = options(&h["projects"], "name");
-                        if choices.is_empty() {
-                            choices.push(("".into(), "默认项目".into()))
+            },
+        );
+        for p in projects {
+            let counts = tasks::project_totals(d, &p["id"]);
+            let total: usize = counts.iter().map(|(_, count)| count).sum();
+            card(ui, |ui| {
+                let name = text(&p["name"]);
+                let head = ui.allocate_space(egui::vec2(ui.available_width(), 26.)).1;
+                line(
+                    ui,
+                    head.left_center(),
+                    head.width() - 36.,
+                    name,
+                    weight(16.),
+                    c.ink,
+                );
+                icon(
+                    ui,
+                    head.right_center() - egui::vec2(10., 0.),
+                    Glyph::Arrow,
+                    16.,
+                    c.accent,
+                );
+                if hit(ui, head, ("project", &p["id"].as_str()), name)
+                    .on_hover_text("进入项目任务")
+                    .clicked()
+                {
+                    self.project_tasks(text(&p["id"]), send);
+                }
+                let description = text(&p["description"]);
+                if !description.is_empty() {
+                    ui.label(RichText::new(description).size(13.).color(c.muted));
+                }
+                if total != 0 {
+                    ui.add_space(4.);
+                    let bar = ui.allocate_space(egui::vec2(ui.available_width(), 6.)).1;
+                    let mut offset = bar.left();
+                    for (state, n) in &counts {
+                        let width = bar.width() * *n as f32 / total as f32;
+                        let segment = egui::Rect::from_min_size(
+                            egui::pos2(offset, bar.top()),
+                            egui::vec2((width - 2.).max(1.), bar.height()),
+                        );
+                        ui.painter().rect_filled(segment, 3, tint(ui, state).0);
+                        offset += width;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.;
+                        for (state, n) in &counts {
+                            ui.label(
+                                RichText::new(format!("{} {n}", label(state)))
+                                    .size(12.5)
+                                    .color(tint(ui, state).0),
+                            );
                         }
-                        self.edit(Form::new(
-                            "采纳建议",
-                            "resolve",
-                            json!({"id":entry["id"],"accepted":true}),
-                            vec![Choice("project_id", "项目", choices)],
-                        ))
-                    }
-                    if ui.button("不采纳").clicked() {
-                        self.confirm = Some((
-                            "不采纳该建议".into(),
-                            ("resolve", json!({"id":entry["id"],"accepted":false})),
-                        ))
-                    }
-                });
-            });
-        }
-        if pending == 0 {
-            ui.colored_label(MUTED, "暂无匹配的待处理建议");
-        }
-        ui.heading("项目进展");
-        for p in items(&h["projects"]) {
-            if !match_query(q, &[text(&p["name"]), text(&p["description"])]) {
-                continue;
-            }
-            let rows: Vec<_> = items(&h["tasks"])
-                .iter()
-                .filter(|t| t["project_id"] == p["id"])
-                .collect();
-            let count = |status: &str| rows.iter().filter(|t| t["status"] == status).count();
-            card(ui, |ui| {
-                ui.strong(text(&p["name"]));
-                ui.label(text(&p["description"]));
-                ui.label(format!(
-                    "待办 {}    执行中 {}    待验收 {}    已完成 {}",
-                    count("todo"),
-                    count("doing"),
-                    count("review"),
-                    count("done")
-                ));
-                if ui.button("进入项目任务").clicked() {
-                    self.visit(1, send);
-                    self.tools.project = text(&p["id"]).into();
-                    self.tools.status.clear();
-                    self.tools.origin.clear();
-                    self.tools.task_agent.clear();
+                    });
                 }
             });
         }
-        ui.heading("维护与复核");
+        section(ui, Glyph::Calendar, "维护与复核", None, |ui| {
+            if ui.button("新增维护项").clicked() {
+                self.edit(upkeep(None));
+            }
+        });
         for r in items(&d["local"]["upkeep"]) {
             if !match_query(q, &[text(&r["title"]), text(&r["note"])]) {
                 continue;
             }
             card(ui, |ui| {
-                ui.strong(text(&r["title"]));
-                ui.label(format!(
-                    "上次复核 {}   ·   每 {} 天   ·   {}",
-                    text(&r["last"]),
-                    r["days"],
-                    text(&r["owner"])
-                ));
-                ui.label(text(&r["note"]));
-                if ui.button("编辑维护项").clicked() {
-                    self.edit(upkeep(Some(r)))
+                title(ui, text(&r["title"]));
+                let last = text(&r["last"]).trim();
+                let date = if last.is_empty() {
+                    String::new()
+                } else {
+                    format!("上次复核 {last}")
+                };
+                let interval = match r["days"].as_u64().unwrap_or_default() {
+                    0 => String::new(),
+                    1 => "每天".into(),
+                    n => format!("每 {n} 天"),
+                };
+                meta(ui, &[&date, &interval, text(&r["owner"])]);
+                let note = text(&r["note"]).trim();
+                if !note.is_empty() {
+                    ui.label(note);
                 }
-                if ui.button("记录复核").clicked() {
-                    self.edit(Form::new("记录本次复核","upkeep",json!({"action":"check","id":r["id"],"updated":r["updated"],"date":chrono::Local::now().format("%Y-%m-%d").to_string(),"days":r["days"],"state":r["state"]}),vec![Line("date","日期"),Number("days","下次复核间隔"),Body("note","复核结论")]))
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("记录复核").clicked() {
+                        self.edit(Form::new(
+                            "记录本次复核",
+                            "upkeep",
+                            json!({"action":"check","id":r["id"],"updated":r["updated"],
+                                "date":chrono::Local::now().format("%Y-%m-%d").to_string(),
+                                "days":r["days"],"state":r["state"]}),
+                            vec![
+                                Line("date", "日期"),
+                                Number("days", "下次复核间隔"),
+                                Body("note", "复核结论"),
+                            ],
+                        ))
+                    }
+                    if ui.button("编辑维护项").clicked() {
+                        self.edit(upkeep(Some(r)))
+                    }
+                });
+                if !items(&r["history"]).is_empty() {
+                    ui.collapsing("历次复核", |ui| describe(ui, &r["history"]));
                 }
-                ui.collapsing("历次复核", |ui| describe(ui, &r["history"]));
             });
         }
-        let _ = send;
     }
     fn artifacts(&mut self, ui: &mut Ui, q: &str, send: &mut Option<Action>) {
-        if action(ui, "盘点交付物") {
-            *send = Some(("artifacts", json!({})))
-        }
+        let scan = |ui: &mut Ui| primary(ui, "盘点交付物", Some(Glyph::Search));
         let Some(view) = self.tools.results.get("artifacts") else {
-            ui.label("仅盘点来源引用和已授权项目中的文件。");
+            card(ui, |ui| {
+                empty(ui, Glyph::Files, "本机引用和已授权项目中的文件");
+                ui.vertical_centered(|ui| {
+                    if scan(ui) {
+                        *send = Some(("artifacts", json!({})));
+                    }
+                    ui.add_space(20.);
+                });
+            });
             return;
         };
+        section(
+            ui,
+            Glyph::Files,
+            "本机文件",
+            Some(items(&view["items"]).len()),
+            |ui| {
+                if scan(ui) {
+                    *send = Some(("artifacts", json!({})));
+                }
+            },
+        );
         if view["truncated"] == true {
-            ui.colored_label(AMBER, "部分来源未完整扫描");
+            ui.colored_label(colors(ui).warn, "部分来源未完整扫描");
         }
         let selected = &mut self.tools.files;
-        ui.horizontal_wrapped(|ui|{
-            ui.strong(format!("已选 {} 项",selected.len()));
+        if !selected.is_empty() {
+            inset(ui, |ui| {
+                ui.horizontal_wrapped(|ui|{
+            ui.label(strong(ui,&format!("已选 {} 项",selected.len()),14.));
             if ui.button("清空").clicked(){selected.clear()}
             if selected.len()>=2 && ui.button("比对版本").clicked(){*send=Some(("artifact-compare",json!({"files":selected})))}
             if selected.len()==2 && ui.button("查看差异").clicked(){*send=Some(("artifact-diff",json!({"files":selected})))}
@@ -257,57 +304,56 @@ impl Screen {
                         ("artifact-dispatch",json!({"files":selected,"checked_at":view["checked_at"],"purpose":op}))))}
                 }
             }
-        });
-        let mut count = 0;
-        for f in items(&view["items"]) {
-            if !match_query(q, &[text(&f["name"]), text(&f["path"]), text(&f["owner"])]) {
-                continue;
-            }
-            count += 1;
-            if count > self.limit.max(40) {
-                continue;
-            }
-            card(ui, |ui| {
-                let reference =
-                    json!({"id":f["id"],"stamp":f["stamp"],"revision":f["document"]["revision"]});
-                let mut checked = selected.contains(&reference);
-                if ui.checkbox(&mut checked, text(&f["name"])).changed() {
-                    if checked {
-                        selected.push(reference)
-                    } else {
-                        selected.retain(|x| x != &reference)
-                    }
-                }
-                ui.colored_label(MUTED, text(&f["path"]));
-                ui.label(format!(
-                    "{}   {}   {}",
-                    text(&f["owner"]),
-                    time(stamp(&f["modified_at"])),
-                    text(&f["reason"])
-                ));
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("定位文件").clicked() {
-                        *send = Some(("artifact-reveal", json!({"id":f["id"]})))
-                    }
-                    if ui
-                        .button(if f["kept"] == true {
-                            "取消保留"
-                        } else {
-                            "标为保留"
-                        })
-                        .clicked()
-                    {
-                        *send = Some((
-                            "artifact-keep",
-                            json!({"id":f["id"],"stamp":f["stamp"],"expected":f["kept"]}),
-                        ))
-                    }
-                });
-                ui.collapsing("交付依据", |ui| describe(ui, &f["sources"]));
+        }).inner
             });
         }
-        if count > self.limit.max(40) && ui.button("继续加载文件").clicked() {
-            self.limit = self.limit.max(40) + 40
+        let mut count = 0;
+        records(ui, |ui| {
+            for f in items(&view["items"]) {
+                if !match_query(q, &[text(&f["name"]), text(&f["path"]), text(&f["owner"])]) {
+                    continue;
+                }
+                count += 1;
+                if count > self.route.limit.max(40) {
+                    continue;
+                }
+                if count > 1 {
+                    divider(ui);
+                }
+                ui.push_id(text(&f["id"]),|ui|{
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(14,12)).show(ui,|ui|{
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y=5.;
+                    let reference=json!({"id":f["id"],"stamp":f["stamp"],"revision":f["document"]["revision"]});
+                    let mut checked=selected.contains(&reference);
+                    ui.horizontal(|ui|{
+                        let available=ui.available_width();
+                        ui.allocate_ui_with_layout(egui::vec2(available-206.,28.),egui::Layout::left_to_right(egui::Align::Center),|ui|{
+                            if ui.checkbox(&mut checked,strong(ui,text(&f["name"]),15.)).changed(){
+                                if checked{selected.push(reference);}else{selected.retain(|x|x!=&reference);}
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                            if ui.button(if f["kept"]==true{"取消保留"}else{"标为保留"}).clicked(){
+                                *send=Some(("artifact-keep",json!({"id":f["id"],"stamp":f["stamp"],"expected":f["kept"]})))
+                            }
+                            if ui.link("定位文件").clicked(){*send=Some(("artifact-reveal",json!({"id":f["id"]})));}
+                        });
+                    });
+                    meta(ui,&[text(&f["owner"]),&time(stamp(&f["modified_at"])),text(&f["reason"])]);
+                    ui.collapsing("路径与交付依据",|ui|{
+                        ui.add(egui::Label::new(text(&f["path"])).wrap().selectable(true));
+                        describe(ui,&f["sources"]);
+                    });
+                });
+            });
+            }
+            if count == 0 {
+                empty(ui, Glyph::Files, "未找到匹配的文件");
+            }
+        });
+        if count > self.route.limit.max(40) && ui.button("继续加载文件").clicked() {
+            self.route.limit = self.route.limit.max(40) + 40
         }
     }
     fn capabilities(&mut self, ui: &mut Ui, d: &Value, q: &str, send: &mut Option<Action>) {
@@ -344,231 +390,553 @@ impl Screen {
                 });
             }
         }
-        ui.collapsing("来源和变更历史", |ui| {
-            describe(ui, &c["sources"]);
-            describe(ui, &c["events"]);
-        });
-        for e in items(&c["items"]) {
-            if !match_query(q, &[text(&e["agent"]), text(&e["name"]), text(&e["kind"])]) {
-                continue;
-            }
-            card(ui, |ui| {
-                ui.strong(text(&e["name"]));
-                ui.colored_label(
-                    MUTED,
-                    format!(
-                        "{}   {}   {}",
-                        text(&e["agent"]),
-                        text(&e["kind"]),
-                        text(&e["version"])
-                    ),
-                );
-                describe(ui, &e["problems"]);
-                let rule = &c["rules"][text(&e["id"])];
-                ui.horizontal_wrapped(|ui|{
-                    if ui.button("保护与提醒").clicked(){
-                        let expected=if rule.is_object(){rule.clone()}else{json!({})};
-                        self.edit(Form::new("能力设置","capability-rule",json!({"id":e["id"],"rule":expected,"expected":expected}),vec![Bool("rule.protect","保护该能力"),Bool("rule.mute","静默"),Line("rule.aliases","别名")]))
-                    }
-                    for (op,name) in [("check","核查"),("update","检查更新")]{
-                        if ui.button(name).clicked(){
-                            self.confirm=Some((format!("派给 {} · {name}「{}」",text(&e["agent"]),text(&e["name"])),("capability-dispatch",json!({"id":e["id"],"action":op,"mode":e["mode"],"version":e["version"],"fingerprint":e["fingerprint"]}))));
-                        }
-                    }
-                });
+        card(ui, |ui| {
+            ui.collapsing("来源和变更历史", |ui| {
+                describe(ui, &c["sources"]);
+                describe(ui, &c["events"]);
             });
+        });
+        // Same-named skills can be installed by different packages. Only
+        // disambiguate those rows, always act on the original inventory id.
+        fn identity(e: &Value) -> [&str; 3] {
+            [text(&e["agent"]), text(&e["kind"]), text(&e["name"])]
+        }
+        let entries = items(&c["items"]);
+        let mut names = std::collections::HashMap::new();
+        for e in entries {
+            *names.entry(identity(e)).or_insert(0usize) += 1;
+        }
+        let mut count = 0;
+        records(ui, |ui| {
+            for e in entries {
+                let [agent, kind, name] = identity(e);
+                let label = match kind {
+                    "skill" => "技能",
+                    "plugin" => "插件",
+                    "command" => "命令",
+                    "agent" => "助手",
+                    "hook" => "钩子",
+                    "mcp" => "MCP 服务",
+                    s => s,
+                };
+                let client = client_name(&d["hub"], agent);
+                let origin = text(&e["origin"]);
+                let project = items(&d["hub"]["projects"])
+                    .iter()
+                    .find(|p| p["id"].is_string() && p["id"] == e["scope"])
+                    .map(|p| text(&p["name"]))
+                    .unwrap_or_default();
+                if !match_query(q, &[agent, client, name, kind, label, project, origin]) {
+                    continue;
+                }
+                count += 1;
+                if count > self.route.limit.max(40) {
+                    continue;
+                }
+                if count > 1 {
+                    divider(ui);
+                }
+                let id = text(&e["id"]);
+                let rule = &c["rules"][id];
+                let issue = text(&e["issue"]);
+                let status = if e["unverified"] == true
+                    || (!issue.is_empty() && issue != "仅手动调用")
+                {
+                    "需核查"
+                } else if rule["protect"] == true {
+                    "已保护"
+                } else if rule["mute"] == true {
+                    "已静默"
+                } else {
+                    ""
+                };
+                let duplicate = names[&identity(e)] > 1;
+                let path = if duplicate {
+                    origin.strip_suffix("/SKILL.md").unwrap_or(origin)
+                } else {
+                    ""
+                };
+                let detail = joined(&[client, label, project, path]);
+                ui.push_id(id, |ui| {
+                    record(
+                        ui,
+                        Mark::Client(agent),
+                        name,
+                        &detail,
+                        text(&e["version"]),
+                        status,
+                        |ui| {
+                            let description = text(&e["description"]).trim();
+                            if !description.is_empty() && description != name {
+                                ui.label(description);
+                            }
+                            meta(ui, &[origin, issue]);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("保护与提醒").clicked() {
+                                    let expected = if rule.is_object() {
+                                        rule.clone()
+                                    } else {
+                                        json!({})
+                                    };
+                                    self.edit(Form::new(
+                                        "能力设置",
+                                        "capability-rule",
+                                        json!({"id":id,"rule":expected,"expected":expected}),
+                                        vec![
+                                            Bool("rule.protect", "保护该能力"),
+                                            Bool("rule.mute", "静默"),
+                                            Line("rule.aliases", "别名"),
+                                        ],
+                                    ))
+                                }
+                                for (op, caption) in [("check", "核查"), ("update", "检查更新")]
+                                {
+                                    if ui.button(caption).clicked() {
+                                        let mut question =
+                                            format!("派给 {client} · {caption}「{name}」");
+                                        if duplicate {
+                                            question.push_str(&format!(
+                                                "\n{}",
+                                                joined(&[project, origin])
+                                            ));
+                                        }
+                                        self.confirm = Some((
+                                            question,
+                                            (
+                                                "capability-dispatch",
+                                                json!({"id":id,"action":op,"mode":e["mode"],
+                                            "version":e["version"],"fingerprint":e["fingerprint"]}),
+                                            ),
+                                        ));
+                                    }
+                                }
+                            });
+                        },
+                    );
+                });
+            }
+            if count == 0 {
+                empty(ui, Glyph::Blocks, "暂无匹配能力");
+            }
+        });
+        if count > self.route.limit.max(40) && ui.button("查看更多能力").clicked() {
+            self.route.limit = self.route.limit.max(40) + 40;
         }
     }
 
     fn discovery(&mut self, ui: &mut Ui, d: &Value, send: &mut Option<Action>) {
-        ui.horizontal(|ui| {
-            ui.label("来源名称");
-            ui.text_edit_singleline(&mut self.tools.source);
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("文件或目录");
-            ui.text_edit_singleline(&mut self.tools.path);
-            if ui.button("查找记录").clicked() {
-                *send = Some((
-                    "source-search",
-                    json!({"path":self.tools.path,"name":self.tools.source}),
-                ))
+        panes(ui, |ui, main| {
+            if !main {
+                self.mappings(ui, d);
+                return;
             }
-            if action(ui, "检查文件") {
-                *send = Some(("source-inspect", json!({"path":self.tools.path})))
-            }
-        });
-        if let Some(search) = self.tools.results.get("source-search") {
-            ui.collapsing(
-                format!("候选文件   {}", items(&search["files"]).len()),
-                |ui| {
-                    for f in items(&search["files"]) {
-                        if ui.button(text(&f["path"])).clicked() {
-                            self.tools.path = text(&f["path"]).into();
-                            *send = Some(("source-inspect", json!({"path":f["path"]})))
-                        }
-                    }
-                },
-            );
-        }
-        if let Some(data) = self.tools.results.get("source-inspect").cloned() {
-            ui.colored_label(MUTED, text(&data["path"]));
-            for p in items(&data["plans"]) {
-                if ui
-                    .button(format!(
-                        "设置字段   ·   {}    {}",
-                        text(&p["list"]),
-                        text(&p["mode"])
-                    ))
-                    .clicked()
-                {
-                    self.edit(mapping(&self.tools.source, &data["path"], p))
-                }
-            }
-        }
-        if let Some(result) = self.tools.results.get("source-preview").cloned() {
+            section(ui, Glyph::Map, "添加本机记录", None, |_| {});
             card(ui, |ui| {
-                let profile = &result["profile"];
-                ui.strong(format!(
-                    "{}   ·   {}",
-                    text(&profile["name"]),
-                    text(&profile["path"])
-                ));
-                ui.label(format!(
-                    "{} 个会话   {} 个任务   {} 条记忆",
-                    result["sessions"], result["tasks"], result["memories"]
-                ));
-                describe(ui, &result["titles"]);
-                if action(ui, "保存映射") {
-                    *send = Some(("source-save", json!({"profile":profile})))
+                let mut changed = false;
+                for (field, caption) in [
+                    (&mut self.tools.source, "来源名称"),
+                    (&mut self.tools.path, "文件或目录"),
+                ] {
+                    ui.label(strong(ui, caption, 13.));
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(field)
+                                .desired_width(f32::INFINITY)
+                                .margin(egui::Margin::symmetric(11, 8)),
+                        )
+                        .changed();
                 }
+                if changed {
+                    for key in ["source-search", "source-inspect", "source-preview"] {
+                        self.tools.results.remove(key);
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if primary(ui, "检查文件", Some(Glyph::Files)) {
+                        *send = Some(("source-inspect", json!({"path":self.tools.path})));
+                    }
+                    if ui.button("查找记录").clicked() {
+                        *send = Some((
+                            "source-search",
+                            json!({"path":self.tools.path,"name":self.tools.source}),
+                        ));
+                    }
+                });
             });
+            if let Some(search) = self.tools.results.get("source-search") {
+                ui.collapsing(
+                    format!("候选文件   {}", items(&search["files"]).len()),
+                    |ui| {
+                        for f in items(&search["files"]) {
+                            if ui.button(text(&f["path"])).clicked() {
+                                self.tools.path = text(&f["path"]).into();
+                                *send = Some(("source-inspect", json!({"path":f["path"]})))
+                            }
+                        }
+                    },
+                );
+            }
+            if let Some(data) = self.tools.results.get("source-inspect").cloned() {
+                ui.colored_label(colors(ui).muted, text(&data["path"]));
+                for p in items(&data["plans"]) {
+                    if ui
+                        .button(format!(
+                            "设置字段   ·   {}    {}",
+                            text(&p["list"]),
+                            match text(&p["mode"]) {
+                                "sessions" => "会话",
+                                "tasks" => "任务",
+                                "memories" => "记忆",
+                                _ => "记录",
+                            }
+                        ))
+                        .clicked()
+                    {
+                        self.edit(mapping(&self.tools.source, &data["path"], p))
+                    }
+                }
+            }
+            if let Some(result) = self.tools.results.get("source-preview").cloned() {
+                card(ui, |ui| {
+                    let profile = &result["profile"];
+                    ui.strong(format!(
+                        "{}   ·   {}",
+                        text(&profile["name"]),
+                        text(&profile["path"])
+                    ));
+                    ui.label(format!(
+                        "{} 个会话   {} 个任务   {} 条记忆",
+                        result["sessions"], result["tasks"], result["memories"]
+                    ));
+                    describe(ui, &result["titles"]);
+                    if action(ui, "保存映射") {
+                        *send = Some(("source-save", json!({"profile":profile})))
+                    }
+                });
+            }
+        });
+    }
+    fn mappings(&mut self, ui: &mut Ui, d: &Value) {
+        let rows = items(&d["mappings"]);
+        section(ui, Glyph::Folder, "已配置映射", Some(rows.len()), |_| {});
+        if rows.is_empty() {
+            card(ui, |ui| empty(ui, Glyph::Map, "尚未添加映射"));
         }
-        ui.heading("已配置映射");
+
         for m in items(&d["mappings"]) {
             let p = &m["profile"];
             card(ui, |ui| {
-                ui.strong(text(&p["name"]));
-                ui.label(text(&p["path"]));
+                title(ui, text(&p["name"]));
+                meta(ui, &[text(&p["path"])]);
                 if let Some(error) = m["error"].as_str() {
-                    ui.colored_label(AMBER, error);
+                    ui.colored_label(colors(ui).warn, error);
                 }
-                if ui.button("调整字段").clicked() {
-                    self.edit(mapping(text(&p["name"]), &p["path"], p))
-                }
-                if ui.button("移除").clicked() {
-                    self.confirm = Some((
-                        "移除映射，保留原文件".into(),
-                        ("source-remove", json!({"id":m["id"]})),
-                    ))
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if link_button(ui, "调整字段") {
+                        self.edit(mapping(text(&p["name"]), &p["path"], p))
+                    }
+                    self.remove_mapping(ui, m);
+                });
             });
         }
     }
-    fn manager(&mut self, ui: &mut Ui, h: &Value, send: &mut Option<Action>) {
-        if h["server"]["demo"] != false {
-            ui.label("演示环境不连接外部模型。");
-            return;
+    pub(in crate::window) fn remove_mapping(&mut self, ui: &mut Ui, m: &Value) {
+        if ui.button("移除映射").clicked() {
+            self.confirm = Some((
+                format!(
+                    "移除「{}」的映射，保留原始文件",
+                    text(&m["profile"]["name"])
+                ),
+                ("source-remove", json!({"id":m["id"]})),
+            ));
         }
-        ui.horizontal(|ui| {
-            if action(ui, "读取模型设置") {
-                *send = Some(("manager-info", json!({})))
-            }
-            if ui.button("新增模型").clicked() {
-                self.edit(profile(None))
-            }
-        });
-        ui.colored_label(MUTED, "只有确认的问题和逐次批准的工具结果会发给所选模型。");
-        if let Some(info) = self.tools.results.get("manager-info").cloned() {
-            for m in items(&info["profiles"]) {
+    }
+    fn manager(&mut self, ui: &mut Ui, h: &Value, q: &str, send: &mut Option<Action>) {
+        let demo = h["server"]["demo"] != false;
+        panes(ui, |ui, main| {
+            if !main {
+                if !demo {
+                    self.profile_list(ui, send);
+                }
+                section(ui, Glyph::Spark, "本机查询", None, |_| {});
                 card(ui, |ui| {
-                    ui.strong(format!("{}    {}", text(&m["name"]), text(&m["model"])));
-                    ui.label(text(&m["base_url"]));
-                    ui.horizontal_wrapped(|ui|{
-                        if ui.button("编辑配置").clicked(){self.edit(profile(Some(m)))}
-                        let trusted=m["trusted"]==true;
-                        if m["configured"]==true&&ui.button(if trusted{"撤销使用授权"}else{"启用模型"}).clicked(){
-                            self.confirm=Some((format!("{} · {}",if trusted{"撤销授权"}else{"允许使用该服务"},text(&m["base_url"])),("manager-trust",json!({"identity":m["identity"],"trusted":!trusted}))))
+                    for query in [
+                        "上次做到哪了",
+                        "查看项目进度",
+                        "待我验收",
+                        "有哪些阻塞",
+                        "我关注的会话",
+                        "打开收件箱",
+                    ] {
+                        let row = ui.allocate_space(egui::vec2(ui.available_width(), 31.)).1;
+                        let res = hit(ui, row, ("example", query), query);
+                        let c = colors(ui);
+                        if res.hovered() {
+                            ui.painter().rect_filled(row, 7, c.hover);
                         }
-                        if trusted&&action(ui,"提问"){
-                            self.edit(Form::new(format!("发送到 {}",text(&m["base_url"])),"manager-ask",json!({"model":m["model"],"profile_id":m["id"],"identity":m["identity"]}),vec![Body("question","问题")]))
+                        at(
+                            ui,
+                            row.left_center() + egui::vec2(4., 0.),
+                            query,
+                            regular(14.),
+                            if res.hovered() { c.accent } else { c.body },
+                        );
+                        icon(
+                            ui,
+                            row.right_center() - egui::vec2(12., 0.),
+                            Glyph::Arrow,
+                            15.,
+                            c.accent,
+                        );
+                        if res.clicked() {
+                            self.ask_local(query, send);
                         }
-                        if m["id"]!="hub"&&ui.button("移除配置").clicked(){self.confirm=Some(("移除该模型配置和已保存的密钥".into(),("manager-profile-remove",json!({"id":m["id"],"revision":m["revision"]}))))}
+                    }
+                });
+                return;
+            }
+            if let Some(reply) = self
+                .tools
+                .results
+                .get("manager-ask")
+                .filter(|v| v["ticket"].is_string())
+            {
+                section(ui, Glyph::Send, "发送前核对", None, |_| {});
+                card(ui, |ui| {
+                    title(ui, &self.assistant.pending);
+                    meta(ui, &[text(&reply["continuation"]["model"])]);
+                    for (call, result) in
+                        items(&reply["calls"]).iter().zip(items(&reply["previews"]))
+                    {
+                        let title = match text(&call["name"]) {
+                            "list_sessions" => "会话状态",
+                            "search_memory" => "记忆摘录",
+                            "propose_task_change" => "变更建议所需记录",
+                            "analyze_progress" => "进度记录",
+                            _ => "任务记录",
+                        };
+                        inset(ui, |ui| {
+                            ui.label(strong(ui, title, 14.));
+                            ui.add(egui::Label::new(text(result)).wrap().selectable(true));
+                        });
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if action(ui, "发送以上结果") {
+                            let mut p = reply["continuation"].clone();
+                            p["results"] = reply["previews"].clone();
+                            *send = Some(("manager-ask", p));
+                        }
+                        if ui.button("取消本轮").clicked() {
+                            *send = Some(("manager-cancel", json!({"ticket":reply["ticket"]})))
+                        }
                     });
                 });
             }
-        }
-        if let Some(reply) = self.tools.results.get("manager-ask") {
-            if let Some(answer) = reply["reply"].as_str() {
-                ui.label(answer);
+            section(ui, Glyph::Chat, "本次对话", None, |ui| {
+                if !self.assistant.history.is_empty() && ui.link("清空对话").clicked() {
+                    self.assistant.history.clear();
+                    self.assistant.peek = false;
+                }
+            });
+            if self.assistant.history.is_empty() {
+                card(ui, |ui| {
+                    empty(ui, Glyph::Chat, "在顶部提问，回复会留在这里")
+                });
             }
-            if reply["ticket"].is_string() {
-                ui.heading("模型请求使用本地资料");
-                let mut results = Vec::new();
-                for c in items(&reply["calls"]) {
-                    ui.label(format!("{}   {}", text(&c["name"]), c["args"]));
-                    let preview = tool_response(&self.snapshot.data, c);
-                    ui.label(&preview);
-                    results.push(preview);
+            let mut reopen = None;
+            for turn in &self.assistant.history {
+                if !match_query(q, &[&turn.question, &turn.answer, &turn.source]) {
+                    continue;
                 }
-                if ui.button("取消本轮").clicked() {
-                    *send = Some(("manager-cancel", json!({"ticket":reply["ticket"]})))
-                }
-                if action(ui, "发送以上结果") {
-                    let mut p = reply["continuation"].clone();
-                    p["results"] = json!(results);
-                    *send = Some(("manager-ask", p));
-                }
+                card(ui, |ui| {
+                    ui.label(strong(ui, &turn.question, 16.));
+                    inset(ui, |ui| {
+                        ui.add(egui::Label::new(&turn.answer).wrap().selectable(true));
+                    });
+                    ui.horizontal(|ui| {
+                        meta(ui, &[&turn.source]);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(target) = &turn.result {
+                                if target.page != 11 && ui.link("查看结果").clicked() {
+                                    reopen = Some(target.clone());
+                                }
+                            }
+                            if ui.link("复制回复").clicked() {
+                                ui.ctx().copy_text(turn.answer.clone());
+                            }
+                        });
+                    });
+                });
             }
+            if let Some(route) = reopen {
+                let origin = self.route.clone();
+                self.visit(route.page, send);
+                if !route.task_focus.is_empty() || route.session_focus.is_some() {
+                    self.trail.push(origin);
+                }
+                self.route = route;
+            }
+        });
+    }
+
+    fn profile_list(&mut self, ui: &mut Ui, send: &mut Option<Action>) {
+        section(ui, Glyph::Settings, "模型与授权", None, |ui| {
+            if ui.button("新增模型").clicked() {
+                self.edit(profile(None));
+            }
+        });
+        let Some(info) = self.tools.results.get("manager-info").cloned() else {
+            if ui.button("读取模型设置").clicked() {
+                *send = Some(("manager-info", json!({})));
+            }
+            return;
+        };
+        for m in items(&info["profiles"]) {
+            let trusted = m["trusted"] == true;
+            ui.push_id(text(&m["id"]), |ui| {
+                card(ui, |ui| {
+                    title(ui, text(&m["name"]));
+                    meta(
+                        ui,
+                        &[
+                            text(&m["model"]),
+                            if trusted {
+                                "已授权"
+                            } else if m["configured"] == true {
+                                "未授权"
+                            } else {
+                                "尚未配置"
+                            },
+                        ],
+                    );
+                    let url = text(&m["base_url"]);
+                    if !url.is_empty() {
+                        ui.add(egui::Label::new(url).wrap());
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if trusted && link_button(ui, "提问") {
+                            self.ask_model(m);
+                        }
+                        if ui.button("编辑配置").clicked() {
+                            self.edit(profile(Some(m)));
+                        }
+                        if m["configured"] == true
+                            && ui
+                                .button(if trusted {
+                                    "撤销授权"
+                                } else {
+                                    "启用模型"
+                                })
+                                .clicked()
+                        {
+                            self.confirm = Some((
+                                format!(
+                                    "{} · {}",
+                                    if trusted {
+                                        "撤销授权"
+                                    } else {
+                                        "允许使用该服务"
+                                    },
+                                    url
+                                ),
+                                (
+                                    "manager-trust",
+                                    json!({"identity":m["identity"],"trusted":!trusted}),
+                                ),
+                            ));
+                        }
+                        if m["id"] != "hub" && ui.button("移除配置").clicked() {
+                            self.confirm = Some((
+                                "移除该模型配置和已保存的密钥".into(),
+                                (
+                                    "manager-profile-remove",
+                                    json!({"id":m["id"],"revision":m["revision"]}),
+                                ),
+                            ));
+                        }
+                    });
+                });
+            });
         }
     }
     fn review(&mut self, ui: &mut Ui, d: &Value, q: &str, send: &mut Option<Action>) {
-        ui.horizontal_wrapped(|ui| {
-            if d["hub"]["server"]["demo"] == false {
-                if action(ui, "补查记录") {
-                    *send = Some(("review-rescan", json!({"sessions":[]})))
+        let h = &d["hub"];
+        panes(ui, |ui, main| {
+            if main {
+                section(ui, Glyph::History, "历史工作", None, |ui| {
+                    if h["server"]["demo"] == false {
+                        if primary(ui, "补查记录", Some(Glyph::Refresh)) {
+                            *send = Some(("review-rescan", json!({"sessions":[]})));
+                        }
+                        if ui.button("回看依据").clicked() {
+                            *send = Some(("review-evidence", json!({})));
+                        }
+                    }
+                });
+            } else {
+                section(ui, Glyph::Calendar, "执行与计划", None, |_| {});
+            }
+            let rows = if main {
+                items(&d["review"]["items"])
+            } else {
+                items(&d["jobs"])
+            };
+            let mut count = 0;
+            records(ui, |ui| {
+                for (i, row) in rows.iter().enumerate() {
+                    let agent = text(&row["agent"]);
+                    let title = row["title"].as_str().unwrap_or(text(&row["name"]));
+                    let day = text(&row["day"]);
+                    let name = client_name(h, agent);
+                    if !match_query(q, &[name, agent, title, day, text(&row["name"])]) {
+                        continue;
+                    }
+                    count += 1;
+                    if count > self.route.limit.max(40) {
+                        continue;
+                    }
+                    if count > 1 {
+                        divider(ui);
+                    }
+                    let status = if main {
+                        day
+                    } else {
+                        label(text(&row["state"]))
+                    };
+                    ui.push_id((i, agent, title), |ui| {
+                        record(ui, Mark::Client(agent), title, name, status, "", |ui| {
+                            describe(ui, row);
+                            if main && row["desk_ref"].is_string() {
+                                self.dispatch(ui, row, agent, h);
+                            }
+                        });
+                    });
                 }
-                if ui.button("回看依据").clicked() {
-                    *send = Some(("review-evidence", json!({})))
+                if count == 0 {
+                    empty(
+                        ui,
+                        if main {
+                            Glyph::History
+                        } else {
+                            Glyph::Calendar
+                        },
+                        if main {
+                            "暂无历史工作"
+                        } else {
+                            "暂无计划"
+                        },
+                    );
                 }
+            });
+            if count > self.route.limit.max(40) && ui.button("查看更多记录").clicked() {
+                self.route.limit = self.route.limit.max(40) + 40;
+            }
+            if !main {
+                card(ui, |ui| {
+                    ui.collapsing("活动汇总", |ui| describe(ui, &d["activity"]));
+                });
             }
         });
-        ui.heading("执行与计划");
-        for j in items(&d["jobs"]) {
-            if !match_query(q, &[text(&j["agent"]), text(&j["title"]), text(&j["name"])]) {
-                continue;
-            }
-            ui.collapsing(
-                format!(
-                    "{}    {}    {}",
-                    text(&j["agent"]),
-                    j["title"].as_str().unwrap_or(text(&j["name"])),
-                    label(text(&j["state"]))
-                ),
-                |ui| describe(ui, j),
-            );
-        }
-        ui.heading("历史工作");
-        for r in items(&d["review"]["items"]) {
-            if !match_query(q, &[text(&r["agent"]), text(&r["title"]), text(&r["day"])]) {
-                continue;
-            }
-            ui.collapsing(
-                format!(
-                    "{}   {}    {}",
-                    text(&r["day"]),
-                    text(&r["agent"]),
-                    text(&r["title"])
-                ),
-                |ui| {
-                    describe(ui, r);
-                    if r["desk_ref"].is_string() {
-                        self.dispatch(ui, r, text(&r["agent"]), &d["hub"])
-                    }
-                },
-            );
-        }
-        ui.collapsing("活动汇总", |ui| describe(ui, &d["activity"]));
     }
     pub(in crate::window) fn order_buttons(
         &mut self,
@@ -614,72 +982,4 @@ impl Screen {
             }
         });
     }
-}
-fn tool_response(d: &Value, call: &Value) -> String {
-    let args = &call["args"];
-    let q = text(&args["query"]).to_lowercase();
-    let agent = text(&args["agent"]);
-    let limit = args["limit"].as_u64().unwrap_or(8).clamp(1, 12) as usize;
-    let mut rows = vec![];
-    match text(&call["name"]) {
-        "list_sessions" => {
-            for s in items(&d["sessions"]) {
-                if !agent.is_empty() && s["agent"] != agent {
-                    continue;
-                }
-                if !matches!(text(&args["status"]), "" | "all") && args["status"] != s["state"] {
-                    continue;
-                }
-                rows.push(json!({"agent":s["agent"],"state":s["state"],"updated":s["updated_at"]}))
-            }
-        }
-        "search_memory" => {
-            for m in items(&d["local"]["notes"])
-                .iter()
-                .chain(items(&d["hub"]["memory_docs"]))
-                .chain(items(&d["feed_docs"]))
-            {
-                if !agent.is_empty() && m["source_id"] != agent {
-                    continue;
-                }
-                if !match_query(&q, &[text(&m["title"]), text(&m["content"])]) {
-                    continue;
-                }
-                if let Some(line) = text(&m["content"])
-                    .lines()
-                    .find(|l| crate::delegation::shareable(l, 180) && match_query(&q, &[l]))
-                {
-                    rows.push(json!({"source":m["source_id"],"excerpt":line}));
-                }
-            }
-        }
-        "list_tasks" | "analyze_progress" | "propose_task_change" => {
-            for t in items(&d["hub"]["tasks"])
-                .iter()
-                .chain(items(&d["extracted"]))
-            {
-                let source = t["driver_agent"].as_str().unwrap_or(text(&t["agent"]));
-                if !agent.is_empty() && source != agent {
-                    continue;
-                }
-                let title = text(&t["title"]);
-                if !crate::delegation::shareable(title, 96) || !match_query(&q, &[title]) {
-                    continue;
-                }
-                let status = text(&t["status"]);
-                if !match text(&args["status"]) {
-                    "" | "all" => true,
-                    "open" => status != "done",
-                    "blocked" => t["blocked"] == true,
-                    k => k == status,
-                } {
-                    continue;
-                }
-                rows.push(json!({"title":title,"agent":source,"status":status,"blocked":t["blocked"],"priority":t["priority"]}))
-            }
-        }
-        _ => return "暂不支持该查询".into(),
-    }
-    rows.truncate(limit);
-    json!({"scope":"仅当前可见记录的抽样，未执行变更","items":rows}).to_string()
 }

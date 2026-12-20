@@ -13,63 +13,59 @@ impl Screen {
     ) {
         let h = &d["hub"];
         let setup = h["server"]["demo"] == false;
-        ui.horizontal_wrapped(|ui| {
-            if setup {
-                ui.menu_button("接入自定义 Agent", |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.agent_name)
-                            .hint_text("Agent 名称")
-                            .char_limit(64),
-                    );
-                    if !self.agent_name.trim().is_empty() && action(ui, "注册") {
-                        *send = Some(("agent-register", json!({"name":self.agent_name.trim()})));
+        let clients: Vec<_> = matching_clients(d, q).filter(|_| fits()).collect();
+        section(
+            ui,
+            Glyph::Settings,
+            "接入来源",
+            Some(clients.len()),
+            |ui| {
+                if setup {
+                    ui.menu_button("接入自定义 Agent", |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.agent_name)
+                                .hint_text("Agent 名称")
+                                .char_limit(64),
+                        );
+                        if !self.agent_name.trim().is_empty() && action(ui, "注册") {
+                            *send =
+                                Some(("agent-register", json!({"name":self.agent_name.trim()})));
+                            ui.close();
+                        }
+                    });
+                }
+                if ui.button("查询足迹").clicked() {
+                    self.open_audit(send);
+                }
+
+                ui.menu_button("本机选项", |ui| {
+                    if ui.button("打开接入目录").clicked() {
+                        *send = Some(("open-feeds", json!({})))
+                    }
+                    #[cfg(windows)]
+                    if h["server"]["demo"] == false {
+                        for (k, n) in [("desktop", "桌面快捷方式"), ("start", "添加到开始菜单")]
+                        {
+                            if ui.button(n).clicked() {
+                                *send = Some(("shortcut", json!({"target":k})))
+                            }
+                        }
+                        if ui.button("运行记录").clicked() {
+                            *send = Some(("open-diagnostics", json!({})))
+                        }
+                    }
+                    if send.is_some() {
                         ui.close();
                     }
                 });
-            }
-            if ui.link("查询足迹与检索范围").clicked() {
-                self.open_audit(send);
-            }
-
-            ui.menu_button("本机选项", |ui| {
-                if ui.button("打开接入目录").clicked() {
-                    *send = Some(("open-feeds", json!({})))
-                }
-                #[cfg(windows)]
-                if h["server"]["demo"] == false {
-                    for (k, n) in [("desktop", "桌面快捷方式"), ("start", "添加到开始菜单")]
-                    {
-                        if ui.button(n).clicked() {
-                            *send = Some(("shortcut", json!({"target":k})))
-                        }
-                    }
-                    if ui.button("运行记录").clicked() {
-                        *send = Some(("open-diagnostics", json!({})))
-                    }
-                }
-                if send.is_some() {
-                    ui.close();
-                }
-            });
-        });
-        let accounts = items(&h["agents"]).iter().map(|a| (a, true));
-        let feeds = items(&d["feeds"]).iter().map(|a| (a, false));
-        let clients: Vec<_> = accounts
-            .chain(feeds)
-            .filter(|(a, _)| {
-                a["kind"] != "mapped"
-                    && match_query(q, &[text(&a["name"]), text(&a["id"])])
-                    && fits()
-            })
-            .collect();
+            },
+        );
         if !clients.is_empty() {
-            panel()
+            panel(ui)
                 .inner_margin(egui::Margin::symmetric(22, 10))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.;
-                    let head = ui.allocate_space(vec2(ui.available_width(), 49.)).1;
-                    at(ui, head.left_center(), "本地来源", weight(16.), INK);
-                    for (a, registered) in clients {
+                    for (index, (a, registered)) in clients.into_iter().enumerate() {
                         let id = text(&a["id"]);
                         let name = text(&a["name"]);
                         let count = d["client_roots"]["counts"][id].as_u64().unwrap_or_default();
@@ -92,7 +88,9 @@ impl Screen {
                                 if custom { 79. } else { 62. },
                             ))
                             .1;
-                        rule(ui, r.left_top(), r.right_top());
+                        if index != 0 {
+                            rule(ui, r.left_top(), r.right_top());
+                        }
                         let span = if setup {
                             if r.width() > 760. {
                                 310.
@@ -106,7 +104,7 @@ impl Screen {
                         let target = Rect::from_min_max(row.min, row.max - vec2(span, 0.));
                         let res = hit(ui, target, ("agent-records", id), name);
                         if res.hovered() {
-                            ui.painter().rect_filled(target, 6, BG);
+                            ui.painter().rect_filled(target, 6, colors(ui).canvas);
                         }
                         logo(ui, target.left_center() + vec2(15., 0.), 32., id);
                         let p = target.left_center() + vec2(47., 0.);
@@ -116,7 +114,7 @@ impl Screen {
                             target.width() - 251.,
                             name,
                             weight(14.),
-                            INK,
+                            colors(ui).ink,
                         );
                         if custom {
                             line(
@@ -125,7 +123,7 @@ impl Screen {
                                 target.width() - 230.,
                                 text(&location["path"]),
                                 regular(12.),
-                                MUTED,
+                                colors(ui).muted,
                             );
                         }
                         right(
@@ -133,12 +131,11 @@ impl Screen {
                             target.right_center() - vec2(120., 0.),
                             &format!("{count} 个会话"),
                             regular(13.),
-                            MUTED,
+                            colors(ui).muted,
                         );
                         pill(ui, target.right_center() - vec2(55., 0.), label, state);
                         if res.clicked() {
-                            self.visit(2, send);
-                            self.source_filter = id.into();
+                            self.show_source(id, send);
                         }
                         if setup {
                             let mut buttons = ui.new_child(
@@ -178,7 +175,7 @@ impl Screen {
                             }
                             if registered && trellis_local::supports_mcp(id) {
                                 ui.menu_button("MCP", |ui| {
-                                    ui.weak(id);
+                                    ui.label(strong(ui, name, 14.));
                                     for (op, caption, detail) in [
                                         (
                                             "issue",
@@ -219,7 +216,7 @@ impl Screen {
                         }
                         if local {
                             for e in items(&d["errors"]).iter().filter(|e| e["id"] == id) {
-                                ui.colored_label(AMBER, text(&e["error"]));
+                                ui.colored_label(colors(ui).warn, text(&e["error"]));
                                 ui.add_space(8.);
                             }
                         }
@@ -232,25 +229,23 @@ impl Screen {
                 continue;
             }
             card(ui, |ui| {
-                ui.strong(name);
+                title(ui, name);
                 if let Some(e) = m["error"].as_str() {
-                    ui.colored_label(AMBER, e);
+                    ui.colored_label(colors(ui).warn, e);
                 } else {
                     ui.label(format!("已读取 {} 条记录", m["count"]));
                 }
-                if ui.button("移除映射").clicked() {
-                    self.confirm = Some((
-                        format!("移除 {name} 的映射，保留原始文件"),
-                        ("source-remove", json!({"id":m["id"]})),
-                    ))
-                }
+                self.remove_mapping(ui, m);
             });
         }
         for e in items(&d["errors"]) {
             if setup && d["client_roots"]["folders"][text(&e["id"])].is_object() {
                 continue;
             }
-            ui.colored_label(AMBER, format!("{}   {}", text(&e["id"]), text(&e["error"])));
+            ui.colored_label(
+                colors(ui).warn,
+                format!("{}   {}", text(&e["id"]), text(&e["error"])),
+            );
         }
     }
 }

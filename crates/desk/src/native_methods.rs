@@ -97,7 +97,7 @@ fn evidence(ui: &mut Ui, m: &Value, h: &Value) {
                     }
                 });
             } else {
-                ui.colored_label(AMBER, "任务信息待同步");
+                ui.colored_label(colors(ui).warn, "任务信息待同步");
             }
             ui.horizontal_wrapped(|ui| {
                 if let (Some(a), Some(b)) = (sample["baseline"].as_u64(), sample["actual"].as_u64())
@@ -149,7 +149,7 @@ impl Screen {
                 m["mode"] == "trial" && m["ready"] == true && !items(&m["samples"]).is_empty()
             })
         else {
-            ui.colored_label(AMBER, "记录已变化，请重新核对。");
+            ui.colored_label(colors(ui).warn, "记录已变化，请重新核对。");
             return false;
         };
         egui::ScrollArea::vertical()
@@ -168,13 +168,78 @@ impl Screen {
     }
     pub(super) fn methods(&mut self, ui: &mut Ui, h: &Value, q: &str, send: &mut Option<Action>) {
         let Some(view) = self.tools.results.get("work-methods").cloned() else {
+            section(ui, Glyph::Idea, "工作方法", None, |ui| {
+                if ui.button("刷新").clicked() {
+                    *send = Some(self.refresh(false));
+                }
+            });
             return;
         };
         let on = view["enabled"] == true;
         let active = view["learning"]["enabled"] == true;
+        section(
+            ui,
+            Glyph::Idea,
+            "工作方法",
+            Some(items(&view["items"]).len()),
+            |ui| {
+                if on {
+                    if primary(ui, "新增方法", Some(Glyph::Plus)) {
+                        self.edit(recipe(h, None));
+                    }
+                    if ui.button("发起复盘").clicked() {
+                        self.edit(Form::new(
+                            "复盘 · 只填写允许交给复盘端的摘录",
+                            "work-methods",
+                            json!({"action":"review"}),
+                            vec![
+                                Choice("project", "项目", options(&h["projects"], "name")),
+                                Choice("reviewer", "复盘端", agents(h)),
+                                Body("excerpt_lines", "工作摘录，每行一条"),
+                                Bool("dispatch", "派给指定端，下次查询时可见"),
+                            ],
+                        ));
+                    }
+                    if !active
+                        && ui
+                            .button(if view["automatic"] == true {
+                                "关闭执行端复盘"
+                            } else {
+                                "开启执行端复盘"
+                            })
+                            .clicked()
+                    {
+                        self.confirm=Some(("切换执行端复盘。允许按摘要匹配已授权的摘录，执行端随交付提炼。验收后仅同项目原端试用。".into(),("work-methods",json!({"action":"toggle","enabled":true,"automatic":view["automatic"]!=true}))));
+                    }
+                }
+                if ui
+                    .button(if on {
+                        "关闭方法试用"
+                    } else {
+                        "开启方法试用"
+                    })
+                    .clicked()
+                {
+                    self.confirm = Some((
+                        if on {
+                            "关闭方法试用"
+                        } else {
+                            "开启方法试用"
+                        }
+                        .into(),
+                        ("work-methods", json!({"action":"toggle","enabled":!on})),
+                    ));
+                }
+            },
+        );
         if view["choices"].is_array() {
             card(ui, |ui| {
-                ui.strong("工作经验助手");
+                record_header(
+                    ui,
+                    "trellis",
+                    "工作经验助手",
+                    if active { "ready" } else { "inactive" },
+                );
                 let current = &view["learning"]["profile"];
                 if active {
                     if current.is_object() {
@@ -232,6 +297,7 @@ impl Screen {
                             Some(("work-methods", json!({"action":"learning","enabled":false})));
                     }
                 }
+                ui.collapsing(if active{"更换模型与识别范围"}else{"选择模型与识别范围"},|ui|{
                 let choices = items(&view["choices"]);
                 let key = egui::Id::unique("recognition-opt-in");
                 let mut recognition = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
@@ -250,16 +316,16 @@ impl Screen {
                     ui.weak(extra);
                 }
                 let ready = choices.iter().filter(|m| m["available"] == true).count();
-                ui.label(format!("找到 {} 个配置，{} 个可选择。只检查本机配置，未联网验证。可用顶部搜索筛选模型。",choices.len(),ready));
+                meta(ui,&[&format!("{} 个可用配置",ready),"仅核对本机配置"]);
                 if ready == 0 {
-                    ui.label("可在管理助手中添加并授权兼容的模型。");
+                    if ui.link("管理模型").clicked(){self.visit(11,send);}
                 }
                 egui::ScrollArea::vertical().id_salt("learning_models").max_height(210.).show(ui,|ui|{
                     for m in choices{
                         let (model,name,base)=(text(&m["model"]),text(&m["name"]),text(&m["base_url"]));
                         if !match_query(q,&[model,name,base]){continue;}
                         ui.horizontal_wrapped(|ui|{
-                            if current["id"]==m["id"] && view["learning"]["preflight"] == true && (view["learning"]["recognition"]==true)==recognition {ui.colored_label(GREEN,"已选");}
+                            if current["id"]==m["id"] && view["learning"]["preflight"] == true && (view["learning"]["recognition"]==true)==recognition {ui.colored_label(colors(ui).success,"已选");}
                             else if m["available"]!=true {ui.weak(text(&m["reason"]));}
                             else if ui.button("选用").clicked(){
                                 self.confirm=Some((format!("启用工作经验助手，使用 {name} 的 {model}？\n{base}\n新派任务会发送过滤后的任务摘要和本端方法原则。交付前还将对照启用后同项目原端最多 24 条已验收任务的过滤摘要，缺少证据时请原执行端补查一次。验收后会发送过滤后的摘要、执行回报、核验短句及适用方法。可能包含业务细节并产生费用。每 24 小时合计最多 12 次。只在原项目原端试用，不自动共享。切换将清空旧队列。{extra}"),("work-methods",json!({"action":"learning","enabled":true,"transfer":true,"recognition":recognition,"preflight":true,"id":m["id"],"revision":m["revision"]}))));
@@ -268,23 +334,22 @@ impl Screen {
                         });
                     }
                 });
+                });
             });
         }
-        ui.horizontal_wrapped(|ui|{
-            if ui.button(if on{"关闭方法试用"}else{"开启方法试用"}).clicked(){self.confirm=Some(("修改工作方法试用开关".into(),("work-methods",json!({"action":"toggle","enabled":!on}))))}
-            if !on{return}
-            if !active && ui.button(if view["automatic"]==true{"关闭执行端复盘"}else{"开启执行端复盘"}).clicked(){self.confirm=Some(("切换执行端复盘。允许按摘要匹配已授权的摘录，执行端随交付提炼。验收后仅同项目原端试用。".into(),("work-methods",json!({"action":"toggle","enabled":true,"automatic":view["automatic"]!=true}))))}
-            if ui.button("新增方法").clicked(){self.edit(recipe(h,None))}
-            if ui.button("发起复盘").clicked(){
-                self.edit(Form::new("复盘 · 只填写允许交给复盘端的摘录","work-methods",json!({"action":"review"}),vec![Choice("project","项目",options(&h["projects"],"name")),Choice("reviewer","复盘端",agents(h)),Body("excerpt_lines","工作摘录，每行一条"),Bool("dispatch","派给指定端，下次查询时可见")]))
-            }
-        });
         if !on {
+            card(ui, |ui| empty(ui, Glyph::Idea, "工作方法试用未开启"));
             return;
+        }
+        if items(&view["items"]).is_empty() && items(&view["reviews"]).is_empty() {
+            card(ui, |ui| empty(ui, Glyph::Idea, "暂无可复用的方法"));
         }
         for r in items(&view["reviews"]) {
             card(ui, |ui| {
-                ui.strong(format!("复盘   ·   {}", text(&r["reviewer"])));
+                title(
+                    ui,
+                    &format!("复盘  ·  {}", client_name(h, text(&r["reviewer"]))),
+                );
                 describe(ui, &r["excerpts"]);
                 describe(ui, &r["response"]);
                 if r["method"].is_null()
@@ -314,7 +379,7 @@ impl Screen {
             }
             ui.push_id(text(&m["id"]), |ui| {
                 card(ui, |ui| {
-                    ui.strong(text(&r["title"]));
+                    title(ui, text(&r["title"]));
                     let mode = match text(&m["mode"]) {
                         "trial" => "试用中",
                         "shared" if m["ready"] == true => "已共享",
@@ -326,7 +391,7 @@ impl Screen {
                         .map(|p| text(&p["name"]))
                         .unwrap_or("原项目");
                     ui.colored_label(
-                        GREEN,
+                        colors(ui).success,
                         format!(
                             "{project} · {} · {mode}    已核验（无对照）{}    达标 {}    待验收 {}",
                             text(&m["owner"]),
@@ -340,7 +405,7 @@ impl Screen {
                         ("verify", "核验"),
                         ("avoid", "不适用情形"),
                     ] {
-                        ui.label(format!("{n}   {}", text(&r[key])));
+                        labeled_text(ui, n, text(&r[key]), colors(ui).body);
                     }
                     if let Some(plan) = r["transfer"].as_object() {
                         for (key, label) in [
@@ -349,7 +414,7 @@ impl Screen {
                             ("boundary", "不能照搬"),
                         ] {
                             if let Some(s) = plan.get(key).and_then(Value::as_str) {
-                                ui.label(format!("{label}   {s}"));
+                                labeled_text(ui, label, s, colors(ui).body);
                             }
                         }
                     }

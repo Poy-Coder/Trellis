@@ -23,7 +23,8 @@ pub(in super::super) enum Glyph {
     Right,
     Arrow,
     Refresh,
-    Sidebar,
+    Person,
+    Up,
     Check,
     Close,
     Clock,
@@ -34,6 +35,8 @@ pub(in super::super) enum Glyph {
     Tray,
     Pause,
     More,
+    Moon,
+    Sun,
     Back,
 }
 
@@ -64,6 +67,24 @@ pub(in super::super) fn icon(ui: &Ui, center: Pos2, g: Glyph, size: f32, color: 
     };
     use Glyph::*;
     match g {
+        Sun => {
+            circle(12, 12, 4.);
+            for i in 0..8 {
+                let dir = egui::Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+                p.line_segment([center + dir * scale * 7., center + dir * scale * 10.], st);
+            }
+        }
+        Moon => {
+            // Two intersecting arcs with shared endpoints avoid sharp miters.
+            let arc = |cx, cy, r: f32, start: f32, span: f32| {
+                (0..24).map(move |i| {
+                    pt(cx, cy) + egui::Vec2::angled(start + i as f32 * span / 24.) * scale * r
+                })
+            };
+            let outer = arc(12., 12., 9., -1.77, -4.31);
+            let inner = arc(18., 6., 7.85, 1.2, 2.31);
+            p.add(egui::Shape::closed_line(outer.chain(inner).collect(), st));
+        }
         Calendar => {
             box_at(3, 5, 18, 16, 2.);
             path(&[(3, 10), (21, 10)]);
@@ -227,9 +248,21 @@ pub(in super::super) fn icon(ui: &Ui, center: Pos2, g: Glyph, size: f32, color: 
             ]);
             path(&[(3, 15), (9, 15)]);
         }
-        Sidebar => {
-            box_at(2, 4, 20, 16, 2.);
-            path(&[(9, 4), (9, 20)]);
+        Person => {
+            circle(12, 8, 3.6);
+            path(&[
+                (4, 21),
+                (5, 18),
+                (8, 16),
+                (12, 15),
+                (16, 16),
+                (19, 18),
+                (20, 21),
+            ]);
+        }
+        Up => {
+            path(&[(5, 11), (12, 4), (19, 11)]);
+            path(&[(12, 4), (12, 20)]);
         }
         Check => path(&[(3, 12), (9, 18), (21, 6)]),
         Close => {

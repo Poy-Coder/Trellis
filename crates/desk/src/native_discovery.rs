@@ -293,9 +293,21 @@ impl Screen {
         let h = &d["hub"];
         let v = &d["discovery"];
         if v["unavailable"] == true {
-            ui.colored_label(AMBER, "无法更新检索范围，请检查是否在使用配套版本的 Hub。");
+            ui.colored_label(
+                colors(ui).warn,
+                "无法更新检索范围，请检查是否在使用配套版本的 Hub。",
+            );
             return;
         }
+        section(ui, Glyph::History, "查询足迹", None, |ui| {
+            if ui
+                .button("刷新足迹")
+                .on_hover_text("本机保留近 30 天的 2,000 条记录")
+                .clicked()
+            {
+                *send = Some(refresh());
+            }
+        });
         for r in items(&v["pending"]) {
             let agent = text(&r["agent"]);
             card(ui, |ui| {
@@ -312,7 +324,7 @@ impl Screen {
                 } else if valid {
                     ui.label(format!("{} · {caption}", text(&r["source"])));
                 } else {
-                    ui.colored_label(AMBER, "线索已不可用，无法授权。");
+                    ui.colored_label(colors(ui).warn, "线索已不可用，无法授权。");
                 }
                 ui.horizontal_wrapped(|ui|{
                     if valid && ui.button("核对授权内容").clicked(){
@@ -327,7 +339,8 @@ impl Screen {
                 });
             });
         }
-        ui.collapsing("各 Agent 可查范围 · 默认仅已授权任务",|ui|{
+        card(ui, |ui| {
+            ui.collapsing(strong(ui,"各 Agent 可查范围",15.),|ui|{
             ui.label("线索只显示匹配信息。含经验可读固定事实。通用摘录还允许读取历史要求、做法、依据和限制的过滤短句，可能包含人名或项目名。更改范围会清除该端待处理申请和旧编号。");
             for a in items(&h["agents"]){
                 let id=text(&a["id"]);
@@ -336,9 +349,14 @@ impl Screen {
                 let current=rule.map(|r|text(&r["scope"])).unwrap_or("tasks");
                 let reusable=rule.is_some_and(|p|p["reuse"]==true);
                 let extracted=rule.is_some_and(|p|p["extract"]==true);
-                ui.horizontal_wrapped(|ui|{
-                    ui.strong(text(&a["name"])).on_hover_text(id);
-                    for (k,reuse,extract,title) in [("tasks",false,false,"授权任务"),("own",false,false,"本端线索"),("own",true,false,"本端含经验"),("own",true,true,"本端通用摘录"),("shared",false,false,"跨端线索"),("shared",true,false,"跨端含经验"),("shared",true,true,"跨端通用摘录")]{
+                let options=[("tasks",false,false,"授权任务"),("own",false,false,"本端线索"),("own",true,false,"本端含经验"),("own",true,true,"本端通用摘录"),("shared",false,false,"跨端线索"),("shared",true,false,"跨端含经验"),("shared",true,true,"跨端通用摘录")];
+                ui.horizontal(|ui|{
+                    let r=ui.allocate_space(egui::vec2(190.,35.)).1;
+                    logo(ui,r.left_center()+egui::vec2(14.,0.),23.,id);
+                    line(ui,r.left_center()+egui::vec2(35.,0.),148.,text(&a["name"]),weight(14.),colors(ui).ink);
+                    let selected=options.iter().find(|(k,r,e,_)| *k==current&&*r==reusable&&*e==extracted).map_or("授权任务",|v|v.3);
+                    egui::ComboBox::from_id_salt(("access",id)).width(216.).selected_text(selected).show_ui(ui,|ui|{
+                    for (k,reuse,extract,title) in options{
                         let selected=k==current && reusable==reuse && extracted==extract;
                         if ui.selectable_label(selected,title).clicked()&& !selected{
                             let op=("discovery",json!({"action":"policy","agent":id,"scope":k,"reuse":reuse,"extract":extract,"revision":rule.map(|r|&r["revision"])}));
@@ -346,84 +364,102 @@ impl Screen {
                             else{ self.confirm=Some((format!("将 {id} 的范围设为「{title}」？{}后续查询自动记入足迹。",if extract{"允许自动提取并共享经过过滤的历史对话短句。可能包含人名、业务细节及项目名称，只对可信接收端开启。"}else if reuse{"允许直接读取脱敏的历史要求、回报和核验建议。"}else{"关键词命中会透露工作曾经存在。"}),op)); }
                         }
                     }
+                    });
                 });
             }
         });
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("最近查询");
-            if ui.button("刷新足迹").clicked() {
-                *send = Some(refresh());
-            }
-            ui.colored_label(
-                MUTED,
-                "本机保留最近 30 天，最多 2,000 条。可搜索执行端、工具、关键词或结果。",
-            );
         });
         let Some(log) = self.tools.results.get("discovery") else {
             ui.label("等待加载足迹");
             return;
         };
         let mut count = 0;
-        let limit = self.limit.max(40);
-        for r in items(&log["events"]) {
-            let a = text(&r["agent"]);
-            let name = items(&h["agents"])
-                .iter()
-                .find(|x| x["id"] == a)
-                .map(|x| text(&x["name"]))
-                .filter(|s| !s.is_empty())
-                .unwrap_or(a);
-            let tool = text(&r["tool"]);
-            let word = text(&r["keyword"]);
-            let status = text(&r["outcome"]);
-            let range = scope(text(&r["scope"]));
-            let date = chrono::DateTime::from_timestamp(r["at"].as_i64().unwrap_or(0), 0)
-                .map(|t| {
-                    t.with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M:%S")
-                        .to_string()
-                })
-                .unwrap_or_default();
-            if !match_query(q, &[a, name, tool, word, status, range, &date]) {
-                continue;
+        let limit = self.route.limit.max(40);
+        records(ui, |ui| {
+            for r in items(&log["events"]) {
+                let a = text(&r["agent"]);
+                let name = client_name(h, a);
+                let tool = text(&r["tool"]);
+                let word = text(&r["keyword"]);
+                let status = text(&r["outcome"]);
+                let range = scope(text(&r["scope"]));
+                let date = chrono::DateTime::from_timestamp(r["at"].as_i64().unwrap_or(0), 0)
+                    .map(|t| {
+                        t.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                if !match_query(q, &[a, name, tool, word, status, range, &date]) {
+                    continue;
+                }
+                count += 1;
+                if count > limit {
+                    continue;
+                }
+                let hits = r["hits"]
+                    .as_i64()
+                    .map(|n| format!(" · {n} 条"))
+                    .unwrap_or_default();
+                if count > 1 {
+                    divider(ui);
+                }
+                let c = colors(ui);
+                let row = ui.allocate_space(egui::vec2(ui.available_width(), 68.)).1;
+                let x = row.left_center();
+                logo(ui, x + egui::vec2(32., 0.), 27., a);
+                let title = if word.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{name}  ·  {word}")
+                };
+                line(
+                    ui,
+                    x + egui::vec2(62., -11.),
+                    row.width() - 255.,
+                    &title,
+                    weight(14.5),
+                    c.ink,
+                );
+                let operation = match tool {
+                    "search_tasks" => "查找任务",
+                    "memory_search" => "搜索记忆",
+                    "memory_read" => "查看记忆",
+                    "request_handoff" => "请求接手",
+                    "get_resume_packet" => "查看接续资料",
+                    "get_context" => "查看上下文",
+                    _ => tool,
+                };
+                line(
+                    ui,
+                    x + egui::vec2(62., 11.),
+                    row.width() - 200.,
+                    &format!("{date}  ·  {operation}  ·  {range}"),
+                    regular(12.5),
+                    c.muted,
+                );
+                right(
+                    ui,
+                    row.right_center() - egui::vec2(22., 0.),
+                    &format!("{status}{hits}"),
+                    regular(13.),
+                    if matches!(status, "已拦截" | "未返回") {
+                        c.warn
+                    } else {
+                        c.success
+                    },
+                );
             }
-            count += 1;
-            if count > limit {
-                continue;
+            if count == 0 {
+                empty(ui, Glyph::History, "暂无匹配足迹");
             }
-            let hits = r["hits"]
-                .as_i64()
-                .map(|n| format!(" · {n} 条"))
-                .unwrap_or_default();
-            card(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(name).on_hover_text(a);
-                    ui.label(tool);
-                    if !word.is_empty() {
-                        ui.strong(word);
-                    }
-                    ui.colored_label(
-                        if matches!(status, "已拦截" | "未返回") {
-                            AMBER
-                        } else {
-                            GREEN
-                        },
-                        format!("{status}{hits}"),
-                    );
-                });
-                ui.colored_label(MUTED, format!("{date}    ·    {range}"));
-            });
-        }
-        if count == 0 {
-            ui.label("暂无匹配足迹");
-        }
+        });
         if count > limit
             && ui
                 .button(format!("再显示 40 条 · 还有 {} 条", count - limit))
                 .clicked()
         {
-            self.limit = limit + 40;
+            self.route.limit = limit + 40;
         }
     }
 }

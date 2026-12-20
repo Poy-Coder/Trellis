@@ -7,5 +7,7 @@
 *.sh text eol=lf
 *.yml text eol=lf
 *.png binary
+*.ttf binary
+crates/desk/fonts/*-OFL.txt text eol=lf
 *.icns binary
 *.svg text eol=lf

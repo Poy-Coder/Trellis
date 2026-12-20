@@ -139,7 +139,11 @@ fn collect(
         }
         return Ok(());
     }
-    if matches!(name, "block2" | "objc-sys" | "objc2" | "dispatch" | "dispatch2") || name.starts_with("objc2-") {
+    if matches!(
+        name,
+        "block2" | "objc-sys" | "objc2" | "dispatch" | "dispatch2"
+    ) || name.starts_with("objc2-")
+    {
         let rev = revision(dir)?;
         ensure!(license == "MIT", "Check {name} license");
         let mit = text(&docs.join("objc2-MIT.txt"))?;
@@ -369,6 +373,15 @@ pub fn generate(target: &str) -> Result<String> {
         boost: standard("error-code")?,
     };
     let mut body=format!("Trellis | Third-party licenses and notices\nTarget: {target}\nCargo: {} packages (desktop, Hub, packaging and build dependencies)\n\nSQLite is provided by the operating system.\nNames and marks belong to their respective owners. No endorsement is implied.\n",packages.len());
+    for (file, family) in [("Inter", "Inter"), ("NotoSansSC", "Noto Sans SC")] {
+        let notice = text(&root().join(format!("crates/desk/fonts/{file}-OFL.txt")))?;
+        validate(&notice, "OFL-1.1").with_context(|| format!("Check {family}"))?;
+        add(
+            &mut body,
+            &format!("Embedded font  {family}  OFL-1.1"),
+            &notice,
+        );
+    }
     for ((name, version), (expression, path)) in packages {
         let license = selected(expression);
         let mut section =

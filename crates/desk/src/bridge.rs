@@ -13,6 +13,16 @@ use serde_json::Value;
 use std::time::Duration;
 use trellis_local::bridge::{self, BootKey};
 
+async fn send_once(
+    sender: &mut http1::SendRequest<Full<Bytes>>,
+    request: Request<Full<Bytes>>,
+) -> Result<Response<Incoming>> {
+    // The health response may be fully read before the connection task has
+    // made the dispatcher available again. Wait on this socket, never retry.
+    sender.ready().await?;
+    Ok(sender.send_request(request).await?)
+}
+
 async fn receive(response: Response<Incoming>, limit: usize) -> Result<Value> {
     let status = response.status();
     let body = Limited::new(response.into_body(), limit)
@@ -50,7 +60,7 @@ impl App {
             .header(header::HOST, &host)
             .header(bridge::NONCE, &nonce)
             .body(Full::new(Bytes::new()))?;
-        let response = sender.send_request(hello).await?;
+        let response = send_once(&mut sender, hello).await?;
         let proof = response
             .headers()
             .get(bridge::PROOF)
@@ -86,7 +96,7 @@ impl App {
                     .transpose()?
                     .unwrap_or_default(),
             )))?;
-        let response = sender.send_request(request).await?;
+        let response = send_once(&mut sender, request).await?;
         receive(response, 96 * 1024 * 1024).await
     }
     pub(crate) fn hub_request(&self, route: &str, body: Option<&Value>) -> Result<Value> {
@@ -102,5 +112,30 @@ impl App {
                     .context("本机 Hub 响应超时")?
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{future::Future, task::Waker};
+
+    #[tokio::test]
+    async fn busy_socket_waits_and_closed_socket_fails_without_a_retry() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let socket = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let _peer = listener.accept().await?;
+        let (mut sender, connection) = http1::handshake(TokioIo::new(socket)).await?;
+        // Leave the connection unpolled so its one buffer slot stays occupied.
+        let request = || Request::new(Full::new(Bytes::new()));
+        let _first = sender.send_request(request());
+        let mut next = std::pin::pin!(send_once(&mut sender, request()));
+        let mut cx = std::task::Context::from_waker(Waker::noop());
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        drop(connection);
+        assert!(tokio::time::timeout(Duration::from_secs(2), next)
+            .await?
+            .is_err());
+        Ok(())
     }
 }

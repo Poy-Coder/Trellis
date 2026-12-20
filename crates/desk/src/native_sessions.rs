@@ -2,7 +2,10 @@
 use super::*;
 use follow::SessionRow;
 
-fn linked<'a>(d: &'a Value, row: &'a SessionRow) -> impl Iterator<Item = Task<'a>> + 'a {
+pub(in crate::window) fn linked<'a>(
+    d: &'a Value,
+    row: &'a SessionRow,
+) -> impl Iterator<Item = Task<'a>> + 'a {
     row.linked
         .iter()
         .filter_map(|&index| items(&d["hub"]["tasks"]).get(index))
@@ -10,35 +13,204 @@ fn linked<'a>(d: &'a Value, row: &'a SessionRow) -> impl Iterator<Item = Task<'a
         .filter(|t| t.status != "hidden")
 }
 
-pub(super) fn session_title(s: &Value) -> &str {
+/// Local, manually linked sessions are just as navigable as a driver session.
+/// Do not match an id alone: several clients can reuse the same session id.
+pub(in crate::window) fn related_sessions<'a, 'b>(
+    snapshot: &'a Snapshot,
+    task: &'b Task<'_>,
+) -> impl Iterator<Item = &'a Value> + 'b
+where
+    'a: 'b,
+{
+    let d = &snapshot.data;
+    snapshot.report.sessions.iter().filter_map(move |row| {
+        let s = &d["sessions"][row.index];
+        let direct = !task.sid.is_empty()
+            && !task.agent.is_empty()
+            && s["agent"] == task.agent
+            && s["id"] == task.sid;
+        (direct || linked(d, row).any(|t| t.id == task.id)).then_some(s)
+    })
+}
+pub(in crate::window) fn session_title(s: &Value) -> &str {
     s["title"]
         .as_str()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or("未命名会话")
 }
 
-pub(super) fn home_rows(snapshot: &Snapshot, tab: usize) -> Vec<&SessionRow> {
-    let sessions = items(&snapshot.data["sessions"]);
-    let mut rows: Vec<_> = snapshot
+fn in_tab(snapshot: &Snapshot, row: &SessionRow, tab: usize) -> bool {
+    match tab {
+        1 => follow::is_active(&snapshot.data["sessions"][row.index]),
+        2 => linked(&snapshot.data, row).next().is_some(),
+        3 => row.pinned,
+        _ => true,
+    }
+}
+/// Use the activity timestamp, even when older pinned rows appear first in
+/// the full list. Only fall back to child sessions if there are no parents.
+pub(in crate::window) fn recent(
+    snapshot: &Snapshot,
+    tab: usize,
+) -> impl Iterator<Item = &SessionRow> {
+    let rows = &snapshot.report.sessions;
+    let hide_children = tab == 0 && rows.iter().any(|r| !r.background);
+    snapshot
         .report
         .recent
         .iter()
-        .map(|&i| &snapshot.report.sessions[i])
-        .filter(|r| match tab {
-            1 => follow::is_active(&sessions[r.index]),
-            2 => linked(&snapshot.data, r).next().is_some(),
-            3 => r.pinned,
-            _ => !r.background,
-        })
-        .take(5)
-        .collect();
-    if tab == 0 && rows.is_empty() {
-        rows.extend(snapshot.report.sessions.iter().take(5));
-    }
-    rows
+        .map(|&i| &rows[i])
+        .filter(move |r| (!hide_children || !r.background) && in_tab(snapshot, r, tab))
 }
-
+impl Route {
+    fn child_count(&self, snapshot: &Snapshot, q: &str) -> usize {
+        if self.session_tab != 0 || !self.source_filter.is_empty() || !q.is_empty() {
+            return 0;
+        }
+        let rows = &snapshot.report.sessions;
+        let n = rows.iter().filter(|r| r.background).count();
+        if n < rows.len() {
+            n
+        } else {
+            0
+        }
+    }
+    pub(in crate::window) fn sessions<'a, 'b>(
+        &'b self,
+        snapshot: &'a Snapshot,
+        q: &'b str,
+    ) -> impl Iterator<Item = &'a SessionRow> + 'b
+    where
+        'a: 'b,
+    {
+        let d = &snapshot.data;
+        let hidden = !self.show_children && self.child_count(snapshot, q) > 0;
+        snapshot.report.sessions.iter().filter(move |row| {
+            let s = &d["sessions"][row.index];
+            if let Some((client, id)) = &self.session_focus {
+                return s["agent"] == *client && s["id"] == *id;
+            }
+            let agent = text(&s["agent"]);
+            !(hidden && row.background)
+                && (self.source_filter.is_empty() || self.source_filter == agent)
+                && in_tab(snapshot, row, self.session_tab)
+                && match_query(
+                    q,
+                    &[
+                        agent,
+                        client_name(&d["hub"], agent),
+                        text(&s["workspace"]),
+                        text(&s["title"]),
+                    ],
+                )
+        })
+    }
+}
 impl Screen {
+    pub(in crate::window) fn session_controls(&mut self, ui: &mut Ui, d: &Value) {
+        let h = &d["hub"];
+        let r = ui.allocate_space(vec2(ui.available_width(), 36.)).1;
+        if tabs(
+            ui,
+            Rect::from_min_size(r.min, vec2(328., 35.)),
+            "sessions-view",
+            &["全部", "执行中", "关联任务", "已关注"],
+            &mut self.route.session_tab,
+        ) {
+            self.filter_changed();
+        }
+        let menu = Rect::from_center_size(r.right_center() - vec2(103., 0.), vec2(206., 34.));
+        let id = &self.route.source_filter;
+        let name = if id.is_empty() {
+            "全部来源"
+        } else {
+            client_name(h, id)
+        };
+        let res = hit(ui, menu, "session-source", name);
+        let c = colors(ui);
+        ui.painter().rect(
+            menu,
+            8,
+            c.surface,
+            Stroke::new(1., if res.hovered() { c.focus } else { c.edge }),
+            StrokeKind::Inside,
+        );
+        if id.is_empty() {
+            icon(
+                ui,
+                menu.left_center() + vec2(19., 0.),
+                Glyph::Blocks,
+                16.,
+                c.muted,
+            );
+        } else {
+            logo(ui, menu.left_center() + vec2(19., 0.), 19., id);
+        }
+        line(
+            ui,
+            menu.left_center() + vec2(37., 0.),
+            137.,
+            name,
+            regular(13.5),
+            c.body,
+        );
+        icon(
+            ui,
+            menu.right_center() - vec2(17., 0.),
+            Glyph::Down,
+            15.,
+            c.muted,
+        );
+        egui::Popup::menu(&res).show(|ui| {
+            ui.set_width(194.);
+            ui.spacing_mut().item_spacing.y = 2.;
+            egui::ScrollArea::vertical()
+                .max_height(295.)
+                .show(ui, |ui| {
+                    if ui
+                        .selectable_label(self.route.source_filter.is_empty(), "全部来源")
+                        .clicked()
+                    {
+                        self.route.source_filter.clear();
+                        self.filter_changed();
+                        ui.close();
+                    }
+                    for a in items(&h["agents"]).iter().chain(items(&d["feeds"])) {
+                        let id = text(&a["id"]);
+                        let name = text(&a["name"]);
+                        let row = ui.allocate_space(vec2(ui.available_width(), 31.)).1;
+                        let item = hit(ui, row, ("client", id), name);
+                        if item.hovered() || self.route.source_filter == id {
+                            ui.painter().rect_filled(row, 7, c.tint);
+                        }
+                        logo(ui, row.left_center() + vec2(15., 0.), 20., id);
+                        line(
+                            ui,
+                            row.left_center() + vec2(33., 0.),
+                            row.width() - 73.,
+                            name,
+                            regular(13.5),
+                            c.ink,
+                        );
+                        if let Some(n) = d["client_roots"]["counts"][id].as_u64() {
+                            right(
+                                ui,
+                                row.right_center() - vec2(8., 0.),
+                                &n.to_string(),
+                                regular(12.),
+                                c.muted,
+                            );
+                        }
+                        if item.clicked() {
+                            self.route.source_filter = id.into();
+                            self.filter_changed();
+                            ui.close();
+                        }
+                    }
+                });
+        });
+    }
+
     pub(super) fn session_line(
         &mut self,
         ui: &Ui,
@@ -55,107 +227,130 @@ impl Screen {
         let (agent, id) = (text(&s["agent"]), text(&s["id"]));
         let task = linked(d, row).next();
         let title = session_title(s);
+        let c = colors(ui);
         let y = r.center().y;
-        let pin = Rect::from_center_size(r.right_center() - vec2(25., 0.), vec2(28., 30.));
-        let mut end = pin.left() - 6.;
+        let wide = r.width() >= 635.;
+        let pin = Rect::from_center_size(r.right_center() - vec2(27., 0.), vec2(30., 32.));
         let action_task = task
             .as_ref()
             .filter(|t| t.rank().is_some() && t.raw["desk_ref"].is_string())
             .map(|t| t.raw)
             .or_else(|| row.candidates.first().map(|&i| &d["extracted"][i]));
-        if let Some(t) = action_task.filter(|_| r.width() >= 625.) {
-            let b = Rect::from_center_size(pos2(end - 31., y), vec2(62., 29.));
-            let active = Self::dispatched(h, text(&t["desk_ref"]));
-            let caption = if active { "工单" } else { "派单" };
-            let action = hit(ui, b, ("send", agent, id), caption);
-            ui.painter().rect_filled(
-                b,
-                7,
-                if action.hovered() {
-                    rgb(0xe1dcff)
-                } else {
-                    LILAC
-                },
-            );
-            icon(
-                ui,
-                b.left_center() + vec2(16., 0.),
-                Glyph::Send,
-                14.,
-                PURPLE,
-            );
-            at(
-                ui,
-                b.left_center() + vec2(28., 0.),
-                caption,
-                regular(12.),
-                PURPLE,
-            );
-            if action.clicked() {
-                self.prepare_dispatch(t, agent, h);
-            }
-            end = b.left() - 10.;
-        }
-        let touch = Rect::from_min_max(r.min + vec2(8., 4.), pos2(end + 3., r.bottom() - 4.));
-        let res = hit(ui, touch, ("session", agent, id), title);
-        if res.hovered() {
-            ui.painter().rect_filled(touch, 8, rgb(0xf8f8fd));
-        }
-        if res.clicked() {
-            self.open_session(agent, id, send);
-        }
+        let offer = action_task.filter(|_| wide);
+        let edge = if offer.is_some() {
+            pin.left() - 36.
+        } else {
+            pin.left() - 5.
+        };
+        let touch = Rect::from_min_max(r.min + vec2(7., 3.), pos2(edge, r.bottom() - 3.));
+        let body = hit(ui, touch, ("session", agent, id), title);
         let star = hit(
             ui,
             pin,
             ("pin", agent, id),
             if row.pinned { "取消关注" } else { "关注" },
         );
-        icon(
-            ui,
-            pin.center(),
-            Glyph::Star,
-            17.,
-            if row.pinned {
-                rgb(0xe4a235)
-            } else if star.hovered() {
-                PURPLE
-            } else {
-                rgb(0xb5bcd0)
-            },
-        );
+        let show = ui.rect_contains_pointer(r) || body.has_focus() || star.has_focus();
+        if show {
+            ui.painter()
+                .rect_filled(r.shrink2(vec2(7., 3.)), 10, c.hover);
+        }
+        if body.clicked() {
+            self.open_session(agent, id, send);
+        }
         if star.clicked() {
             *send = Some(pin_session(s, !row.pinned));
         }
-        right(
-            ui,
-            pos2(end, y),
-            &ago(&s["updated_at"]),
-            regular(12.),
-            MUTED,
-        );
-        end -= 80.;
+        if row.pinned || show || self.route.page == 2 {
+            icon(
+                ui,
+                pin.center(),
+                Glyph::Star,
+                17.,
+                if row.pinned {
+                    c.star
+                } else if star.hovered() {
+                    c.accent
+                } else {
+                    c.soft
+                },
+            );
+        }
+        star.on_hover_text(if row.pinned { "取消关注" } else { "关注" });
+        if let Some(t) = offer {
+            let active = Self::dispatched(h, text(&t["desk_ref"]));
+            let caption = if active { "查看工单" } else { "派单" };
+            let action = hit(
+                ui,
+                pin.translate(vec2(-32., 0.)),
+                ("send", agent, id),
+                caption,
+            );
+            if show || action.has_focus() || self.route.page == 2 {
+                icon(
+                    ui,
+                    action.rect.center(),
+                    Glyph::Send,
+                    16.,
+                    if action.hovered() { c.accent } else { c.muted },
+                );
+            }
+            if action.on_hover_text(caption).clicked() {
+                self.prepare_dispatch(t, agent, h);
+            }
+        }
+        let end = if self.route.page == 2 && wide {
+            pin.left() - 45.
+        } else {
+            pin.left() - 7.
+        };
+        let show_status = !(show && offer.is_some() && self.route.page == 0);
         let status = task
             .as_ref()
             .map(|t| t.state())
             .unwrap_or_else(|| text(&s["state"]));
-        if !matches!(status, "" | "unknown" | "idle") && r.width() >= 446. {
-            pill(ui, pos2(end - 39., y), label(status), status);
-            end -= 92.;
+        let stamped = !matches!(status, "" | "unknown" | "idle");
+        if stamped && show_status {
+            let fg = tint(ui, status).0;
+            let label = label(status);
+            let size = ui
+                .painter()
+                .layout_no_wrap(label.into(), regular(12.5), fg)
+                .size()
+                .x;
+            ui.painter()
+                .circle_filled(pos2(end - size - 9., y - 10.), 3.2, fg);
+            right(ui, pos2(end, y - 10.), label, regular(12.5), fg);
         }
-        let x = r.left() + 69.;
-        let max = end - x;
-        logo(ui, pos2(x - 31., y), 31., agent);
-        let linked = task.is_some();
-        let width = max - if linked { 21. } else { 0. };
-        line(ui, pos2(x, y - 11.), width, title, weight(14.), INK);
-        if linked && width > 15. {
+        if show_status {
+            right(
+                ui,
+                pos2(end, y + if stamped { 12. } else { 0. }),
+                &ago(&s["updated_at"]),
+                regular(12.),
+                c.muted,
+            );
+        }
+        let x = r.left() + 68.;
+        let max = end - x - 83.;
+        logo(ui, pos2(x - 30., y), 30., agent);
+        let width = max - if task.is_some() { 22. } else { 0. };
+        line(
+            ui,
+            pos2(x, y - 11.5),
+            width,
+            title,
+            weight(14.5),
+            if body.hovered() { c.accent } else { c.ink },
+        );
+        if task.is_some() && width > 15. {
             let w = ui
                 .painter()
-                .layout_no_wrap(title.chars().take(100).collect(), weight(14.), INK)
+                .layout_no_wrap(title.chars().take(100).collect(), weight(14.5), c.ink)
                 .size()
                 .x
                 .min(width);
-            icon(ui, pos2(x + w + 13., y - 11.), Glyph::Link, 14., PURPLE);
+            icon(ui, pos2(x + w + 13., y - 11.), Glyph::Link, 14., c.soft);
         }
         let mut desc = client_name(h, agent).to_owned();
         let detail = if let Some(t) = &task {
@@ -170,7 +365,14 @@ impl Screen {
             desc.push_str("  ·  ");
             desc.push_str(detail);
         }
-        line(ui, pos2(x, y + 12.), max, &desc, regular(12.), MUTED);
+        line(
+            ui,
+            pos2(x, y + 12.),
+            max,
+            &desc,
+            regular(12.5),
+            colors(ui).muted,
+        );
     }
 
     pub(in crate::window) fn sessions(
@@ -182,33 +384,26 @@ impl Screen {
         send: &mut Option<Action>,
     ) {
         let d = &snapshot.data;
-        let h = &d["hub"];
-        let sessions = items(&d["sessions"]);
-        let rows = &snapshot.report.sessions;
-        if self.session_focus.is_some() && self.leave_detail(ui) {
+        if self.route.session_focus.is_some() && self.leave_detail(ui) {
             fits();
             return;
         }
-        if let Some((agent, id)) = &self.session_focus {
+        if self.route.session_focus.is_some() {
             fits();
-            if let Some(row) = rows
-                .iter()
-                .find(|r| sessions[r.index]["agent"] == *agent && sessions[r.index]["id"] == *id)
-            {
+            let row = self.route.sessions(snapshot, q).next();
+            if let Some(row) = row {
                 self.session_detail(ui, d, row, send);
             } else {
                 ui.label("会话暂不可用");
             }
             return;
         }
-        let children = rows.iter().filter(|r| r.background).count();
-        let fold =
-            self.source_filter.is_empty() && q.is_empty() && children > 0 && children < rows.len();
-        if fold
+        let children = self.route.child_count(snapshot, q);
+        if children > 0
             && ui
                 .link(format!(
                     "{}子会话 {children}",
-                    if self.show_children {
+                    if self.route.show_children {
                         "收起"
                     } else {
                         "展开"
@@ -216,37 +411,21 @@ impl Screen {
                 ))
                 .clicked()
         {
-            self.show_children = !self.show_children;
-            self.limit = 0;
+            self.route.show_children = !self.route.show_children;
+            self.filter_changed();
         }
-        let matched: Vec<_> = rows
-            .iter()
-            .filter(|row| {
-                if fold && !self.show_children && row.background {
-                    return false;
-                }
-                let s = &sessions[row.index];
-                let agent = text(&s["agent"]);
-                (self.source_filter.is_empty() || agent == self.source_filter)
-                    && match_query(
-                        q,
-                        &[
-                            agent,
-                            client_name(h, agent),
-                            text(&s["workspace"]),
-                            text(&s["title"]),
-                        ],
-                    )
-                    && fits()
-            })
+        let matched: Vec<_> = self
+            .route
+            .sessions(snapshot, q)
+            .filter(|_| fits())
             .collect();
         if matched.is_empty() {
             return;
         }
-        if self.page == 0 {
+        if self.route.page == 0 {
             title(ui, "会话");
         }
-        panel().show(ui, |ui| {
+        panel(ui).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
             for (i, row) in matched.iter().enumerate() {
                 let r = ui.allocate_space(vec2(ui.available_width(), 75.)).1;
@@ -273,21 +452,8 @@ impl Screen {
         let agent = text(&s["agent"]);
         let sid = text(&s["id"]);
         card(ui, |ui| {
-            let r = ui.allocate_space(vec2(ui.available_width(), 30.)).1;
-            logo(ui, r.left_center() + vec2(14., 0.), 26., agent);
-            line(
-                ui,
-                r.left_center() + vec2(38., 0.),
-                r.width() - 150.,
-                client_name(h, agent),
-                weight(14.),
-                BODY,
-            );
-            let state = text(&s["state"]);
-            if !matches!(state, "" | "unknown") {
-                pill(ui, r.right_center() - vec2(49., 0.), label(state), state);
-            }
-            ui.label(strong(session_title(s), 20.));
+            record_header(ui, agent, client_name(h, agent), text(&s["state"]));
+            ui.label(strong(ui, session_title(s), 21.));
             meta(
                 ui,
                 &[
