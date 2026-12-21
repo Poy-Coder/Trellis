@@ -28,10 +28,25 @@ pub struct Session {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionHints {
+    // Kept out of generic session serialization and external imports.
+    #[serde(skip)]
+    pub(crate) outline: crate::project_outline::Outline,
     // Only native indexes can identify background threads. File feeds have
     // this cleared below, but cached native sessions must round-trip the flag.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub child: bool,
+    /// WorkBuddy may provision a playground directory for an ordinary user chat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub playground: bool,
+    /// Only a native user turn may specify a different project directory.
+    #[serde(default, skip_serializing_if = "crate::project_scope::Scope::is_empty")]
+    pub(crate) scope: crate::project_scope::Scope,
+    /// Only counts of distinct files per shared output branch, no paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) output_counts: Vec<usize>,
+    /// Native evidence only. No prompts, commands, or absolute file paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project_evidence: Option<crate::project_scope::Evidence>,
     /// Structured native scheduling metadata. Never inferred from the caption.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routine: Option<String>,
@@ -103,6 +118,10 @@ fn decode_feed(id: &str, bytes: &[u8]) -> Result<External> {
         s.hints.child = false;
         s.hints.routine = None;
         s.hints.forwarded = false;
+        s.hints.playground = false;
+        s.hints.scope = Default::default();
+        s.hints.output_counts.clear();
+        s.hints.project_evidence = None;
         if let Some(key) = &s.hints.question_id {
             ensure!(
                 (1..=128).contains(&key.len())
@@ -191,6 +210,7 @@ pub fn scan(
         }
         let mut native = cache.lock().unwrap_or_else(|e| e.into_inner()).cli.read();
         sessions.append(&mut native.sessions);
+        crate::sdk_evidence::collect(&mut sessions);
         reported.append(&mut native.tasks);
         errors.append(&mut native.errors);
         extras.append(&mut native.docs);
@@ -236,7 +256,7 @@ pub fn scan(
     }
     let (extracted, work_signals) = {
         let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = cache.collect(&sessions, demo, reported);
+        let rows = cache.collect(&mut sessions, demo, reported);
         (
             rows,
             if demo {
@@ -297,7 +317,35 @@ pub fn scan(
         }
         merge_activity(&mut sessions, hub, chrono::Utc::now().timestamp_millis());
     }
-    json!({"sessions":sessions,"client_roots":client_roots,"work_signals":work_signals,"extracted":extracted,"jobs":jobs,"feed_docs":extras,"feeds":feeds,"errors":errors,"directory":path})
+    let mut display = json!(sessions);
+    // Connect the local projection only after native adapters and external-feed
+    // validation. This is never part of a shared session or a memory document.
+    if !demo {
+        for (s, row) in sessions
+            .iter()
+            .zip(display.as_array_mut().unwrap())
+            .take(local_count)
+        {
+            if trellis_local::clients::builtin(&s.agent).is_none()
+                || s.hints.child
+                || s.hints.forwarded
+                || s.hints.routine.is_some()
+            {
+                continue;
+            }
+            let outline = s
+                .hints
+                .project_evidence
+                .as_ref()
+                .map(|e| &e.outline)
+                .filter(|line| !line.empty() && !s.hints.outline.restricted)
+                .unwrap_or(&s.hints.outline);
+            if !outline.empty() {
+                row["view_outline"] = json!(outline);
+            }
+        }
+    }
+    json!({"sessions":display,"client_roots":client_roots,"work_signals":work_signals,"extracted":extracted,"jobs":jobs,"feed_docs":extras,"feeds":feeds,"errors":errors,"directory":path})
 }
 
 // Opt-in diagnostic. Only export ordinal references, native states and times.
@@ -428,7 +476,7 @@ mod tests {
             serde_json::to_vec(&json!({
                 "name":"Example", "sessions":[{
                     "id":"s", "title":"demo", "state":"waiting", "shared_sdk":true, "child":true, "routine":"heartbeat", "forwarded":true,
-                    "question_id":question, "updated_at":"2026-10-17T10:00:00Z"
+                    "project_evidence":{"users":1,"writes":7}, "question_id":question, "updated_at":"2026-10-17T10:00:00Z"
                 }]
             }))
             .unwrap()
@@ -437,6 +485,7 @@ mod tests {
         let hints = &feed.sessions[0].hints;
         assert_eq!(hints.question_id.as_deref(), Some("turn_1.r:2"));
         assert!(hints.shared_sdk.is_none());
+        assert!(hints.project_evidence.is_none());
         assert!(!hints.child && !hints.forwarded);
         assert!(hints.routine.is_none());
         assert!(decode_feed("new-agent", &input("a\nb")).is_err());

@@ -1,7 +1,11 @@
 //! Keep independent requests across turns, even when the same thread has
 //! a goal or a plan. A completed chat turn never marks a request as done.
 use super::{codex_home, database, tail, Session, EVENT_LIMIT, LIMIT};
-use crate::{extract::request_titles, Extracted};
+use crate::{
+    extract::{request_titles, Scopes},
+    project_scope::Scope,
+    Extracted,
+};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -48,7 +52,11 @@ fn history_ready(s: &Session, now: i64) -> bool {
             || DateTime::parse_from_rfc3339(&s.updated_at).is_ok_and(|t| now - t.timestamp() > 900))
 }
 
-pub(crate) fn tasks(sessions: &[Session], signals: &mut WorkSignals) -> Vec<Extracted> {
+pub(crate) fn tasks(
+    sessions: &[Session],
+    signals: &mut WorkSignals,
+    scopes: &mut Scopes,
+) -> Vec<Extracted> {
     let mut selected: Vec<_> = sessions
         .iter()
         .filter(|s| s.agent == "codex" && s.hints.routine.is_none())
@@ -111,19 +119,21 @@ pub(crate) fn tasks(sessions: &[Session], signals: &mut WorkSignals) -> Vec<Extr
                 ) {
                     (batch, extra) = result;
                 }
-                // Extended history supplies checks only. Never manufacture a
-                // second inbox of old requests when expanding the read window.
+                // Reuse evidence from the larger window without manufacturing
+                // a second inbox of old requests.
                 if history_limit > MIB {
-                    if let Some(older) = crate::file_cache::read(
+                    if let Some((older, scope)) = crate::file_cache::read(
                         file,
                         "codex-history",
                         (&s.id, history_limit),
                         || {
                             let mut f = trellis_local::storage::open_regular(file).ok()?;
                             let bytes = tail(&mut f, history_limit).ok()?;
-                            Some(events(s, &bytes).signals)
+                            let history = events(s, &bytes);
+                            Some((history.signals, history.scope))
                         },
                     ) {
+                        batch.scope.merge(scope);
                         if older.len() > batch.signals.len() {
                             batch.signals = older;
                         }
@@ -139,6 +149,9 @@ pub(crate) fn tasks(sessions: &[Session], signals: &mut WorkSignals) -> Vec<Extr
             batch.add_first(first.unwrap_or_default());
             batch.mark_unfinished(s);
             batch.merge_topics();
+            if !batch.scope.is_empty() || !batch.outline.empty() {
+                scopes.insert(s.id.clone(), (batch.scope, batch.outline));
+            }
             if !batch.signals.is_empty() {
                 signals.insert(s.id.clone(), batch.signals);
             }
@@ -236,6 +249,9 @@ fn first_requests(row: &rusqlite::Row<'_>, s: &Session) -> Option<Vec<Extracted>
 
 #[derive(Default, Clone, serde::Serialize)]
 struct Batch {
+    #[serde(skip)]
+    outline: crate::project_outline::Outline,
+    scope: Scope,
     signals: Vec<signals::Signal>,
     steps: Vec<Extracted>,
     goal: Option<Extracted>,
@@ -373,6 +389,7 @@ struct Record<'a> {
     timestamp: DateTime<Utc>,
     #[serde(rename = "type")]
     kind: &'a str,
+    role: Option<&'a RawValue>,
     #[serde(alias = "threadId")]
     thread_id: Option<&'a str>,
     #[serde(borrow)]
@@ -403,35 +420,58 @@ struct Item<'a> {
 // Ignore image data and file metadata. Only the public text parts of a
 // verified UserMessage can be passed to the ordinary request filters.
 fn user_text(raw: &str, legacy: bool) -> Option<String> {
+    user_request(raw, legacy, None)
+}
+
+fn user_request(
+    raw: &str,
+    legacy: bool,
+    scope: Option<(&mut Scope, &mut crate::project_outline::Outline, i64)>,
+) -> Option<String> {
     #[derive(Deserialize)]
     struct Message {
         message: Option<String>,
         item: Option<Content>,
+        role: Option<Value>,
     }
     #[derive(Deserialize)]
     struct Content {
         content: Vec<Part>,
+        role: Option<Value>,
     }
     #[derive(Deserialize)]
     struct Part {
         #[serde(rename = "type")]
         kind: String,
         text: Option<String>,
+        role: Option<Value>,
     }
     let message = serde_json::from_str::<Message>(raw).ok()?;
+    // A contradictory role or mixed item must not supply a directory. Keep
+    // the existing display extraction of text parts unchanged.
+    let user = |role: &Option<Value>| role.as_ref().is_none_or(|v| v == "user");
+    let mut plain = user(&message.role);
     let text = if legacy {
+        plain &= message.item.is_none();
         message.message?
     } else {
-        message
-            .item?
-            .content
+        let item = message.item?;
+        plain &= message.message.is_none()
+            && user(&item.role)
+            && matches!(&item.content[..], [p] if matches!(p.kind.as_str(), "text" | "Text") && user(&p.role));
+        item.content
             .into_iter()
             .filter(|part| matches!(part.kind.as_str(), "text" | "Text"))
             .filter_map(|part| part.text)
             .collect::<Vec<_>>()
             .join("\n")
     };
-    request_body(&text).map(str::to_owned)
+    let body = request_body(&text)?;
+    if let Some((scope, outline, at)) = scope.filter(|_| plain) {
+        scope.observe(body);
+        outline.earlier_at(body, at);
+    }
+    Some(body.to_owned())
 }
 
 fn request_body(text: &str) -> Option<&str> {
@@ -552,6 +592,7 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
     let mut resume = false;
     let mut previous_end = false;
     let user_thread = !s.hints.child && s.hints.routine.is_none();
+    let mut accept_scope = user_thread;
     // Traversing backwards, take just the newest snapshot between distinct
     // user requests. Never resurrect dropped steps from earlier revisions.
     let mut last_plan_at = None;
@@ -609,6 +650,8 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
         // Do not inspect role=user response items. They also carry environment
         // context, injected instructions, and messages from other agents.
         match (record.kind, h.kind) {
+            // Reading backwards, older requests may have been withdrawn.
+            ("event_msg", "thread_rolled_back") => accept_scope = false,
             ("event_msg", "task_started" | "turn_started") => {
                 within_plan_turn = false;
                 if !in_turn {
@@ -662,11 +705,14 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
                     batch.goal = goal(s, name, status, at);
                 }
             }
-            ("event_msg", "user_message" | "item_completed")
-                if user_thread && batch.requests.len() < REQUEST_LIMIT && is_request =>
-            {
+            ("event_msg", "user_message" | "item_completed") if user_thread && is_request => {
+                let scope = (accept_scope && record.role.is_none_or(|r| r.get() == r#""user""#))
+                    .then_some((&mut batch.scope, &mut batch.outline, at.timestamp_millis()));
+                let text = user_request(raw, h.kind == "user_message", scope);
+                if batch.requests.len() >= REQUEST_LIMIT {
+                    continue;
+                }
                 let start = batch.requests.len();
-                let text = user_text(raw, h.kind == "user_message");
                 if let Some(text) = text.as_deref() {
                     for title in request_titles(text) {
                         if batch.requests.len() >= REQUEST_LIMIT {
@@ -860,7 +906,7 @@ mod tests {
         let records = super::super::indexed_sessions(&conn, 4096).unwrap();
         let active = super::super::scan().unwrap();
         let mut live = WorkSignals::new();
-        let tasks = tasks(&active, &mut live);
+        let tasks = tasks(&active, &mut live, &mut Scopes::new());
         for (i, id) in ids.split(',').take(32).enumerate() {
             let (s, path) = records.iter().find(|(s, _)| s.id == id).unwrap();
             assert!(!s.hints.child);
@@ -895,6 +941,35 @@ mod tests {
         batch.mark_unfinished(s);
         batch.merge_topics();
         batch
+    }
+
+    #[test]
+    fn directory_needs_a_live_user_event_and_tracks_followups() {
+        let mut s = demo();
+        let other = "工作目录：D:/Clients/Orchid";
+        s.title = other.into();
+        let old = json!({"type":"user_message","message":other});
+        let current = json!({"type":"item_completed","item":{"type":"UserMessage",
+            "content":[{"type":"Text","text":"项目目录：D:/Clients/Lily"}]}});
+        let untrusted = [
+            old.clone(),
+            json!({"type":"thread_rolled_back","num_turns":1}),
+            json!({"type":"agent_message","message":other}),
+            json!({"type":"user_message","message":other,"thread_id":"another"}),
+            json!({"type":"user_message","message":other,"role":"assistant"}),
+            json!({"type":"item_completed","item":{"type":"UserMessage","content":[
+                {"type":"Text","text":other},{"type":"ToolResult","text":"ok"}]}}),
+        ];
+        assert!(follow(&s, &untrusted).scope.is_empty());
+        let response = row("response_item", old.clone());
+        assert!(events(&s, response.as_bytes()).scope.is_empty());
+        let mut live = untrusted.to_vec();
+        live.push(current);
+        assert!(matches!(follow(&s, &live).scope, Scope::Directory(_)));
+        live.push(old);
+        assert!(matches!(follow(&s, &live).scope, Scope::Multiple(_)));
+        s.hints.child = true;
+        assert!(follow(&s, &live).scope.is_empty());
     }
 
     #[test]

@@ -183,6 +183,21 @@ pub(super) fn read_board(
     hub: &Value,
     out: &mut Vec<Extracted>,
 ) {
+    if !session.hints.child {
+        if let Some(outline) = &rows.turn_outline.val {
+            // An exactly full projection can end halfway through a path.
+            for text in outline
+                .turns
+                .iter()
+                .filter_map(|turn| turn.prompt.as_deref())
+            {
+                if text.encode_utf16().count() < 50 {
+                    session.hints.scope.observe(text);
+                    session.hints.outline.see(text);
+                }
+            }
+        }
+    }
     let closed = rows.closed_project(session, turn, hub);
     if let Some(id) = closed {
         session.detail = format!("项目已结项（Hub {id}） · DSH 原始记录 · {}", session.detail);

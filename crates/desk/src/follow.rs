@@ -16,7 +16,7 @@ pub fn stamp(v: &Value) -> i64 {
 fn has(v: &Value, k: &str) -> bool {
     items(&v["flags"]).iter().any(|x| x == k)
 }
-fn folder(raw: &str) -> Option<String> {
+pub(crate) fn folder(raw: &str) -> Option<String> {
     let path = raw.trim().replace('\\', "/");
     let path = path.trim_end_matches('/');
     let win = path.as_bytes().first()?.is_ascii_alphabetic() && path.get(1..3) == Some(":/");

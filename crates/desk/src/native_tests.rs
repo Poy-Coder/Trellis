@@ -5,13 +5,11 @@ use std::{
     process::{Child, Command},
 };
 
-/// Replay without a Hub server, scanner writes, model requests, or outbound
-/// orders. The desk database and the installed clients are opened read-only.
-/// Only previously filtered, current Hub memory documents are included.
-#[test]
-#[ignore = "reads installed clients and a specified local Trellis catalog; aggregate output only"]
-fn replay_three_areas() -> Result<()> {
-    use crate::records::field;
+#[path = "project_replay.rs"]
+mod project_replay;
+
+// The project audit reads only memory identities, never bodies or artifact inventory.
+fn replay_input(areas: bool) -> Result<(PathBuf, Value)> {
     let dir = PathBuf::from(
         std::env::var_os("TRELLIS_REVIEW_DATA")
             .context("set TRELLIS_REVIEW_DATA to a Trellis data directory")?,
@@ -24,6 +22,7 @@ fn replay_three_areas() -> Result<()> {
         Ok(db)
     };
     let local = open("desk.db")?;
+    crate::client_dirs::restore(&local)?;
     let db = open("trellis.db")?;
     let read = |sql: &str| -> Result<Value> {
         let mut query = db.prepare(sql)?;
@@ -51,22 +50,65 @@ fn replay_three_areas() -> Result<()> {
     hub["tasks"] =
         read("SELECT id,title,project_id,status,driver_agent,session_ref,updated_at,priority,due,blocked,progress FROM tasks ORDER BY lane_order,updated_at DESC")?;
     hub["projects"] = read("SELECT id,name FROM projects")?;
-    hub["inbox"]=read("SELECT id,agent_id,kind,title,summary,status,created_at FROM inbox WHERE status='pending' ORDER BY created_at DESC")?;
-    hub["capability_orders"] =
-        read("SELECT id,status FROM capability_orders WHERE status='review'")?;
-    hub["memory_docs"]=read("SELECT id,source_id,workspace,rel_path,title,layer,content,captured_at FROM memory_values
+    if areas {
+        hub["inbox"]=read("SELECT id,agent_id,kind,title,summary,status,created_at FROM inbox WHERE status='pending' ORDER BY created_at DESC")?;
+        hub["capability_orders"] =
+            read("SELECT id,status FROM capability_orders WHERE status='review'")?;
+        hub["memory_docs"]=read("SELECT id,source_id,workspace,rel_path,title,layer,content,captured_at FROM memory_values
         WHERE privacy_version>=1 AND rid IN (SELECT rid FROM memory_versions WHERE n=1) ORDER BY captured_at DESC,rid DESC")?;
+    } else {
+        // Hub filters legacy identifiers at read time. Do not skip those
+        // versions or load legacy bodies for an identity-only check.
+        let mut docs = read(
+            "SELECT source_id,workspace,rel_path FROM memory_docs
+            WHERE rowid IN (SELECT rid FROM memory_versions WHERE n=1)",
+        )?;
+        docs.as_array_mut().unwrap().retain(|doc| {
+            ["workspace", "rel_path"]
+                .iter()
+                .all(|&k| trellis_local::privacy::safe_text(text(&doc[k])))
+        });
+        let mut bindings = read("SELECT label,root_digest FROM myagents_workspaces")?;
+        bindings.as_array_mut().unwrap().retain(|row| {
+            trellis_local::privacy::order_field(text(&row["label"]), 512)
+                && trellis_local::is_sha256(text(&row["root_digest"]))
+                && items(&docs)
+                    .iter()
+                    .any(|m| m["source_id"] == "myagents" && m["workspace"] == row["label"])
+        });
+        hub["myagents_workspaces"] = bindings;
+        hub["memory_docs"] = docs;
+    }
     let mut data = crate::sources::scan(&dir, &hub, false, &Default::default());
     data["hub"] = hub;
     data["local"] = crate::local::read(&local)?;
     data["review"] = crate::history::load(&dir)?;
-    data["rule_docs"] = json!(crate::memory_checks::global_rules());
-    data["capabilities"] = crate::capabilities::read_snapshot(&local, false, &Value::Null)?;
-    data["activity"] = crate::review::replay_activity(&local)?;
-    data["activity"]["file_links"] = crate::review::replay_links(&local, &data)?;
+    if areas {
+        data["rule_docs"] = json!(crate::memory_checks::global_rules());
+        data["capabilities"] = crate::capabilities::read_snapshot(&local, false, &Value::Null)?;
+        data["activity"] = crate::review::replay_activity(&local)?;
+        data["activity"]["file_links"] = crate::review::replay_links(&local, &data)?;
+    } else {
+        data["mapping_count"] = json!(local.query_row(
+            "SELECT COUNT(*) FROM mapped_sources",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?);
+    }
     data["activity"]["task_decisions"] = crate::lifecycle::decisions(&local)?;
     crate::lifecycle::apply(&mut data);
     crate::delegation::annotate(&mut data);
+    Ok((dir, data))
+}
+
+/// Replay without a Hub server, scanner writes, model requests, or outbound
+/// orders. The desk database and the installed clients are opened read-only.
+/// Only previously filtered, current Hub memory documents are included.
+#[test]
+#[ignore = "reads installed clients and a specified local Trellis catalog; aggregate output only"]
+fn replay_three_areas() -> Result<()> {
+    use crate::records::field;
+    let (dir, mut data) = replay_input(true)?;
     crate::memory_checks::Cache::default().inspect(&mut data, chrono::Local::now().date_naive());
     let mut files = crate::artifacts::replay_index(&dir, &data);
     files["compared"] = crate::artifacts::similar_documents(&files);
@@ -688,6 +730,7 @@ async fn native_demo_smoke() -> Result<()> {
         review: Default::default(),
         capabilities: Default::default(),
         prompts: Default::default(),
+        dsh_audit: Default::default(),
     };
     for _ in 0..80 {
         if app.hub_request("health", None).is_ok() {

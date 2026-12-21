@@ -5,7 +5,11 @@ use rusqlite::{params, Connection};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+#[path = "project_book.rs"]
+pub(crate) mod book;
+
 pub fn init(db: &Connection) -> Result<()> {
+    book::init(db)?;
     db.execute_batch("
         CREATE TABLE IF NOT EXISTS project_clock(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, since INTEGER NOT NULL);
@@ -54,7 +58,9 @@ pub fn read(db: &Connection) -> Result<Value> {
             ))
         })
         .collect::<Result<serde_json::Map<_, _>>>()?;
-    Ok(json!({"revision":revision, "since":since, "rules":rules, "samples":samples,"views":views}))
+    Ok(
+        json!({"revision":revision, "since":since, "rules":rules,"book":book::read(db)?, "samples":samples,"views":views}),
+    )
 }
 
 fn digest(v: &str) -> bool {
@@ -87,6 +93,56 @@ struct Rule {
     due: String,
 }
 
+// Changing a view must preserve the prior tracking state, deadline and
+// unread evidence. Only explicit edits reach this function, never a scan.
+fn assign(tx: &rusqlite::Transaction<'_>, p: &Value) -> Result<()> {
+    let field = |k: &str| p[k].as_str().unwrap_or_default().trim();
+    let id = field("id");
+    ensure!(digest(id), "归属记录已变化，请重新打开");
+    let mut name = field("name");
+    let new_key;
+    let target = match field("target") {
+        "auto" => "",
+        "solo" => "solo",
+        "new" => {
+            ensure!(
+                !name.contains(['/', '\\']),
+                "请填写项目名，不要填写目录路径"
+            );
+            new_key = crate::identity::hint(&["custom", &uuid::Uuid::new_v4().to_string()]);
+            &new_key
+        }
+        key if digest(key) => key,
+        _ => anyhow::bail!("请选择归属"),
+    };
+    if digest(target) {
+        ensure!(
+            !name.is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control),
+            "请输入 1 至 80 个字符的项目名称"
+        );
+        let cycle: bool = tx.query_row(
+            "WITH RECURSIVE chain(k) AS (
+                VALUES(?1) UNION SELECT target FROM project_rules JOIN chain ON id=k
+             ) SELECT EXISTS(SELECT 1 FROM chain WHERE k=?2)",
+            params![target, id],
+            |r| r.get(0),
+        )?;
+        ensure!(!cycle, "这两个项目已有关联，请先恢复自动归组");
+    } else {
+        name = "";
+    }
+    tx.execute(
+        "INSERT INTO project_rules(id,state,target,name,due) VALUES(?1,'auto',?2,?3,'')
+         ON CONFLICT(id) DO UPDATE SET target=excluded.target,name=excluded.name",
+        params![id, target, name],
+    )?;
+    tx.execute(
+        "DELETE FROM project_rules WHERE id=?1 AND target='' AND state='auto' AND due=''",
+        [id],
+    )?;
+    Ok(())
+}
+
 pub fn update(db: &mut Connection, p: &Value) -> Result<Value> {
     let now = chrono::Utc::now().timestamp_millis();
     let tx = db.transaction()?;
@@ -102,6 +158,10 @@ pub fn update(db: &mut Connection, p: &Value) -> Result<Value> {
         return read(&tx);
     }
     match p["action"].as_str() {
+        Some("assign") => assign(&tx, p)?,
+        Some("remember" | "retire" | "forget" | "edge" | "dismiss" | "restore-hints") => {
+            book::edit(&tx, p, now)?
+        }
         Some("scan") => {
             let samples: Vec<Sample> =
                 serde::Deserialize::deserialize(&p["samples"]).context("跟进变化格式有误")?;
@@ -205,6 +265,63 @@ mod tests {
     use super::*;
     const ID: &str = "hint:0123456789abcdef";
     const NEXT: &str = "hint:abcdef0123456789";
+    #[test]
+    fn assignment_survives_reopen_and_restore_keeps_reminders() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        init(&db)?;
+        update(
+            &mut db,
+            &json!({"action":"rule","revision":0,"rule":{
+                "id":ID,"state":"muted","target":"","name":"","due":"2028-02-29"
+            }}),
+        )?;
+        let edit = json!({"action":"assign","id":ID,"target":"new","name":"客户交付","revision":1});
+        let saved = update(&mut db, &edit)?;
+        assert!(digest(saved["rules"][0]["target"].as_str().unwrap()));
+        assert_eq!(saved["rules"][0]["name"], "客户交付");
+        init(&db)?;
+        assert_eq!(read(&db)?, saved);
+        assert!(update(&mut db, &edit).is_err());
+        let reset = update(
+            &mut db,
+            &json!({"action":"assign","id":ID,"target":"auto","revision":2}),
+        )?;
+        assert_eq!(
+            reset["rules"][0],
+            json!({"id":ID,"state":"muted","target":"","name":"","due":"2028-02-29"})
+        );
+        assert_eq!(reset["samples"], json!([]));
+        Ok(())
+    }
+    #[test]
+    fn alias_cycles_and_invalid_names_leave_the_previous_assignment_intact() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        init(&db)?;
+        let saved = update(
+            &mut db,
+            &json!({"action":"assign","id":ID,"target":NEXT,"name":"预算","revision":0}),
+        )?;
+        for (target, name) in [
+            (ID, "别名"),
+            (NEXT, "自身"),
+            ("new", " "),
+            ("new", "/data/path"),
+            ("garbage", "错误"),
+        ] {
+            assert!(update(
+                &mut db,
+                &json!({"action":"assign","id":NEXT,"target":target,"name":name,"revision":1})
+            )
+            .is_err());
+            assert_eq!(read(&db)?, saved);
+        }
+        let restored = update(
+            &mut db,
+            &json!({"action":"assign","id":ID,"target":"auto","revision":1}),
+        )?;
+        assert_eq!(restored["rules"], json!([]));
+        Ok(())
+    }
     #[test]
     fn reading_brief_does_not_acknowledge_or_accept_work() -> Result<()> {
         let mut db = Connection::open_in_memory()?;

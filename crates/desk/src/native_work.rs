@@ -218,7 +218,7 @@ impl Form {
             ui.set_width((ui.ctx().content_rect().width() - 96.).clamp(310., 548.));
             let icon = match self.op {
                 "new-task" | "edit-task" => Glyph::Tasks,
-                "new-project" => Glyph::Folder,
+                "new-project" | "project-sync" => Glyph::Folder,
                 "display-name" => Glyph::Person,
                 "note" | "handoff-copy" => Glyph::Book,
                 "pause" => Glyph::Clock,
@@ -267,8 +267,19 @@ impl Form {
                         }
                         meta(ui, &["接续日期与说明只保存在本机，恢复后说明转存为笔记。"]);
                     }
+                    if self.op == "project-sync" {
+                        ui.label(strong(ui, text(&self.p["subject"]), 15.));
+                        meta(ui, &[text(&self.p["scope"])]);
+                    }
                     let mut i = 0;
                     while i < self.fields.len() {
+                        if self.op == "project-sync"
+                            && matches!(&self.fields[i], Line("name", _))
+                            && self.p["target"] != "new"
+                        {
+                            i += 1;
+                            continue;
+                        }
                         let pair = matches!(
                             self.fields.get(i..i + 2),
                             Some([Choice(..), Choice(..) | Line("due", _)])
@@ -286,6 +297,46 @@ impl Form {
                             ui.push_id(i, |ui| self.fields[i].draw(ui, &mut self.p));
                             i += 1;
                         }
+                    }
+                    if self.op == "project-sync" {
+                        let target = text(&self.p["target"]);
+                        ready = self.p["revision"] == d["local"]["tracking"]["revision"]
+                            && self.p["original"] != target
+                            && match target {
+                                "new" => !text(&self.p["name"]).trim().is_empty(),
+                                "auto" | "solo" => true,
+                                _ => items(&d["project_views"])
+                                    .iter()
+                                    .any(|p| p["key"] == target),
+                            };
+                        if self.p["revision"] != d["local"]["tracking"]["revision"] {
+                            ui.weak("项目归属已有变化，请关闭后重新打开。");
+                        }
+                    }
+                    if self.op == "project-book" {
+                        ready = self.p["revision"] == d["local"]["tracking"]["revision"];
+                        if !ready {
+                            ui.weak("项目记录已有变化，请重新打开。");
+                        }
+                        if self.p["action"] == "edge" {
+                            ready &= items(&d["sessions"])
+                                .iter()
+                                .any(|s| crate::projects::book::key(s) == self.p["earlier"]);
+                        } else {
+                            ready &= !text(&self.p["note"]).trim().is_empty()
+                                && items(&d["project_views"])
+                                    .iter()
+                                    .any(|p| p["key"] == self.p["project"]);
+                        }
+                    }
+                    if self.op == "new-task" && !hub_project(&d["hub"], text(&self.p["project_id"]))
+                    {
+                        ready = false;
+                        ui.weak(if items(&d["hub"]["projects"]).is_empty() {
+                            "请先新建一个中枢项目。"
+                        } else {
+                            "请选择新任务所属的中枢项目。"
+                        });
                     }
                     ui.add_space(2.);
                 });
@@ -316,7 +367,20 @@ impl Form {
             dismiss |= back;
             if save {
                 self.failed = None;
-                submit = Some((self.op, self.p.clone()));
+                let mut payload = self.p.clone();
+                if self.op == "project-sync" {
+                    if let Some(project) = items(&d["project_views"])
+                        .iter()
+                        .find(|p| p["key"] == payload["target"])
+                    {
+                        payload["name"] = project["name"].clone();
+                    }
+                    payload
+                        .as_object_mut()
+                        .unwrap()
+                        .retain(|key, _| !matches!(key.as_str(), "subject" | "scope" | "original"));
+                }
+                submit = Some((self.op, payload));
             }
         });
         if !busy && (dismiss || response.should_close()) {
@@ -394,18 +458,36 @@ fn note(doc: &Value, agent: &str, sid: &str, task: &str) -> Form {
         vec![Line("title", "标题"), Body("content", "正文")],
     )
 }
+fn hub_project(h: &Value, id: &str) -> bool {
+    !id.is_empty() && items(&h["projects"]).iter().any(|p| p["id"] == id)
+}
 fn new_task(h: &Value, link: Value, project: &str) -> Form {
     let mut fields = task_fields();
     fields.insert(
         1,
-        Choice("project_id", "所属项目", options(&h["projects"], "name")),
+        Choice(
+            "project_id",
+            "所属中枢项目",
+            options(&h["projects"], "name"),
+        ),
     );
     fields.insert(2, Choice("status", "状态", names(&TaskStatus::choices())));
     let mut p = json!({"link":link});
     if !project.is_empty() {
-        p["project_id"] = json!(project)
+        // A local directory is a view, not a Hub destination. Leave the
+        // picker unselected instead of assigning an unrelated first project.
+        p["project_id"] = json!(if hub_project(h, project) { project } else { "" });
     }
     Form::new("新建任务", "new-task", p, fields)
+}
+#[cfg(test)]
+#[test]
+fn draft_never_uses_a_local_project_as_a_hub_destination() {
+    let h = json!({"projects":[{"id":"p","name":"方案"}]});
+    let local = new_task(&h, Value::Null, "hint:123");
+    assert_eq!(local.p["project_id"], "");
+    assert!(!hub_project(&h, text(&local.p["project_id"])));
+    assert_eq!(new_task(&h, Value::Null, "p").p["project_id"], "p");
 }
 fn edit_task(t: &Value, h: &Value) -> Form {
     let mut p = json!({"id":t["id"],"title":t["title"],"summary":t["summary"],"priority":t["priority"],"due":t["due"],"next_action":t["next_action"]});
@@ -613,10 +695,10 @@ impl Screen {
         self.draft_task(h, link, "")
     }
     pub(super) fn draft_task(&mut self, h: &Value, link: Value, title: &str) {
-        let project = if self.route.page == 1 && self.route.task_focus.is_empty() {
-            &self.route.board.project[..]
-        } else {
-            ""
+        let project = match self.route.page {
+            1 if self.route.task_focus.is_empty() => self.route.board.project.as_str(),
+            6 => self.route.project_focus.as_str(),
+            _ => "",
         };
         let mut form = new_task(h, link, project);
         if !title.is_empty() {

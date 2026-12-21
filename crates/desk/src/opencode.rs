@@ -141,7 +141,7 @@ fn read(db: &Connection) -> Result<Work> {
             row.get(5)?,
             &row.get::<_, String>(6).unwrap_or_default(),
         );
-        let s = Session {
+        let mut s = Session {
             agent: "opencode".into(),
             id,
             title,
@@ -164,7 +164,7 @@ fn read(db: &Connection) -> Result<Work> {
                 continue;
             }
             let mut task_list = Tasks {
-                session: &s,
+                session: &mut s,
                 rows: Vec::new(),
             };
             if modern {
@@ -177,7 +177,7 @@ fn read(db: &Connection) -> Result<Work> {
                 if todos && revert.is_none() {
                     let mut todos = db.prepare_cached("SELECT content,status,time_updated FROM todo
                         WHERE session_id=?1 AND length(content) BETWEEN 1 AND 512 ORDER BY position LIMIT 64")?;
-                    let mut entries = todos.query([&s.id])?;
+                    let mut entries = todos.query([&task_list.session.id])?;
                     while let Some(t) = entries.next()? {
                         if let (Ok(text), Ok(status), Ok(at)) = (t.get(0), t.get(1), t.get(2)) {
                             task_list.todo(text, status, at);
@@ -193,7 +193,7 @@ fn read(db: &Connection) -> Result<Work> {
 }
 
 struct Tasks<'a> {
-    session: &'a Session,
+    session: &'a mut Session,
     rows: Vec<Extracted>,
 }
 
@@ -227,8 +227,12 @@ impl Tasks<'_> {
         });
     }
 
-    fn request(&mut self, text: &str, at: i64, order: u64) {
+    fn request(&mut self, text: &str, at: i64, order: u64, complete: bool) {
         if text.len() <= 4096 {
+            if complete && !text.is_empty() {
+                self.session.hints.scope.observe(text);
+                self.session.hints.outline.see_at(text, at);
+            }
             for title in request_titles(text) {
                 if self.rows.len() >= 48 {
                     break;
@@ -256,9 +260,11 @@ impl Tasks<'_> {
               FROM message WHERE session_id=?1 AND (?2 IS NULL OR id < ?2)
               ORDER BY time_created DESC, id DESC LIMIT 256),
              recent AS MATERIALIZED (
-              SELECT id,time_created FROM tail WHERE CASE WHEN json_valid(data) THEN json_extract(data,'$.role')='user' END
+              SELECT id,time_created,CASE WHEN json_valid(data) THEN
+                coalesce(json_extract(data,'$.synthetic'),0)=0 AND coalesce(json_extract(data,'$.ignored'),0)=0
+                END AS eligible FROM tail WHERE CASE WHEN json_valid(data) THEN json_extract(data,'$.role')='user' END
               ORDER BY time_created DESC, id DESC LIMIT 64)
-             SELECT m.id,m.time_created,json_extract(p.data,'$.text')
+             SELECT m.id,m.time_created,json_extract(p.data,'$.text'),m.eligible
              FROM recent m CROSS JOIN part p ON p.message_id=m.id AND p.session_id=?1
              WHERE CASE WHEN length(CAST(p.data AS BLOB))<=16384 AND json_valid(p.data)
                THEN json_extract(p.data,'$.type')='text'
@@ -270,22 +276,27 @@ impl Tasks<'_> {
         let mut input = String::new();
         let mut created = 0;
         let mut order = 65;
+        let mut part_count = 0;
+        let mut eligible = false;
         while let Some(row) = rows.next()? {
+            part_count += 1;
             let (Ok(id), Ok(at)) = (row.get::<_, String>(0), row.get::<_, i64>(1)) else {
                 continue;
             };
             if current != id {
-                self.request(&input, created, order);
+                self.request(&input, created, order, eligible);
                 order -= 1;
                 current = id;
                 created = at;
+                eligible = row.get(3).unwrap_or(false);
                 input.clear();
             }
             if input.len() <= 4096 {
                 input.push_str(&row.get::<_, String>(2)?)
             }
         }
-        self.request(&input, created, order);
+        // The v1 part limit can cut the oldest message in mid-directory.
+        self.request(&input, created, order, eligible && part_count < 128);
         Ok(())
     }
 
@@ -302,7 +313,12 @@ impl Tasks<'_> {
         };
         let mut q = db.prepare_cached(
             "SELECT time_created, CASE WHEN length(CAST(data AS BLOB))<=65536 AND json_valid(data)
-              THEN json_extract(data,'$.text') END,seq FROM session_message
+              THEN json_extract(data,'$.text') END,seq,
+              CASE WHEN length(CAST(data AS BLOB))<=65536 AND json_valid(data) THEN
+                coalesce(json_extract(data,'$.synthetic'),0)=0
+                AND coalesce(json_extract(data,'$.ignored'),0)=0
+                AND coalesce(json_extract(data,'$.role'),'user')='user' END
+             FROM session_message
              WHERE session_id=?1 AND type='user' AND seq<?2 ORDER BY seq DESC LIMIT 64",
         )?;
         let mut rows = q.query(params![self.session.id, end])?;
@@ -310,7 +326,12 @@ impl Tasks<'_> {
             if let (Ok(text), Ok(at), Ok(seq)) =
                 (row.get::<_, String>(1), row.get(0), row.get::<_, i64>(2))
             {
-                self.request(&text, at, seq.max(0) as u64 + 1);
+                self.request(
+                    &text,
+                    at,
+                    seq.max(0) as u64 + 1,
+                    row.get(3).unwrap_or(false),
+                );
             }
         }
         // Mirror OpenCode's TUI: only the last completed todowrite before
@@ -452,6 +473,32 @@ mod tests {
             assert_eq!(sessions.len(), 1);
             assert!(tasks.is_empty());
         }
+    }
+
+    #[test]
+    fn project_scope_uses_only_visible_user_requests_across_both_versions() {
+        let db = Connection::open_in_memory().unwrap();
+        let expected = crate::project_scope::Scope::Directory(crate::identity::hint(&[
+            "folder",
+            "d:/clients/lily",
+        ]));
+        db.execute_batch(V1).unwrap();
+        db.execute_batch(r#"
+            UPDATE part SET data='{"type":"text","text":"项目目录：D:/Clients/Other"}' WHERE id='p4';
+            UPDATE part SET data='{"type":"text","text":"项目目录：D:/Clients/Lily"}' WHERE id='p1';
+            UPDATE todo SET content='项目目录：D:/Clients/Other';"#).unwrap();
+        assert_eq!(read(&db).unwrap().0[0].hints.scope, expected);
+        db.execute_batch(V2).unwrap();
+        db.execute_batch(r#"
+            UPDATE session_message SET data='{"text":"项目目录：D:/Clients/Lily"}' WHERE id='m3';
+            UPDATE session_message SET data='{"text":"项目目录：D:/Clients/Other"}' WHERE id='m8';
+            UPDATE session_message SET data='{"text":"项目目录：D:/Clients/Other","synthetic":true}' WHERE id='m7';"#).unwrap();
+        assert_eq!(read(&db).unwrap().0[0].hints.scope, expected);
+        db.execute("UPDATE session_v2 SET revert=NULL", []).unwrap();
+        assert!(matches!(
+            read(&db).unwrap().0[0].hints.scope,
+            crate::project_scope::Scope::Multiple(_)
+        ));
     }
 
     #[test]

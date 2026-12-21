@@ -3,6 +3,7 @@
 use super::*;
 use egui::{pos2, vec2, Align2, Rect, Stroke, StrokeKind};
 use std::borrow::Cow;
+use std::collections::HashMap;
 #[path = "native_board.rs"]
 mod board;
 #[path = "native_overview.rs"]
@@ -16,6 +17,7 @@ pub(in crate::window) struct Task<'a> {
     hub: bool,
     pub(in crate::window) agent: &'a str,
     pub(in crate::window) sid: &'a str,
+    project: &'a str,
     flag: &'a str,
     status: &'a str,
     pause: &'a Value,
@@ -33,10 +35,25 @@ impl<'a> Task<'a> {
         let pause = &d["local"]["pauses"][id.as_ref()];
         let agent = text(&t[if hub { "driver_agent" } else { "agent" }]);
         let sid = text(&t[if hub { "session_ref" } else { "session" }]);
+        let mut project = text(&t["view_project"]);
+        let hub_id = text(&t["project_id"]);
+        // A newly added Hub project may predate the next index refresh. An
+        // obsolete Hub reference, however, belongs in the projected fallback.
+        if hub
+            && !hub_id.is_empty()
+            && hub_id != project
+            && (project.is_empty()
+                || items(&d["hub"]["projects"])
+                    .iter()
+                    .any(|p| p["id"] == hub_id))
+        {
+            project = hub_id;
+        }
         Self {
             raw: t,
             agent,
             sid,
+            project,
             idle: d["idle_days"][id.as_ref()].as_u64(),
             maintenance: crate::local::maintenance_name(&d["local"], agent, sid, &id),
             hub,
@@ -89,7 +106,14 @@ impl<'a> Task<'a> {
             client_name(h, self.agent)
         }
     }
+    pub(in crate::window) fn project_id(&self) -> &'a str {
+        self.project
+    }
     fn project<'b>(&'b self, h: &'b Value) -> &'b str {
+        let name = text(&self.raw["view_name"]);
+        if !name.is_empty() && self.raw["view_project"] == self.project_id() {
+            return name;
+        }
         if !self.hub {
             if let Some(name) = self.maintenance.filter(|n| !n.is_empty()) {
                 return name;
@@ -101,12 +125,12 @@ impl<'a> Task<'a> {
         }
         items(&h["projects"])
             .iter()
-            .find(|p| p["id"] == self.raw["project_id"])
+            .find(|p| p["id"] == self.project_id())
             .map(|p| text(&p["name"]))
             .unwrap_or("")
     }
     fn matches(&self, filters: &TaskFilter, q: &str, h: &Value) -> bool {
-        (filters.project.is_empty() || self.raw["project_id"] == filters.project)
+        (filters.project.is_empty() || self.project_id() == filters.project)
             && (filters.task_agent.is_empty() || self.agent == filters.task_agent)
             && match filters.origin.as_str() {
                 "hub" => self.hub,
@@ -173,10 +197,14 @@ fn filter_states() -> impl Iterator<Item = &'static str> {
 pub(in crate::window) fn state_totals<'a>(
     tasks: impl Iterator<Item = Task<'a>>,
 ) -> Vec<(&'a str, usize)> {
-    let mut counts = std::collections::BTreeMap::new();
+    let mut counts = BTreeMap::new();
     for t in tasks {
         *counts.entry(t.state()).or_default() += 1;
     }
+    ordered_totals(counts)
+}
+
+fn ordered_totals(counts: BTreeMap<&str, usize>) -> Vec<(&str, usize)> {
     let mut totals: Vec<_> = counts.into_iter().collect();
     totals.sort_by_key(|(state, _)| {
         filter_states()
@@ -186,17 +214,20 @@ pub(in crate::window) fn state_totals<'a>(
     totals
 }
 
-pub(in crate::window) fn project_totals<'a>(
-    d: &'a Value,
-    project: &Value,
-) -> Vec<(&'a str, usize)> {
-    state_totals(
-        items(&d["hub"]["tasks"])
-            .iter()
-            .filter(|raw| raw["project_id"] == *project)
-            .map(|raw| Task::read(d, raw))
-            .filter(|task| task.state() != "hidden"),
-    )
+pub(in crate::window) fn project_totals(d: &Value) -> HashMap<&str, Vec<(&str, usize)>> {
+    let mut projects = HashMap::new();
+    for task in task_rows(d) {
+        let id = task.project_id();
+        let state = task.state();
+        if !id.is_empty() && state != "hidden" {
+            let counts = projects.entry(id).or_insert_with(BTreeMap::new);
+            *counts.entry(state).or_default() += 1;
+        }
+    }
+    projects
+        .into_iter()
+        .map(|(id, counts)| (id, ordered_totals(counts)))
+        .collect()
 }
 
 pub(in crate::window) fn task_rows(d: &Value) -> impl Iterator<Item = Task<'_>> {
@@ -210,7 +241,6 @@ pub(in crate::window) fn task_rows(d: &Value) -> impl Iterator<Item = Task<'_>> 
 /// activity across the task and its linked conversations. Protected tasks and
 /// uncertain session-only suggestions are not candidates.
 pub(in crate::window) fn idle_days(d: &Value, report: &Report, now: i64) -> Value {
-    use std::collections::HashMap;
     const DAY: i64 = 86_400_000;
     let mut sessions = HashMap::new();
     let mut linked = HashMap::new();
@@ -247,7 +277,7 @@ pub(in crate::window) fn idle_days(d: &Value, report: &Report, now: i64) -> Valu
             || t.raw["conflict"] == true
             || t.raw["hold"] == true
             || !t.raw["continuation"].is_null()
-            || crate::recognition::manually_tracked(d, &t.id)
+            || crate::recognition::tracking_state_override(d, &t.id)
             || crate::local::upkeep_reference(&d["local"], t.agent, t.sid, &t.id)
         {
             continue;
@@ -603,6 +633,39 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn project_counts_and_board_use_the_same_visible_task_membership() {
+        let d = json!({
+            "hub":{"projects":[{"id":"p","name":"发票"}],"tasks":[
+                {"id":"one","project_id":"p","view_project":"hint:unknown","status":"doing"},
+                {"id":"lost","project_id":"deleted","view_project":"hint:unknown","status":"doing"},
+                {"id":"hidden","project_id":"p","status":"hidden"}
+            ]},
+            "local":{"pauses":{"one":{"resume":"2026-12-28"}}},
+            "extracted":[
+                {"key":"a","view_project":"p","view_name":"发票","status":"todo"},
+                {"key":"b","view_project":"hint:other","view_name":"发票 · 分部","blocked":true},
+                {"key":"c","view_project":"hint:other","view_name":"发票 · 分部"}
+            ]
+        });
+        let totals = project_totals(&d);
+        assert_eq!(totals["p"], [("todo", 1), ("shelved", 1)]);
+        assert_eq!(totals["hint:unknown"], [("doing", 1)]);
+        assert_eq!(totals["hint:other"], [("blocked", 1), ("unsure", 1)]);
+        let mut route = Route {
+            page: 1,
+            ..Default::default()
+        };
+        for (project, counts) in totals {
+            route.board.project = project.into();
+            assert_eq!(state_totals(route.tasks(&d, "")), counts);
+        }
+        route.board.project = "hint:other".into();
+        assert_eq!(route.tasks(&d, "分部").count(), 2);
+        route.board.origin = "hub".into();
+        assert_eq!(route.tasks(&d, "").count(), 0);
+    }
+
     #[test]
     fn overview_honors_flags_and_pauses_and_never_treats_a_title_as_a_status() {
         let d = json!({

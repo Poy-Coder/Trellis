@@ -498,10 +498,39 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) type Scopes =
+    HashMap<String, (crate::project_scope::Scope, crate::project_outline::Outline)>;
+
+#[derive(Default)]
+struct Board {
+    revision: u64,
+    at: Option<Instant>,
+    items: Vec<Extracted>,
+    scopes: Scopes,
+}
+
+fn revision(group: &[Session]) -> u64 {
+    let mut hash = std::hash::DefaultHasher::new();
+    for s in group {
+        (
+            &s.id,
+            &s.updated_at,
+            s.hints.child,
+            &s.hints.routine,
+            s.hints.forwarded,
+            &s.state,
+            &s.detail,
+            s.messages,
+        )
+            .hash(&mut hash)
+    }
+    hash.finish()
+}
+
 #[derive(Default)]
 pub struct Cache {
     pub(crate) work_signals: crate::codex::WorkSignals,
-    boards: HashMap<String, (u64, Instant, Vec<Extracted>)>,
+    boards: HashMap<String, Board>,
     pub(crate) cli: crate::cli::Cache,
     pub(crate) checks: crate::memory_checks::Cache,
 }
@@ -509,7 +538,7 @@ pub struct Cache {
 impl Cache {
     pub fn collect(
         &mut self,
-        sessions: &[Session],
+        sessions: &mut [Session],
         demo: bool,
         mut found: Vec<Extracted>,
     ) -> Vec<Extracted> {
@@ -520,33 +549,29 @@ impl Cache {
                     .filter(|s| s.agent == agent)
                     .cloned()
                     .collect();
-                let mut hash = std::hash::DefaultHasher::new();
-                for s in &group {
-                    (
-                        &s.id,
-                        &s.updated_at,
-                        s.hints.child,
-                        &s.hints.routine,
-                        &s.state,
-                    )
-                        .hash(&mut hash)
+                let rev = revision(&group);
+                let board = self.boards.entry(agent.into()).or_default();
+                if board.revision != rev
+                    || board
+                        .at
+                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+                {
+                    board.scopes.clear();
+                    board.items = if agent == "codex" {
+                        self.work_signals.clear();
+                        crate::codex::tasks(&group, &mut self.work_signals, &mut board.scopes)
+                    } else {
+                        crate::myagents::tasks(&group, &mut board.scopes)
+                    };
+                    board.revision = rev;
+                    board.at = Some(Instant::now());
                 }
-                let rev = hash.finish();
-                if let Some((prev, at, items)) = self.boards.get(agent) {
-                    if *prev == rev && at.elapsed() < Duration::from_secs(60) {
-                        found.extend(items.iter().cloned());
-                        continue;
-                    }
+                // A fresh index scan can reuse tasks and their directory evidence.
+                for s in sessions.iter_mut().filter(|s| s.agent == agent) {
+                    (s.hints.scope, s.hints.outline) =
+                        board.scopes.get(&s.id).cloned().unwrap_or_default();
                 }
-                let rows = if agent == "codex" {
-                    self.work_signals.clear();
-                    crate::codex::tasks(&group, &mut self.work_signals)
-                } else {
-                    crate::myagents::tasks(&group)
-                };
-                found.extend(rows.iter().cloned());
-                self.boards
-                    .insert(agent.into(), (rev, Instant::now(), rows));
+                found.extend(board.items.iter().cloned());
             }
         }
         normalize(sessions, found)
@@ -612,6 +637,39 @@ fn normalize(sessions: &[Session], mut found: Vec<Extracted>) -> Vec<Extracted> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_directory_evidence_is_reapplied_per_client() {
+        use crate::project_scope::Scope;
+        let mut sessions = ["myagents", "codex"].map(|agent| Session {
+            agent: agent.into(),
+            id: "shared-id".into(),
+            title: "项目目录：D:/Clients/Orchid".into(),
+            workspace: String::new(),
+            state: "done".into(),
+            updated_at: "t".into(),
+            detail: String::new(),
+            messages: None,
+            hints: Default::default(),
+        });
+        let mut cache = Cache::default();
+        for s in &sessions {
+            let board = cache.boards.entry(s.agent.clone()).or_default();
+            board.at = Some(Instant::now());
+            board.revision = revision(std::slice::from_ref(s));
+            if s.agent == "codex" {
+                board
+                    .scopes
+                    .entry(s.id.clone())
+                    .or_default()
+                    .0
+                    .observe("项目目录：D:/Clients/Lily");
+            }
+        }
+        assert!(cache.collect(&mut sessions, false, vec![]).is_empty());
+        assert!(sessions[0].hints.scope.is_empty());
+        assert!(matches!(sessions[1].hints.scope, Scope::Directory(_)));
+    }
+
     #[test]
     fn distinguish_topic_switches_from_edits_and_acknowledgements() {
         for (input, title) in [

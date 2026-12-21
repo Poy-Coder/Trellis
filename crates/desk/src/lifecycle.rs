@@ -181,7 +181,7 @@ pub fn apply(data: &mut Value) {
                 && t["continuation"].is_null()
                 && local["flags"][&id].is_null()
                 && local["pauses"][&id].is_null()
-                && !crate::recognition::manually_tracked(data, &id)
+                && !crate::recognition::tracking_state_override(data, &id)
                 && !crate::local::upkeep_reference(local, agent, sid, &id);
             hits.entry(k)
                 .and_modify(|slot| *slot = None)
@@ -229,6 +229,30 @@ mod tests {
             "状态里缺少搁置和放弃",
         ] {
             assert!(directive(raw).is_none());
+        }
+    }
+
+    #[test]
+    fn regrouping_keeps_source_decisions_and_manual_tracking_state() {
+        let rule = crate::identity::hint(&["task", &crate::identity::auto_id(&row())]);
+        for (previous, next) in [
+            ("doing", "shelved"),
+            ("doing", "abandoned"),
+            ("shelved", "todo"),
+        ] {
+            let mut d = json!({"extracted":[row()], "local":{"tracking":{"rules":[
+                {"id":rule,"target":"hint:0123456789abcdef","state":"auto"}
+            ]}}});
+            d["extracted"][0]["status"] = json!(previous);
+            d["activity"]["task_decisions"][key("codex", "r", TITLE)] =
+                json!({"at":crate::follow::stamp(&json!(WHEN)),"status":next});
+            let mut protected = d.clone();
+            protected["local"]["tracking"]["rules"][0]["state"] = json!("muted");
+            apply(&mut protected);
+            assert_eq!(protected["extracted"][0]["status"], previous);
+            apply(&mut d);
+            assert_eq!(d["extracted"][0]["status"], next);
+            assert_eq!(d["extracted"][0]["task_decision"], true);
         }
     }
 

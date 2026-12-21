@@ -29,6 +29,14 @@ impl Scope {
                     scope.add_session(&d["sessions"][row.index]);
                 }
             }
+            1 if !screen.route.board.project.is_empty() && screen.route.task_focus.is_empty() => {
+                // The board is another way to view a project. A shared session
+                // must not bring a different project's notes into the preview.
+                scope.caption = "当前项目看板";
+                scope
+                    .tasks
+                    .extend(screen.route.tasks(d, &q).map(|t| t.id.into_owned()));
+            }
             1 => {
                 let focus = &screen.route.task_focus;
                 scope.caption = if focus.is_empty() {
@@ -101,13 +109,17 @@ impl Scope {
             }
             6 => {
                 scope.caption = "当前项目";
-                let ids: HashSet<_> = matching_projects(&d["hub"], &q)
+                let ids: HashSet<_> = screen
+                    .route
+                    .selected_projects(d, &q)
                     .map(|p| text(&p["id"]))
-                    .filter(|id| !id.is_empty())
                     .collect();
+                // A project can share a source session with unrelated tasks.
+                // Only the displayed tasks enter this preview, never all of
+                // their directory's sessions or session-level notes.
                 scope.tasks.extend(
                     task_rows(d)
-                        .filter(|t| ids.contains(text(&t.raw["project_id"])))
+                        .filter(|t| t.state() != "hidden" && ids.contains(t.project_id()))
                         .map(|t| t.id.into_owned()),
                 );
             }
@@ -273,4 +285,38 @@ pub(in crate::window) fn preview(d: &Value, scope: Option<&Scope>, call: &Value)
         result.push_str(&format!("\n[{}] {row}", i + 1));
     }
     result
+}
+
+#[cfg(test)]
+#[test]
+fn project_preview_is_scoped_to_visible_tasks_and_never_inherits_the_session() {
+    let mut screen = Screen::default();
+    Arc::get_mut(&mut screen.snapshot).unwrap().data = json!({
+        "project_views":[
+            {"id":"hint:west","name":"发布","qualifier":"西区","sessions":[0]},
+            {"id":"hint:east","name":"发布","qualifier":"东区","sessions":[0]}
+        ],
+        "sessions":[{"agent":"codex","id":"same"}],
+        "extracted":[
+            {"agent":"codex","session":"same","key":"w","view_project":"hint:west"},
+            {"agent":"codex","session":"same","key":"e","view_project":"hint:east"},
+            {"agent":"codex","session":"same","key":"x","view_project":"hint:west","status":"hidden"}
+        ]
+    });
+    screen.route.page = 6;
+    screen.route.project_focus = "hint:west".into();
+    let scope = Scope::capture(&screen).unwrap();
+    let west = crate::identity::auto_id(&screen.snapshot.data["extracted"][0]);
+    assert_eq!(scope.tasks, HashSet::from([west]));
+    assert!(scope.sessions.is_empty() && scope.documents.is_empty());
+    screen.route.query = "东区".into();
+    assert!(Scope::capture(&screen).unwrap().tasks.is_empty());
+    screen.route.project_focus.clear();
+    assert_eq!(Scope::capture(&screen).unwrap().tasks.len(), 1);
+    screen.route.project_focus = "hint:gone".into();
+    assert!(Scope::capture(&screen).unwrap().tasks.is_empty());
+    screen.project_tasks("hint:west", &mut None);
+    let board = Scope::capture(&screen).unwrap();
+    assert_eq!(scope.tasks, board.tasks);
+    assert!(board.sessions.is_empty() && board.documents.is_empty());
 }

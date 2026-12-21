@@ -80,6 +80,10 @@ pub fn router(ctx: AppCtx) -> Router {
                 .post(manager::configure)
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            "/api/manager/project",
+            post(project_model).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/manager/change", post(crate::manager_change::change))
         .route(
             "/api/assistant/history",
@@ -105,6 +109,8 @@ struct StateOptions {
     capability_orders: bool,
     #[serde(default)]
     experience: bool,
+    #[serde(default)]
+    project_roots: bool,
 }
 #[derive(serde::Serialize)]
 struct StateResponse {
@@ -119,9 +125,12 @@ struct StateResponse {
     capability_orders: Option<Vec<crate::db::capability_orders::Order>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     work_orders: Option<Vec<crate::db::capability_orders::Order>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    myagents_workspaces: Option<Vec<Value>>,
 }
 async fn get_state(
     State(ctx): State<AppCtx>,
+    axum::Extension(desktop): axum::Extension<crate::gateway::DesktopRequest>,
     axum::extract::Query(options): axum::extract::Query<StateOptions>,
 ) -> ApiResult<StateResponse> {
     let state = ctx.store.get_state(&ctx.server).map_err(api_error)?;
@@ -140,11 +149,27 @@ async fn get_state(
             .then(|| ctx.store.desk_experience())
             .transpose()
             .map_err(api_error)?,
+        myagents_workspaces: options
+            .project_roots
+            .then(|| ctx.store.desk_project_roots(desktop, &state.memory_docs))
+            .transpose()
+            .map_err(api_error)?,
         state,
         session_activity: ctx.store.session_activity().map_err(api_error)?,
         capability_orders,
         work_orders,
     }))
+}
+
+async fn project_model(
+    State(ctx): State<AppCtx>,
+    axum::Extension(desktop): axum::Extension<crate::gateway::DesktopRequest>,
+    Json(input): Json<Value>,
+) -> ApiResult<Value> {
+    ctx.store
+        .project_model(desktop, &input)
+        .map(Json)
+        .map_err(api_error)
 }
 
 async fn experience(
@@ -556,4 +581,39 @@ async fn assistant_history(State(ctx): State<AppCtx>) -> ApiResult<Vec<ChatMessa
 async fn clear_assistant_history(State(ctx): State<AppCtx>) -> ApiResult<Value> {
     ctx.store.clear_assistant_history().map_err(api_error)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn project_roots_are_opt_in_and_desktop_only() {
+    use crate::gateway::DesktopRequest;
+    let ctx = AppCtx {
+        store: std::sync::Arc::new(
+            crate::Store::open(std::path::Path::new(":memory:"), true).unwrap(),
+        ),
+        server: hub_core::ServerInfo {
+            name: "test".into(),
+            version: "test".into(),
+            port: 0,
+            endpoint: "http://127.0.0.1:0".into(),
+            demo: true,
+        },
+    };
+    for (query, enabled) in [
+        ("", false),
+        ("?project_roots=false", false),
+        ("?project_roots=true", true),
+    ] {
+        let uri = format!("/api/state{query}").parse().unwrap();
+        let options = axum::extract::Query::try_from_uri(&uri).unwrap();
+        let Json(result) = get_state(
+            State(ctx.clone()),
+            axum::Extension(DesktopRequest::fixture()),
+            options,
+        )
+        .await
+        .unwrap();
+        assert!(json!(&result.state).get("myagents_workspaces").is_none());
+        assert_eq!(json!(result).get("myagents_workspaces").is_some(), enabled);
+    }
 }

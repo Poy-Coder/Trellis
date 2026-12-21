@@ -3,7 +3,8 @@
 use super::events::Event;
 use super::{home_dir, open_v2, read_index, regular_path, Goals, Row};
 use crate::{
-    extract::{request_titles as request_items, safe_text},
+    extract::{request_titles as request_items, safe_text, Scopes},
+    project_scope::Scope,
     Extracted, Session,
 };
 use chrono::{DateTime, Utc};
@@ -15,7 +16,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
 };
 
-pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
+pub(crate) fn tasks(sessions: &[Session], scopes: &mut Scopes) -> Vec<Extracted> {
     let mut result = vec![];
     let known: HashMap<_, _> = sessions
         .iter()
@@ -76,7 +77,21 @@ pub fn tasks(sessions: &[Session]) -> Vec<Extracted> {
         };
         // A goal describes one topic. It doesn't cover every request in a
         // desktop conversation, even when the goal is still open.
-        result.extend(extract_sample(s, &data, desktop, gap));
+        let mut scope = Scope::default();
+        let mut outline = crate::project_outline::Outline::default();
+        result.extend(extract_with_outline(
+            s,
+            &data,
+            desktop,
+            gap,
+            &mut scope,
+            &mut outline,
+        ));
+        if !scope.is_empty() || !outline.empty() {
+            let entry = scopes.entry(s.id.clone()).or_default();
+            entry.0.merge(scope);
+            entry.1 = outline;
+        }
     }
     result
 }
@@ -124,8 +139,8 @@ fn sample(mut file: File, budget: &mut usize, recent: bool) -> Option<(Vec<u8>, 
         let mut tail = Vec::new();
         file.take(cap as u64).read_to_end(&mut tail).ok()?;
         *budget = budget.saturating_sub(tail.len());
+        gap = Some(data.len());
         if let Some(index) = tail.iter().position(|c| *c == b'\n') {
-            gap = Some(data.len());
             data.extend_from_slice(&tail[index + 1..]);
         }
     } else {
@@ -348,13 +363,31 @@ impl Request<'_> {
     }
 }
 
-fn extract_sample(s: &Session, data: &[u8], desktop: bool, gap: Option<usize>) -> Vec<Extracted> {
+#[cfg(test)]
+fn extract_sample(
+    s: &Session,
+    data: &[u8],
+    desktop: bool,
+    gap: Option<usize>,
+    scope: &mut Scope,
+) -> Vec<Extracted> {
+    extract_with_outline(s, data, desktop, gap, scope, &mut Default::default())
+}
+fn extract_with_outline(
+    s: &Session,
+    data: &[u8],
+    desktop: bool,
+    gap: Option<usize>,
+    scope: &mut Scope,
+    outline: &mut crate::project_outline::Outline,
+) -> Vec<Extracted> {
     let mut requests: Vec<Request> = vec![];
     let mut user_ids = HashMap::new();
     let mut message_times = HashMap::new();
     let mut calls: Vec<Call> = vec![];
     let mut by_id = HashMap::new();
     let mut removed = HashSet::new();
+    let mut ambiguous = HashSet::new();
     let mut removed_blocks = HashSet::new();
     // A partially written UTF-8 character at EOF must not hide prior turns.
     let text = std::str::from_utf8(data)
@@ -395,13 +428,17 @@ fn extract_sample(s: &Session, data: &[u8], desktop: bool, gap: Option<usize>) -
             }
             if op.kind == "message-create" {
                 let Some(msg) = op.created() else { continue };
+                let ordinary = desktop && msg.role == "user" && msg.ordinary();
+                if desktop && (!ordinary || user_ids.contains_key(msg.id)) {
+                    ambiguous.insert(msg.id);
+                }
                 let Some(timestamp) = msg.timestamp else {
                     continue;
                 };
                 if tools {
                     message_times.insert(msg.id, timestamp);
                 }
-                if desktop && msg.role == "user" && msg.ordinary() {
+                if ordinary {
                     order += 1;
                     user_ids.insert(msg.id, requests.len());
                     requests.push(Request {
@@ -422,6 +459,11 @@ fn extract_sample(s: &Session, data: &[u8], desktop: bool, gap: Option<usize>) -
                 // The native client first creates an empty user message. Only
                 // accept its own plain text, never block/thinking/tool text.
                 if let Some(&i) = op.message_id.and_then(|id| user_ids.get(id)) {
+                    if op.target.is_some_and(|t| t != "message")
+                        || op.field.is_some_and(|f| f != "text")
+                    {
+                        ambiguous.insert(requests[i].id);
+                    }
                     requests[i].update(&op);
                 }
             } else if op.kind == "block-upsert" && tools {
@@ -471,12 +513,23 @@ fn extract_sample(s: &Session, data: &[u8], desktop: bool, gap: Option<usize>) -
     requests.retain(|r| !removed.contains(r.id));
     let mut groups = Vec::new();
     for (i, request) in requests.into_iter().enumerate().rev() {
-        if i != 0 && groups.len() >= 64 {
-            continue;
-        }
         let Some(text) = request.text.as_deref() else {
             continue;
         };
+        // An omitted interval could contain a removal or a replacement.
+        // Only use complete, unambiguous messages after the last such gap.
+        if !s.hints.child
+            && !s.hints.forwarded
+            && !request.id.is_empty()
+            && !ambiguous.contains(request.id)
+            && (gap.is_none() || boundary.is_some_and(|n| request.order > n))
+        {
+            scope.observe(text);
+            outline.earlier_at(text, request.at.timestamp_millis());
+        }
+        if i != 0 && groups.len() >= 64 {
+            continue;
+        }
         let titles = request_items(text);
         if !titles.is_empty() {
             groups.push((request, titles));
@@ -654,7 +707,7 @@ mod tests {
     use serde_json::{json, Value};
 
     fn extract(s: &Session, data: &[u8], desktop: bool) -> Vec<Extracted> {
-        extract_sample(s, data, desktop, None)
+        extract_sample(s, data, desktop, None, &mut Scope::default())
     }
 
     fn session() -> Session {
@@ -728,6 +781,35 @@ mod tests {
     fn request(id: &str, text: &str) -> Value {
         json!({"kind":"message-create","message":{"role":"user","id":id,
             "timestamp":"2026-01-01T00:00:00Z","content":text}})
+    }
+
+    #[test]
+    fn directory_requires_a_surviving_unambiguous_desktop_request() {
+        let other = "工作目录：D:/Clients/Orchid";
+        let data = batch(json!([
+            request("first", "整理报表"),
+            request("gone", other),
+            {"kind":"messages-remove","messageIds":["gone"]},
+            request("tool", ""),
+            {"kind":"content-confirm","messageId":"tool","target":"tool","content":other},
+            request("mixed", other),
+            {"kind":"message-create","message":{"id":"mixed","role":"assistant","content":other}},
+            {"kind":"message-create","message":{"id":"auto","role":"user","timestamp":"2026-01-01T00:00:00Z",
+                "metadata":{"source":"automation"},"content":other}},
+            request("next", ""),
+            {"kind":"content-confirm","messageId":"next","content":"项目目录：D:/Clients/Lily"},
+            {"kind":"content-confirm","messageId":"next","blockId":"tool","content":other},
+            {"kind":"content-confirm","messageId":"next","subagentToolId":"child","content":other}
+        ]));
+        let mut scope = Scope::default();
+        extract_sample(&session(), &data, false, None, &mut scope);
+        extract_sample(&session(), &data, true, Some(data.len()), &mut scope);
+        assert!(scope.is_empty());
+        extract_sample(&session(), &data, true, None, &mut scope);
+        assert!(matches!(scope, Scope::Directory(_)));
+        let followup = batch(json!([request("last", other)]));
+        extract_sample(&session(), &followup, true, None, &mut scope);
+        assert!(matches!(scope, Scope::Multiple(_)));
     }
 
     fn plan(id: &str, title: &str, status: &str) -> Value {
@@ -857,7 +939,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         let (data, gap) = content.unwrap();
         assert!(budget < 8 * 1024 * 1024);
-        extract_sample(&session(), &data, true, gap)
+        extract_sample(&session(), &data, true, gap, &mut Scope::default())
     }
 
     #[test]

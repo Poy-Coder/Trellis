@@ -297,6 +297,7 @@ impl Store {
         experience::init(&conn)?;
         work_methods::protect_brief(&conn)?;
         work_methods::learning::init(&conn)?;
+        profiles::project_model::init(&conn)?;
         crate::memory::ensure_sources(&conn)?;
         if !demo {
             ensure_live_workspace(&conn)?;
@@ -364,6 +365,40 @@ impl Store {
     pub fn get_state(&self, server: &ServerInfo) -> Result<AppState> {
         self.scoped_state(server, None)
     }
+
+    /// A desktop can reconcile a historical memory label with an already
+    /// visible directory. Never enumerate old roots or add them to AppState.
+    pub(crate) fn desk_project_roots(
+        &self,
+        desktop: crate::gateway::DesktopRequest,
+        docs: &[MemoryDoc],
+    ) -> Result<Vec<Value>> {
+        let labels: std::collections::BTreeSet<_> = docs
+            .iter()
+            .filter(|doc| doc.source_id == "myagents")
+            .map(|doc| doc.workspace.as_str())
+            .collect();
+        let conn = self.lock();
+        if Utc::now().timestamp() > desktop.valid_until() {
+            bail!("读取请求已过期，请刷新");
+        }
+        let mut query =
+            conn.prepare("SELECT root_digest FROM myagents_workspaces WHERE label=?1")?;
+        let mut roots = Vec::new();
+        for label in labels {
+            if !trellis_local::privacy::order_field(label, 512) {
+                continue;
+            }
+            let digest = query
+                .query_row([label], |row| row.get::<_, String>(0))
+                .optional()?;
+            if let Some(hash) = digest.filter(|s| trellis_local::is_sha256(s)) {
+                roots.push(serde_json::json!({"label":label,"root_digest":hash}));
+            }
+        }
+        Ok(roots)
+    }
+
     pub fn agent_state(&self, server: &ServerInfo, agent: &Agent) -> Result<AppState> {
         self.scoped_state(server, Some(agent))
     }
@@ -2491,6 +2526,43 @@ fn collect_strings(value: Option<&Value>) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn project_roots_only_include_registered_visible_myagents_labels() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"), true)?;
+        let sample = store.get_state(&test_server())?.memory_docs.pop().unwrap();
+        let doc = |agent: &str, label: &str| MemoryDoc {
+            source_id: agent.to_owned(),
+            workspace: label.to_owned(),
+            ..sample.clone()
+        };
+        let docs = [
+            doc("myagents", "共享目录"),
+            doc("myagents", "共享目录"),
+            doc("myagents", "无映射"),
+            doc("codex", "其他来源"),
+            doc("myagents", "/local/private/path"),
+            doc("myagents", "无效摘要"),
+        ];
+        for (label, digest) in [
+            ("共享目录", "a".repeat(64)),
+            ("其他来源", "b".repeat(64)),
+            ("旧记录", "c".repeat(64)),
+            ("/local/private/path", "d".repeat(64)),
+            ("无效摘要", "not-a-digest".into()),
+        ] {
+            store.lock().execute(
+                "INSERT INTO myagents_workspaces(label,root_digest) VALUES (?1,?2)",
+                params![label, digest],
+            )?;
+        }
+        let roots = store.desk_project_roots(crate::gateway::DesktopRequest::fixture(), &docs)?;
+        assert_eq!(
+            roots,
+            vec![json!({"label":"共享目录","root_digest":"a".repeat(64)})]
+        );
+        Ok(())
+    }
 
     fn snapshot(t: &Task) -> TaskSnapshot {
         TaskSnapshot {

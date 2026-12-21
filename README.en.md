@@ -35,6 +35,8 @@ Whether you take a month off or switch between several AI tools, you should be a
 
 **A new agent should benefit from what worked on earlier tasks.** For example, check subtotals by currency before investigating exchange rates and rounding. Pass on a method only once repeated trials show it saves substantial time or reduces rework. Private memories stay separate.
 
+Open a project to review the timeline, dependencies, decisions and next steps. You can link related sessions and keep the reasons behind a decision on your computer. Optional model suggestions are off by default. External services require separate consent. Historical excerpts need your review before sending. See [Project tracking](docs/FOCUS.md#项目跟进).
+
 Trellis is still growing. Today it can surface tools used in the past and tell agents to check existing decisions before asking. Automatically discovering, testing and teaching effective methods is still a goal. Missing local records and mistaken matches between similar tasks remain limitations.
 
 ## Change AI tools and keep what you learned
@@ -49,14 +51,14 @@ When you deliver a budget, the spreadsheet is only part of what you gained. You 
 
 ## Download and try the demo
 
-[Trellis v0.20.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.20.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/SHA256SUMS.txt).
+[Trellis v0.21.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.21.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/SHA256SUMS.txt).
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 installer, recommended | [Trellis-v0.20.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/Trellis-v0.20.0-windows-x64-setup.exe) |
-| Windows x64 portable | [Trellis-v0.20.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/Trellis-v0.20.0-windows-x64.zip) |
-| Apple Silicon, macOS 14 or later | [Trellis-v0.20.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/Trellis-v0.20.0-macos-arm64.zip) |
-| Intel, macOS 14 or later | [Trellis-v0.20.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.20.0/Trellis-v0.20.0-macos-x86_64.zip) |
+| Windows x64 installer, recommended | [Trellis-v0.21.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/Trellis-v0.21.0-windows-x64-setup.exe) |
+| Windows x64 portable | [Trellis-v0.21.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/Trellis-v0.21.0-windows-x64.zip) |
+| Apple Silicon, macOS 14 or later | [Trellis-v0.21.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/Trellis-v0.21.0-macos-arm64.zip) |
+| Intel, macOS 14 or later | [Trellis-v0.21.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/Trellis-v0.21.0-macos-x86_64.zip) |
 
 [Native overview](docs/screenshots/desk-overview.png) · [Task board](docs/screenshots/desk-board.png) · [Assistant](docs/screenshots/desk-assistant.png) · [Dark mode](docs/screenshots/desk-dark.png) · [Local clients](docs/screenshots/desk-clients.png)
 

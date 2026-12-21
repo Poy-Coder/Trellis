@@ -81,6 +81,23 @@ impl Assistant {
     }
 }
 
+impl Route {
+    // A missing or filtered-out focus must not turn into an all-project query.
+    fn selected_projects<'a, 'q>(
+        &'q self,
+        d: &'a Value,
+        q: &'q str,
+    ) -> impl Iterator<Item = &'a Value> + 'q
+    where
+        'a: 'q,
+    {
+        matching_projects(d, q).filter(move |p| {
+            !text(&p["id"]).is_empty()
+                && (self.project_focus.is_empty() || p["id"] == self.project_focus)
+        })
+    }
+}
+
 impl Screen {
     pub(super) fn ask_model(&mut self, m: &Value) {
         if self.has_preview() {
@@ -105,7 +122,8 @@ impl Screen {
     }
 
     fn local_hint(&self) -> String {
-        let h = &self.snapshot.data["hub"];
+        let d = &self.snapshot.data;
+        let h = &d["hub"];
         let r = &self.route;
         let compact = |name: &str| {
             let mut chars = name.chars();
@@ -118,20 +136,25 @@ impl Screen {
         match r.page {
             0 => "想从哪件事接着做？".into(),
             1 if !r.task_focus.is_empty() => "问问当前任务的下一步…".into(),
-            1 => {
-                let project = items(&h["projects"])
-                    .iter()
-                    .find(|p| p["id"] == r.board.project)
-                    .map(|p| text(&p["name"]))
+            1 | 6 => {
+                let (project, agent) = if r.page == 1 {
+                    (&r.board.project, client_name(h, &r.board.task_agent))
+                } else {
+                    (&r.project_focus, "")
+                };
+                let project = matching_projects(d, "")
+                    .find(|p| p["id"] == project.as_str())
+                    .map(project_label)
                     .unwrap_or_default();
-                let agent = client_name(h, &r.board.task_agent);
-                let scope = [project, agent]
+                let scope = [project.as_str(), agent]
                     .into_iter()
                     .filter(|s| !s.is_empty())
                     .map(compact)
                     .collect::<Vec<_>>();
                 if !scope.is_empty() {
                     format!("查看{}的进度…", scope.join(" · "))
+                } else if r.page == 6 {
+                    "查找项目，或查看项目进度…".into()
                 } else {
                     "问问当前进度、阻塞或下一步…".into()
                 }
@@ -470,6 +493,8 @@ impl Screen {
             "当前任务"
         } else if self.route.session_focus.is_some() {
             "当前会话"
+        } else if !self.route.project_focus.is_empty() {
+            "当前项目"
         } else if !self.route.query.is_empty() {
             "当前筛选"
         } else {

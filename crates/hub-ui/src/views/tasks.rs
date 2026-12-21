@@ -250,6 +250,8 @@ fn lane_fill(status: TaskStatus) -> Color32 {
         TaskStatus::Doing => Color32::from_rgb(248, 242, 233),
         TaskStatus::Review => Color32::from_rgb(246, 241, 230),
         TaskStatus::Done => Color32::from_rgb(241, 243, 235),
+        TaskStatus::Shelved => Color32::from_rgb(239, 242, 249),
+        TaskStatus::Abandoned => Color32::from_rgb(241, 241, 240),
     }
 }
 

@@ -109,3 +109,16 @@ mod tests {
         assert!(name(&"名".repeat(61)).is_err());
     }
 }
+
+pub fn loopback(url: &str) -> bool {
+    base_url(url)
+        .ok()
+        .and_then(|v| v.parse::<Uri>().ok())
+        .is_some_and(|u| {
+            let h = u.host().unwrap_or_default();
+            h.eq_ignore_ascii_case("localhost")
+                || h.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|i| i.is_loopback())
+        })
+}

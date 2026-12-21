@@ -1,6 +1,6 @@
 //! The overview is a read-only projection of this desktop snapshot.
 use super::*;
-use sessions::{recent, session_title};
+use sessions::{project_link, recent, session_title};
 
 fn group_header(ui: &Ui, r: Rect, title: &str, count: usize) {
     at(
@@ -49,9 +49,10 @@ impl Screen {
             return false;
         }
         let width = ui.available_width();
-        if upcoming.is_some() || fallback.is_some() {
+        let dense = ui.ctx().content_rect().height() < 670.;
+        let featured = upcoming.is_some() || fallback.is_some();
+        if featured {
             let c = colors(ui);
-            let dense = ui.ctx().content_rect().height() < 670.;
             let r = ui
                 .allocate_space(vec2(width, if dense { 100. } else { 122. }))
                 .1;
@@ -71,9 +72,12 @@ impl Screen {
             } else {
                 let source = fallback.unwrap();
                 let workspace = text(&source["workspace"]);
+                let project = text(&source["view_name"]);
                 let updated = time(shown[0].updated);
                 session_meta = joined(&[
-                    if workspace.trim().is_empty() {
+                    if !project.is_empty() {
+                        project
+                    } else if workspace.trim().is_empty() {
                         ""
                     } else {
                         crate::delegation::workspace_label(workspace)
@@ -190,6 +194,8 @@ impl Screen {
             {
                 body.on_hover_text(format!("{name}\n{summary}"));
             }
+        }
+        if !self.recent_projects(ui, &s.data, dense, send) && featured {
             ui.add_space(if dense { 4. } else { 10. });
         }
         let queue = needs
@@ -242,6 +248,61 @@ impl Screen {
         } else if !queue.is_empty() {
             let has_featured = upcoming.is_some_and(|t| active.contains(t.id.as_ref()));
             self.inbox_panel(ui, aside, &queue, &s.data, has_featured, send);
+        }
+        true
+    }
+
+    fn recent_projects(
+        &mut self,
+        ui: &mut Ui,
+        d: &Value,
+        dense: bool,
+        send: &mut Option<Action>,
+    ) -> bool {
+        let width = ui.available_width();
+        let slots = (((width - 164.) / 205.) as usize).clamp(1, 4);
+        let mut recent: Vec<_> = items(&d["project_views"])
+            .iter()
+            .filter(|p| !items(&p["sessions"]).is_empty())
+            .take(slots)
+            .collect();
+        let Some(first) = recent.first() else {
+            return false;
+        };
+        let unassigned = first["kind"] == "unassigned";
+        if !unassigned {
+            recent.retain(|p| p["kind"] != "unassigned");
+        }
+        let r = ui
+            .allocate_space(vec2(width, if dense { 30. } else { 36. }))
+            .1;
+        let title = if unassigned {
+            "会话归类"
+        } else {
+            "最近项目"
+        };
+        at(ui, r.left_center(), title, weight(14.), colors(ui).ink);
+        let all = Rect::from_center_size(r.right_center() - vec2(47., 0.), vec2(94., 30.));
+        if text_link(ui, all, "all-projects", "全部项目", Some(Glyph::Arrow)) {
+            self.visit(6, send);
+        }
+        // Reserve the full-list link and keep all shortcuts on one line.
+        let mut x = r.left() + 70.;
+        for (i, p) in recent.iter().enumerate() {
+            let w = (all.left() - x) / (recent.len() - i) as f32;
+            let cell = Rect::from_min_size(pos2(x, r.top()), vec2(w - 8., r.height()));
+            let id = text(&p["id"]);
+            let link = project_link(
+                ui,
+                cell,
+                ("recent-project", id),
+                &project_label(p),
+                &format!("{} 个会话", items(&p["sessions"]).len()),
+            );
+            if link.clicked() {
+                self.open_project(id, send);
+            }
+            x = link.rect.right() + 8.;
         }
         true
     }

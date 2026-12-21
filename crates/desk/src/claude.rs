@@ -162,7 +162,10 @@ struct Message<'a> {
     content: Option<&'a RawValue>,
 }
 
-fn user_text(raw: &RawValue) -> Option<String> {
+fn user_text(
+    raw: &RawValue,
+    scope: Option<(&mut crate::sources::SessionHints, i64)>,
+) -> Option<String> {
     #[derive(Deserialize)]
     struct Part<'a> {
         #[serde(rename = "type")]
@@ -187,8 +190,26 @@ fn user_text(raw: &RawValue) -> Option<String> {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    if text.len() <= 4096
-        && !public_message(&text)
+    if text.len() > 4096 {
+        return None;
+    }
+    let wrapper = [
+        "<command-",
+        "<local-command-",
+        "<teammate-message",
+        "<task-notification",
+        "This session is being continued from a previous conversation",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker));
+    // A directory may be valid for local grouping even though the public
+    // message filter below deliberately keeps it out of the title and review.
+    if let Some((scope, at)) = scope.filter(|_| !wrapper) {
+        scope.scope.observe(&text);
+        scope.outline.see_at(&text, at);
+    }
+    let public = public_message(&text);
+    if !public
         && safe_text(&text)
         && !text.trim_start().starts_with(['<', '{', '['])
         && (text.contains("://")
@@ -200,18 +221,7 @@ fn user_text(raw: &RawValue) -> Option<String> {
         // Display the session, without turning a path, URL or mention into a title/task.
         return Some(String::new());
     }
-    (text.len() <= 4096
-        && public_message(&text)
-        && ![
-            "<command-",
-            "<local-command-",
-            "<teammate-message",
-            "<task-notification",
-            "This session is being continued from a previous conversation",
-        ]
-        .iter()
-        .any(|marker| text.contains(marker)))
-    .then_some(text)
+    (public && !wrapper).then_some(text)
 }
 
 fn stamp(at: DateTime<Utc>) -> String {
@@ -282,6 +292,7 @@ fn parse_with_review(
     let mut generic = false;
     let mut workspace = String::new();
     let mut messages = 0;
+    let mut hints = crate::sources::SessionHints::default();
     let mut requests: Vec<Extracted> = Vec::new();
     let mut state = ("unknown", "本地会话记录");
     let now = Utc::now();
@@ -350,7 +361,9 @@ fn parse_with_review(
             }
             match r.kind {
                 "user" => {
-                    let Some(text) = m.content.and_then(user_text) else {
+                    let scope = (review.is_none() && r.api_error != Some(true))
+                        .then_some((&mut hints, event_time.map_or(0, |t| t.timestamp_millis())));
+                    let Some(text) = m.content.and_then(|raw| user_text(raw, scope)) else {
                         if let Some(rows) = review.as_mut() {
                             rows.push((true, String::new(), None));
                         }
@@ -382,7 +395,7 @@ fn parse_with_review(
                         if r.api_error != Some(true)
                             && matches!(m.stop_reason, Some("end_turn" | "stop_sequence"))
                         {
-                            if let Some(text) = m.content.and_then(user_text) {
+                            if let Some(text) = m.content.and_then(|raw| user_text(raw, None)) {
                                 rows.push((false, text, event_time.map(stamp)));
                             }
                         }
@@ -426,6 +439,9 @@ fn parse_with_review(
             )
         })
     })?;
+    if review.is_none() && gap.is_none() {
+        hints.project_evidence = crate::sdk_evidence::native(id, data, &workspace);
+    }
     Some((
         Session {
             agent: AGENT.into(),
@@ -436,7 +452,7 @@ fn parse_with_review(
             state: state.0.into(),
             detail: state.1.into(),
             messages: gap.is_none().then_some(messages),
-            hints: Default::default(),
+            hints,
         },
         requests,
     ))
@@ -651,6 +667,31 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn project_scope_keeps_later_user_text_and_skips_rewound_or_tool_turns() {
+        let mut a = user("核对交付清单");
+        a["uuid"] = json!("a");
+        let mut b = user("项目目录：D:/Clients/Other");
+        b["uuid"] = json!("b");
+        b["parentUuid"] = json!("a");
+        let mut c = user(r"项目目录：D:\Clients\Lily");
+        c["uuid"] = json!("c");
+        c["parentUuid"] = json!("a");
+        let other = "项目目录：D:/Clients/Other";
+        let (s, _) = parse(ID, &log(&[
+            a,b,c,
+            json!({"type":"assistant","message":{"role":"assistant","content":other}}),
+            json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result"},{"type":"text","text":other}]}}),
+        ]), None, Utc::now()).unwrap();
+        assert_eq!(
+            s.hints.scope,
+            crate::project_scope::Scope::Directory(crate::identity::hint(&[
+                "folder",
+                "d:/clients/lily"
+            ]))
+        );
     }
 
     #[test]

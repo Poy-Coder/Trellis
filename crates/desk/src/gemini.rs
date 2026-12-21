@@ -218,7 +218,7 @@ impl<'a> History<'a> {
             && chat
                 .rows
                 .iter()
-                .any(|r| r.role == Some("user") && user_text(r).is_some()))
+                .any(|r| r.role == Some("user") && user_text(r, None).is_some()))
         .then_some(chat)
     }
 
@@ -338,11 +338,18 @@ impl<'a> History<'a> {
         let mut title = self.summary;
         let mut requests = HashMap::new();
         let mut plan = None;
+        let mut hints = crate::sources::SessionHints::default();
         for (i, row) in self.rows.iter().enumerate() {
             let at = stamp(row.timestamp.unwrap_or(updated));
             match row.role {
                 Some("user") => {
-                    let Some(text) = user_text(row) else {
+                    // Observe only the final, post-patch / post-rewind history.
+                    let scope = (row.session_id.is_none_or(|id| id == self.id)
+                        && row.kind.is_none_or(|kind| kind == "main")
+                        && row.subagent_metadata.is_none()
+                        && row.tool_calls.is_none_or(|c| c.get() == "[]"))
+                    .then_some(&mut hints);
+                    let Some(text) = user_text(row, scope) else {
                         continue;
                     };
                     if title.is_none() {
@@ -368,7 +375,7 @@ impl<'a> History<'a> {
             state: "unknown".into(),
             detail: "本地会话记录 · 未提供实时执行状态".into(),
             messages: Some(self.rows.len() as u64),
-            hints: Default::default(),
+            hints,
             updated_at: stamp(updated),
         };
         let mut tasks = vec![];
@@ -415,7 +422,10 @@ impl<'a> History<'a> {
     }
 }
 
-fn user_text(row: &Record<'_>) -> Option<String> {
+fn user_text(
+    row: &Record<'_>,
+    mut scope: Option<&mut crate::sources::SessionHints>,
+) -> Option<String> {
     let raw = row.display_content.or(row.content)?.get();
     if raw.len() > 32 * 1024 {
         return None;
@@ -433,13 +443,29 @@ fn user_text(row: &Record<'_>) -> Option<String> {
         {
             return None;
         }
+        if part.get("type").is_some_and(|kind| kind != "text")
+            || part.get("codeExecutionResult").is_some()
+            || part.get("executableCode").is_some()
+        {
+            scope = None;
+        }
         if let Some(s) = part.as_str().or_else(|| part.get("text")?.as_str()) {
             text.push_str(s);
+        } else {
+            scope = None;
         }
     }
     let text = text.trim();
-    (text.len() <= 4096 && !text.starts_with('?') && ordinary_request(text))
-        .then(|| text.to_owned())
+    if text.len() > 4096 || text.starts_with('?') {
+        return None;
+    }
+    if let Some(scope) = scope {
+        scope.scope.observe(text);
+        scope
+            .outline
+            .see_at(text, row.timestamp.map_or(0, |t| t.timestamp_millis()));
+    }
+    ordinary_request(text).then(|| text.to_owned())
 }
 
 #[derive(Deserialize)]
@@ -512,6 +538,26 @@ mod tests {
         History::parse(raw.as_bytes(), true)
             .unwrap()
             .finish(String::new(), Utc::now())
+    }
+
+    #[test]
+    fn only_remaining_user_turns_can_change_project_scope() {
+        let (s, _) = scan_lines(vec![
+            header(),
+            user("1", "核对交付清单"),
+            user("2", r"项目目录：D:\Clients\Lily"),
+            json!({"type":"gemini","content":"项目目录：D:/Clients/Other"}),
+            json!({"type":"user","content":[{"functionResponse":{}},{"text":"项目目录：D:/Clients/Other"}]}),
+            user("3", "项目目录：D:/Clients/Other"),
+            json!({"$rewindTo":"3"}),
+        ]);
+        assert_eq!(
+            s.hints.scope,
+            crate::project_scope::Scope::Directory(crate::identity::hint(&[
+                "folder",
+                "d:/clients/lily"
+            ]))
+        );
     }
 
     #[test]

@@ -12,7 +12,11 @@ fn filter(
         .iter()
         .find(|(v, _)| v == selected)
         .map(|(_, s)| s.as_str())
-        .unwrap_or(label);
+        .unwrap_or(if selected.is_empty() {
+            label
+        } else {
+            "筛选项已失效"
+        });
     egui::ComboBox::from_id_salt(label)
         .width(width)
         .selected_text(current)
@@ -144,6 +148,9 @@ impl Screen {
         let h = &d["hub"];
         let mut agents = options(&h["agents"], "name");
         agents.extend(options(&d["feeds"], "name"));
+        let projects = matching_projects(d, "")
+            .map(|p| (text(&p["id"]).to_owned(), project_label(p)))
+            .collect::<Options>();
         let states = filter_states()
             .chain(std::iter::once("quiet"))
             .map(|state| (state.into(), label(state).into()))
@@ -156,7 +163,7 @@ impl Screen {
                 "全部项目",
                 152.,
                 &mut self.route.board.project,
-                &options(&h["projects"], "name"),
+                &projects,
             );
             changed |= filter(
                 ui,
@@ -712,6 +719,21 @@ impl Screen {
                         text(&t.raw["due"]),
                     ],
                 );
+                let basis = text(&t.raw["view_basis"]);
+                let unresolved = t.raw["view_issue"].is_string();
+                if unresolved {
+                    Self::project_evidence(ui, t.raw);
+                }
+                if !t.hub || !basis.is_empty() && !unresolved {
+                    ui.horizontal_wrapped(|ui| {
+                        if !basis.is_empty() && !unresolved {
+                            ui.weak(format!("归属依据 · {basis}"));
+                        }
+                        if !t.hub && ui.button("更改归属").clicked() {
+                            self.edit_task_project(d, t.id.as_ref(), t.raw);
+                        }
+                    });
+                }
                 if t.progress().is_some() {
                     let bar = ui
                         .allocate_space(vec2(ui.available_width().min(420.), 20.))

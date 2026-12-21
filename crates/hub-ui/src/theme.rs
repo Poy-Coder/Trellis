@@ -226,6 +226,8 @@ pub fn status_color(status: hub_core::TaskStatus) -> Color32 {
         hub_core::TaskStatus::Doing => TERRA,
         hub_core::TaskStatus::Review => GOLD,
         hub_core::TaskStatus::Done => MINT_DARK,
+        hub_core::TaskStatus::Shelved => BLUE,
+        hub_core::TaskStatus::Abandoned => MUTED,
     }
 }
 
@@ -235,6 +237,8 @@ pub fn status_soft(status: hub_core::TaskStatus) -> Color32 {
         hub_core::TaskStatus::Doing => TERRA_SOFT,
         hub_core::TaskStatus::Review => GOLD_SOFT,
         hub_core::TaskStatus::Done => MINT_SOFT,
+        hub_core::TaskStatus::Shelved => BLUE_SOFT,
+        hub_core::TaskStatus::Abandoned => Color32::from_rgb(238, 238, 235),
     }
 }
 

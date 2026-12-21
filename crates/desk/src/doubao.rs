@@ -306,8 +306,12 @@ fn assignments(text: &str) -> Vec<(String, String)> {
 #[derive(Default)]
 struct View {
     requests: Vec<(String, String)>,
+    scope: crate::project_scope::Scope,
+    evidence: crate::project_scope::Evidence,
     tasks: BTreeMap<String, Todo>,
     paths: Vec<String>,
+    // The board may list planned outputs. Only tool receipts inform grouping.
+    confirmed_paths: Vec<String>,
     snippets: VecDeque<(bool, String)>,
     messages: u64,
 }
@@ -336,21 +340,31 @@ fn short(text: &str) -> Option<String> {
     crate::extract::request_label(text)
 }
 
+fn local_path(s: &str) -> bool {
+    let path = Path::new(s);
+    s.len() <= 2048
+        && safe_text(s)
+        && !s.chars().any(char::is_control)
+        && !s.starts_with("//")
+        && !s.starts_with("\\\\")
+        && !path.components().any(|c| c == Component::ParentDir)
+        && (path.is_absolute() || s.starts_with("file:///"))
+}
+
 impl View {
-    fn path(&mut self, s: &str) {
+    fn path(&mut self, s: &str, confirmed: bool) {
         let s = s.trim();
-        let path = Path::new(s);
-        if self.paths.len() < 128
-            && s.len() <= 2048
-            && safe_text(s)
-            && !s.chars().any(char::is_control)
-            && !s.starts_with("//")
-            && !s.starts_with("\\\\")
-            && !path.components().any(|c| c == Component::ParentDir)
-            && (path.is_absolute() || s.starts_with("file:///"))
-            && !self.paths.iter().any(|old| old == s)
-        {
+        if !local_path(s) {
+            return;
+        }
+        if self.paths.len() < 128 && !self.paths.iter().any(|old| old == s) {
             self.paths.push(s.to_string());
+        }
+        if confirmed
+            && self.confirmed_paths.len() < 128
+            && !self.confirmed_paths.iter().any(|old| old == s)
+        {
+            self.confirmed_paths.push(s.to_string());
         }
     }
 
@@ -406,7 +420,7 @@ impl View {
                     blocked,
                 },
             );
-            self.path(c[6].trim_matches('\x60'));
+            self.path(c[6].trim_matches('\x60'), false);
         }
     }
 }
@@ -416,11 +430,19 @@ impl View {
 #[derive(Deserialize)]
 struct Row<'a> {
     role: &'a str,
+    #[serde(default, deserialize_with = "crate::source_time::millis")]
+    timestamp: Option<i64>,
     #[serde(borrow)]
     content: Option<&'a RawValue>,
     #[serde(borrow)]
     tool_calls: Option<&'a RawValue>,
     tool_call_id: Option<&'a str>,
+    #[serde(borrow, alias = "isError")]
+    is_error: Option<&'a RawValue>,
+    #[serde(borrow)]
+    error: Option<&'a RawValue>,
+    #[serde(borrow)]
+    success: Option<&'a RawValue>,
 }
 #[derive(Deserialize)]
 struct Call<'a> {
@@ -479,8 +501,24 @@ fn plain(raw: &RawValue) -> Option<String> {
     Some(pieces.join("\n"))
 }
 
+// A numbered text response can exceed the snippet budget. Check the
+// protocol prefix on the borrowed JSON without decoding or keeping the file.
+fn confirmed_read(arguments: &RawValue, response: &RawValue) -> Option<String> {
+    let path = parse_args(arguments)?.path.filter(|p| local_path(p))?;
+    let encoded = response.get().strip_prefix('"')?;
+    if let Some((number, _)) = encoded.trim_start().split_once("\\t") {
+        if number.parse::<u32>().is_ok_and(|n| n > 0) {
+            return Some(path);
+        }
+    }
+    (encoded.starts_with("Read media file ")
+        && plain(response).is_some_and(|reply| {
+            reply == format!("Read media file {path} (image). See the attachment in the multimodal content that follows.")
+        })).then_some(path)
+}
+
 impl View {
-    fn confirm(&mut self, agent: &str, name: &str, args: Args, reply: &str) {
+    fn confirm(&mut self, agent: &str, name: &str, args: Args, reply: &str, failed: bool, at: i64) {
         let reply = reply.trim();
         match name {
             "TaskCreate" => {
@@ -541,14 +579,23 @@ impl View {
                             || reply.contains("has been updated")
                             || reply.contains("has been edited"))
                 }) {
-                    self.path(&path);
+                    if !failed && local_path(path.trim()) {
+                        self.evidence.writes += 1;
+                        self.evidence.trace.file(path.trim(), true, at, None);
+                    }
+                    self.path(&path, !failed);
                 }
             }
             "present_files"
                 if !reply.to_ascii_lowercase().contains("error") && !reply.contains("失败") =>
             {
+                let confirmed = !failed
+                    && (reply.eq_ignore_ascii_case("ok")
+                        || reply.eq_ignore_ascii_case("success")
+                        || reply.starts_with("Files presented successfully")
+                        || reply.starts_with("File presented successfully"));
                 for item in args.artifacts {
-                    self.path(&item.source);
+                    self.path(&item.source, confirmed);
                 }
             }
             _ => (),
@@ -557,6 +604,8 @@ impl View {
 
     fn trajectory(&mut self, agent: &str, bytes: &[u8], when: &str, assigned: &[(String, String)]) {
         let mut pending = HashMap::new();
+        // Reads never consume the existing task and artifact confirmation budget.
+        let mut reads = HashMap::new();
         // Subsequent trajectory user turns are usually mirrored in assignment.md.
         // Keep only unmatched later turns, so an old echoed request cannot take
         // over the current title or be counted as a new task.
@@ -568,6 +617,9 @@ impl View {
             let Ok(row) = trellis_local::storage::decode_json::<Row>(line) else {
                 continue;
             };
+            // "when" is the file modification time used for display. A
+            // trajectory without its own timestamp cannot establish order.
+            let at = row.timestamp.unwrap_or_default();
             let content = || plain(row.content?);
             match row.role {
                 "user" => {
@@ -580,6 +632,17 @@ impl View {
                             continue;
                         }
                         self.message(true, &text);
+                        if row.tool_call_id.is_none()
+                            && row.tool_calls.is_none_or(|c| c.get() == "[]")
+                            && !text.trim().is_empty()
+                        {
+                            self.evidence.users += 1;
+                            self.evidence.trace.user(&text, at);
+                            self.evidence.outline.see_at(&text, at);
+                            if text.len() <= 4096 {
+                                self.scope.observe(&text);
+                            }
+                        }
                         if text.len() <= 4096 {
                             self.requests.push((when.to_owned(), text));
                         }
@@ -600,12 +663,20 @@ impl View {
                     };
                     for call in calls.into_iter().take(128) {
                         let f = call.function;
+                        if call.id.is_empty() || call.id.len() > 160 {
+                            continue;
+                        }
+                        reads.remove(call.id);
+                        if f.name == "Read" {
+                            if reads.len() < 128 && !pending.contains_key(call.id) {
+                                reads.insert(call.id, f.arguments);
+                            }
+                            continue;
+                        }
                         if !matches!(
                             f.name,
                             "TaskCreate" | "TaskUpdate" | "Write" | "Edit" | "present_files"
-                        ) || call.id.is_empty()
-                            || call.id.len() > 160
-                            || pending.len() >= 128
+                        ) || pending.len() >= 128
                         {
                             continue;
                         }
@@ -613,11 +684,28 @@ impl View {
                     }
                 }
                 "tool" => {
-                    let Some(f) = row.tool_call_id.and_then(|id| pending.remove(id)) else {
+                    let Some(id) = row.tool_call_id else {
+                        continue;
+                    };
+                    let failed = row.is_error.is_some_and(|e| e.get() != "false")
+                        || row.error.is_some_and(|e| e.get() != "false")
+                        || row.success.is_some_and(|ok| ok.get() != "true");
+                    if let Some(args) = reads.remove(id) {
+                        if let Some(path) = row
+                            .content
+                            .filter(|_| !failed)
+                            .and_then(|c| confirmed_read(args, c))
+                        {
+                            self.evidence.reads += 1;
+                            self.evidence.trace.file(&path, false, at, None);
+                        }
+                        continue;
+                    }
+                    let Some(f) = pending.remove(id) else {
                         continue;
                     };
                     if let (Some(reply), Some(args)) = (content(), parse_args(f.arguments)) {
-                        self.confirm(agent, f.name, args, &reply);
+                        self.confirm(agent, f.name, args, &reply, failed, at);
                     }
                 }
                 _ => (),
@@ -635,6 +723,17 @@ fn sample(r: &Record, budget: &mut u64) -> View {
         let assigned = small(&folder.join("assignment.md"))
             .map(|s| assignments(&s))
             .unwrap_or_default();
+        // Only dated user requirements, never the assignment's system
+        // preamble, board entries, output folders or job titles.
+        view.evidence.users += assigned.len();
+        for (stamp, body) in &assigned {
+            let at = crate::source_time::parse(stamp).map_or(0, |t| t.timestamp_millis());
+            view.evidence.trace.user(body, at);
+            view.evidence.outline.see_at(body, at);
+            if body.len() <= 4096 {
+                view.scope.observe(body);
+            }
+        }
         if let Some((_, text)) = assigned.last() {
             view.snippets.clear();
             view.message(true, text);
@@ -750,7 +849,12 @@ fn scan_roots(roots: &[PathBuf]) -> (Vec<Session>, Vec<Extracted>) {
             state: state.into(),
             detail: detail.into(),
             messages: Some(v.messages.max(v.requests.len() as u64)),
-            hints: Default::default(),
+            hints: crate::sources::SessionHints {
+                scope: v.scope,
+                project_evidence: Some(v.evidence),
+                output_counts: crate::project_scope::output_counts(&v.confirmed_paths),
+                ..Default::default()
+            },
             updated_at: updated.clone(),
         });
         for (key, item) in v.tasks.into_iter().take(128) {
@@ -846,6 +950,8 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].agent, "doubao");
         assert_eq!(sessions[0].title, "帮我写一份月报");
+        let e = sessions[0].hints.project_evidence.as_ref().unwrap();
+        assert_eq!((e.users, e.reads, e.writes), (3, 0, 0));
         assert_eq!(tasks.iter().filter(|t| t.topic_order > 0).count(), 2);
         let latest = tasks.iter().max_by_key(|t| t.topic_order).unwrap();
         assert!(latest.title.contains("回访"));
@@ -863,6 +969,47 @@ mod tests {
             history
         );
         fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn project_scope_uses_dated_requirements_and_unmirrored_user_text() {
+        let root = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join("1234567890/agents/main/system");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("assignment.md"),
+            "项目目录：D:/Clients/Other\n## [2026-01-01T00:00:00Z] 需求\n项目目录：D:/Clients/Lily\n## [2026-01-01T00:01:00Z] 需求\n核对交付清单"
+        ).unwrap();
+        let rows = [
+            json!({"role":"user","content":"项目目录：D:/Clients/Other"}),
+            json!({"role":"user","content":"核对交付清单"}),
+            json!({"role":"assistant","content":"项目目录：D:/Clients/Other"}),
+            json!({"role":"tool","content":"项目目录：D:/Clients/Other"}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        let p = dir.join("trajectory.jsonl");
+        fs::write(&p, &rows).unwrap();
+        let roots = [root.canonicalize().unwrap()];
+        assert_eq!(
+            scan_roots(&roots).0[0].hints.scope,
+            crate::project_scope::Scope::Directory(crate::identity::hint(&[
+                "folder",
+                "d:/clients/lily"
+            ]))
+        );
+        fs::write(
+            &p,
+            format!(
+                "{rows}\n{}",
+                json!({"role":"user","content":"项目目录：D:/Clients/Other"})
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            scan_roots(&roots).0[0].hints.scope,
+            crate::project_scope::Scope::Multiple(_)
+        ));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -917,6 +1064,8 @@ mod tests {
             v.paths,
             vec![output, "file:///office/result.csv".to_string()]
         );
+        assert_eq!(v.evidence.writes, 1);
+        assert_eq!(v.confirmed_paths, v.paths);
         assert!(v.snippets.is_empty());
         assert!(v.requests.is_empty());
         let change = action(
@@ -927,6 +1076,129 @@ mod tests {
         );
         v.trajectory("m_b", change.as_bytes(), "", &[]);
         assert!(v.tasks.is_empty());
+    }
+
+    #[test]
+    fn read_receipts_count_calls_without_retaining_input_files() {
+        let mut v = View::default();
+        let file = "file:///office/photo.png";
+        let read = |id, reply: &str| action(id, "Read", json!({"file_path":file}), reply);
+        let media = format!("Read media file {file} (image). See the attachment in the multimodal content that follows.");
+        let rows = [
+            read("a", &format!("  1\t{}", "x".repeat(40000))),
+            read("b", &media),
+            read("c", "Permission denied"),
+            read("d", &media.replace("photo.png", "other.png")),
+            read("e", &media).replace("\"role\":\"tool\"", "\"role\":\"tool\",\"is_error\":true"),
+            read("f", &media).replace("\"tool_call_id\":\"f\"", "\"tool_call_id\":\"different\""),
+            json!({"role":"tool", "tool_call_id":"b", "content":media}).to_string(),
+        ]
+        .join("\n");
+        v.trajectory("main", rows.as_bytes(), "", &[]);
+        assert_eq!(
+            (v.evidence.users, v.evidence.reads, v.evidence.writes),
+            (0, 2, 0)
+        );
+        assert!(v.paths.is_empty() && v.confirmed_paths.is_empty() && v.snippets.is_empty());
+    }
+
+    #[test]
+    fn continuity_uses_only_user_and_receipt_times() {
+        let root = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join("1222333/agents/main/system");
+        fs::create_dir_all(&dir).unwrap();
+        let first = "核对兰花项目交付清单";
+        let later = "补充兰花项目验收记录";
+        let input = "file:///D:/Clients/Lily/checklist.md";
+        let output = "file:///D:/Clients/Lily/result.md";
+        fs::write(
+            dir.join("assignment.md"),
+            format!("## [2026-01-01T00:00:00Z] 需求\n{first}\n"),
+        )
+        .unwrap();
+        let rows = [
+            json!({"role":"user","content":first}).to_string(),
+            json!({"role":"user","content":later}).to_string(),
+            json!({"role":"user","tool_call_id":"other","content":"工具转发的其他任务"})
+                .to_string(),
+            action("a", "Read", json!({"file_path":input}), "1\ttext").replace(
+                "\"role\":\"tool\"",
+                "\"role\":\"tool\",\"timestamp\":1767225605000",
+            ),
+            action(
+                "b",
+                "Write",
+                json!({"file_path":output}),
+                &format!("File created successfully at: {output}"),
+            ),
+            action("c", "Edit", json!({"file_path":input}), "Permission denied"),
+            action(
+                "d",
+                "present_files",
+                json!({"artifacts":[{"source":"file:///D:/Clients/Lily/extra.md"}]}),
+                "ok",
+            ),
+        ]
+        .join("\n");
+        fs::write(dir.join("trajectory.jsonl"), rows).unwrap();
+        let roots = [root.canonicalize().unwrap()];
+        let actual = sample(&records(&roots, None)[0], &mut (8 * MIB)).evidence;
+        assert_eq!((actual.users, actual.reads, actual.writes), (2, 1, 1));
+        let mut expected = crate::project_continuity::Trace::default();
+        expected.user(first, 1_767_225_600_000);
+        expected.user(later, 0);
+        expected.file(input, false, 1_767_225_605_000, None);
+        expected.file(output, true, 0, None);
+        assert_eq!(json!(actual.trace), json!(expected));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn planned_paths_do_not_create_output_conflicts() {
+        let root = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let session = root.join("1222333");
+        let dir = session.join("agents/main/system");
+        fs::create_dir_all(&dir).unwrap();
+        let beta = [
+            "file:///D:/projects/Beta/one.md",
+            "file:///D:/projects/Beta/two.md",
+        ];
+        let mut board = "| 任务ID | Organizer 标题 | Organizer | 开始时间 | 状态 | 任务进度 | 产物路径 | 产物链接 |\n".to_string();
+        for (i, p) in beta.iter().enumerate() {
+            board.push_str(&format!(
+                "| t{i} | 编写报告 | 团队 |  | 待办 |  | {p} |  |\n"
+            ));
+        }
+        fs::write(session.join("board.md"), board).unwrap();
+        let mut rows = String::new();
+        for (id, tool) in [("a", "Write"), ("b", "Edit")] {
+            let path = format!("file:///D:/projects/Alpha/{id}.md");
+            let reply = if tool == "Write" {
+                format!("File created successfully at: {path}")
+            } else {
+                format!("The file {path} has been edited")
+            };
+            rows.push_str(&action(id, tool, json!({"file_path":path}), &reply));
+        }
+        let artifacts = json!({"artifacts":[{"source":beta[0]}, {"source":beta[1]}]});
+        rows.push_str(&action(
+            "c",
+            "present_files",
+            artifacts.clone(),
+            "Permission denied",
+        ));
+        let file = dir.join("trajectory.jsonl");
+        fs::write(&file, &rows).unwrap();
+        let roots = [root.canonicalize().unwrap()];
+        let view = sample(&records(&roots, None)[0], &mut (8 * MIB));
+        assert_eq!(view.paths.len(), 4);
+        assert_eq!(view.confirmed_paths.len(), 2);
+        assert_eq!(view.evidence.writes, 2);
+        assert!(scan_roots(&roots).0[0].hints.output_counts.is_empty());
+        rows.push_str(&action("d", "present_files", artifacts, "ok"));
+        fs::write(file, rows).unwrap();
+        assert_eq!(scan_roots(&roots).0[0].hints.output_counts, vec![2, 2]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -990,6 +1262,7 @@ mod tests {
         let mut view = View::default();
         view.trajectory("m_test", lines.as_bytes(), "", &turns);
         assert_eq!(view.requests.len(), 1);
+        assert_eq!(view.evidence.users, 1);
         assert_eq!(view.requests[0].1, "再整理本月销售表格");
         assert_eq!(view.snippets.len(), 2);
         assert_eq!(view.snippets[0].1, "新的回复");

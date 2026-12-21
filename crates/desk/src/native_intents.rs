@@ -15,6 +15,7 @@ pub(super) enum View<'a> {
     Next,
     Related,
     Progress,
+    Project,
     Documents(usize),
     Orders(usize),
     Search(Option<usize>, &'a str),
@@ -39,6 +40,14 @@ fn subject(s: &str) -> &str {
 enum Target<'a> {
     Client(&'a str),
     Project(&'a str),
+}
+
+fn project_sessions<'a>(d: &'a Value, p: &'a Value) -> impl Iterator<Item = usize> + 'a {
+    let len = items(&d["sessions"]).len();
+    items(&p["sessions"])
+        .iter()
+        .filter_map(|v| usize::try_from(v.as_u64()?).ok())
+        .filter(move |i| *i < len)
 }
 
 /// Only resolve complete, unambiguous local names. In particular a project
@@ -66,15 +75,23 @@ fn named_query<'a>(d: &'a Value, noun: &str) -> Option<(Target<'a>, View<'static
             && (id.eq_ignore_ascii_case(name) || text(&a["name"]).eq_ignore_ascii_case(name)))
         .then_some(Target::Client(id))
     });
-    let projects = matching_projects(&d["hub"], "").filter_map(|p| {
+    let projects = matching_projects(d, "").filter_map(|p| {
         let id = text(&p["id"]);
-        (!matches!(jump, Sessions(_))
-            && !id.is_empty()
-            && text(&p["name"]).eq_ignore_ascii_case(name))
-        .then_some(Target::Project(id))
+        let qualified = name.split_once('·').is_some_and(|(base, suffix)| {
+            !suffix.trim().is_empty()
+                && text(&p["name"]).eq_ignore_ascii_case(base.trim())
+                && text(&p["qualifier"]).eq_ignore_ascii_case(suffix.trim())
+        });
+        (!id.is_empty() && (text(&p["name"]).eq_ignore_ascii_case(name) || qualified))
+            .then_some(Target::Project(id))
     });
     let mut candidates = clients.chain(projects);
     let one = candidates.next()?;
+    let jump = if matches!(one, Target::Project(_)) && matches!(jump, Sessions(_)) {
+        Project
+    } else {
+        jump
+    };
     candidates.next().is_none().then_some((one, jump))
 }
 
@@ -268,6 +285,7 @@ impl Screen {
     }
     fn apply_target(&mut self, target: Target<'_>, jump: View<'_>, send: &mut Option<Action>) {
         match target {
+            Target::Project(id) if jump == Project => self.open_project(id, send),
             Target::Project(id) => self.project_tasks(id, send),
             Target::Client(id) if matches!(jump, Sessions(_)) => self.show_source(id, send),
             Target::Client(id) => {
@@ -297,17 +315,22 @@ impl Screen {
                 }
                 self.apply_target(Target::Client(text(&source["id"])), jump, send);
             }
-            6 if board => {
+            6 if board || jump == Next => {
                 let q = self.route.query.trim().to_lowercase();
-                let mut projects = matching_projects(&d["hub"], &q);
-                let Some(project) = projects.next() else {
-                    return Some("当前筛选下没有匹配的项目。");
+                let (project, multiple) = {
+                    let mut projects = self.route.selected_projects(d, &q);
+                    let Some(project) = projects.next() else {
+                        return Some("当前筛选下没有匹配的项目。");
+                    };
+                    (project, projects.next().is_some())
                 };
-                if projects.next().is_none() {
+                if !multiple {
                     self.project_tasks(text(&project["id"]), send);
                 } else if q.is_empty() {
                     self.filter_tasks("", false, send);
-                    self.route.board.origin = "hub".into();
+                    if project["kind"].is_null() {
+                        self.route.board.origin = "hub".into();
+                    }
                 } else {
                     return Some("匹配了多个项目，请点选一个项目。");
                 }
@@ -335,14 +358,22 @@ impl Screen {
             return message.into();
         }
         match jump {
+            Project => {
+                let Some(p) = self.route.selected_projects(d, "").next() else {
+                    return "当前项目已不可见。".into();
+                };
+                let n = project_sessions(d, p).count();
+                format!("{} · 关联会话 {n} 个。", project_label(p))
+            }
             Page(page) => {
                 self.visit(page, send);
                 if page == 6 {
+                    let found = project_matches(d, "");
                     let n = items(&d["hub"]["inbox"])
                         .iter()
                         .filter(|e| e["status"] == "pending")
                         .count();
-                    format!("收件箱有 {n} 条建议待处理。")
+                    format!("{found}，收件箱有 {n} 条建议待处理。")
                 } else if page == CLEAN {
                     let issues = items(&d["capabilities"]["items"])
                         .iter()
@@ -495,6 +526,7 @@ impl Screen {
                         self.route.sessions(&snapshot, &q).count()
                     ),
                     4 => format!("找到 {} 条记录。", self.documents(d, &q).count()),
+                    6 => format!("{}。", project_matches(d, &q)),
                     _ => format!("已在{}中搜索「{}」。", PAGES[page], query),
                 }
             }
@@ -594,7 +626,22 @@ impl Screen {
     }
     fn last_session(&mut self, snapshot: &Snapshot, send: &mut Option<Action>) -> String {
         let route = &self.route;
-        let row = if route.page == 2 || route.page == 0 && !route.query.is_empty() {
+        let d = &snapshot.data;
+        let in_project = route.page == 6
+            || route.page == 1 && !route.board.project.is_empty() && route.task_focus.is_empty();
+        let row = if in_project {
+            let q = if route.page == 6 {
+                route.query.trim().to_lowercase()
+            } else {
+                String::new()
+            };
+            let ids: std::collections::HashSet<_> = route
+                .selected_projects(d, &q)
+                .filter(|p| route.page == 6 || p["id"] == route.board.project)
+                .flat_map(|p| project_sessions(d, p))
+                .collect();
+            recent(snapshot, 0).find(|row| ids.contains(&row.index))
+        } else if route.page == 2 || route.page == 0 && !route.query.is_empty() {
             route
                 .sessions(snapshot, &route.query.trim().to_lowercase())
                 .filter(|r| !r.routine || route.session_focus.is_some())
@@ -605,17 +652,18 @@ impl Screen {
         let Some(row) = row else {
             return "当前范围内还没有可接续的会话。".into();
         };
-        let d = &snapshot.data;
         let s = &d["sessions"][row.index];
         let agent = text(&s["agent"]);
         let id = text(&s["id"]);
         if route.session_focus.is_none() {
             self.open_session(agent, id, send);
         }
-        let mut tasks = linked(d, row);
-        if let Some(t) = tasks.next() {
-            if tasks.next().is_none() && !t.note().is_empty() {
-                return next_step(t.title(), t.note());
+        if !in_project {
+            let mut tasks = linked(d, row);
+            if let Some(t) = tasks.next() {
+                if tasks.next().is_none() && !t.note().is_empty() {
+                    return next_step(t.title(), t.note());
+                }
             }
         }
         format!("{} · {}", client_name(&d["hub"], agent), session_title(s))
@@ -630,10 +678,54 @@ fn progress<'a>(tasks: impl Iterator<Item = work::tasks::Task<'a>>) -> String {
     }
     summary
 }
+fn project_matches(d: &Value, q: &str) -> String {
+    let (projects, pending) = project_listing(d, q);
+    match (projects.len(), pending.is_some()) {
+        (0, true) => "找到未归类记录".to_owned(),
+        (n, true) => format!("找到 {n} 个项目，另有未归类记录"),
+        (n, false) => format!("找到 {n} 个项目"),
+    }
+}
+
 fn next_step(title: &str, note: &str) -> String {
     if note.is_empty() {
         format!("「{title}」还没有记录下一步。")
     } else {
         format!("{title} · {note}")
     }
+}
+
+#[cfg(test)]
+#[test]
+fn local_project_queries_use_qualified_names_and_keep_the_focused_project() {
+    let d = json!({
+        "project_views":[
+            {"id":"hint:a","name":"方案","qualifier":"甲","sessions":[0,9,-1]},
+            {"id":"hint:b","name":"方案","qualifier":"乙"},
+            {"id":"hint:c","name":"Codex"}
+        ],
+        "hub":{"agents":[{"name":"Codex","id":"codex"}]},
+        "sessions":[{"agent":"codex","id":"s"}],
+        "extracted":[
+            {"key":"a","view_project":"hint:a","status":"doing"},
+            {"key":"b","view_project":"hint:b","status":"review"}
+        ]
+    });
+    assert!(named_query(&d, "方案的进度").is_none());
+    assert!(named_query(&d, "Codex 的会话").is_none());
+    assert!(matches!(
+        named_query(&d, "方案 · 甲的会话"),
+        Some((Target::Project("hint:a"), Project))
+    ));
+    assert_eq!(project_sessions(&d, &d["project_views"][0]).count(), 1);
+    let mut screen = Screen::default();
+    Arc::get_mut(&mut screen.snapshot).unwrap().data = d;
+    screen.route.page = 6;
+    screen.route.project_focus = "hint:a".into();
+    screen.ask_local("查看进度", &mut None);
+    assert_eq!(screen.route.board.project, "hint:a");
+    assert_eq!(screen.assistant.history[0].answer, "共 1 项 · 进行中 1");
+    screen.ask_local("查看方案 · 乙的待验收", &mut None);
+    assert_eq!(screen.route.board.project, "hint:b");
+    assert_eq!(screen.route.board.status, "review");
 }

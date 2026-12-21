@@ -1,5 +1,7 @@
 //! One destination-bound credential and authorization policy for both the
 //! default Hub model and named profiles. No model keys are stored in SQLite.
+#[path = "project_model.rs"]
+pub(super) mod project_model;
 use super::Store;
 use crate::{api::manager::Turn, credentials, model_endpoint};
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -228,7 +230,17 @@ fn save(db: &mut Connection, body: Value, vault: &impl Vault) -> Result<()> {
         Some(Profile::current(&tx, &req.id, &req.revision)?)
     };
     let revision = Uuid::new_v4().to_string();
-    let key_slot = if key.is_empty() {
+    // An unauthenticated local runtime is only selectable for the
+    // separately authorized project feature. Never retain a previous key
+    // when a destination changes.
+    let key_slot = if key.is_empty()
+        && model_endpoint::loopback(&base_url)
+        && previous
+            .as_ref()
+            .is_none_or(|p| p.key_slot.is_empty() || p.base_url != base_url)
+    {
+        String::new()
+    } else if key.is_empty() {
         let old = previous.as_ref().context("请填写 API Key")?;
         ensure!(
             !old.key_slot.is_empty() && old.base_url == base_url,
@@ -272,6 +284,11 @@ fn save(db: &mut Connection, body: Value, vault: &impl Vault) -> Result<()> {
     tx.execute("DELETE FROM manager_grants WHERE profile=?1", [&next.id])?;
     if key.is_empty() {
         tx.commit()?;
+        if let Some(old) = previous.filter(|p| !p.key_slot.is_empty() && next.key_slot.is_empty()) {
+            vault
+                .set(&old.slot(), None)
+                .context("配置已保存，旧凭据清除失败")?;
+        }
     } else {
         // Stage a fresh slot. A failed write must leave the previous key usable.
         vault.set(&next.slot(), Some(key))?;
@@ -323,7 +340,9 @@ fn run(db: &mut Connection, op: &str, body: Value, vault: &impl Vault) -> Result
             )?;
             tx.execute("DELETE FROM manager_grants WHERE profile=?1", [&profile.id])?;
             tx.execute("DELETE FROM manager_profiles WHERE id=?1", [&profile.id])?;
-            vault.set(&profile.slot(), None)?;
+            if !profile.key_slot.is_empty() {
+                vault.set(&profile.slot(), None)?;
+            }
             tx.commit()?;
         }
         #[cfg(test)]

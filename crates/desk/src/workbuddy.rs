@@ -74,12 +74,13 @@ pub(crate) fn indexed(root: &Path) -> Result<Vec<Session>> {
     // Avoid session_settings, plugin contexts, account information and model configuration.
     let sql = format!(
         "SELECT id,substr({},1,512),substr({},1,512),substr({},1,2049),
-        lower(trim({status})) AS state,{updated} AS modified_ms,{activity} FROM sessions
+        lower(trim({status})) AS state,{updated} AS modified_ms,{activity},{} FROM sessions
         WHERE {visible} AND COALESCE(lower(trim({status})), '') NOT IN ('deleted', 'archived')
         AND length(id) BETWEEN 16 AND 36 ORDER BY modified_ms DESC,id LIMIT 256",
         optional("custom_title"),
         optional("title"),
-        optional("cwd")
+        optional("cwd"),
+        optional("is_playground")
     );
     let mut statement = db.prepare(&sql)?;
     let mut rows = statement.query([])?;
@@ -120,7 +121,10 @@ pub(crate) fn indexed(root: &Path) -> Result<Vec<Session>> {
             detail: detail.into(),
             updated_at,
             messages: None,
-            hints: Default::default(),
+            hints: crate::sources::SessionHints {
+                playground: row.get::<_, i64>(7).ok() == Some(1),
+                ..Default::default()
+            },
         });
     }
     Ok(sessions)
@@ -162,7 +166,9 @@ fn read_at(root: &Path) -> Result<Work> {
                     if !user {
                         return;
                     }
-                    let Some(text) = visible_text(true, raw) else {
+                    let Some(text) =
+                        message_text(true, raw, Some((&mut s.hints, ms.unwrap_or_default())))
+                    else {
                         return;
                     };
                     for title in request_titles(&text) {
@@ -243,6 +249,14 @@ fn messages(
 }
 
 fn visible_text(user: bool, content: &RawValue) -> Option<String> {
+    message_text(user, content, None)
+}
+
+fn message_text(
+    user: bool,
+    content: &RawValue,
+    mut scope: Option<(&mut crate::sources::SessionHints, i64)>,
+) -> Option<String> {
     #[derive(Deserialize)]
     struct Part<'a> {
         #[serde(rename = "type")]
@@ -257,6 +271,12 @@ fn visible_text(user: bool, content: &RawValue) -> Option<String> {
         vec![serde_json::from_str::<String>(raw).ok()?]
     } else {
         let blocks: Vec<Part> = serde_json::from_str(raw).ok()?;
+        if blocks
+            .iter()
+            .any(|p| !matches!(p.kind, "text" | "input_text" | "image_blob_ref"))
+        {
+            scope = None;
+        }
         blocks
             .into_iter()
             .filter(|p| {
@@ -287,7 +307,14 @@ fn visible_text(user: bool, content: &RawValue) -> Option<String> {
     } else {
         parts.join("\n").trim().to_string()
     };
-    (text.len() <= 4096 && crate::extract::public_message(&text)).then_some(text)
+    if text.len() > 4096 {
+        return None;
+    }
+    if let Some((scope, at)) = scope.filter(|_| user) {
+        scope.scope.observe(&text);
+        scope.outline.see_at(&text, at);
+    }
+    crate::extract::public_message(&text).then_some(text)
 }
 
 fn verified_root(id: &str) -> Option<PathBuf> {
@@ -476,6 +503,12 @@ mod tests {
         let sessions = indexed(&root).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, ID);
+        assert!(!sessions[0].hints.playground);
+        let db = Connection::open(root.join("workbuddy.db")).unwrap();
+        db.execute_batch("ALTER TABLE sessions ADD COLUMN is_playground INTEGER DEFAULT 1;")
+            .unwrap();
+        drop(db);
+        assert!(indexed(&root).unwrap()[0].hints.playground);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -525,6 +558,9 @@ mod tests {
                 "content":[{"type":"input_text","text":"<cb_summary><user_query>编制月报</user_query></cb_summary>"}]}),
             json!({"sessionId":ID,"type":"message","role":"user","content":[{"type":"input_text","text":"<user_query>新任务：部署公司主页</user_query>"},{"type":"image_blob_ref","blob_path":"ignored"}]}),
             json!({"sessionId":ID,"type":"message","role":"user","content":"继续"}),
+            json!({"sessionId":ID,"type":"message","role":"user","content":r"<system-reminder>项目目录：D:/Clients/Other</system-reminder><user_query>项目目录：D:\Clients\Lily</user_query>"}),
+            json!({"sessionId":ID,"type":"message","role":"assistant","content":"项目目录：D:/Clients/Other"}),
+            json!({"sessionId":ID,"type":"message","role":"user","content":"<cb_summary><user_query>项目目录：D:/Clients/Other</user_query></cb_summary>"}),
             json!({"sessionId":ID,"type":"message","role":"assistant","content":[{"type":"output_text","text":"制作图表"}]}),
             json!({"sessionId":ID,"type":"message","role":"user","content":"<user_query>password=test 起草会议纪要</user_query>"}),
             json!({"sessionId":"someone-else","type":"message","role":"user","content":"制作培训课件"}),
@@ -543,6 +579,13 @@ mod tests {
         let (sessions, items) = read_at(&root).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title, "采购讨论");
+        assert_eq!(
+            sessions[0].hints.scope,
+            crate::project_scope::Scope::Directory(crate::identity::hint(&[
+                "folder",
+                "d:/clients/lily"
+            ]))
+        );
         assert_eq!(sessions[0].state, "done");
         assert_eq!(items.len(), 3);
         assert!(items.iter().all(|t| t.agent == AGENT && t.session == ID));

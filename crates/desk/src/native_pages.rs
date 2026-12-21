@@ -1,5 +1,7 @@
 //! Local workspace panels. Keep review, activation and deletion as separate choices.
 use super::*;
+#[path = "native_projects.rs"]
+mod project_home;
 pub(super) fn agents(h: &Value) -> Options {
     items(&h["agents"])
         .iter()
@@ -61,7 +63,7 @@ fn profile(info: Option<&Value>) -> Form {
             Line("name", "名称"),
             Line("model", "模型"),
             Line("base_url", "服务地址"),
-            Line("api_key", "API Key · 不在记录中展示"),
+            Line("api_key", "API Key · 本机项目模型可留空，编辑留空保留原值"),
         ],
     )
 }
@@ -127,89 +129,7 @@ impl Screen {
             _ => (),
         }
     }
-    fn projects(&mut self, ui: &mut Ui, d: &Value, q: &str, send: &mut Option<Action>) {
-        relation_hints(ui, d, q, "project");
-        panes(ui, |ui, main| {
-            if main {
-                self.inbox(ui, &d["hub"], q);
-            } else {
-                self.project_list(ui, d, q, send);
-            }
-        });
-    }
-
-    fn project_list(&mut self, ui: &mut Ui, d: &Value, q: &str, send: &mut Option<Action>) {
-        let h = &d["hub"];
-        let c = colors(ui);
-        let projects: Vec<_> = matching_projects(h, q).collect();
-        section(
-            ui,
-            Glyph::Folder,
-            "项目进展",
-            Some(projects.len()),
-            |ui| {
-                if primary(ui, "新建项目", Some(Glyph::Plus)) {
-                    self.new_project();
-                }
-            },
-        );
-        for p in projects {
-            let counts = tasks::project_totals(d, &p["id"]);
-            let total: usize = counts.iter().map(|(_, count)| count).sum();
-            card(ui, |ui| {
-                let name = text(&p["name"]);
-                let head = ui.allocate_space(egui::vec2(ui.available_width(), 26.)).1;
-                line(
-                    ui,
-                    head.left_center(),
-                    head.width() - 36.,
-                    name,
-                    weight(16.),
-                    c.ink,
-                );
-                icon(
-                    ui,
-                    head.right_center() - egui::vec2(10., 0.),
-                    Glyph::Arrow,
-                    16.,
-                    c.accent,
-                );
-                if hit(ui, head, ("project", &p["id"].as_str()), name)
-                    .on_hover_text("进入项目任务")
-                    .clicked()
-                {
-                    self.project_tasks(text(&p["id"]), send);
-                }
-                let description = text(&p["description"]);
-                if !description.is_empty() {
-                    ui.label(RichText::new(description).size(13.).color(c.muted));
-                }
-                if total != 0 {
-                    ui.add_space(4.);
-                    let bar = ui.allocate_space(egui::vec2(ui.available_width(), 6.)).1;
-                    let mut offset = bar.left();
-                    for (state, n) in &counts {
-                        let width = bar.width() * *n as f32 / total as f32;
-                        let segment = egui::Rect::from_min_size(
-                            egui::pos2(offset, bar.top()),
-                            egui::vec2((width - 2.).max(1.), bar.height()),
-                        );
-                        ui.painter().rect_filled(segment, 3, tint(ui, state).0);
-                        offset += width;
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.;
-                        for (state, n) in &counts {
-                            ui.label(
-                                RichText::new(format!("{} {n}", label(state)))
-                                    .size(12.5)
-                                    .color(tint(ui, state).0),
-                            );
-                        }
-                    });
-                }
-            });
-        }
+    fn project_maintenance(&mut self, ui: &mut Ui, d: &Value, q: &str, send: &mut Option<Action>) {
         section(ui, Glyph::Calendar, "维护与复核", None, |ui| {
             if ui.button("新增维护项").clicked() {
                 self.edit(upkeep(None));
@@ -819,7 +739,7 @@ impl Screen {
         });
         meta(
             ui,
-            &["选用仅对本次启动生效。提问及后续发送的记录均需逐次核对。"],
+            &["助手选用仅对本次启动生效。提问与材料逐次核对。项目理解需在项目页单独授权，编辑模型会撤回项目授权。"],
         );
         let Some(info) = self.tools.results.get("manager-info").cloned() else {
             if ui.button("读取模型设置").clicked() {
@@ -840,6 +760,9 @@ impl Screen {
                                 "已授权"
                             } else if m["configured"] == true {
                                 "未授权"
+                            } else if trellis_local::model_endpoint::loopback(text(&m["base_url"]))
+                            {
+                                "可单独用于项目理解"
                             } else {
                                 "尚未配置"
                             },

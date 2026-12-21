@@ -171,7 +171,7 @@ pub(crate) fn project(d: &mut Value) {
         let agent = field(t, "agent");
         if local["flags"][&id].is_null()
             && local["pauses"][&id].is_null()
-            && !crate::recognition::manually_tracked(d, &id)
+            && !crate::recognition::tracking_state_override(d, &id)
             && !crate::local::upkeep_reference(local, agent, field(t, "session"), &id)
             && !matches!(state, "done" | "review" | "hidden")
             && !crate::lifecycle::stopped(state)
@@ -271,6 +271,23 @@ mod stage_tests {
         project(&mut d);
         assert_eq!(d["extracted"], rows);
     }
+    #[test]
+    fn project_membership_keeps_receipts_without_overriding_tracking_state() {
+        let mut d = sample();
+        let id = crate::identity::auto_id(&d["extracted"][0]);
+        let rule = crate::identity::hint(&["task", &id]);
+        d["local"]["tracking"]["rules"] = json!([{"id":rule,"target":"solo","state":"auto"}]);
+        let mut protected = d.clone();
+        protected["local"]["tracking"]["rules"][0]["state"] = json!("closed");
+        project(&mut protected);
+        assert_eq!(protected["stage_receipts"], 0);
+        assert_eq!(protected["extracted"][0]["status"], "todo");
+        project(&mut d);
+        assert_eq!(d["stage_receipts"], 1);
+        assert_eq!(d["extracted"][0]["status"], "done");
+        assert_eq!(d["extracted"][0]["review_note"], "已提交本轮结果");
+    }
+
     #[test]
     fn hold_newer_requests_and_unresolved_evidence_take_priority() {
         let mut d = sample();

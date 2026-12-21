@@ -14,6 +14,155 @@ pub(super) fn track(ui: &Ui, id: &impl std::fmt::Debug, r: egui::Rect) {
     }
 }
 
+#[test]
+fn unassigned_work_is_reachable_before_paging_and_excluded_from_project_count() {
+    let mut t = DeskTest::new(880.);
+    let projects: Vec<_> = (0..15)
+        .map(|i| json!({"id":format!("p{i}"),"name":format!("项目{i}")}))
+        .collect();
+    let d = json!({"hub":{"projects":projects},"sessions":[{"id":"x","agent":"codex","workspace":"/tmp/work-item"}],
+        "extracted":[{"agent":"codex","session":"x","key":"stage","status":"doing"}]});
+    t.screen.snapshot = Arc::new(Snapshot::from_state(d, 0));
+    t.screen.route.page = 6;
+    t.idle();
+    assert_eq!(project_listing(&t.screen.snapshot.data, "").0.len(), 15);
+    assert!(t.click_text("未归类 · 1 个会话 · 1 项任务").is_none());
+    assert_eq!(
+        t.screen.route.project_focus,
+        crate::identity::hint(&["unassigned"])
+    );
+    assert!(t.visible().contains("临时工作区"));
+}
+
+#[test]
+fn project_conflicts_count_inherited_tasks_once_and_survive_navigation() {
+    for width in [880., 1300.] {
+        let mut t = DeskTest::new(width);
+        let mut d = json!({
+            "hub":{"server":{"demo":true},"projects":[{"id":"a","name":"月报"},{"id":"b","name":"预算"}],
+                "tasks":[{"id":"first","project_id":"a"},{"id":"second","project_id":"b"}]},
+            "local":{"tracking":{"revision":0},"links":[
+                {"agent":"codex","session":"dup","task":"first"},
+                {"agent":"codex","session":"dup","task":"second"}]},
+            "sessions":[
+                {"id":"dup","agent":"codex","title":"核对两份交付"},
+                {"id":"dup","agent":"dsh","title":"暂存草稿","workspace":"/tmp/temporary"},
+                {"id":"another","agent":"dsh","title":"未指定目录"}],
+            "extracted":[
+                {"agent":"codex","session":"dup","key":"one","title":"交付底稿","status":"todo"},
+                {"agent":"codex","session":"absent","key":"two","title":"待查来源","status":"doing"}]
+        });
+        t.screen.snapshot = Arc::new(Snapshot::from_state(d.clone(), 0));
+        t.screen.route.page = 6;
+        t.idle();
+        let text = t.visible();
+        for label in [
+            "请核对项目归属",
+            "冲突与多目标 1",
+            "临时工作区 1",
+            "来源缺失 1",
+            "线索不足 1",
+        ] {
+            assert!(text.contains(label), "{label} missing on project list");
+        }
+        assert!(t.click_text("冲突与多目标 1").is_none());
+        assert_eq!(t.screen.route.project_issue, "conflict");
+        let view = t.visible();
+        assert!(view.contains("核对两份交付") && view.contains("涉及项目"));
+        assert!(
+            view.contains("月报")
+                && view.contains("预算")
+                && view.contains("随会话归组的任务 · 1 项")
+        );
+        assert!(!view.contains("暂存草稿") && !view.contains("待查来源"));
+        assert!(t.click_text("查看会话").is_none());
+        assert_eq!(
+            t.screen.route.session_focus,
+            Some(("codex".into(), "dup".into()))
+        );
+        assert!(t.visible().contains("涉及项目"));
+        t.click_text("返回项目详情");
+        assert_eq!(t.screen.route.project_issue, "conflict");
+        t.click_text("来源缺失 1");
+        assert!(t.visible().contains("待查来源") && !t.visible().contains("核对两份交付"));
+        assert!(t.click_text("调整任务归属").is_none());
+        let form = t.screen.tools.form.take().unwrap();
+        assert_eq!(form.op, "project-sync");
+        assert_eq!(form.p["subject"], "待查来源");
+        t.idle();
+        t.click_text("冲突与多目标 1");
+        d["local"]["links"].as_array_mut().unwrap().pop();
+        t.screen.snapshot = Arc::new(Snapshot::from_state(d, 0));
+        t.screen.check_project_focus();
+        t.idle();
+        assert!(t.screen.route.project_issue.is_empty());
+        assert!(!t.visible().contains("核对两份交付"));
+        t.click_text("返回项目列表");
+        assert!(t.screen.route.project_focus.is_empty());
+        assert!(!t.visible().contains("请核对项目归属"));
+    }
+}
+
+#[test]
+fn project_entry_crosses_clients_and_restores_the_right_session_and_project() {
+    for w in [880., 1300.] {
+        let mut t = DeskTest::new(w);
+        let data = json!({
+            "sessions":[
+              {"agent":"codex","id":"same","workspace":"D:/Work/Orchid","title":"先讨论需求","updated_at":"2026-12-08T09:00:00Z"},
+              {"agent":"dsh","id":"same","workspace":"d:/work/orchid","title":"提交新版表格","updated_at":"2026-12-09T09:00:00Z"}],
+            "extracted":[{"agent":"dsh","session":"same","key":"stage","title":"核对币种","status":"doing"}],
+            "local":{"tracking":{"revision":0}},
+            "hub":{"server":{"demo":true},"projects":[],"tasks":[]}
+        });
+        t.screen.snapshot = Arc::new(Snapshot::from_state(data, 0));
+        t.idle();
+        let id = crate::identity::hint(&["folder", "d:/work/orchid"]);
+        assert!(t.visible().contains("最近项目"));
+        assert!(t.press(("recent-project", id.as_str())).is_none());
+        assert_eq!(t.screen.route.project_focus, id);
+        assert!(t.visible().contains("2 个会话") && t.visible().contains("核对币种"));
+        t.press(("project-session", "dsh", "same"));
+        assert_eq!(
+            t.screen.route.session_focus,
+            Some(("dsh".into(), "same".into()))
+        );
+        assert!(t.visible().contains("调整归属"));
+        t.press("edit-session-project");
+        let form = t.screen.tools.form.as_mut().unwrap();
+        assert_eq!(form.op, "project-sync");
+        assert_eq!(
+            form.p["id"],
+            crate::identity::hint(&["session", "dsh", "same"])
+        );
+        form.p["target"] = json!("new");
+        form.p["name"] = json!("另行核对");
+        t.idle();
+        let (op, p) = t.click_text("保存").unwrap();
+        assert_eq!(op, "project-sync");
+        assert!(p["subject"].is_null() && p["scope"].is_null());
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::projects::init(&db).unwrap();
+        let mut d = t.screen.snapshot.data.clone();
+        d["local"]["tracking"] = crate::projects::update(&mut db, &p).unwrap();
+        t.screen.tools.form = None;
+        t.screen.snapshot = Arc::new(Snapshot::from_state(d, 0));
+        t.idle();
+        assert_eq!(t.screen.snapshot.data["sessions"][0]["view_project"], id);
+        assert_eq!(
+            t.screen.snapshot.data["extracted"][0]["view_name"],
+            "另行核对"
+        );
+        t.click_text("返回项目详情");
+        assert_eq!(t.screen.route.project_focus, id);
+        assert!(t.visible().contains("1 个会话") && !t.visible().contains("提交新版表格"));
+        t.click_text("返回工作总览");
+        t.press("all-projects");
+        assert_eq!(t.screen.route.page, 6);
+        assert!(t.visible().contains("另行核对") && t.visible().contains("Orchid"));
+    }
+}
+
 struct DeskTest {
     ctx: egui::Context,
     screen: Screen,
@@ -1325,4 +1474,95 @@ fn model_requests_may_wait_while_closed_and_never_send_on_open() {
     assert!(t.screen.assistant.pending.is_empty() && t.screen.assistant.scope.is_none());
     assert_eq!(t.screen.assistant.draft, "新的草稿");
     assert!(!t.screen.tools.results.contains_key("manager-ask"));
+}
+
+#[test]
+fn project_story_pages_can_save_the_user_decision_and_reopen_its_origin() {
+    for width in [880., 1300.] {
+        let mut t = DeskTest::new(width);
+        let data = json!({
+            "sessions":[{"agent":"codex","id":"first","workspace":"D:/Work/Seed","title":"原会话","updated_at":"2026-12-08T09:00:00Z",
+                "view_outline":{"lines":["就按之前的预算方案安排春季展览"]}}],
+            "hub":{"server":{"demo":true},"projects":[],"tasks":[]},
+            "extracted":[{"agent":"codex","session":"first","key":"s","title":"核对展览资料","status":"doing"}],
+            "local":{"tracking":{"revision":0}}
+        });
+        t.screen.snapshot = Arc::new(Snapshot::from_state(data, 0));
+        t.idle();
+        let key = crate::identity::hint(&["folder", "d:/work/seed"]);
+        t.press(("recent-project", key.as_str()));
+        t.click_text("推进路线图");
+        assert!(t.visible().contains("核对展览资料"));
+        t.click_text("演进历程");
+        assert!(t.visible().contains("春季展览"));
+        t.click_text("决定与记忆");
+        assert!(t.visible().contains("可能的决定"));
+        t.click_text("编辑后记下");
+        let f = t.screen.tools.form.as_mut().unwrap();
+        assert_eq!(f.p["kind"], "decision");
+        assert_eq!(f.p["project"], key);
+        assert_eq!(f.p["note"], "就按之前的预算方案安排春季展览");
+        f.p["reason"] = json!("先控制预算");
+        t.idle();
+        let (op, p) = t.click_text("保存").unwrap();
+        assert_eq!(op, "project-book");
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::projects::init(&db).unwrap();
+        let mut d = t.screen.snapshot.data.clone();
+        d["local"]["tracking"] = crate::projects::update(&mut db, &p).unwrap();
+        t.screen.tools.form = None;
+        t.screen.snapshot = Arc::new(Snapshot::from_state(d, 0));
+        t.idle();
+        assert!(t.visible().contains("先控制预算"));
+        assert!(!t.visible().contains("可能的决定"));
+        t.click_text("来源会话");
+        assert_eq!(
+            t.screen.route.session_focus,
+            Some(("codex".to_owned(), "first".to_owned()))
+        );
+    }
+}
+
+#[test]
+fn project_model_preview_is_separate_from_action_and_consent_is_explicit() {
+    let mut t = DeskTest::new(1300.);
+    let data = json!({
+        "sessions":[{"agent":"codex","id":"one","workspace":"D:/Work/Daisy","title":"显示标题","updated_at":"2026-12-08T09:00:00Z"}],
+        "view_model":{"profiles":[{"name":"演示外部服务","id":"sample","revision":"a","local":false,"identity":"x","model":"test","base_url":"https://example.invalid/v1"}],"used":0},
+        "hub":{"server":{"demo":false},"projects":[],"tasks":[]},
+        "local":{"tracking":{"revision":0}}
+    });
+    t.screen.snapshot = Arc::new(Snapshot::from_state(data, 0));
+    t.screen.visit(6, &mut None);
+    t.idle();
+    t.click_text("智能项目理解  ·  已关闭 · 仅用本机规则");
+    for _ in 0..8 {
+        t.idle();
+    }
+    assert!(!t.visible().contains("核对并启用"));
+    t.click_text("我单独允许将所选范围的摘录发给此外部服务");
+    t.click_text("核对并启用");
+    let (_, (op, request)) = t.screen.confirm.take().unwrap();
+    assert_eq!(op, "project-model");
+    assert_eq!(request["scope"]["automatic"], false);
+    assert_eq!(request["external"], true);
+    assert_eq!(request["action"], "enable");
+    let d = &mut Arc::get_mut(&mut t.screen.snapshot).unwrap().data;
+    d["view_model"]["grant"] = json!({"scope":{"project":"*","agent":"*","unassigned":true,"limit":3,"automatic":false},"profile":"sample","local":false});
+    d["sessions"][0]["view_review"] = json!({"state":"ready","subject":"test","token":{"proof":"check","previewed":1},"query":{"current":["选择春季展览的采购计划"],"prior":[]}});
+    t.screen.open_session("codex", "one", &mut None);
+    t.idle();
+    assert!(!t.visible().contains("选择春季展览的采购计划"));
+    assert!(t.click_text("逐条预览 · 展开不会发送").is_none());
+    for _ in 0..8 {
+        t.idle();
+    }
+    assert!(t.visible().contains("选择春季展览的采购计划"));
+    t.click_text("仅发送以上材料");
+    let (_, (op, request)) = t.screen.confirm.take().unwrap();
+    assert_eq!(op, "state");
+    assert_eq!(
+        request,
+        json!({"project_preview":{"proof":"check","previewed":1}})
+    );
 }

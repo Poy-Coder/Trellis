@@ -364,6 +364,8 @@ fn focus_row(ui: &mut Ui, state: &AppState, task: &Task) -> egui::Response {
                 TaskStatus::Doing => Icon::Branch,
                 TaskStatus::Review => Icon::Bookmark,
                 TaskStatus::Done => Icon::Check,
+                TaskStatus::Shelved => Icon::Clock,
+                TaskStatus::Abandoned => Icon::Close,
             },
         )
     };

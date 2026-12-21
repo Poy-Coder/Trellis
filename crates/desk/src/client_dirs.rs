@@ -269,6 +269,7 @@ mod tests {
             review: Default::default(),
             capabilities: Default::default(),
             prompts: Default::default(),
+            dsh_audit: Default::default(),
         };
         let scan = || {
             crate::sources::scan(

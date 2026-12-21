@@ -6,15 +6,22 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
 use trellis_local::evidence::{shortlist, Prior, Probe, Vote};
 // Matches watchId in projectLinks.ts (UTF-16, including non-BMP names).
-pub(crate) fn manually_tracked(d: &Value, id: &str) -> bool {
+fn task_rule<'a>(d: &'a Value, id: &str) -> Option<&'a Value> {
     let rules = rows(&d["local"]["tracking"]["rules"]);
     if rules.is_empty() {
-        return false;
+        return None;
     }
     let key = crate::identity::hint(&["task", id]);
-    rules
-        .iter()
-        .any(|r| r["id"] == key && (!text(&r["target"]).is_empty() || r["state"] != "auto"))
+    rules.iter().find(|r| r["id"] == key)
+}
+
+// A manual project choice blocks new model suggestions. It must not undo a
+// stop in the source conversation or remove a verified stage receipt.
+pub(crate) fn manually_tracked(d: &Value, id: &str) -> bool {
+    task_rule(d, id).is_some_and(|r| !text(&r["target"]).is_empty() || r["state"] != "auto")
+}
+pub(crate) fn tracking_state_override(d: &Value, id: &str) -> bool {
+    task_rule(d, id).is_some_and(|r| r["state"] != "auto")
 }
 fn blocked(d: &Value) -> HashSet<&str> {
     rows(&d["extracted"])
@@ -258,6 +265,19 @@ pub fn annotate(app: &App, d: &mut Value, rules: Vec<Comparison>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_local_project_choice_still_excludes_the_session_from_model_matching() {
+        let mut d = json!({"extracted":[{"agent":"codex","session":"s","key":"item"}]});
+        let id = crate::identity::auto_id(&d["extracted"][0]);
+        let key = crate::identity::hint(&["task", &id]);
+        assert!(blocked(&d).is_empty());
+        for target in ["solo", "hint:0123456789abcdef"] {
+            d["local"]["tracking"]["rules"] = json!([{"id":key,"target":target,"state":"auto"}]);
+            assert!(blocked(&d).contains("s"));
+            assert!(!tracking_state_override(&d, &id));
+        }
+    }
+
     #[test]
     fn manual_projects_and_time_are_hard_boundaries() {
         let mut turns = vec![];

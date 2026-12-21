@@ -14,7 +14,7 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
 };
-pub use task_extract::tasks;
+pub(crate) use task_extract::tasks;
 
 // Deserialize only these fields. Other fields include provider configuration,
 // message previews and user prompts that should stay with the original client.
@@ -293,6 +293,15 @@ fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Sess
     // When the jobs catalog is unavailable we can still identify repeated
     // native executions. Never infer recurrence from a duplicated index row.
     let indexed: Vec<_> = rows.flatten().collect();
+    let mut owners = std::collections::HashSet::new();
+    let mut ambiguous = std::collections::HashSet::new();
+    for (row, _) in &indexed {
+        if let Some(id) = row.sdk_id().map(str::to_ascii_lowercase) {
+            if !owners.insert(id.clone()) {
+                ambiguous.insert(id);
+            }
+        }
+    }
     let mut first = HashMap::new();
     let mut repeated = std::collections::HashSet::new();
     for (row, _) in &indexed {
@@ -315,7 +324,13 @@ fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Sess
     }
     let mut sessions = Vec::new();
     for (row, mut updated) in indexed {
-        let same_sdk = row.sdk_id() == Some(row.id.as_str());
+        let same_sdk = row.sdk_id() == Some(row.id.as_str())
+            && !ambiguous.contains(&row.id.to_ascii_lowercase())
+            && row
+                .origin
+                .as_ref()
+                .is_none_or(|o| o.kind.as_deref() == Some("desktop"))
+            && row.system_maintenance_kind.is_none();
         let mut state = "unknown";
         let origin = row.origin.as_ref().and_then(|o| o.kind.as_deref());
         let scheduled = row.cron_task_id.as_deref();
@@ -514,11 +529,16 @@ mod tests {
         assert_eq!(s.hints.shared_sdk, Some(true));
         let text = serde_json::to_string(&s).unwrap();
         assert!(!text.contains("private") && !text.contains("sdkSessionId"));
+        let mut other = row.clone();
+        other["id"] = serde_json::json!("other");
+        let both = parse(&serde_json::json!([row, other]).to_string(), "", "").unwrap();
+        assert!(both.iter().all(|r| r.hints.shared_sdk.is_none()));
         for (key, value) in [
             ("sdkSessionId", serde_json::json!("different")),
             ("unifiedSession", serde_json::json!(false)),
             ("unifiedSession", serde_json::json!("true")),
             ("origin", serde_json::json!({"kind":"agent-channel"})),
+            ("origin", serde_json::json!({"kind":"unknown"})),
             ("cronTaskId", serde_json::json!("scheduled")),
         ] {
             let mut changed = row.clone();

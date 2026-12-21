@@ -39,6 +39,53 @@ pub(in crate::window) fn session_title(s: &Value) -> &str {
         .unwrap_or("未命名会话")
 }
 
+/// A single click target for the project and its context. Keep room for the
+/// session count or grouping reason even if the project name is very long.
+pub(super) fn project_link(
+    ui: &Ui,
+    room: Rect,
+    key: impl std::hash::Hash + std::fmt::Debug,
+    name: &str,
+    detail: &str,
+) -> egui::Response {
+    let c = colors(ui);
+    let measure = |s: &str, font| {
+        ui.painter()
+            .layout_no_wrap(s.into(), font, c.body)
+            .size()
+            .x
+            .ceil()
+            .max(14.)
+    };
+    let available = (room.width() - 48.).max(0.);
+    let note = measure(detail, regular(12.)).min(available * 0.48);
+    let label = measure(name, weight(13.5)).min(available - note);
+    let r = Rect::from_min_size(room.min, vec2(label + note + 48., room.height()));
+    let res = hit(ui, r, key, name);
+    if res.hovered() {
+        ui.painter().rect_filled(r, 8, c.tint);
+    }
+    let start = r.left_center();
+    icon(ui, start + vec2(16., 0.), Glyph::Folder, 16., c.accent);
+    line(
+        ui,
+        start + vec2(30., 0.),
+        label,
+        name,
+        weight(13.5),
+        if res.hovered() { c.accent } else { c.ink },
+    );
+    line(
+        ui,
+        start + vec2(38. + label, 0.),
+        note,
+        detail,
+        regular(12.),
+        c.muted,
+    );
+    res.on_hover_text(joined(&[name, detail]))
+}
+
 fn in_tab(snapshot: &Snapshot, row: &SessionRow, tab: usize) -> bool {
     match tab {
         1 => follow::is_active(&snapshot.data["sessions"][row.index]),
@@ -123,6 +170,7 @@ impl Route {
                     &[
                         agent,
                         client_name(&d["hub"], agent),
+                        text(&s["view_name"]),
                         text(&s["workspace"]),
                         text(&s["title"]),
                         if row.routine && !q.is_empty() {
@@ -402,6 +450,11 @@ impl Screen {
             icon(ui, pos2(x + w + 13., y - 11.), Glyph::Link, 14., c.soft);
         }
         let mut desc = client_name(h, agent).to_owned();
+        let project = text(&s["view_name"]);
+        if !project.is_empty() {
+            desc.push_str("  ·  ");
+            desc.push_str(project);
+        }
         if batch.is_some() {
             desc.push_str("  ·  展开同一工作区的转发");
         }
@@ -410,8 +463,10 @@ impl Screen {
                 desc.push_str(&format!("  ·  {n}%"));
             }
             t.note()
-        } else {
+        } else if project.is_empty() {
             crate::delegation::workspace_label(text(&s["workspace"]))
+        } else {
+            ""
         };
         if !detail.is_empty() && detail != title {
             desc.push_str("  ·  ");
@@ -597,10 +652,78 @@ impl Screen {
         card(ui, |ui| {
             record_header(ui, agent, client_name(h, agent), text(&s["state"]));
             ui.label(strong(ui, session_title(s), 21.));
+            let project = text(&s["view_project"]);
+            let name = text(&s["view_name"]);
+            let basis = text(&s["view_basis"]);
+            if !project.is_empty() || !basis.is_empty() {
+                let row = ui.allocate_space(vec2(ui.available_width(), 32.)).1;
+                at(
+                    ui,
+                    row.left_center(),
+                    "所属项目",
+                    regular(13.),
+                    colors(ui).muted,
+                );
+                let edit =
+                    Rect::from_center_size(row.right_center() - vec2(39., 0.), vec2(78., 32.));
+                let area =
+                    Rect::from_min_max(row.min + vec2(62., 0.), edit.left_bottom() - vec2(8., 0.));
+                if project.is_empty() {
+                    line(
+                        ui,
+                        area.left_center(),
+                        area.width(),
+                        basis,
+                        regular(13.),
+                        colors(ui).body,
+                    );
+                } else if project_link(ui, area, "session-project", name, basis).clicked() {
+                    self.open_project(project, send);
+                }
+                if !agent.is_empty()
+                    && !sid.is_empty()
+                    && text_link(ui, edit, "edit-session-project", "调整归属", None)
+                {
+                    self.edit_session_project(d, s);
+                }
+            }
+            if s["view_issue"].is_string() {
+                Self::project_evidence(ui, s);
+            }
+            for (key, label) in [
+                ("view_user_previous", "你确认接续自"),
+                ("view_user_next", "你确认的后续会话"),
+                ("view_previous", "接续自"),
+                ("view_next", "后续会话"),
+                ("view_references", "正文提及的会话 · 未据此归组"),
+            ] {
+                for idx in items(&s[key]).iter().filter_map(Value::as_u64) {
+                    let Some(peer) = items(&d["sessions"]).get(idx as usize) else {
+                        continue;
+                    };
+                    let agent = text(&peer["agent"]);
+                    ui.horizontal_wrapped(|ui| {
+                        meta(
+                            ui,
+                            &[
+                                label,
+                                client_name(h, agent),
+                                &time(stamp(&peer["updated_at"])),
+                            ],
+                        );
+                        if link_button(ui, session_title(peer)) {
+                            self.open_session(agent, text(&peer["id"]), send);
+                        }
+                    });
+                }
+            }
+            self.connect_project_session(ui, d, s, send);
+            self.project_suggestion(ui, d, s, send);
+            let folder = text(&s["view_folder_name"]);
             meta(
                 ui,
                 &[
-                    &crate::delegation::workspace_label(text(&s["workspace"])),
+                    if folder == name { "" } else { folder },
                     &time(stamp(&s["updated_at"])),
                 ],
             );

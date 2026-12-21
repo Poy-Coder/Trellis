@@ -10,6 +10,7 @@ mod delegation;
 mod discovery;
 mod doubao;
 mod dsh;
+mod dsh_evidence;
 mod extract;
 mod file_cache;
 pub use extract::{request_title, Extracted};
@@ -29,11 +30,17 @@ mod myagents;
 #[cfg(any(windows, target_os = "macos"))]
 mod navigate;
 mod opencode;
+mod project_continuity;
+mod project_index;
+mod project_outline;
+mod project_review;
+mod project_scope;
 mod projects;
 mod recognition;
 mod records;
 mod review;
 mod routines;
+mod sdk_evidence;
 #[cfg(windows)]
 mod shortcuts;
 mod source_db;
@@ -69,6 +76,7 @@ struct App {
     dir: PathBuf,
     local: Mutex<rusqlite::Connection>,
     cache: Mutex<extract::Cache>,
+    dsh_audit: Mutex<project_scope::Audit>,
     turns: Mutex<std::collections::HashMap<String, manager::Turn>>,
     demo: bool,
     review: Mutex<review::View>,
@@ -84,7 +92,7 @@ impl App {
 
     fn state(&self, p: &Value) -> Result<Value> {
         let route = if p["capRev"] != "skip" {
-            "state?capability_orders=true&experience=true"
+            "state?capability_orders=true&experience=true&project_roots=true"
         } else {
             "state"
         };
@@ -185,7 +193,14 @@ impl App {
             "review-interval" if !self.demo => review::set_interval(self, &p),
             "review-rescan" => review::rescan(self, &p),
             "review-evidence" if !self.demo => review::evidence(self),
-            "project-sync" => projects::update(&mut self.local.lock().unwrap(), &p),
+            "project-model"
+                if !self.demo && matches!(records::field(&p, "action"), "enable" | "disable") =>
+            {
+                self.hub_request("manager/project", Some(&p))
+            }
+            "project-sync" | "project-book" => {
+                projects::update(&mut self.local.lock().unwrap(), &p)
+            }
             "upkeep" => local::upkeep(&self.local.lock().unwrap(), &p),
             "client-root" if !self.demo => client_dirs::update(self, id, &p),
             "source-search" | "source-inspect" | "source-preview" | "source-save"
@@ -443,6 +458,7 @@ async fn run() -> Result<()> {
         review: Mutex::new(review::View::default()),
         capabilities: Mutex::default(),
         prompts: Default::default(),
+        dsh_audit: Default::default(),
     });
     diagnostics::event("connecting_hub");
     start_hub(&app, port, &root)?;

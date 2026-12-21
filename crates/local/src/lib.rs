@@ -8,6 +8,7 @@ pub mod evidence;
 pub mod experience;
 pub mod model_endpoint;
 pub mod privacy;
+pub mod project;
 pub mod storage;
 #[cfg(test)]
 mod wal_test;

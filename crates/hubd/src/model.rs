@@ -24,6 +24,18 @@ pub(crate) fn manager_completion(
     messages: &[Value],
     tools: Vec<Value>,
 ) -> Result<Value> {
+    completion(config, messages, tools, false)
+}
+
+pub(crate) fn project_completion(config: &ModelConfig, messages: &[Value]) -> Result<Value> {
+    completion(config, messages, vec![], true)
+}
+fn completion(
+    config: &ModelConfig,
+    messages: &[Value],
+    tools: Vec<Value>,
+    project: bool,
+) -> Result<Value> {
     let base = crate::model_endpoint::base_url(&config.base_url)?;
     ensure!(config.protocol == "openai", "模型协议无效");
     let mut body = json!({"model":crate::model_endpoint::model(&config.model)?,
@@ -32,8 +44,14 @@ pub(crate) fn manager_completion(
         body["tools"] = Value::Array(tools);
         body["tool_choice"] = json!("auto");
     }
-    let agent = model_agent(90);
-    let mut request = agent.post(endpoint(&base));
+    if project {
+        body["max_tokens"] = json!(2600);
+        body["temperature"] = json!(0);
+    }
+    let agent = model_agent(90, crate::model_endpoint::loopback(&base));
+    let mut request = agent
+        .post(endpoint(&base))
+        .header("User-Agent", "Trellis/1.0");
     let key = crate::model_endpoint::api_key(&config.api_key)?;
     if !key.is_empty() {
         request = request.header("Authorization", format!("Bearer {key}"));
@@ -75,7 +93,7 @@ fn endpoint(base_url: &str) -> String {
     }
 }
 
-fn model_agent(timeout_secs: u64) -> ureq::Agent {
+fn model_agent(timeout_secs: u64, local: bool) -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
         .build();
@@ -83,9 +101,13 @@ fn model_agent(timeout_secs: u64) -> ureq::Agent {
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .http_status_as_error(false)
         .max_redirects(0)
-        .tls_config(tls)
-        .build();
-    configuration.into()
+        .tls_config(tls);
+    let configuration = if local {
+        configuration.proxy(None)
+    } else {
+        configuration
+    };
+    configuration.build().into()
 }
 
 #[cfg(test)]

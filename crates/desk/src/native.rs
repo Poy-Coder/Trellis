@@ -178,7 +178,9 @@ impl Snapshot {
         data["idle_days"] = work::tasks::idle_days(&data, &report, now);
         Self::assemble(data, report)
     }
-    fn assemble(data: Value, report: Report) -> Self {
+    fn assemble(mut data: Value, report: Report) -> Self {
+        // Desktop-only grouping. The Hub, MCP and source readers never see view keys.
+        crate::project_index::project(&mut data, &report);
         let brief = attention::Brief::collect(&data, &report);
         Self {
             data,
@@ -277,6 +279,9 @@ fn perform(app: &App, op: &str, mut p: Value) -> Result<Reply> {
             "已请求复制交接草稿，请确认后发送".into(),
         ));
     }
+    if op == "state" && p["project_preview"].is_object() {
+        p["rescan"] = json!(true);
+    }
     let result = match app.command(op, p.clone()) {
         Ok(v) => v,
         Err(err) if dispatch => {
@@ -296,10 +301,31 @@ fn perform(app: &App, op: &str, mut p: Value) -> Result<Reply> {
         return Ok(Reply::Data(p, result));
     }
     Ok(match op {
-        "state" => Reply::Snapshot(Arc::new(Snapshot::from_state(
-            result,
-            chrono::Utc::now().timestamp_millis(),
-        ))),
+        "state" => {
+            let mut snapshot = Snapshot::from_state(result, chrono::Utc::now().timestamp_millis());
+            // Only the in-process desktop action can request this single
+            // batch. The Hub and the ordinary scan never open compressed logs.
+            if !app.demo
+                && app
+                    .dsh_audit
+                    .lock()
+                    .unwrap()
+                    .apply(&mut snapshot.data, &p["inspect_dsh"])
+            {
+                snapshot = Snapshot::assemble(snapshot.data, snapshot.report);
+            }
+            if !app.demo {
+                if let Err(e) =
+                    crate::project_review::sync(app, &mut snapshot.data, &p["project_preview"])
+                {
+                    if !p["project_preview"].is_null() {
+                        return Err(e);
+                    }
+                    snapshot.data["view_model"] = json!({"offline":true});
+                }
+            }
+            Reply::Snapshot(Arc::new(snapshot))
+        }
         _ if dispatch && app.demo => Reply::Message("演示工单已保存".into()),
         _ if dispatch
             && (result["order"]["status"] != "todo"
@@ -349,6 +375,9 @@ fn perform(app: &App, op: &str, mut p: Value) -> Result<Reply> {
                 format!("任务状态已更新为「{}」", label(state))
             })
         }
+        "project-model" => Reply::Message(text(&result["message"]).to_owned()),
+        "project-book" => Reply::Message("已更新本机项目记录".into()),
+        "project-sync" => Reply::Message("已更新本机项目归属".into()),
         "manager-cancel" => Reply::Message("已取消本轮请求".into()),
         "agent-register" => Reply::Message("已注册。请在该 Agent 下复制私密配置。".into()),
         "agent-setup" => setup_reply(result)?,
@@ -503,7 +532,10 @@ impl eframe::App for Desk {
                 }
                 Ok(Reply::Data(p, v)) => {
                     self.screen.display(op, p, v);
-                    if op == "work-methods"
+                    if matches!(
+                        op,
+                        "manager-profile-save" | "manager-profile-remove" | "manager-trust"
+                    ) || op == "work-methods"
                         && (self.screen.route.page == LEARN || self.screen.missing_method_tasks())
                     {
                         self.request(("state", json!({})));
@@ -511,6 +543,7 @@ impl eframe::App for Desk {
                 }
                 Ok(Reply::Snapshot(snapshot)) => {
                     self.screen.snapshot = snapshot;
+                    self.screen.check_project_focus();
                     self.screen.refreshed = chrono::Local::now().format("%H:%M:%S").to_string();
                     self.screen.messages.sync("");
                     if self.screen.route.page == 13 {
@@ -681,13 +714,42 @@ fn relation_hints(ui: &mut Ui, d: &Value, q: &str, key: &str) {
         },
     );
 }
-fn matching_projects<'a, 'q>(h: &'a Value, q: &'q str) -> impl Iterator<Item = &'a Value> + 'q
+fn project_label(p: &Value) -> String {
+    let name = text(&p["name"]);
+    match text(&p["qualifier"]) {
+        "" => name.to_owned(),
+        suffix => format!("{name} · {suffix}"),
+    }
+}
+fn matching_projects<'a, 'q>(d: &'a Value, q: &'q str) -> impl Iterator<Item = &'a Value> + 'q
 where
     'a: 'q,
 {
-    items(&h["projects"])
-        .iter()
-        .filter(move |p| match_query(q, &[text(&p["name"]), text(&p["description"])]))
+    let views = items(&d["project_views"]);
+    let hub = items(&d["hub"]["projects"]);
+    let projects = if !hub.is_empty() && !views.iter().any(|v| v["kind"] == "hub") {
+        hub
+    } else {
+        views
+    };
+    projects.iter().filter(move |p| {
+        q.is_empty() || match_query(q, &[&project_label(p), text(&p["description"])])
+    })
+}
+
+// Keep unassigned work searchable without counting it as another project
+// or forcing users to page through all projects to reach it.
+fn project_listing<'a>(d: &'a Value, q: &str) -> (Vec<&'a Value>, Option<&'a Value>) {
+    let mut projects = Vec::new();
+    let mut pending = None;
+    for p in matching_projects(d, q) {
+        if p["kind"] == "unassigned" {
+            pending = Some(p);
+        } else {
+            projects.push(p);
+        }
+    }
+    (projects, pending)
 }
 
 fn matching_clients<'a, 'q>(
@@ -724,6 +786,11 @@ struct Route {
     board: TaskFilter,
     source_filter: String,
     task_focus: String,
+    project_focus: String,
+    project_tab: usize,
+    project_oldest: bool,
+    project_archived: bool,
+    project_issue: &'static str,
     session_focus: Option<(String, String)>,
     home_tab: usize,
     session_tab: usize,
@@ -814,6 +881,8 @@ impl Screen {
             Some(origin) if origin.page == 0 && !origin.query.is_empty() => "返回搜索结果",
             Some(origin) if origin.page == 0 => "返回工作总览",
             Some(origin) if origin.session_focus.is_some() => "返回会话详情",
+            Some(origin) if !origin.project_focus.is_empty() => "返回项目详情",
+            Some(origin) if origin.page == 6 => "返回项目列表",
             Some(origin) if !origin.task_focus.is_empty() => "返回任务详情",
             Some(origin) if origin.page == 11 => "返回助手设置",
             Some(origin) if origin.forward_group.is_some() => "返回转发记录",
@@ -844,6 +913,8 @@ impl Screen {
         self.assistant.peek = false;
         self.trail.clear();
         self.route.task_focus.clear();
+        self.route.project_focus.clear();
+        self.route.project_issue = "";
         self.route.session_focus = None;
         self.route.forward_group = None;
     }
@@ -935,7 +1006,11 @@ impl Screen {
                         ),
                         self.route.docs_tab,
                         self.route.orders_tab,
-                        &self.route.task_focus,
+                        (
+                            &self.route.task_focus,
+                            &self.route.project_focus,
+                            self.route.project_issue,
+                        ),
                         &self.route.session_focus,
                         &self.route.board,
                         self.route.list_mode,
