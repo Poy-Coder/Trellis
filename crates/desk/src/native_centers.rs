@@ -75,7 +75,7 @@ fn usage(e: &Value) -> String {
             if a["visible"].as_u64().unwrap_or(0) > 0 {
                 "仅有加载记录"
             } else {
-                "未见调用记录"
+                "当前覆盖内未见调用"
             }
             .to_owned(),
         );
@@ -131,6 +131,7 @@ fn cap_records(
     limit: usize,
     confirm: &mut Confirmation,
     send: &mut Option<Action>,
+    inspect: &mut Option<(String, String)>,
 ) {
     records(ui, |ui| {
         for (i, e) in list.iter().take(limit).enumerate() {
@@ -143,9 +144,9 @@ fn cap_records(
             let label = if cleanup {
                 finding_label(text(&a["kind"]))
             } else if a["reusable"] == true {
-                "有成功记录"
+                "可推荐"
             } else {
-                "曾读取或调用"
+                "历史使用"
             };
             ui.push_id(("care-cap", text(&e["id"])), |ui| {
                 record(
@@ -181,8 +182,19 @@ fn cap_records(
                                 &["最近一次记录已超过 90 天，缺少近期记录不能证明已停用。"],
                             );
                         }
+                        if !cleanup {
+                            for sid in items(&a["use_sessions"]).iter().take(6).filter_map(Value::as_str) {
+                                if let Some(source) = items(&d["sessions"]).iter().find(|s| s["agent"] == agent && s["id"] == sid) {
+                                    if ui.link(if text(&source["title"]).is_empty() { "查看使用会话" } else { text(&source["title"]) }).clicked() {
+                                        *inspect = Some((agent.to_owned(), sid.to_owned()));
+                                    }
+                                }
+                            }
+                        }
                         ui.horizontal_wrapped(|ui| {
-                            capability_actions(ui, e, client, confirm, cleanup);
+                            if cleanup || a["used"] == true {
+                                capability_actions(ui, e, client, confirm, cleanup);
+                            }
                             if cleanup && d["capabilities"]["rules"][text(&e["id"])]["mute"] != true
                             {
                                 dismissal(ui, e, send);
@@ -463,7 +475,7 @@ impl Screen {
                                 .on_hover_text(*area)
                                 .clicked()
                             {
-                                inspect = Some((*agent, text(&row["id"])));
+                                inspect = Some((agent.to_string(), text(&row["id"]).to_owned()));
                             }
                             ui.label(names);
                             meta(ui, &[&format!("{n} 次"), &time(r.last)]);
@@ -477,7 +489,7 @@ impl Screen {
         }
         let mut caps = items(&d["capabilities"]["items"])
             .iter()
-            .filter(|e| e["care"]["used"] == true && cap_matches(d, e, q))
+            .filter(|e| (e["care"]["observed"] == true || e["care"]["used"] == true) && cap_matches(d, e, q))
             .collect::<Vec<_>>();
         caps.sort_by_key(|e| {
             std::cmp::Reverse((
@@ -489,7 +501,7 @@ impl Screen {
         section(
             ui,
             Glyph::Blocks,
-            "用过的技能和插件",
+            "用过的技能和插件 · 历史",
             Some(caps.len()),
             |ui| {
                 if ui.button("全部能力").clicked() {
@@ -497,14 +509,28 @@ impl Screen {
                 }
             },
         );
-        if caps.is_empty() {
-            card(ui, |ui| {
-                meta(
-                    ui,
-                    &["暂无匹配的使用记录。仅加载的能力留在「全部能力」中。"],
-                )
+        let recommend = caps.iter().filter(|e| e["care"]["reusable"] == true).count();
+        let sources = items(&d["capabilities"]["sources"]);
+        card(ui, |ui| {
+            ui.label(strong(ui, &format!("当前可推荐 {recommend} 项"), 15.));
+            if caps.is_empty() {
+                ui.weak("当前覆盖内没有匹配的读取或调用证据。");
+            }
+            ui.collapsing("识别覆盖", |ui| {
+                if sources.is_empty() {
+                    ui.weak("尚未取得来源覆盖信息");
+                }
+                for src in sources {
+                    let sampled = src["sampled"].as_u64().unwrap_or(0);
+                    let indexed = src["indexed"].as_u64().unwrap_or(0);
+                    meta(ui, &[client_name(&d["hub"], text(&src["agent"])), text(&src["scope"]),
+                        &format!("{sampled}/{indexed} 已采样/索引"), text(&src["coverage"]),
+                        if src["partial"] == true || !text(&src["error"]).is_empty() { "部分覆盖或读取异常" } else { "" }]);
+                }
+                ui.weak("未记录的使用不等于从未使用。当前版本、依赖及有效性另行核对。");
             });
-        } else {
+        });
+        if !caps.is_empty() {
             cap_records(
                 ui,
                 d,
@@ -513,6 +539,7 @@ impl Screen {
                 self.route.limit.max(6),
                 &mut self.confirm,
                 send,
+                &mut inspect,
             );
         }
         if (caps.len() > self.route.limit.max(6) || ready.len() > self.route.limit.max(8))
@@ -575,7 +602,7 @@ impl Screen {
             );
         });
         if let Some((agent, id)) = inspect {
-            self.open_session(agent, id, send);
+            self.open_session(&agent, &id, send);
         } else if let Some(page) = open {
             self.open_filtered(page, q, send);
         }
@@ -593,6 +620,20 @@ impl Screen {
         let d = &s.data;
         let mut open = None;
         let mut opened_doc = None;
+        let mut cap_inspect = None;
+        let view = self.tools.results.get("artifacts");
+        section(
+            ui, Glyph::Files, "按会话整理产物",
+            view.map(|v| items(&v["items"]).len()),
+            |ui| {
+                if ui.button("全部文件与比对").clicked() { open = Some((7, q)); }
+            },
+        );
+        if let Some(v) = view {
+            file_drawers(ui, d, v, q, &mut self.route.limit, &mut self.confirm, &mut self.tools.form, send);
+        } else {
+            card(ui, |ui| meta(ui, &["暂无本机盘点结果"]));
+        }
         section(ui, Glyph::History, "本机快照", None, |ui| {
             if ui.button("重新盘点").clicked() {
                 *send = Some(self.refresh(true));
@@ -759,7 +800,7 @@ impl Screen {
             if caps.is_empty() && listed.is_empty() {
                 "技能和插件 · 暂无待核查项"
             } else {
-                "技能和插件"
+                "技能和插件待核查"
             },
             (!caps.is_empty()).then_some(caps.len()),
             |ui| {
@@ -769,14 +810,14 @@ impl Screen {
             },
         );
         if !caps.is_empty() {
-            cap_records(ui, d, &caps, true, limit, &mut self.confirm, send);
+            cap_records(ui, d, &caps, true, limit, &mut self.confirm, send, &mut cap_inspect);
         }
         if !listed.is_empty() {
             listed.sort_by_key(|e| std::cmp::Reverse(e["care"]["listed"].as_u64()));
-            let caption = format!("{} 项反复列出，未见对应的读取或调用", listed.len());
+            let caption = format!("识别诊断 · {} 项仅见加载", listed.len());
             ui.collapsing(caption, |ui| {
                 meta(ui, &["近 30 天至少 3 个会话列出。部分客户端不记录调用，字符数只统计已知说明，每个会话计一次。"]);
-                cap_records(ui, d, &listed, true, limit, &mut self.confirm, send);
+                cap_records(ui, d, &listed, true, limit, &mut self.confirm, send, &mut cap_inspect);
                 if listed.len() > limit && ui.button("查看更多加载记录").clicked() {
                     self.route.limit = limit + 20;
                 }
@@ -790,7 +831,7 @@ impl Screen {
                         show_docs(ui, &hidden_docs, send);
                     }
                     if !hidden_caps.is_empty() {
-                        cap_records(ui, d, &hidden_caps, true, limit, &mut self.confirm, send);
+                        cap_records(ui, d, &hidden_caps, true, limit, &mut self.confirm, send, &mut cap_inspect);
                     }
                 },
             );
@@ -801,23 +842,6 @@ impl Screen {
             && ui.button("更多检查结果").clicked()
         {
             self.route.limit = limit + 20;
-        }
-        let view = self.tools.results.get("artifacts");
-        section(
-            ui,
-            Glyph::Files,
-            "按会话整理产物",
-            view.map(|v| items(&v["items"]).len()),
-            |ui| {
-                if ui.button("全部文件与比对").clicked() {
-                    open = Some((7, q));
-                }
-            },
-        );
-        if let Some(v) = view {
-            file_drawers(ui, d, v, q, &mut self.route.limit, &mut self.confirm, send);
-        } else {
-            card(ui, |ui| meta(ui, &["暂无本机盘点结果"]));
         }
         if let Some(filter) = opened_doc {
             self.open_filtered(4, &filter, send);

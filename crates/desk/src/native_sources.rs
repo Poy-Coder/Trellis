@@ -1,6 +1,6 @@
 //! Reading local records and granting a client MCP access are separate actions.
 use super::*;
-use egui::{vec2, Align, Layout, Rect, UiBuilder};
+use egui::{Align, Layout, Rect, UiBuilder, vec2};
 
 impl Screen {
     pub(super) fn sources(
@@ -92,11 +92,7 @@ impl Screen {
                             rule(ui, r.left_top(), r.right_top());
                         }
                         let span = if setup {
-                            if r.width() > 760. {
-                                310.
-                            } else {
-                                203.
-                            }
+                            if r.width() > 760. { 310. } else { 203. }
                         } else {
                             0.
                         };
@@ -153,10 +149,13 @@ impl Screen {
                                     if ui.button("选择本地目录").clicked() {
                                         match choose_folder() {
                                             Ok(Some(path)) => {
-                                                *send = Some((
-                                                    "client-root",
-                                                    json!({"id":id,"path":path}),
-                                                ))
+                                                self.confirm = Some((
+                                                    format!(
+                                                        "{name} · 仅在本机读取所选实际目录：{}",
+                                                        path.display()
+                                                    ),
+                                                    ("client-root", json!({"id":id,"path":path})),
+                                                ));
                                             }
                                             Err(e) => self.messages.error(e.to_string()),
                                             Ok(None) => (),
@@ -217,6 +216,9 @@ impl Screen {
                         if local {
                             for e in items(&d["errors"]).iter().filter(|e| e["id"] == id) {
                                 ui.colored_label(colors(ui).warn, text(&e["error"]));
+                                if id == "codex" {
+                                    ui.label("目录迁移后请选择真实目录（不支持联接）。");
+                                }
                                 ui.add_space(8.);
                             }
                         }

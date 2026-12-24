@@ -20,6 +20,7 @@ struct Usage {
     visible: u32,
     listed: HashMap<String, u64>,
     sessions: BTreeSet<String>,
+    use_sessions: BTreeSet<String>,
     used: bool,
     recovered: i64,
 }
@@ -243,7 +244,12 @@ fn capabilities(c: &mut Value, now: i64, muted: &HashSet<String>) {
             "read" | "invoke" => (),
             _ => continue,
         }
-        u.used |= matches!(action, "read" | "invoke" | "ok");
+        if matches!(action, "read" | "invoke" | "ok") {
+            u.used = true;
+            if !field(ev, "session").is_empty() {
+                u.use_sessions.insert(field(ev, "session").to_owned());
+            }
+        }
         u.last = u.last.max(at);
     }
     // Show one comparison per set. The most used or protected copy is the
@@ -317,7 +323,8 @@ fn capabilities(c: &mut Value, now: i64, muted: &HashSet<String>) {
         annotations.push(json!({"kind":problem,"key":key,"muted":rule["mute"]==true || muted.contains(&key),
             "listed":u.listed.len(),"listed_chars":u.listed.values().sum::<u64>(),
             "peer":peer,"copies":duplicate.map(|(_,n)|n),"protected":protected,"ok":u.ok,"failed":u.failed,"last":u.last,"visible":u.visible,"sessions":u.sessions.len(),
-            "reusable":can_use && u.last_ok>u.last_problem,"used":can_use && u.used,"ok_sessions":u.sessions}));
+            "reusable":can_use && u.last_ok>u.last_problem,"used":can_use && u.used,"observed":u.used,
+            "use_sessions":u.use_sessions,"ok_sessions":u.sessions}));
     }
     let mut older=history.into_iter().map(|((agent,kind,name),(n,at))|{
         json!({"agent":agent,"kind":kind,"name":name,"count":n,"at":at})
@@ -435,6 +442,8 @@ mod tests {
         capabilities(&mut c, now(), &HashSet::new());
         assert_eq!(c["items"][0]["care"]["kind"], "stale");
         assert_eq!(c["items"][0]["care"]["reusable"], false);
+        assert_eq!(c["items"][0]["care"]["observed"], true);
+        assert_eq!(c["items"][0]["care"]["use_sessions"], json!(["s"]));
     }
     #[test]
     fn scope_and_layer_limit_duplicate_matches_and_mutes_follow_the_exact_revision() {

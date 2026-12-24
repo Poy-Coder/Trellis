@@ -3,6 +3,8 @@
 //! or grants access to a source conversation.
 use super::*;
 use crate::{project_outline as outline, projects::book};
+#[path = "native_project_digest.rs"]
+mod digest;
 type Member<'a> = tasks::Task<'a>;
 fn notes<'a>(d: &'a Value, p: &Value) -> &'a [Value] {
     items(&d["local"]["tracking"]["book"]["books"][text(&p["key"])])
@@ -28,10 +30,17 @@ fn source_task<'a>(d: &'a Value, t: &Member<'_>) -> Option<&'a Value> {
         .iter()
         .find(|s| s["agent"] == t.agent && s["id"] == t.sid)
 }
+fn reading(s: &Value) -> &Value {
+    if s["view_reading"].is_object() {
+        &s["view_reading"]
+    } else {
+        &s["view_outline"]
+    }
+}
 fn lines(s: &Value) -> impl DoubleEndedIterator<Item = &str> {
-    let story = items(&s["view_outline"]["story"]);
+    let story = items(&reading(s)["story"]);
     let records = if story.is_empty() {
-        items(&s["view_outline"]["lines"])
+        items(&reading(s)["lines"])
     } else {
         story
     };
@@ -41,6 +50,42 @@ fn lines(s: &Value) -> impl DoubleEndedIterator<Item = &str> {
 }
 fn primary<'a>(d: &'a Value, p: &'a Value) -> impl Iterator<Item = &'a Value> {
     sessions(d, p).filter(|s| s["view_project"] == p["id"] && s["view_issue"].is_null())
+}
+
+fn holds(s: &Value, title: Option<&str>) -> bool {
+    let view = reading(s);
+    let story = items(&view["story"]);
+    let mut named = false;
+    for (i, record) in story.iter().enumerate().rev() {
+        let line = text(&record["line"]);
+        if !outline::stop(line) || !outline::decision(line) {
+            continue;
+        }
+        if story[i + 1..]
+            .iter()
+            .any(|p| outline::resumed(line, text(&p["line"])))
+        {
+            continue;
+        }
+        if let Some(object) = outline::stopped_object(line) {
+            named = true;
+            if title.is_some_and(|t| t.contains(object)) {
+                return true;
+            }
+        } else if view["hold"] == true {
+            return true;
+        }
+    }
+    !named && view["hold"] == true
+}
+
+fn held(d: &Value, t: &Member<'_>) -> bool {
+    source_task(d, t).is_some_and(|s| holds(s, Some(t.title())))
+}
+impl Screen {
+    pub(in crate::window) fn request_held(s: &Value, title: &str) -> bool {
+        holds(s, Some(title))
+    }
 }
 fn dependency(d: &Value, t: &Member<'_>) -> Option<String> {
     for edge in items(&d["hub"]["task_dependencies"])
@@ -73,11 +118,7 @@ fn phase(d: &Value, t: &Member<'_>) -> usize {
         "shelved" | "abandoned" | "hidden" => 4,
         "done" => 3,
         "blocked" | "review" | "unsure" => 0,
-        _ if dependency(d, t).is_some()
-            || source_task(d, t).is_some_and(|s| s["view_outline"]["hold"] == true) =>
-        {
-            0
-        }
+        _ if dependency(d, t).is_some() || held(d, t) => 0,
         "doing" => 1,
         _ => 2,
     }
@@ -89,9 +130,7 @@ fn reason(d: &Value, t: &Member<'_>) -> String {
         "done" if t.raw["id"].is_string() && t.raw["status"] == "done" => "中枢任务已完成".into(),
         "done" if d["local"]["flags"][t.id.as_ref()] == "done" => "你在本机标记完成".into(),
         "done" => "原端记录为完成，未据此推断验收".into(),
-        _ if source_task(d, t).is_some_and(|s| s["view_outline"]["hold"] == true) => {
-            "原请求有限制，先核对范围，勿直接执行".into()
-        }
+        _ if held(d, t) => "原请求有限制，先核对范围，勿直接执行".into(),
         _ if t.state() == "blocked" => joined(&[
             "先解决阻塞",
             text(&t.raw["blocked_reason"]),
@@ -119,7 +158,7 @@ fn recommend<'a>(d: &'a Value, p: &'a Value, ts: &[Member<'_>]) -> Next<'a> {
         task: None,
     };
     let latest = primary(d, p).max_by_key(|s| stamp(&s["updated_at"]));
-    if let Some(s) = latest.filter(|s| s["view_outline"]["hold"] == true) {
+    if let Some(s) = latest.filter(|s| holds(s, None)) {
         return show(s, "最近的请求包含暂停或范围限制，先回看原话。".into());
     }
     if let Some(s) = primary(d, p).find(|s| follow::needs_reply(s)) {
@@ -127,11 +166,18 @@ fn recommend<'a>(d: &'a Value, p: &'a Value, ts: &[Member<'_>]) -> Next<'a> {
     }
     if let Some(t) = ts
         .iter()
-        .filter(|t| t.rank().is_some())
+        .filter(|t| t.rank().is_some() && !held(d, t))
         .min_by_key(|t| (phase(d, t), t.rank()))
     {
         return Next {
             body: joined(&[&reason(d, t), t.title()]),
+            task: Some(t.id.to_string()),
+            session: None,
+        };
+    }
+    if let Some(t) = ts.iter().find(|t| t.rank().is_some() && held(d, t)) {
+        return Next {
+            body: joined(&["这项工作有暂停要求，先保留现状", t.title()]),
             task: Some(t.id.to_string()),
             session: None,
         };
@@ -160,6 +206,27 @@ fn recommend<'a>(d: &'a Value, p: &'a Value, ts: &[Member<'_>]) -> Next<'a> {
         }
         if let Some(line) = lines(s).rev().find(|v| outline::next(v)) {
             return show(s, format!("待核对的下一步 · {line}"));
+        }
+        if let Some((row, w)) = primary(d, p)
+            .filter(|s| crate::project_history::eligible(s))
+            .flat_map(|s| items(&s["view_work"]).iter().map(move |w| (s, w)))
+            .filter(|(s, w)| {
+                !text(&w["pending"]).is_empty()
+                    && w["later"]["checked"] != true
+                    && !holds(s, Some(text(&w["request"])))
+            })
+            .max_by_key(|(_, w)| w["reported"].as_i64())
+        {
+            if w["later"].is_object() {
+                return show(
+                    row,
+                    joined(&["先对照两次回报，核实交付情况", text(&w["artifact"])]),
+                );
+            }
+            return show(
+                row,
+                joined(&["先核对这一步后来是否已处理", text(&w["pending"])]),
+            );
         }
         return show(s, "先回看最近的工作，核对交付与未决事项。".into());
     }
@@ -251,13 +318,21 @@ fn events<'a>(d: &'a Value, p: &'a Value, ts: &[Member<'_>]) -> Vec<Event<'a>> {
     for s in primary(d, p) {
         let title = lines(s).next_back().unwrap_or("未提取到可展示的用户请求");
         let source = client_name(&d["hub"], text(&s["agent"]));
-        for record in items(&s["view_outline"]["story"]) {
+        digest::work_events(&mut list, d, s);
+        for record in items(&reading(s)["story"]) {
             let line = text(&record["line"]);
             let at = record["at"].as_i64().unwrap_or_default();
-            if at <= 0 || (line == title && at == stamp(&s["updated_at"])) {
+            if at <= 0
+                || (line == title && at == stamp(&s["updated_at"]))
+                || items(&s["view_work"])
+                    .iter()
+                    .any(|w| w["at"] == at && w["request"] == line)
+            {
                 continue;
             }
-            let tag = if outline::stop(line) {
+            let tag = if outline::goal(line) {
+                "用户原话 · 项目目标"
+            } else if outline::stop(line) {
                 "用户提出限制"
             } else if outline::decision(line) {
                 "用户原话 · 待核对的决定"
@@ -274,7 +349,7 @@ fn events<'a>(d: &'a Value, p: &'a Value, ts: &[Member<'_>]) -> Vec<Event<'a>> {
                 source: Source::Session(s),
             });
         }
-        let state = if s["view_outline"]["hold"] == true {
+        let state = if reading(s)["hold"] == true {
             "需核对限制"
         } else if !items(&s["view_user_previous"]).is_empty() {
             "你确认的接续"
@@ -291,13 +366,26 @@ fn events<'a>(d: &'a Value, p: &'a Value, ts: &[Member<'_>]) -> Vec<Event<'a>> {
         } else {
             String::new()
         };
-        list.push(Event {
-            at: stamp(&s["updated_at"]),
-            tag: joined(&[source, "会话更新", state]),
-            title: title.to_string(),
-            detail,
-            source: Source::Session(s),
-        });
+        // A session update may postdate its last user message by hours.
+        // Keep the file evidence, but don't timestamp that request twice.
+        let repeated = items(&s["view_work"]).iter().any(|w| w["request"] == title);
+        if !repeated
+            || !detail.is_empty()
+            || !items(&s["view_previous"]).is_empty()
+            || !items(&s["view_user_previous"]).is_empty()
+        {
+            list.push(Event {
+                at: stamp(&s["updated_at"]),
+                tag: joined(&[source, "会话更新", state]),
+                title: if repeated {
+                    "会话记录更新".to_owned()
+                } else {
+                    title.to_string()
+                },
+                detail,
+                source: Source::Session(s),
+            });
+        }
     }
     for t in ts {
         let mut last = 0;
@@ -612,7 +700,7 @@ impl Screen {
         let mut seen = BTreeSet::new();
         let mut candidates = vec![];
         for s in primary(d, p) {
-            if plan && s["view_outline"]["hold"] == true {
+            if plan && reading(s)["hold"] == true {
                 continue;
             }
             let model = text(&s["view_suggestion"][field]);
@@ -739,6 +827,56 @@ mod tests {
                 {"id":"x","title":"确认尺寸","status":"review","updated_at":"2026-10-02T07:00:00Z"}],
                 "task_events":[{"subject":"t","kind":"mcp.report_progress","at":"2026-10-04T06:00:00Z","detail":"已交付试用版本供核对"}]}
         })
+    }
+    #[test]
+    fn request_only_and_missing_delivery_are_kept_separate() {
+        let mut d = data();
+        d["sessions"][0]["view_reading"] =
+            json!({"story":[{"line":"把月报改成按周汇总。","at":310}]});
+        d["sessions"][0]["view_work"] = json!([{"request":"把月报改成按周汇总。","at":310}]);
+        let p = &d["project_views"][0];
+        assert_eq!(events(&d, p, &[]).iter().filter(|e| e.at == 310).count(), 1);
+        assert_eq!(
+            events(&d, p, &[])
+                .iter()
+                .filter(|e| e.title.contains("按周汇总"))
+                .count(),
+            1
+        );
+        d["sessions"][0]["view_reading"] = json!({"story":[]});
+        let answer = Screen::project_answer(&d, &d["project_views"][0]).unwrap();
+        assert!(answer.contains("最近请求") && answer.contains("按周汇总"));
+        assert!(!answer.contains("已完成"));
+        d["sessions"][0]["view_work"][0]["pending"] = json!("尚未发给财务。");
+        d["sessions"][0]["view_work"][0]["reported"] = json!(450);
+        let answer = Screen::project_answer(&d, &d["project_views"][0]).unwrap();
+        assert!(answer.contains("当时未完成") && answer.contains("先核对这一步"));
+    }
+    #[test]
+    fn a_named_stop_in_one_session_does_not_suspend_unrelated_work() {
+        let mut d = data();
+        d["sessions"][0]["view_reading"] =
+            json!({"hold":true,"story":[{"line":"暂停预算导出。","at":10}]});
+        d["hub"]["tasks"] = json!([
+            {"id":"a","driver_agent":"codex","session_ref":"a","title":"预算导出","status":"doing"},
+            {"id":"b","driver_agent":"codex","session_ref":"a","title":"制作展览海报","status":"todo"}
+        ]);
+        let ts: Vec<_> = tasks::task_rows(&d).collect();
+        assert!(held(&d, &ts[0]) && !held(&d, &ts[1]));
+        assert_eq!(
+            recommend(&d, &d["project_views"][0], &ts).task.as_deref(),
+            Some("b")
+        );
+        assert!(recommend(&d, &d["project_views"][0], &ts[..1])
+            .body
+            .contains("暂停"));
+        d["sessions"][0]["view_reading"] =
+            json!({"hold":false,"story":[{"line":"暂停预算导出。"},{"line":"继续执行展览海报。"}]});
+        assert!(holds(&d["sessions"][0], Some("预算导出")));
+        d["sessions"][0]["view_reading"]["story"][1]["line"] = json!("恢复执行预算导出。");
+        assert!(!holds(&d["sessions"][0], Some("预算导出")));
+        assert!(!outline::stop("不要暂停预算导出。"));
+        assert!(outline::stop("解除暂停，但不要发布。"));
     }
     #[test]
     fn chronology_and_plan_are_scoped_and_do_not_use_display_titles() {

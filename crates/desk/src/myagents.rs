@@ -272,6 +272,31 @@ pub(crate) fn sessions_from_index(index: &str) -> Result<Vec<Session>> {
     parse(index, &Default::default(), "")
 }
 
+/// Live session detail is a changing status message, not an origin. A
+/// channel can contribute a structured delivery receipt, never chat text.
+pub(crate) fn receipt_sources(home: &Path) -> Option<std::collections::HashSet<String>> {
+    let path = home.join("sessions.json");
+    crate::file_cache::read(&path, "myagents-check-sources", (), || {
+        let data = read_index(path.clone()).ok()?;
+        let mut allowed = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
+        for (s, _) in index_rows(&data).ok()?.flatten() {
+            if !seen.insert(s.id.clone()) {
+                allowed.remove(&s.id);
+            } else if s.system_maintenance_kind.is_none()
+                && s.cron_task_id.is_none()
+                && matches!(
+                    s.origin.as_ref().and_then(|o| o.kind.as_deref()),
+                    Some("desktop" | "agent-channel")
+                )
+            {
+                allowed.insert(s.id);
+            }
+        }
+        Some(allowed)
+    })
+}
+
 fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Session>> {
     let rows = index_rows(index)?;
     let empty = rows.len() == 0;

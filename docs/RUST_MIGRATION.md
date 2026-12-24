@@ -61,6 +61,16 @@ cargo test --locked --release -p trellis replay_project_quality -- --ignored --n
 
 仅当需要核查本机 DSH 原始记录时，在上述测试进程中设置 `TRELLIS_REVIEW_DSH=1`。默认回放只读 DSH 投影。两种回放均会输出原先线索不足的会话集合摘要和各来源的正文、读写覆盖计数。
 
+单独核对项目回看时，沿用上面的数据目录，将 `TRELLIS_REVIEW_SESSION` 设为该项目中一个可唯一定位的会话编号末尾至少 8 个字符。以下测试按桌面实际规则补读本机记录，不会改写归属、任务或授权。测试会核对项目与本机助手的结果、刷新后的一致性，只输出计数、耗时和断言结果。
+
+```powershell
+cargo test --locked --release -p trellis replay_open_project -- --ignored --nocapture
+```
+
+可选的 `TRELLIS_REVIEW_PHRASE` 校验补读原话，`TRELLIS_REVIEW_BUILD` 校验网站构建和本机核验副本。指定构建时还可用 `TRELLIS_REVIEW_SCOPE` 核对交付依据里附带的分工原话。`TRELLIS_REVIEW_EXPECT` 核对首页需要同时出现的短语。后两项都用竖线分隔短语。避免在共享脚本、日志或终端历史中写入真实正文和标识。
+
+只设数据目录时，也可运行 `cargo test --locked --release -p trellis replay_recent_project_switches -- --ignored --nocapture`。它按更新时间切换最多八个可补读项目，核对缓存不会混入其他项目、补读不改变项目归属和已有任务。只有用户原话也能回看，有摘要的项目数不能用作交付完成数。
+
 如需同时检查历史复盘、自动运行分组、技能使用和产物清单，可明确指定现有工作台的数据目录运行下列只读测试。它使用本地只读连接，只取 Hub 当前且已过滤的记忆版本，不启动服务、调用模型或向原端派单。输出限于计数和来源类别。
 
 ```powershell

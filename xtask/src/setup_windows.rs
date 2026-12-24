@@ -165,36 +165,21 @@ pub fn run(zip: &[u8]) -> Result<()> {
     } else {
         return Ok(());
     };
-    let upgrading = root.try_exists()?;
-    if upgrading {
-        install::check_install(&root)?;
-        if dialog(
-            &format!(
-                "退出此目录中的工作台和 Hub，备份数据并升级？\n{}\n\n请先保存工作。",
-                root.display()
-            ),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-        ) != IDYES
-        {
-            return Ok(());
-        }
-        request_exit(&root)?;
-        install::change(&root, "--upgrade", zip)?;
-    } else {
-        if option == IDNO
-            && dialog(
-                &format!("安装到 {}？", root.display()),
-                MB_YESNO | MB_ICONQUESTION,
-            ) != IDYES
-        {
-            return Ok(());
-        }
-        fs::create_dir_all(root.parent().context("目录无效")?)?;
-        install(zip, &root)?;
+    if root.try_exists()? {
+        return upgrade(zip, &root, true);
     }
-    let desk = root.join("Trellis.exe");
-    if !upgrading && dialog("创建桌面和开始菜单快捷方式？", MB_YESNO | MB_ICONQUESTION) == IDYES
+    if option == IDNO
+        && dialog(
+            &format!("安装到 {}？", root.display()),
+            MB_YESNO | MB_ICONQUESTION,
+        ) != IDYES
     {
+        return Ok(());
+    }
+    fs::create_dir_all(root.parent().context("目录无效")?)?;
+    install(zip, &root)?;
+    let desk = root.join("Trellis.exe");
+    if dialog("创建桌面和开始菜单快捷方式？", MB_YESNO | MB_ICONQUESTION) == IDYES {
         let _com = shell::Com::enter()?;
         for desktop in [true, false] {
             if let Err(e) =
@@ -204,11 +189,39 @@ pub fn run(zip: &[u8]) -> Result<()> {
             }
         }
     }
-    if remember(&root).is_err() {
+    launch(&root, true)
+}
+
+// A running portable copy must never update the remembered installation
+// or change the default location for a future standalone installation.
+pub fn update(zip: &[u8], root: &Path) -> Result<()> {
+    ensure!(root.is_absolute(), "需要完整的安装路径");
+    upgrade(zip, root, false)
+}
+
+fn upgrade(zip: &[u8], root: &Path, save_location: bool) -> Result<()> {
+    install::check_install(root)?;
+    if dialog(
+        &format!(
+            "退出此目录中的工作台和 Hub，备份数据并升级？\n{}\n\n请先保存工作。",
+            root.display()
+        ),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+    ) != IDYES
+    {
+        return Ok(());
+    }
+    request_exit(root)?;
+    install::change(root, "--upgrade", zip)?;
+    launch(root, save_location)
+}
+
+fn launch(root: &Path, save_location: bool) -> Result<()> {
+    if save_location && remember(root).is_err() {
         error("已安装，未能保存安装目录。")
     }
-    Command::new(desk)
-        .current_dir(&root)
+    Command::new(root.join("Trellis.exe"))
+        .current_dir(root)
         .spawn()
         .context("已安装，请手动启动 Trellis.exe")?;
     Ok(())

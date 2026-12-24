@@ -35,6 +35,8 @@ pub(super) struct Assistant {
     pub scope: Option<scope::Scope>,
     pub pending: String,
     pub preview_until: Option<Instant>,
+    // Refresh only the question which triggered the local history read.
+    reading_project: Option<String>,
 }
 
 impl Assistant {
@@ -68,6 +70,7 @@ impl Assistant {
         result: Option<Route>,
     ) {
         let result_local = result.is_some();
+        self.reading_project = None;
         self.history.truncate(11);
         self.history.push_front(Exchange {
             question: question.to_owned(),
@@ -676,6 +679,9 @@ impl Screen {
                 self.trail.push(origin);
             }
             self.route = route;
+            if self.project_readable() {
+                *send = self.page_read();
+            }
         }
     }
 }

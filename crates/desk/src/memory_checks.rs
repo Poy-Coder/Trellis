@@ -11,7 +11,7 @@ pub fn global_rules() -> Vec<Value> {
     for (agent, root, names) in [
         (
             "codex",
-            client_paths::codex(),
+            crate::codex::codex_home(),
             ["AGENTS.md", "AGENTS.override.md"],
         ),
         (

@@ -64,6 +64,19 @@ def smoke(folder, previous):
         assert (root / "hubd.exe").read_bytes() == b"external"
         check_data(data, original)
     print("PASS native setup, rollback, uninstall, backups, unknown files", flush=True)
+    with tempfile.TemporaryDirectory(prefix="trellis-checkout-") as temp:
+        checkout = Path(temp)
+        cargo = checkout / "crates/desk/Cargo.toml"
+        cargo.parent.mkdir(parents=True)
+        cargo.touch()
+        root = checkout / "Trellis"
+        run(setup, root)
+        data = workspace(checkout)
+        original = (data / "desk.db").read_bytes()
+        run(setup, "--upgrade", root)
+        check_data(data, original)
+        assert not (root / "data").exists()
+        print("PASS checkout upgrade backs up the desktop workspace", flush=True)
     for old in previous:
         old_version = old.name.removeprefix("Trellis-v").removesuffix("-windows-x64.zip")
         verify_archive(old, old_version, "windows-x64")

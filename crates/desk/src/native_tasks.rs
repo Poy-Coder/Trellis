@@ -354,8 +354,12 @@ impl Screen {
         self.route.show_status();
     }
 
-    fn handoff(&mut self, task: &Task<'_>) {
-        let draft = snippet(task.raw);
+    fn handoff(&mut self, task: &Task<'_>, send: &mut Option<Action>) {
+        let d = &self.snapshot.data;
+        let draft = handoff::draft(d, task.raw);
+        if let Some(action) = self.read_task_context(&task.id) {
+            *send = Some(action);
+        }
         self.edit(Form::new(
             "交接前核对公开范围",
             "handoff-copy",
@@ -513,7 +517,7 @@ impl Screen {
                 self.resume_task(task, send);
             }
             if ui.button("交接草稿").clicked() {
-                self.handoff(task);
+                self.handoff(task, send);
             }
             ui.menu_button(if hub { "更新进度" } else { "本地标记" }, |ui| {
                 self.status_choices(ui, task)
@@ -574,7 +578,13 @@ impl Screen {
                             ui.menu_button(text(&a["name"]),|ui|{
                                 for (op,name) in [("read","只读"),("claim","允许认领")]{
                                     if ui.button(name).clicked(){
-                                        self.confirm=Some((format!("{name} · {} · {}",text(&a["name"]),text(&t["title"])),("mcp-access",json!({"action":op,"id":id,"agent":a["id"],"version":access["version"]}))));
+                                        let mut grant=json!({"action":op,"id":id,"agent":a["id"],"version":access["version"]});
+                                        let brief=handoff::supplement(d,t);
+                                        if access["supports_brief"]==true && brief.valid() {
+                                            grant["brief"]=json!(brief);
+                                            grant["include_brief"]=json!(true);
+                                        }
+                                        self.confirm=Some((format!("{name} · {} · {}",text(&a["name"]),text(&t["title"])),("mcp-access",grant)));
                                         ui.close();
                                     }
                                 }

@@ -38,6 +38,8 @@ mod messages;
 mod shell;
 #[path = "native_sources.rs"]
 mod sources;
+#[path = "native_updates.rs"]
+mod updates;
 #[cfg(test)]
 #[path = "native_tests.rs"]
 pub(crate) mod tests;
@@ -122,13 +124,16 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
             }
             let display_name =
                 crate::local::display_name(&app.local.lock().unwrap()).unwrap_or_default();
+            let updates = (!demo).then(|| updates::Updates::new(&app));
             let (send, requests) = mpsc::channel::<Action>();
             let (replies, receive) = mpsc::channel();
             std::thread::Builder::new()
                 .name("native-desk".into())
                 .spawn(move || {
+                    let mut cache = crate::project_history::Cache::default();
                     for (op, p) in requests {
-                        let result = perform(&app, op, p).map_err(|e| format!("{e:#}"));
+                        let result =
+                            perform_cached(&app, op, p, &mut cache).map_err(|e| format!("{e:#}"));
                         if replies.send((op, result)).is_err() {
                             break;
                         }
@@ -151,6 +156,7 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
                 send,
                 receive,
                 screen: Screen {
+                    updates,
                     display_name,
                     ..Default::default()
                 },
@@ -190,6 +196,7 @@ impl Snapshot {
     }
 }
 enum Reply {
+    AutomaticUpdates(bool),
     Appearance(egui::Theme),
     DisplayName(String),
     Data(Value, Value),
@@ -216,7 +223,21 @@ fn normalize_due(p: &mut Value) -> Result<()> {
     p["due"] = json!(parsed.to_string());
     Ok(())
 }
-fn perform(app: &App, op: &str, mut p: Value) -> Result<Reply> {
+#[cfg(test)]
+fn perform(app: &App, op: &str, p: Value) -> Result<Reply> {
+    perform_cached(app, op, p, &mut Default::default())
+}
+fn perform_cached(
+    app: &App,
+    op: &str,
+    mut p: Value,
+    cache: &mut crate::project_history::Cache,
+) -> Result<Reply> {
+    if op == "automatic-updates" {
+        let enabled = p["enabled"].as_bool().context("请选择更新方式")?;
+        crate::local::set_automatic_updates(&app.local.lock().unwrap(), enabled)?;
+        return Ok(Reply::AutomaticUpdates(enabled));
+    }
     if op == "display-name" {
         let name = p["name"].as_str().context("请填写名称")?;
         return Ok(Reply::DisplayName(crate::local::set_display_name(
@@ -282,6 +303,18 @@ fn perform(app: &App, op: &str, mut p: Value) -> Result<Reply> {
     if op == "state" && p["project_preview"].is_object() {
         p["rescan"] = json!(true);
     }
+    let opened = if op == "state" {
+        p.as_object_mut().and_then(|o| o.remove("read_project"))
+    } else {
+        None
+    };
+    let read_task = if op == "state" {
+        p.as_object_mut().and_then(|o| o.remove("read_task"))
+    } else {
+        None
+    };
+    let passive = op == "state"
+        && p.as_object_mut().and_then(|o| o.remove("keep_reading")) == Some(json!(true));
     let result = match app.command(op, p.clone()) {
         Ok(v) => v,
         Err(err) if dispatch => {
@@ -322,6 +355,13 @@ fn perform(app: &App, op: &str, mut p: Value) -> Result<Reply> {
                         return Err(e);
                     }
                     snapshot.data["view_model"] = json!({"offline":true});
+                }
+                if let Some(key) = opened.as_ref().and_then(Value::as_str) {
+                    cache.project(&mut snapshot.data, key, !passive);
+                } else if let Some(id) = read_task.as_ref().and_then(Value::as_str) {
+                    cache.task(&mut snapshot.data, id, !passive);
+                } else {
+                    *cache = Default::default();
                 }
             }
             Reply::Snapshot(Arc::new(snapshot))
@@ -521,6 +561,11 @@ impl eframe::App for Desk {
             self.busy = false;
             self.refresh = Instant::now() + Duration::from_secs(20);
             match result {
+                Ok(Reply::AutomaticUpdates(enabled)) => {
+                    if let Some(updates) = &mut self.screen.updates {
+                        updates.automatic = enabled;
+                    }
+                }
                 Ok(Reply::DisplayName(name)) => {
                     self.screen.display_name = name;
                     self.screen.messages.success("显示名称已更新");
@@ -532,6 +577,14 @@ impl eframe::App for Desk {
                 }
                 Ok(Reply::Data(p, v)) => {
                     self.screen.display(op, p, v);
+                    if op == "mcp-access" {
+                        if let Some(read) = self
+                            .screen
+                            .read_task_context(&self.screen.tools.current_task)
+                        {
+                            self.request(read);
+                        }
+                    }
                     if matches!(
                         op,
                         "manager-profile-save" | "manager-profile-remove" | "manager-trust"
@@ -544,6 +597,7 @@ impl eframe::App for Desk {
                 Ok(Reply::Snapshot(snapshot)) => {
                     self.screen.snapshot = snapshot;
                     self.screen.check_project_focus();
+                    self.screen.project_answer_ready();
                     self.screen.refreshed = chrono::Local::now().format("%H:%M:%S").to_string();
                     self.screen.messages.sync("");
                     if self.screen.route.page == 13 {
@@ -571,7 +625,7 @@ impl eframe::App for Desk {
                         self.screen.tools.current_task.clear();
                         self.screen.tools.results.remove(op);
                     }
-                    if op == "artifact-keep" {
+                    if matches!(op, "artifact-keep" | "artifact-save-proof" | "artifact-confirm-location") {
                         self.screen.tools.results.remove("artifacts");
                         self.screen.tools.files.clear();
                     }
@@ -586,7 +640,7 @@ impl eframe::App for Desk {
                         self.screen.agent_name.clear();
                         self.screen.route.query.clear();
                     }
-                    if op == "artifact-keep" && matches!(self.screen.route.page, 7 | CLEAN) {
+                    if matches!(op, "artifact-keep" | "artifact-save-proof" | "artifact-confirm-location") && matches!(self.screen.route.page, 7 | CLEAN) {
                         self.request(self.screen.page_read().unwrap());
                     } else {
                         self.request(("state", json!({})));
@@ -601,8 +655,19 @@ impl eframe::App for Desk {
             self.refresh = Instant::now();
         }
         self.suspended = suspended;
+        if !suspended {
+            if let Some(updates) = &mut self.screen.updates {
+                updates.tick(&mut self.screen.messages);
+            }
+        }
         if !suspended && !self.busy && Instant::now() >= self.refresh {
-            self.request(self.screen.refresh(false))
+            let mut poll = self.screen.refresh(false);
+            if poll.0 == "state"
+                && (poll.1["read_project"].is_string() || poll.1["read_task"].is_string())
+            {
+                poll.1["keep_reading"] = json!(true);
+            }
+            self.request(poll)
         }
         ctx.request_repaint_after(Duration::from_millis(650));
     }
@@ -804,6 +869,7 @@ struct Route {
 }
 #[derive(Default)]
 struct Screen {
+    updates: Option<updates::Updates>,
     trail: Vec<Route>,
     route: Route,
     deferred_read: Option<usize>,
@@ -933,6 +999,7 @@ impl Screen {
     }
     fn page_read(&self) -> Option<Action> {
         match self.route.page {
+            6 if self.project_readable() => Some(self.refresh(false)),
             8 | LEARN => Some(self.refresh(false)),
             7 | CLEAN => Some(("inventory", json!({"compare":self.route.page==CLEAN}))),
             11 if self.snapshot.data["hub"]["server"]["demo"] == false => {
@@ -955,6 +1022,13 @@ impl Screen {
             } else {
                 ("work-methods", json!({"action":"view"}))
             }
+        } else if let Some(id) = self.active_handoff() {
+            ("state", json!({"rescan":rescan,"read_task":id}))
+        } else if self.project_readable() {
+            (
+                "state",
+                json!({"rescan":rescan,"read_project":self.route.project_focus}),
+            )
         } else {
             ("state", json!({"rescan":rescan}))
         }
@@ -1080,12 +1154,15 @@ impl Screen {
             }
             return None;
         }
-        if let Some((caption, a)) = self.confirm.clone() {
+        if let Some(updates) = self.updates.as_mut().filter(|u| u.open) {
+            updates.draw(ui.ctx(), busy, &mut send);
+        } else if let Some((caption, mut a)) = self.confirm.clone() {
             send = None;
             let mut close = false;
             let response = modal(ui.ctx(), "confirm").show(ui.ctx(), |ui| {
                 let sharing = a.0 == "work-methods" && a.1["action"] == "share";
-                ui.set_width(if sharing { 530. } else { 388. });
+                let details = a.0 == "mcp-access" && a.1["brief"].is_object();
+                ui.set_width(if sharing || details { 530. } else { 388. });
                 let (title, symbol, accept) = match a.0 {
                     "resolve" if a.1["accepted"] == false => ("不采纳建议", Glyph::Tray, "不采纳"),
                     "resolve" => ("采纳建议", Glyph::Tray, "确认采纳"),
@@ -1103,6 +1180,42 @@ impl Screen {
                     .max_height(ui.ctx().content_rect().height() * 0.53)
                     .show(ui, |ui| {
                         ui.label(caption);
+                        if details {
+                            let current = work::tasks::task_rows(d)
+                                .find(|t| t.id == text(&a.1["id"]) && t.state() != "hidden")
+                                .map(|t| work::handoff::supplement(d, t.raw));
+                            let mut share = a.1["include_brief"] == true;
+                            if ui
+                                .checkbox(&mut share, "随本次授权附上以下接续说明")
+                                .changed()
+                            {
+                                a.1["include_brief"] = json!(share);
+                                if let Some((_, pending)) = &mut self.confirm {
+                                    pending.1["include_brief"] = json!(share);
+                                }
+                            }
+                            if let Ok(brief) = serde_json::from_value::<
+                                trellis_local::continuation::Brief,
+                            >(a.1["brief"].clone())
+                            {
+                                ui.label(brief.preview());
+                                if share && current.as_ref() != Some(&brief) {
+                                    ui.colored_label(
+                                        colors(ui).warn,
+                                        "来源已变化，请重新核对，或取消附带说明。",
+                                    );
+                                    ready = false;
+                                }
+                            } else {
+                                ready = false;
+                            }
+                            if let Some(fields) = a.1.as_object_mut() {
+                                fields.remove("include_brief");
+                                if !share {
+                                    fields.remove("brief");
+                                }
+                            }
+                        }
                         if sharing {
                             ready = self.share_review(ui, &a.1, h, busy, &mut send);
                         }

@@ -1,9 +1,9 @@
 //! A choice made in the desktop belongs to this workspace only. Never read
 //! shell startup files, change the environment or follow client symlinks.
-use crate::{doubao, App};
-use anyhow::{bail, ensure, Context, Result};
+use crate::{App, doubao};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::Connection;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -12,10 +12,11 @@ use std::{
 use trellis_local::{client_paths, storage};
 
 static SELECTED: RwLock<BTreeMap<String, PathBuf>> = RwLock::new(BTreeMap::new());
+static CODEX_PRIOR: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
 
 fn load(c: &Connection) -> Result<BTreeMap<String, PathBuf>> {
     let mut q = c.prepare(
-        "SELECT client,root FROM client_roots_v1 WHERE client IN ('claude-code','doubao')",
+        "SELECT client,root FROM client_roots_v1 WHERE client IN ('claude-code','doubao','codex')",
     )?;
     let rows = q.query_map([], |r| {
         Ok((
@@ -26,13 +27,63 @@ fn load(c: &Connection) -> Result<BTreeMap<String, PathBuf>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 pub fn restore(c: &Connection) -> Result<()> {
-    *SELECTED.write().unwrap() = load(c)?;
+    let selected = load(c)?;
+    let mut q =
+        c.prepare("SELECT root FROM codex_root_history_v1 ORDER BY selected_at DESC,root LIMIT 8")?;
+    let prior = q
+        .query_map([], |r| r.get::<_, String>(0))?
+        .map(|v| v.map(PathBuf::from))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    *SELECTED.write().unwrap() = selected;
+    *CODEX_PRIOR.write().unwrap() = prior;
     Ok(())
 }
 
 pub fn selected(id: &str) -> Option<PathBuf> {
     SELECTED.read().unwrap().get(id).cloned()
 }
+pub fn codex_home() -> Result<PathBuf> {
+    selected("codex").map_or_else(client_paths::codex, Ok)
+}
+
+// Old roots are lexical prefixes ONLY. Never open or canonicalize them.
+// A user-selected new root is required before accepting any mapped reference.
+pub fn codex_prior(root: &Path) -> Vec<PathBuf> {
+    if selected("codex").is_none_or(|home| home.join("sessions") != root) {
+        return Vec::new();
+    }
+    let mut prior = CODEX_PRIOR.read().unwrap().clone();
+    if let Ok(default) = client_paths::codex_default() {
+        prior.push(default);
+    }
+    prior.into_iter().map(|p| p.join("sessions")).collect()
+}
+
+fn codex_marker(path: &Path) -> Result<bool> {
+    if !storage::directory(path)? || !storage::directory(&path.join("sessions"))? {
+        return Ok(false);
+    }
+    if storage::regular(&path.join("session_index.jsonl"), false)? {
+        return Ok(true);
+    }
+    // Only a shallow, bounded inspection of index names. No account data.
+    for entry in std::fs::read_dir(path)?.take(256) {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(version) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("state_"))
+            .and_then(|n| n.strip_suffix(".sqlite"))
+        else {
+            continue;
+        };
+        if version.parse::<u32>().is_ok() && storage::regular(&entry.path(), false)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 const DESKTOP_INDEX: &str = "claude-code-sessions";
 pub struct ClaudeRoots {
     pub projects_home: Option<PathBuf>,
@@ -84,6 +135,24 @@ pub fn claude_config(path: &Path) -> Result<PathBuf> {
 fn checked(id: &str, path: &Path) -> Result<PathBuf> {
     ensure!(storage::directory(path)?, "目录不可用，请选择本机实际目录");
     let root = match id {
+        "codex" => {
+            ensure!(
+                codex_marker(path)?,
+                "请选择含 sessions 与 Codex 会话索引的实际目录"
+            );
+            // Normalize lexically; never follow a directory link.
+            let normalized: PathBuf = path.components().collect();
+            #[cfg(windows)]
+            let normalized = PathBuf::from(
+                normalized
+                    .to_str()
+                    .context("路径无法保存")?
+                    .strip_prefix(r"\\?\")
+                    .unwrap_or(normalized.to_str().unwrap()),
+            );
+            ensure!(storage::directory(&normalized)?, "目录不可用");
+            normalized
+        }
         "claude-code" => {
             let index = if path.ends_with(DESKTOP_INDEX) {
                 path.to_owned()
@@ -132,7 +201,7 @@ pub fn status(sessions: &[crate::Session], demo: bool) -> Value {
     if demo {
         return result;
     }
-    for id in ["claude-code", "doubao"] {
+    for id in ["claude-code", "doubao", "codex"] {
         let chosen = selected(id);
         let mut entry = json!({"custom":chosen.is_some()});
         if let Some(root) = chosen {
@@ -145,6 +214,7 @@ pub fn status(sessions: &[crate::Session], demo: bool) -> Value {
                         .is_some_and(|p| crate::cli::directory(&p.join("projects")))
                         || r.index.is_some_and(|p| crate::cli::directory(&p))
                 }),
+                "codex" => codex_home().is_ok_and(|p| codex_marker(&p).unwrap_or(false)),
                 _ => !doubao::roots().is_empty(),
             };
             entry["missing"] = json!(!found);
@@ -155,7 +225,7 @@ pub fn status(sessions: &[crate::Session], demo: bool) -> Value {
 }
 pub fn update(app: &App, id: &str, p: &Value) -> Result<Value> {
     ensure!(
-        !app.demo && matches!(id, "claude-code" | "doubao"),
+        !app.demo && matches!(id, "claude-code" | "doubao" | "codex"),
         "请在本机工作区设置来源"
     );
     let path = if p["reset"] == true {
@@ -166,15 +236,26 @@ pub fn update(app: &App, id: &str, p: &Value) -> Result<Value> {
         Some(checked(id, &path)?)
     };
     {
-        let c = app.local.lock().unwrap();
+        let mut c = app.local.lock().unwrap();
+        let tx = c.transaction()?;
+        if id == "codex" && path.is_some() {
+            if let Some(old) = selected("codex").filter(|old| Some(old) != path.as_ref()) {
+                tx.execute("INSERT OR REPLACE INTO codex_root_history_v1(root,selected_at) VALUES(?1,unixepoch())", [old.to_str().context("路径无法保存")?])?;
+                tx.execute("DELETE FROM codex_root_history_v1 WHERE root NOT IN (SELECT root FROM codex_root_history_v1 ORDER BY selected_at DESC,root LIMIT 8)", [])?;
+            }
+        }
         if let Some(root) = path {
-            c.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO client_roots_v1(client,root) VALUES(?1,?2)",
                 [id, root.to_str().context("路径无法保存")?],
             )?;
         } else {
-            c.execute("DELETE FROM client_roots_v1 WHERE client=?1", [id])?;
+            tx.execute("DELETE FROM client_roots_v1 WHERE client=?1", [id])?;
+            if id == "codex" {
+                tx.execute("DELETE FROM codex_root_history_v1", [])?;
+            }
         }
+        tx.commit()?;
         restore(&c)?;
     }
     app.reset_scan();
@@ -187,6 +268,159 @@ mod tests {
     use std::{fs, process::Command};
 
     const ID: &str = "ee751f10-adbf-4afd-ada3-5ab3b57994d4";
+    #[tokio::test]
+    async fn codex_explicit_migration_preserves_index_and_hub_path() -> Result<()> {
+        let Some(base) = std::env::var_os("TRELLIS_TEST_CODEX_MOVE").map(PathBuf::from) else {
+            let base =
+                std::env::temp_dir().join(format!("trellis-codex-move-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&base)?;
+            let result = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "client_dirs::tests::codex_explicit_migration_preserves_index_and_hub_path",
+                    "--nocapture",
+                ])
+                .env("TRELLIS_TEST_CODEX_MOVE", &base)
+                .env("HOME", &base)
+                .env("USERPROFILE", &base)
+                .env_remove("CODEX_HOME")
+                .status()?;
+            ensure!(result.success(), "Codex 迁移测试失败");
+            return Ok(());
+        };
+        let old = base.join("old-codex");
+        let new = base.join("new-codex");
+        let db_dir = base.join("desk");
+        fs::create_dir_all(&db_dir)?;
+        let tail = format!("2026/12/24/rollout-{ID}.jsonl");
+        let prior_file = old.join("sessions").join(&tail);
+        let current = new.join("sessions").join(&tail);
+        for home in [&old, &new] {
+            let file = home.join("sessions").join(&tail);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, b"synthetic fixture\n")?;
+            fs::write(home.join("session_index.jsonl"), br#"{"id":"synthetic"}"#)?;
+        }
+        let app = App {
+            runtime: tokio::runtime::Handle::current(),
+            port: 0,
+            dir: db_dir.clone(),
+            demo: false,
+            local: std::sync::Mutex::new(crate::local::open(&db_dir, false)?),
+            cache: Default::default(),
+            turns: Default::default(),
+            review: Default::default(),
+            capabilities: Default::default(),
+            prompts: Default::default(),
+            dsh_audit: Default::default(),
+        };
+        update(&app, "codex", &json!({"path":old}))?;
+        update(&app, "codex", &json!({"path":new}))?;
+        // Model a true move: the index retains the old path but the original file no longer exists.
+        fs::rename(&prior_file, old.join("retired-synthetic.jsonl"))?;
+        assert!(!prior_file.exists());
+        restore(&crate::local::open(&db_dir, false)?)?;
+        assert_eq!(codex_home()?, new);
+        assert_eq!(
+            client_paths::configured_history_root(&db_dir, "codex")?,
+            Some(new.clone())
+        );
+        assert_eq!(
+            crate::codex::rollout_path(&new.join("sessions"), prior_file.to_str().unwrap(), ID),
+            Some(current.clone())
+        );
+        assert_eq!(
+            crate::codex::rollout_tail(
+                &new.join("sessions"),
+                prior_file.to_str().unwrap(),
+                ID,
+                128
+            )
+            .unwrap(),
+            b"synthetic fixture\n"
+        );
+        // Only the new file contains the real synthetic user request. Index still points to old root.
+        let event = json!({"type":"event_msg","timestamp":chrono::Utc::now(),"payload":{"type":"user_message","message":"整理合成会议纪要"}});
+        fs::write(&current, format!("{event}\n"))?;
+        {
+            let index = Connection::open(new.join("state_1.sqlite"))?;
+            index.execute_batch("CREATE TABLE threads(id TEXT,title TEXT,cwd TEXT,updated_at INTEGER,rollout_path TEXT,archived INTEGER)")?;
+            index.execute(
+                "INSERT INTO threads VALUES (?1,'合成会话','',?2,?3,0)",
+                rusqlite::params![
+                    ID,
+                    chrono::Utc::now().timestamp(),
+                    prior_file.to_str().unwrap()
+                ],
+            )?;
+        }
+        let sessions = crate::codex::scan()?;
+        assert_eq!(sessions.len(), 1);
+        let tasks = crate::codex::tasks(
+            &sessions,
+            &mut crate::codex::WorkSignals::new(),
+            &mut crate::extract::Scopes::new(),
+        );
+        assert!(tasks.iter().any(|t| t.title.contains("整理合成会议纪要")));
+
+        let foreign = base.join("foreign/sessions").join(&tail);
+        fs::create_dir_all(foreign.parent().unwrap())?;
+        fs::write(&foreign, b"unrelated same filename")?;
+        assert!(
+            crate::codex::rollout_path(&new.join("sessions"), foreign.to_str().unwrap(), ID)
+                .is_none()
+        );
+        assert!(
+            crate::codex::rollout_path(
+                &new.join("sessions"),
+                prior_file.to_str().unwrap(),
+                "wrong-id"
+            )
+            .is_none()
+        );
+        assert!(checked("codex", &base).is_err());
+        #[cfg(unix)]
+        {
+            let linked = base.join("linked-codex");
+            std::os::unix::fs::symlink(&new, &linked)?;
+            assert!(checked("codex", &linked).is_err());
+        }
+        #[cfg(windows)]
+        {
+            // No privileges needed for directory junction; only create it in our synthetic root.
+            let linked = base.join("linked-codex");
+            let status = Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&linked)
+                .arg(&new)
+                .status()?;
+            ensure!(status.success(), "未能创建合成联接");
+            assert!(checked("codex", &linked).is_err());
+            let nested = new.join("sessions").join("2027");
+            let out = new.join("sessions").join("2026");
+            let status = Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&nested)
+                .arg(&out)
+                .status()?;
+            ensure!(status.success(), "未能创建合成内部联接");
+            let link_path = old
+                .join("sessions/2027/12/24")
+                .join(format!("rollout-{ID}.jsonl"));
+            assert!(
+                crate::codex::rollout_path(&new.join("sessions"), link_path.to_str().unwrap(), ID)
+                    .is_none()
+            );
+        }
+        update(&app, "codex", &json!({"reset":true}))?;
+        assert!(selected("codex").is_none());
+        assert!(client_paths::configured_history_root(&db_dir, "codex")?.is_none());
+        assert!(
+            crate::codex::rollout_path(&new.join("sessions"), prior_file.to_str().unwrap(), ID)
+                .is_none()
+        );
+        Ok(())
+    }
     fn populated(home: &Path) -> Result<()> {
         let project = home.join(".claude/projects/-Users-example-中文 项目");
         fs::create_dir_all(&project)?;
@@ -301,11 +535,13 @@ mod tests {
             missing["client_roots"]["folders"]["claude-code"]["missing"],
             true
         );
-        assert!(missing["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["id"] == "ref-only"));
+        assert!(
+            missing["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == "ref-only")
+        );
         assert!(missing["client_roots"]["counts"]["claude-code"].is_null());
         app.command(
             "client-root",
@@ -322,9 +558,10 @@ mod tests {
         assert!(custom["client_roots"]["folders"]["claude-code"]["missing"].is_null());
         assert_eq!(crate::claude::scan()?.0.len(), 1);
         assert_eq!(crate::doubao::scan()?.0.len(), 1);
-        assert!(app
-            .command("client-root", json!({"id":"doubao","path":projects}))
-            .is_err());
+        assert!(
+            app.command("client-root", json!({"id":"doubao","path":projects}))
+                .is_err()
+        );
         assert_eq!(selected("doubao").as_ref(), Some(&support));
         let workspace = support.join("Default/.doubaowork/agent_mode/workspace");
         for path in [&workspace, &workspace.join(".sessions")] {
@@ -413,11 +650,13 @@ mod tests {
                 .collect();
             assert_eq!(own.len(), 1);
         }
-        assert!(!data["extracted"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["agent"] == "claude-code" && t["session"] == ID));
+        assert!(
+            !data["extracted"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["agent"] == "claude-code" && t["session"] == ID)
+        );
         // No entrypoint on an older SDK mirror. Require matching workspace,
         // not merely the title or UUID, before attributing the copy.
         fs::write(&original, &bytes)?;

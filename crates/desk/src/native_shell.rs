@@ -134,7 +134,8 @@ impl Screen {
             });
     }
     pub(super) fn modal_free(&self) -> bool {
-        self.prompt.is_none()
+        !self.updates.as_ref().is_some_and(|u| u.open)
+            && self.prompt.is_none()
             && self.confirm.is_none()
             && self.tools.form.is_none()
             && self.tools.history.is_none()
@@ -269,6 +270,10 @@ impl Screen {
             ui.painter().rect_filled(more, 9, c.tint);
         }
         let res = arrow(ui, more, "more-views", "设置与记录", Glyph::Settings);
+        if self.updates.as_ref().is_some_and(|u| u.available()) {
+            ui.painter()
+                .circle_filled(more.right_top() + vec2(-5., 5.), 4., c.accent);
+        }
         self.settings_menu(ui, &res, send);
         let sep = brand + vec2(end + if compact { 7. } else { 18. }, 0.);
         rule(ui, sep - vec2(0., 10.), sep + vec2(0., 10.));
@@ -479,6 +484,21 @@ impl Screen {
                 );
                 if click.clicked() {
                     self.visit(id, send);
+                    ui.close();
+                }
+            }
+            if let Some(updates) = &mut self.updates {
+                ui.separator();
+                let label = if updates.available() {
+                    "Trellis 有新版本"
+                } else {
+                    "Trellis 更新"
+                };
+                if ui
+                    .add_sized([ui.available_width(), 34.], egui::Button::new(label))
+                    .clicked()
+                {
+                    updates.open = true;
                     ui.close();
                 }
             }

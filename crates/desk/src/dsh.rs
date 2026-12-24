@@ -88,6 +88,22 @@ fn read<R: DeserializeOwned>(path: &Path) -> Option<Record<R>> {
     )
 }
 
+// Called only after the raw log was resolved to a unique native directory.
+// Bind the projection to this particular set of completed turns.
+pub(crate) fn previews(id: &str, workspace: &str, updated: &str) -> Option<Vec<(u64, String)>> {
+    let dir = index_dir().ok()?;
+    if !trellis_local::storage::directory(&dir).ok()? {
+        return None;
+    }
+    let record = read::<Rows>(&dir.join(format!("{id}.json")))?;
+    let session = record.session(id, Utc::now().timestamp_millis())?;
+    if session.hints.child || session.workspace != workspace || session.updated_at != updated {
+        return None;
+    }
+    let last = record.rows.last_turn()?;
+    record.rows.turn_outline.val?.clipped(last.number)
+}
+
 fn visit<T>(
     dir: &Path,
     mut load: impl FnMut(&Path, &str) -> Option<T>,

@@ -23,6 +23,23 @@ use windows::{
     },
 };
 
+/// The desktop and the installer must agree on the directory containing data/.
+/// A packaged copy inside a checkout still keeps the original workspace.
+pub fn workspace_root(programs: &Path) -> &Path {
+    if programs
+        .file_name()
+        .is_some_and(|s| s.eq_ignore_ascii_case("Trellis"))
+    {
+        if let Some(parent) = programs
+            .parent()
+            .filter(|p| p.join("crates/desk/Cargo.toml").is_file())
+        {
+            return parent;
+        }
+    }
+    programs
+}
+
 pub struct Com;
 impl Com {
     pub fn enter() -> Result<Self> {

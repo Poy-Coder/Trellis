@@ -275,6 +275,7 @@ impl Screen {
         rows.sort_by_cached_key(|t| {
             (
                 t.state() != "blocked",
+                matches!(t.state(), "done" | "shelved" | "abandoned"),
                 std::cmp::Reverse(if self.route.board.status == "quiet" {
                     t.idle
                 } else {
@@ -413,12 +414,16 @@ impl Screen {
         } else {
             c.muted
         };
-        let sub = (!note.is_empty() && note != project)
-            .then(|| paragraph(ui, w, note, regular(13.), hint));
+        let sub = !note.is_empty() && note != project;
+        // Preserve the complete title/note in details, but keep the lanes
+        // scannable even when a source supplied a long paragraph.
+        let heading = if heading.size().y > 43. {
+            paragraph(ui, w, &format!("{}…", t.title().chars().take(32).collect::<String>()), weight(15.5), c.ink)
+        } else { heading };
         let progress = matches!(t.progress(), Some(1..=99));
         let height = 47.
             + heading.size().y
-            + sub.as_ref().map_or(0., |g| g.size().y + 8.)
+            + if sub { 23. } else { 0. }
             + if progress { 29. } else { 0. }
             + 58.;
         let r = ui.allocate_space(vec2(width, height.ceil())).1;
@@ -524,11 +529,9 @@ impl Screen {
         let title_h = heading.size().y;
         p.galley(pos2(x, y), heading, c.ink);
         y += title_h;
-        if let Some(sub) = sub {
-            y += 8.;
-            let h = sub.size().y;
-            p.galley(pos2(x, y), sub, hint);
-            y += h;
+        if sub {
+            line(ui, pos2(x, y + 11.), w, note, regular(13.), hint);
+            y += 23.;
         }
         if progress {
             meter(ui, Rect::from_min_size(pos2(x, y + 12.), vec2(w, 14.)), t);
@@ -549,7 +552,7 @@ impl Screen {
                 if linked {
                     self.open_session(t.agent, t.sid, send);
                 } else {
-                    self.handoff(t);
+                    self.handoff(t, send);
                 }
             }
         }
@@ -581,6 +584,8 @@ impl Screen {
         );
         if detail.clicked() {
             self.open_task(id, send);
+        } else if detail.hovered() {
+            detail.on_hover_text(joined(&[t.title(), note]));
         }
     }
     pub(super) fn task_row(
@@ -590,7 +595,7 @@ impl Screen {
         t: &Task<'_>,
         send: &mut Option<Action>,
     ) {
-        let r = ui.allocate_space(vec2(ui.available_width(), 74.)).1;
+        let r = ui.allocate_space(vec2(ui.available_width(), 64.)).1;
         if !ui.is_rect_visible(r) {
             return;
         }
@@ -700,6 +705,8 @@ impl Screen {
         }
         if res.clicked() {
             self.open_task(&t.id, send);
+        } else if res.hovered() {
+            res.on_hover_text(joined(&[t.title(), t.note()]));
         }
     }
     fn task_detail(&mut self, ui: &mut Ui, d: &Value, t: &Task<'_>, send: &mut Option<Action>) {

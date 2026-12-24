@@ -3,6 +3,7 @@ pub mod association;
 pub mod bridge;
 pub mod client_paths;
 pub mod clients;
+pub mod continuation;
 pub mod documents;
 pub mod evidence;
 pub mod experience;

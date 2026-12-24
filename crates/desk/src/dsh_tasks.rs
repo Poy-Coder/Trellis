@@ -66,6 +66,23 @@ struct Preview {
     receipt: Option<String>,
 }
 
+impl Outline {
+    pub(super) fn clipped(self, last: u64) -> Option<Vec<(u64, String)>> {
+        if self.turns.len() as u64 != last || last > 4096 {
+            return None;
+        }
+        let mut result = Vec::new();
+        for (i, turn) in self.turns.into_iter().enumerate() {
+            if turn.turn != Some(i as u64 + 1) {
+                return None;
+            }
+            let text = turn.prompt.unwrap_or_default();
+            result.push((turn.seq, text.trim_end_matches('…').to_owned()));
+        }
+        Some(result)
+    }
+}
+
 fn receipt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     let value = Value::deserialize(d)?;
     let Some(reply) = value.as_str().filter(|s| s.len() <= 1024) else {
@@ -191,9 +208,11 @@ pub(super) fn read_board(
                 .iter()
                 .filter_map(|turn| turn.prompt.as_deref())
             {
-                if text.encode_utf16().count() < 50 {
+                if text.encode_utf16().count() < 50 && !text.ends_with('…') {
                     session.hints.scope.observe(text);
                     session.hints.outline.see(text);
+                } else {
+                    session.hints.outline.clipped = true;
                 }
             }
         }

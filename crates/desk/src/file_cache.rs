@@ -87,6 +87,30 @@ pub(crate) fn fingerprint(value: impl Hash) -> u64 {
     h.finish()
 }
 
+/// Reuse a parsed snapshot only if the same regular source is unchanged.
+pub(crate) fn cached<T: Clone + Send + 'static>(
+    path: &Path,
+    kind: &'static str,
+    context: impl Hash,
+) -> Option<T> {
+    let before = stamp(path)?;
+    let signature = (before, fingerprint(context));
+    let mut db = records();
+    db.tick = db.tick.wrapping_add(1);
+    let tick = db.tick;
+    let old = db.entries.get_mut(&Key(kind, path.to_path_buf()))?;
+    if old.signature != signature || old.expires.is_some_and(|e| e <= Instant::now()) {
+        return None;
+    }
+    let value = old.value.downcast_ref::<T>()?.clone();
+    old.last = tick;
+    Some(value)
+}
+
+pub(crate) fn discard(path: &Path, kind: &'static str) {
+    records().evict(&Key(kind, path.to_path_buf()));
+}
+
 pub(crate) fn read<T: Clone + Send + Serialize + 'static>(
     path: &Path,
     kind: &'static str,

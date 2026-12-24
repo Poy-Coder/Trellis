@@ -290,6 +290,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         capability_orders::init(&conn)?;
         storage::migrate(&conn, steps)?;
+        access::init_briefs(&conn)?;
         capability_orders::maintain(&conn)?;
         ensure_agents(&conn)?;
         activity::init(&conn)?;
@@ -1680,6 +1681,13 @@ impl Store {
         let conn = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         access::require(&conn, agent, task_id, Need::Claim)?;
         let current = load_task_conn(&conn, task_id)?;
+        // Claim consumes the grant. Carry only its exact, approved brief
+        // across that transition, in this same transaction.
+        let approved = if current.driver_agent.is_none() {
+            access::approved(&conn, task_id, &agent.id)?
+        } else {
+            None
+        };
         if conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM task_dependencies edge
             JOIN tasks d ON d.id=edge.depends_on_task_id
@@ -1726,6 +1734,9 @@ impl Store {
                 task_id
             ],
         )?;
+        if let Some((at, brief)) = approved {
+            access::attach(&conn, task_id, &agent.id, &at, &brief)?;
+        }
         append_event(
             &conn,
             &agent.id,
@@ -2870,6 +2881,100 @@ mod tests {
             assert_eq!(db.agent_state(&server, a)?.tasks.len(), 1);
             assert!(db.agent_state(&server, b)?.tasks.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn approved_brief_follows_only_the_authorized_task_and_claim() -> Result<()> {
+        let ctx = crate::AppCtx {
+            store: std::sync::Arc::new(Store::open(Path::new(":memory:"), false)?),
+            server: test_server(),
+        };
+        let db = &ctx.store;
+        let agents = query_agents(&db.lock())?;
+        let a = agents.iter().find(|a| a.id == "codex").unwrap();
+        let b = agents.iter().find(|a| a.id == "dsh").unwrap();
+        let create = |title: &str| {
+            db.create_task(&CreateTaskRequest {
+                title: title.into(),
+                ..Default::default()
+            })
+        };
+        let task = create("核对第三季对账表")?;
+        let other = create("另一个项目的对账表")?;
+        let issue = |agent: &Agent, action: &str, brief: Value| -> Result<Value> {
+            let old = db.task_access(&task.id, &json!({"action":"query"}))?;
+            let mut p = json!({"action":action,"agent":agent.id,"version":old["version"]});
+            if !brief.is_null() {
+                p["brief"] = brief;
+            }
+            db.task_access(&task.id, &p)
+        };
+        let read = |agent: &Agent, id: &str, compact: bool| {
+            crate::mcp::handle_tool_call(
+                &ctx,
+                agent,
+                "get_resume_packet",
+                &json!({"task_id":id,"compact":compact}),
+            )
+            .unwrap()
+        };
+        let brief = json!({"decision":"沿用原币种","reason":"便于对照入账凭证",
+            "restriction":"不要发布","report":"已校验汇总公式","artifact":"reports/季报.xlsx","remaining":"待复核尾差"});
+        assert_ne!(read(a, &task.id, false)["ok"], true);
+        let access = issue(a, "read", brief.clone())?;
+        assert_eq!(access["has_brief"], true);
+        assert!(db.claim_task(a, &task.id, None).is_err());
+        for compact in [true, false] {
+            assert_eq!(read(a, &task.id, compact)["handoff_brief"]["facts"], brief);
+            assert!(read(a, &other.id, compact)["handoff_brief"].is_null());
+            assert!(read(b, &task.id, compact)["handoff_brief"].is_null());
+        }
+        assert!(!serde_json::to_string(&db.agent_state(&ctx.server, a)?)?.contains("尾差"));
+        for bad in [
+            json!({"report":"token: private"}),
+            json!({"session":"other"}),
+            json!({"artifact":"D:/personal/a.pdf"}),
+            json!({}),
+        ] {
+            assert!(issue(b, "claim", bad).is_err());
+            assert_eq!(read(a, &task.id, false)["handoff_brief"]["facts"], brief);
+        }
+        issue(a, "revoke", Value::Null)?;
+        assert!(read(a, &task.id, false)["handoff_brief"].is_null());
+        issue(a, "claim", brief.clone())?;
+        assert!(db
+            .task_access(
+                &task.id,
+                &json!({"action":"revoke","version":access["version"]})
+            )
+            .is_err());
+        issue(b, "read", Value::Null)?;
+        assert!(read(a, &task.id, false)["handoff_brief"].is_null());
+        assert!(read(b, &task.id, false)["handoff_brief"].is_null());
+        issue(a, "claim", brief.clone())?;
+        db.claim_task(a, &task.id, Some("session-a".into()))?;
+        assert_eq!(read(a, &task.id, true)["handoff_brief"]["facts"], brief);
+        issue(b, "read", json!({"decision":"只看图表"}))?;
+        assert_eq!(read(a, &task.id, false)["handoff_brief"]["facts"], brief);
+        assert_eq!(
+            read(b, &task.id, false)["handoff_brief"]["facts"],
+            json!({"decision":"只看图表"})
+        );
+        db.release_task(a, &task.id)?;
+        assert!(read(a, &task.id, true)["handoff_brief"].is_null());
+        issue(a, "claim", Value::Null)?;
+        assert!(read(a, &task.id, true)["handoff_brief"].is_null());
+        issue(a, "read", brief)?;
+        db.lock().execute(
+            "UPDATE tasks SET title='另一份清单' WHERE id=?1",
+            [&task.id],
+        )?;
+        assert!(read(a, &task.id, true)["handoff_brief"].is_null());
+        let n: i64 = db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM mcp_handoff_briefs", [], |r| r.get(0))?;
+        assert_eq!(n, 0);
         Ok(())
     }
 

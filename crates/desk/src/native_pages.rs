@@ -346,19 +346,21 @@ impl Screen {
                     ui.horizontal(|ui|{
                         let available=ui.available_width();
                         ui.allocate_ui_with_layout(egui::vec2(available-206.,28.),egui::Layout::left_to_right(egui::Align::Center),|ui|{
-                            if ui.checkbox(&mut checked,strong(ui,text(&f["name"]),15.)).changed(){
+                            if f["exists"] == false || f["relocated"] == true { ui.label(strong(ui,text(&f["name"]),15.)); } else if ui.checkbox(&mut checked,strong(ui,text(&f["name"]),15.)).changed(){
                                 if checked{selected.push(reference);}else{selected.retain(|x|x!=&reference);}
                             }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                            if ui.button(if f["kept"]==true{"取消保留"}else{"标为保留"}).clicked(){
+                            if f["exists"] == true && f["relocated"] != true && ui.button(if f["kept"]==true{"取消保留"}else{"标为保留"}).clicked(){
                                 *send=Some(("artifact-keep",json!({"id":f["id"],"stamp":f["stamp"],"expected":f["kept"]})))
                             }
-                            if ui.link("定位文件").clicked(){*send=Some(("artifact-reveal",json!({"id":f["id"]})));}
+                            if f["exists"] == true && ui.link("定位文件").clicked(){*send=Some(("artifact-reveal",json!({"id":f["id"]})));}
                         });
                     });
                     meta(ui,&[text(&f["owner"]),&time(stamp(&f["modified_at"])),text(&f["reason"])]);
+                    ui.horizontal_wrapped(|ui| { centers::inventory::location_actions(ui,f,&mut self.tools.form,send); });
                     ui.collapsing("路径与交付依据",|ui|{
+                        if f["relocated"] == true { ui.label(format!("原路径：{}",text(&f["original_path"]))); }
                         ui.add(egui::Label::new(text(&f["path"])).wrap().selectable(true));
                         describe(ui,&f["sources"]);
                     });

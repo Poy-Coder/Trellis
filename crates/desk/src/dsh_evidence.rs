@@ -1,5 +1,5 @@
-//! Explicit, local DSH checks only. The regular scanner never opens these files.
-//! The cache holds just the derived Evidence, never messages or tool arguments.
+//! Local, on-demand DSH checks. The regular scanner never opens these files.
+//! Project reading and manual file inspection have separate projections.
 use crate::{
     file_cache,
     project_continuity::{note, version as note_version},
@@ -17,10 +17,10 @@ use std::{
 use trellis_local::storage;
 
 const MIB: usize = 1024 * 1024;
-const FILE_BYTES: usize = 8 * MIB;
-const EXPANDED_BYTES: usize = 32 * MIB;
+const FILE_BYTES: usize = 16 * MIB;
+const EXPANDED_BYTES: usize = 64 * MIB;
 const FRAME_BYTES: usize = MIB;
-const FRAMES: usize = 8192;
+const FRAMES: usize = 16384;
 
 pub(crate) struct Budget {
     compressed: usize,
@@ -41,6 +41,66 @@ impl Default for Budget {
 }
 
 impl Budget {
+    /// Recover user passages for an opened project without granting tool
+    /// events any weight. Only the bounded, filtered outline can leave here.
+    pub(crate) fn passages(
+        &mut self,
+        requested: &HashMap<String, (String, String)>,
+    ) -> HashMap<String, crate::project_history::Reading> {
+        let mut output = HashMap::new();
+        if requested.is_empty() || requested.len() > self.slots {
+            return output;
+        }
+        self.slots -= requested.len();
+        let Ok(home) = trellis_local::client_paths::dsh() else {
+            return output;
+        };
+        let ids = requested.keys().cloned().collect();
+        let Some(dirs) = selected(&home.join("sessions"), &ids) else {
+            return output;
+        };
+        for (id, dir) in dirs {
+            let Some((path, version)) = session_file(&dir) else {
+                continue;
+            };
+            let Some(before) = file_cache::stamp(&path) else {
+                continue;
+            };
+            let (workspace, updated) = &requested[&id];
+            let Some(previews) = crate::dsh::previews(&id, workspace, updated) else {
+                continue;
+            };
+            let key = file_cache::fingerprint((&id, workspace, updated, &previews));
+            let answer = file_cache::read(&path, "dsh-passages", key, || {
+                let bytes =
+                    storage::read_limited(&path, FILE_BYTES.min(self.compressed) as u64).ok()?;
+                self.compressed -= bytes.len();
+                let mut reading = crate::project_history::Reading::default();
+                let mut parser = Session {
+                    previews: Some(previews),
+                    ..Default::default()
+                };
+                parser.decode(
+                    &bytes,
+                    &id,
+                    version,
+                    &mut self.expanded,
+                    &mut self.frames,
+                    |item| {
+                        if let Input::Text(text, at) = item {
+                            reading.request(at, text);
+                        }
+                    },
+                )?;
+                Some(reading.finish())
+            });
+            if let Some(reading) = answer.filter(|_| file_cache::stamp(&path) == Some(before)) {
+                output.insert(id, reading);
+            }
+        }
+        output
+    }
+
     pub(crate) fn collect(&mut self, ids: &HashSet<String>) -> HashMap<String, Evidence> {
         let mut output = HashMap::new();
         if ids.is_empty() || ids.len() > self.slots {
@@ -417,6 +477,9 @@ struct Session {
     turn: u64,
     open: bool,
     user: bool,
+    // In reading mode validate the native turn number, start sequence and
+    // visible prompt prefix. Never interpret a command or receipt in this mode.
+    previews: Option<Vec<(u64, String)>>,
     // Keep a tombstone after matching. Duplicate calls or results invalidate
     // the session even if the first pair had already appeared successful.
     calls: HashMap<String, Option<Pending>>,
@@ -441,9 +504,22 @@ impl Session {
                         return None;
                     }
                     self.turn = turn;
+                    if let Some(previews) = &self.previews {
+                        if previews.get(turn as usize - 1)?.0 != e.seq {
+                            return None;
+                        }
+                    }
                     self.user = false;
                     self.open = true;
                 } else if self.open && self.turn == turn {
+                    if !self.user
+                        && self
+                            .previews
+                            .as_ref()
+                            .is_some_and(|v| !v[turn as usize - 1].1.is_empty())
+                    {
+                        return None;
+                    }
                     self.open = false;
                 } else {
                     return None;
@@ -456,7 +532,11 @@ impl Session {
                     && u.source.kind == "user"
                     && u.source.call.is_none()
                 {
-                    self.user = true;
+                    // A genuine image-only prompt can also precede a file
+                    // operation in the explicit file audit.
+                    if self.previews.is_none() {
+                        self.user = true;
+                    }
                     let parts: Vec<Part<'_>> = serde_json::from_str(u.content.get()).ok()?;
                     let mut message = String::new();
                     for part in parts {
@@ -469,10 +549,25 @@ impl Session {
                         }
                     }
                     if !message.is_empty() {
+                        if let Some(previews) = &self.previews {
+                            let expected = &previews[self.turn as usize - 1].1;
+                            if at <= 0
+                                || (!self.user
+                                    && !message
+                                        .split_whitespace()
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                        .starts_with(expected))
+                            {
+                                return None;
+                            }
+                        }
+                        self.user = true;
                         emit(Input::Text(&message, at));
                     }
                 }
             }
+            "tool/call" | "tool/result" if self.previews.is_some() => {}
             "tool/call" => {
                 let c: Call<'_> = serde_json::from_str(e.data?.get()).ok()?;
                 if !self.open
@@ -537,64 +632,81 @@ impl Session {
 }
 
 fn decode(
-    mut bytes: &[u8],
+    bytes: &[u8],
     id: &str,
     version: u8,
     expanded: &mut usize,
     frames: &mut usize,
-    mut emit: impl FnMut(Input<'_>),
+    emit: impl FnMut(Input<'_>),
 ) -> Option<()> {
-    let mut decoder = FrameDecoder::new();
-    decoder.set_max_window_size((4 * MIB) as u64);
-    let mut remaining = EXPANDED_BYTES;
-    let mut frame = Vec::new();
-    let mut session = Session::default();
-    let mut header = false;
-    for _ in 0..FRAMES {
-        if bytes.is_empty() {
-            break;
-        }
-        *frames = frames.checked_sub(1)?;
-        let before = bytes.len();
-        let cap = FRAME_BYTES.min(remaining).min(*expanded);
-        frame.clear();
-        let stream = StreamingDecoder::new_with_decoder(&mut bytes, &mut decoder).ok()?;
-        stream.take(cap as u64 + 1).read_to_end(&mut frame).ok()?;
-        *expanded = expanded.saturating_sub(frame.len());
-        if frame.len() > cap
-            || !frame.ends_with(b"\n")
-            || before <= bytes.len()
-            || !decoder.is_finished()
-            || (decoder.content_size() != 0 && decoder.content_size() != frame.len() as u64)
-            || decoder
-                .get_checksum_from_data()
-                .is_some_and(|v| decoder.get_calculated_checksum() != Some(v))
-        {
-            return None;
-        }
-        remaining -= frame.len();
-        for line in std::str::from_utf8(&frame).ok()?.lines() {
-            if !header {
-                let h: Header<'_> = serde_json::from_str(line).ok()?;
-                if h.kind != "session"
-                    || h.id != id
-                    || h.version != version
-                    || h.is_seeded
-                    || h.delegation_depth != 0
-                {
-                    return None;
+    Session::default().decode(bytes, id, version, expanded, frames, emit)
+}
+
+impl Session {
+    fn decode(
+        &mut self,
+        mut bytes: &[u8],
+        id: &str,
+        version: u8,
+        expanded: &mut usize,
+        frames: &mut usize,
+        mut emit: impl FnMut(Input<'_>),
+    ) -> Option<()> {
+        let mut decoder = FrameDecoder::new();
+        decoder.set_max_window_size((4 * MIB) as u64);
+        let mut remaining = EXPANDED_BYTES;
+        let mut frame = Vec::new();
+        let mut header = false;
+        for _ in 0..FRAMES {
+            if bytes.is_empty() {
+                break;
+            }
+            *frames = frames.checked_sub(1)?;
+            let before = bytes.len();
+            let cap = FRAME_BYTES.min(remaining).min(*expanded);
+            frame.clear();
+            let stream = StreamingDecoder::new_with_decoder(&mut bytes, &mut decoder).ok()?;
+            stream.take(cap as u64 + 1).read_to_end(&mut frame).ok()?;
+            *expanded = expanded.saturating_sub(frame.len());
+            if frame.len() > cap
+                || !frame.ends_with(b"\n")
+                || before <= bytes.len()
+                || !decoder.is_finished()
+                || (decoder.content_size() != 0 && decoder.content_size() != frame.len() as u64)
+                || decoder
+                    .get_checksum_from_data()
+                    .is_some_and(|v| decoder.get_calculated_checksum() != Some(v))
+            {
+                return None;
+            }
+            remaining -= frame.len();
+            for line in std::str::from_utf8(&frame).ok()?.lines() {
+                if !header {
+                    let h: Header<'_> = serde_json::from_str(line).ok()?;
+                    if h.kind != "session"
+                        || h.id != id
+                        || h.version != version
+                        || h.is_seeded
+                        || h.delegation_depth != 0
+                    {
+                        return None;
+                    }
+                    header = true;
+                } else {
+                    self.event(serde_json::from_str(line).ok()?, version, &mut emit)?;
                 }
-                header = true;
-            } else {
-                session.event(serde_json::from_str(line).ok()?, version, &mut emit)?;
             }
         }
+        (bytes.is_empty()
+            && self.turn > 0
+            && !self.open
+            && self
+                .previews
+                .as_ref()
+                .is_none_or(|v| v.len() as u64 == self.turn)
+            && self.calls.values().all(Option::is_none))
+        .then_some(())
     }
-    (bytes.is_empty()
-        && session.turn > 0
-        && !session.open
-        && session.calls.values().all(Option::is_none))
-    .then_some(())
 }
 
 #[cfg(test)]
@@ -656,6 +768,72 @@ mod tests {
             },
         )?;
         Some(result)
+    }
+
+    #[test]
+    fn recovery_requires_the_matching_complete_turn_and_never_yields_tool_evidence() {
+        let mut data = rows(4);
+        data[3]["time"] = json!(123);
+        data[6]["data"] = json!({"unsupported_receipt":"never a request"});
+        let recover = |data: &[Value], seq, prefix: &str| {
+            let mut session = Session {
+                previews: Some(vec![(seq, prefix.to_string())]),
+                ..Default::default()
+            };
+            let mut lines = vec![];
+            let (mut expanded, mut available) = (EXPANDED_BYTES, FRAMES);
+            session.decode(
+                &frames(data),
+                "test",
+                4,
+                &mut expanded,
+                &mut available,
+                |item| {
+                    let Input::Text(line, at) = item else {
+                        panic!("unexpected receipt")
+                    };
+                    lines.push((line.to_owned(), at));
+                },
+            )?;
+            Some(lines)
+        };
+        assert_eq!(
+            recover(&data, 0, "req"),
+            Some(vec![("request".into(), 123)])
+        );
+        assert!(read(&frames(&data), 4).is_none());
+        assert!(recover(&data, 0, "other").is_none());
+        assert!(recover(&data, 1, "req").is_none());
+        assert!(recover(&data[..7], 0, "req").is_none());
+        data[0]["delegationDepth"] = json!(1);
+        assert!(recover(&data, 0, "req").is_none());
+    }
+
+    #[test]
+    #[ignore = "reads a selected local DSH conversation; never prints text"]
+    fn replay_dsh_passage() {
+        let suffix = std::env::var("TRELLIS_REVIEW_SESSION").unwrap();
+        assert!(suffix.len() >= 8);
+        let expected = std::env::var("TRELLIS_REVIEW_PHRASE").unwrap();
+        assert!(!expected.is_empty());
+        let selected: Vec<_> = crate::dsh::scan()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.id.ends_with(&suffix))
+            .collect();
+        assert_eq!(selected.len(), 1);
+        let s = &selected[0];
+        let request = HashMap::from([(s.id.clone(), (s.workspace.clone(), s.updated_at.clone()))]);
+        let result = Budget::default().passages(&request);
+        let outline = &result.get(&s.id).expect("no verified projection").outline;
+        assert!(
+            serde_json::to_value(outline).unwrap()["story"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["at"].as_i64() > Some(0)
+                    && p["line"].as_str().unwrap().contains(&expected))
+        );
     }
 
     #[test]

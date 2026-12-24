@@ -26,6 +26,39 @@ fn home(key: &str, default: &str) -> Result<PathBuf> {
     Ok(env::home_dir().context("找不到本机用户目录")?.join(default))
 }
 
+/// Read only the desktop's explicit history directory, never model credentials.
+/// An unavailable selected root stays selected; callers report its read error.
+pub fn configured_history_root(data_dir: &Path, id: &str) -> Result<Option<PathBuf>> {
+    use rusqlite::OptionalExtension;
+    // In-memory fixture Stores and standalone Hub installations have no desktop.
+    let db_path = std::path::absolute(data_dir)?.join("desk.db");
+    let Some(db) = crate::storage::open_local(&db_path)? else {
+        return Ok(None);
+    };
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='client_roots_v1')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    let root: Option<String> = db
+        .query_row(
+            "SELECT root FROM client_roots_v1 WHERE client=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(root.map(PathBuf::from))
+}
+
+pub fn codex_default() -> Result<PathBuf> {
+    Ok(env::home_dir()
+        .context("找不到本机用户目录")?
+        .join(".codex"))
+}
+
 pub fn codex() -> Result<PathBuf> {
     home("CODEX_HOME", ".codex")
 }

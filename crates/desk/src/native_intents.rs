@@ -2,7 +2,6 @@
 //! the visible page, filter or draft, never a task, authorization or client.
 use super::*;
 use work::tasks::{
-    priorities,
     sessions::{linked, recent, related_sessions, session_title},
 };
 
@@ -16,6 +15,7 @@ pub(super) enum View<'a> {
     Related,
     Progress,
     Project,
+    Resume,
     Documents(usize),
     Orders(usize),
     Search(Option<usize>, &'a str),
@@ -59,6 +59,14 @@ fn named_query<'a>(d: &'a Value, noun: &str) -> Option<(Target<'a>, View<'static
         ("阻塞的任务", Tasks("blocked")),
         ("阻塞", Tasks("blocked")),
         ("会话", Sessions(0)),
+        ("项目上次做到哪了", Resume),
+        ("上次做到哪里了", Resume),
+        ("上次做到哪了", Resume),
+        ("项目做到哪了", Resume),
+        ("做到哪了", Resume),
+        ("项目下一步", Resume),
+        ("下一步", Resume),
+        ("项目进展", Resume),
         ("项目进度", Progress),
         ("进度", Progress),
         ("任务", Tasks("")),
@@ -87,6 +95,9 @@ fn named_query<'a>(d: &'a Value, noun: &str) -> Option<(Target<'a>, View<'static
     });
     let mut candidates = clients.chain(projects);
     let one = candidates.next()?;
+    if jump == Resume && matches!(one, Target::Client(_)) {
+        return None;
+    }
     let jump = if matches!(one, Target::Project(_)) && matches!(jump, Sessions(_)) {
         Project
     } else {
@@ -145,6 +156,16 @@ impl Screen {
         }
         let noun = subject(q);
         match noun {
+            "接着上次那个项目做"
+            | "接着上次的项目做"
+            | "接着上次的项目"
+            | "接着上个项目"
+            | "继续上个项目"
+            | "继续上次那个项目"
+            | "这个项目做到哪了"
+            | "项目做到哪了"
+            | "这个项目的进度"
+            | "这个项目的下一步" => Resume,
             "接着上次"
             | "继续上次"
             | "上次做到哪了"
@@ -250,9 +271,32 @@ impl Screen {
         let before = self.route.clone();
         let mut jump = self.intent(question);
         if let Search(None, _) = jump {
-            if let Some((target, action)) = named_query(d, subject(input)) {
-                jump = action;
-                self.apply_target(target, action, send);
+            let noun = subject(input);
+            let named = named_query(d, noun).or_else(|| {
+                let name = ["接着做", "继续做", "接着", "继续"]
+                    .iter()
+                    .find_map(|prefix| noun.strip_prefix(prefix))?
+                    .trim();
+                let name = name.trim_end_matches('做').trim_end_matches("项目").trim();
+                named_query(d, &format!("{name}的下一步"))
+            });
+            if let Some((target, action)) = named {
+                if let Target::Project(id) = target {
+                    if matches!(action, Progress | Resume)
+                        && items(&d["project_views"]).iter().any(|p| {
+                            p["id"] == id && p["kind"].is_string() && p["kind"] != "unassigned"
+                        })
+                    {
+                        self.open_project(id, send);
+                        jump = Resume;
+                    } else {
+                        jump = action;
+                        self.apply_target(target, action, send);
+                    }
+                } else {
+                    jump = action;
+                    self.apply_target(target, action, send);
+                }
             }
         }
         self.run_local(question, jump, before, send)
@@ -275,6 +319,15 @@ impl Screen {
         let answer = self.local_result(jump, send);
         self.assistant
             .push(question, &answer, "本机", Some(self.route.clone()));
+        if self.route.page == 6
+            && !self.route.project_focus.is_empty()
+            && matches!(jump, Progress | Next | Recent | Resume)
+            && send.as_ref().is_some_and(|(op, p)| {
+                *op == "state" && p["read_project"] == self.route.project_focus
+            })
+        {
+            self.assistant.reading_project = Some(self.route.project_focus.clone());
+        }
         if self.assistant.open {
             if self.route == before {
                 self.assistant.open_chat(false);
@@ -282,6 +335,33 @@ impl Screen {
                 self.assistant.hide();
             }
         }
+    }
+    pub(in crate::window) fn project_answer_ready(&mut self) {
+        let d = &self.snapshot.data;
+        let Some(id) = self
+            .assistant
+            .reading_project
+            .as_ref()
+            .filter(|id| d["view_opened"]["id"] == id.as_str())
+        else {
+            return;
+        };
+        if let Some(p) = items(&d["project_views"])
+            .iter()
+            .find(|p| p["id"] == id.as_str())
+        {
+            if let Some(turn) = self
+                .assistant
+                .history
+                .front_mut()
+                .filter(|t| t.result.as_ref().is_some_and(|r| r.project_focus == *id))
+            {
+                turn.answer = Self::project_answer(d, p).unwrap_or_else(|| {
+                    format!("{} · 现有记录不足以核实项目进展。", project_label(p))
+                });
+            }
+        }
+        self.assistant.reading_project = None;
     }
     fn apply_target(&mut self, target: Target<'_>, jump: View<'_>, send: &mut Option<Action>) {
         match target {
@@ -354,10 +434,55 @@ impl Screen {
     fn local_result(&mut self, jump: View<'_>, send: &mut Option<Action>) -> String {
         let snapshot = self.snapshot.clone();
         let d = &snapshot.data;
+        if matches!(jump, Resume | Next | Progress | Recent)
+            && self.route.task_focus.is_empty()
+            && self.route.session_focus.is_none()
+        {
+            let candidate = if self.route.page == 6
+                && (!self.route.project_focus.is_empty() || !self.route.query.is_empty())
+            {
+                let q = self.route.query.trim().to_lowercase();
+                let mut projects = self.route.selected_projects(d, &q);
+                let first = projects.next();
+                if projects.next().is_some() {
+                    return "匹配了多个项目，请点选一个项目。".into();
+                }
+                first
+            } else if jump == Resume {
+                let mut recent: Vec<_> = items(&d["project_views"])
+                    .iter()
+                    .filter(|p| {
+                        p["kind"] != "unassigned"
+                            && p["updated"].as_i64().unwrap_or(0) > 0
+                            && !items(&p["sessions"]).is_empty()
+                    })
+                    .collect();
+                recent.sort_by_key(|p| std::cmp::Reverse(p["updated"].as_i64()));
+                if recent.len() >= 2 && recent[0]["updated"] == recent[1]["updated"] {
+                    return "有多个同时更新的项目，我没法确定你指哪一个。".into();
+                }
+                recent.first().copied()
+            } else {
+                None
+            };
+            if let Some(p) =
+                candidate.filter(|p| p["kind"].is_string() && p["kind"] != "unassigned")
+            {
+                if self.route.project_focus != text(&p["id"]) {
+                    self.open_project(text(&p["id"]), send);
+                }
+                if d["view_opened"]["id"] != p["id"] && self.project_readable() {
+                    *send = self.page_read();
+                }
+                return Self::project_answer(d, p)
+                    .unwrap_or_else(|| format!("{} · 暂无可核实的进展。", project_label(p)));
+            }
+        }
         if let Some(message) = self.carry_selection(d, jump, send) {
             return message.into();
         }
         match jump {
+            Resume => "没有找到能唯一定位的项目。可以按项目名查看进度。".into(),
             Project => {
                 let Some(p) = self.route.selected_projects(d, "").next() else {
                     return "当前项目已不可见。".into();
@@ -617,8 +742,12 @@ impl Screen {
             }
             return "当前筛选下暂无可接续的任务。".into();
         }
-        let ranked = priorities(d);
-        if let Some(t) = ranked.get(self.choice % ranked.len().max(1)) {
+        let focus = snapshot.brief.focus(d, chrono::Utc::now().timestamp_millis(), self.choice);
+        if let Some(n) = focus.need {
+            n.open(self, send);
+            return next_step(&n.title, &n.detail);
+        }
+        if let Some(t) = focus.task {
             self.open_task(&t.id, send);
             return next_step(t.title(), t.note());
         }
@@ -693,6 +822,66 @@ fn next_step(title: &str, note: &str) -> String {
     } else {
         format!("{title} · {note}")
     }
+}
+
+#[cfg(test)]
+#[test]
+fn assistant_resumes_a_whole_project_and_refreshes_only_the_matching_answer() {
+    let mut screen = Screen::default();
+    let mut d = json!({"hub":{"server":{"demo":false}},
+    "project_views":[{"id":"p","name":"冬季展览","kind":"folder","updated":200,"sessions":[0,1]},
+                     {"id":"q","name":"春季展览","kind":"folder","updated":150,"sessions":[2]}],
+    "sessions":[
+        {"id":"a","agent":"codex","title":"标题不能当成工作进展","view_project":"p",
+         "view_outline":{"story":[{"at":18,"line":"项目目标是让所有展台无障碍通行。"},{"at":20,"line":"先停采购油漆。"}],"hold":true}},
+        {"id":"b","agent":"dsh","view_project":"p"},
+        {"id":"a","agent":"dsh","view_project":"q","view_outline":{"story":[{"line":"先停其他项目"}]}}
+    ]});
+    Arc::get_mut(&mut screen.snapshot).unwrap().data = d.clone();
+    let mut send = None;
+    screen.ask_local("接着上次那个项目做", &mut send);
+    assert_eq!(screen.route.project_focus, "p");
+    assert_eq!(send.as_ref().unwrap().1["read_project"], "p");
+    d["view_opened"] = json!({"id":"p"});
+    d["sessions"][0]["view_work"] = json!([
+        {"at":30,"request":"请交接展台平面图","reported":40,"answer":"已完成设计。","pending":"只剩上传。",
+        "artifact":"展台图.pdf","later":{"agent":"dsh","session":"b","at":50,"checked":true,"description":"回下载核验一致"}},
+        {"at":60,"request":"制作宣传折页","reported":70,"answer":"宣传折页已生成。","pending":"尚未印刷。"}]);
+    Arc::get_mut(&mut screen.snapshot).unwrap().data = d.clone();
+    screen.project_answer_ready();
+    for query in [
+        "冬季展览的进度",
+        "查看进度",
+        "上次做到哪了",
+        "下一步",
+        "冬季展览项目下一步",
+        "继续做冬季展览项目",
+    ] {
+        let answer = screen.assistant.history[0].answer.clone();
+        assert_eq!(
+            answer,
+            Screen::project_answer(&d, &d["project_views"][0]).unwrap()
+        );
+        for wanted in [
+            "无障碍通行",
+            "展台图.pdf",
+            "回下载核验一致",
+            "尚未印刷",
+            "先停采购油漆",
+            "建议下一步",
+        ] {
+            assert!(answer.contains(wanted), "{wanted}");
+        }
+        for wrong in ["只剩上传", "其他项目", "标题不能"] {
+            assert!(!answer.contains(wrong));
+        }
+        screen.ask_local(query, &mut None);
+    }
+    assert_eq!(screen.route.project_focus, "p");
+    screen.ask_local("查看冬季展览任务", &mut None);
+    let answer = screen.assistant.history[0].answer.clone();
+    screen.project_answer_ready();
+    assert_eq!(screen.assistant.history[0].answer, answer);
 }
 
 #[cfg(test)]

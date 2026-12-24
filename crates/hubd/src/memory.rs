@@ -1,8 +1,8 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 #[path = "memory_io.rs"]
 pub(crate) mod transfer;
 use hub_core::{InboxItem, MemoryDoc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
@@ -296,7 +296,7 @@ pub fn ensure_sources(conn: &Connection) -> Result<()> {
 
 /// Scan every supported local source and append immutable snapshots for any
 /// memory item whose content changed. Existing source files are only read.
-pub fn scan(conn: &mut Connection) -> Result<ScanSummary> {
+pub fn scan(conn: &mut Connection, data_dir: &Path) -> Result<ScanSummary> {
     let mut new_docs = 0usize;
     let mut unreadable = 0;
     let myagents = scan_myagents(conn, &mut new_docs, &mut unreadable).unwrap_or_else(|_| {
@@ -306,7 +306,7 @@ pub fn scan(conn: &mut Connection) -> Result<ScanSummary> {
             workspace_names: vec![],
         }
     });
-    if scan_codex(conn, &mut new_docs, &mut unreadable).is_err() {
+    if scan_codex(conn, data_dir, &mut new_docs, &mut unreadable).is_err() {
         unreadable += 1;
     }
     refresh_counts(conn)?;
@@ -545,8 +545,14 @@ fn myagents_memory_files(workspace: &Path, unreadable: &mut usize) -> Vec<PathBu
     files
 }
 
-fn scan_codex(conn: &Connection, new_docs: &mut usize, unreadable: &mut usize) -> Result<()> {
-    let home = trellis_local::client_paths::codex()?;
+fn scan_codex(
+    conn: &Connection,
+    data_dir: &Path,
+    new_docs: &mut usize,
+    unreadable: &mut usize,
+) -> Result<()> {
+    let home = trellis_local::client_paths::configured_history_root(data_dir, "codex")?
+        .map_or_else(trellis_local::client_paths::codex, Ok)?;
 
     let db_path = home.join("memories_1.sqlite");
     if !storage::directory(&home)? {

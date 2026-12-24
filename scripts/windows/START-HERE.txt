@@ -5,6 +5,7 @@ Trellis @VERSION@ · Windows x64
 窗口关闭后保留在托盘，从托盘菜单可退出。Hub 继续提供本机 Agent 接入。
 
 个人数据默认在程序旁的 data 文件夹。请勿将它或接入配置发给他人。
+默认自动检查和下载新版，安装前会询问。可在「设置与记录 → Trellis 更新」关闭。
 升级前保存工作，备份 data，再运行安装器并选择原程序所在目录。
 便携版请保留同目录的 hubd.exe 和 .trellis-native.sha256。
 

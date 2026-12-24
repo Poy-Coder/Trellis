@@ -96,6 +96,26 @@ pub(crate) fn set_review_interval(c: &Connection, seconds: u64) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn automatic_updates(c: &Connection) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM desktop_preferences WHERE name='no_update_checks')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn set_automatic_updates(c: &Connection, enabled: bool) -> Result<()> {
+    c.execute(
+        if enabled {
+            "DELETE FROM desktop_preferences WHERE name='no_update_checks'"
+        } else {
+            "INSERT OR IGNORE INTO desktop_preferences(name) VALUES('no_update_checks')"
+        },
+        [],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn dark_mode(c: &Connection) -> Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM desktop_preferences WHERE name='dark_mode')",
@@ -175,6 +195,7 @@ fn init(c: &Connection) -> Result<()> {
         "
         PRAGMA foreign_keys = ON;
         CREATE TABLE IF NOT EXISTS client_roots_v1(client TEXT PRIMARY KEY, root TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS codex_root_history_v1(root TEXT PRIMARY KEY, selected_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS desktop_preferences(name TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS classification(id TEXT PRIMARY KEY, state TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS task_cards_v1(
@@ -188,6 +209,7 @@ fn init(c: &Connection) -> Result<()> {
             id TEXT PRIMARY KEY, started_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL,
             signature TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS kept_files_v1(reference TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS artifact_receipts_v1(id TEXT PRIMARY KEY, record TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS upkeep(id TEXT PRIMARY KEY, record TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS task_meta(id TEXT PRIMARY KEY, priority TEXT NOT NULL, labels TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS marks(
@@ -1060,6 +1082,19 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn update_checks_can_be_disabled_across_restarts() -> Result<()> {
+        let folder = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&folder)?;
+        assert!(automatic_updates(&open(&folder, false)?)?);
+        set_automatic_updates(&open(&folder, false)?, false)?;
+        assert!(!automatic_updates(&open(&folder, false)?)?);
+        set_automatic_updates(&open(&folder, false)?, true)?;
+        assert!(automatic_updates(&open(&folder, false)?)?);
+        std::fs::remove_dir_all(folder)?;
+        Ok(())
+    }
+
     #[test]
     fn appearance_survives_reopen_without_affecting_demo_or_shortcuts() -> Result<()> {
         let folder = std::env::temp_dir().join(Uuid::new_v4().to_string());

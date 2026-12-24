@@ -89,6 +89,8 @@ fn prune(parent: &Path, current: &Path) -> Result<()> {
     Ok(())
 }
 pub(super) fn create(root: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let root = trellis_windows_shell::workspace_root(root);
     let data = root.join("data");
     if !data.try_exists()? {
         return Ok(());

@@ -173,6 +173,7 @@ fn enrich_with(
         .flatten()
         .map(Value::take)
     {
+        if f["exists"] == false || f["relocated"] == true { unique.push((f, None, false)); continue; }
         if let Some((key, linked)) = identify(field(&f, "path")) {
             if let Some(&index) = seen.get(&key) {
                 let (first, _, shared) = &mut unique[index];
@@ -230,6 +231,7 @@ fn enrich_with(
             directory
                 .and_then(|s| field(s, "title").split(" · ").next())
                 .filter(|s| shareable(s, 64))
+                .or_else(|| f["receipt_project"].as_str().filter(|s| shareable(s,64) && !s.is_empty()))
                 .unwrap_or("本机项目")
         } else {
             workspace_label(root)
@@ -291,7 +293,8 @@ fn enrich_with(
         let unverified = incomplete || identity.is_none() || !f["modified_at"].is_string();
         let pin = pin_ref(path);
         let kept = manual.contains(pin.as_str());
-        let (policy, reason) = if kept {
+        let unavailable = f["exists"] == false || f["relocated"] == true;
+        let (policy, reason) = if unavailable { ("keep", "仅保留交付收据，不参与清理。") } else if kept {
             ("keep", "已手动保留此位置，后续盘点也会保留。")
         } else if shared {
             ("keep", "同一文件存在多处来源或硬链接，保留并核对其他用途。")
@@ -324,7 +327,7 @@ fn enrich_with(
             policy
         ]));
         let share_name = shareable(field(&f, "name"), 120);
-        let allowed = !unverified && supported(owner) && !linked && share_name;
+        let allowed = !unavailable && !unverified && supported(owner) && !linked && share_name;
         let mut extra = json!({"owner":owner,"thread":thread_id,"group_ref":group,"project":project,"disk":disk,
             "kept":kept,"system":!system.is_empty() && disk.eq_ignore_ascii_case(&system),"policy":policy,"candidate":policy=="candidate",
             "assessment":reason,"shared":shared,"share_name":share_name,"dispatchable":allowed,"stamp":stamp});
@@ -344,7 +347,7 @@ fn enrich_with(
             } else {
                 "unknown"
             };
-            let guard = if kept {
+            let guard = if unavailable { "incomplete" } else if kept {
                 "kept"
             } else if shared {
                 "shared"

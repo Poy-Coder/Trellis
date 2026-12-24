@@ -1,5 +1,6 @@
-//! Structured client metadata and opt-in local reports. No matching against
-//! free-form chat, shell command lines, tool results or generated documents.
+//! Structured client metadata and opt-in local reports. Interpret only bounded,
+//! explicit tool invocations and their matched receipts; never retain arguments,
+//! command paths or tool output as evidence.
 use super::*;
 use crate::claude::origin;
 use chrono::SecondsFormat;
@@ -138,6 +139,7 @@ struct Reader<'a> {
     calls: HashMap<String, Event>,
     events: Vec<Event>,
     times: HashMap<String, String>,
+    skill_reads: HashSet<String>,
 }
 impl Reader<'_> {
     fn event(&self, kind: &str, name: &str, action: &str, at: &str, id: &str) -> Event {
@@ -171,18 +173,42 @@ impl Reader<'_> {
             return;
         };
         if let Some(old) = self.calls.get(id) {
-            e.action = old.action.clone()
+            if old.kind == e.kind && old.name == e.name && old.tool == e.tool {
+                return;
+            }
+            // Contradictory call identity is not proof.
+            if let Some(old) = self.calls.get_mut(id) {
+                old.action = "fail".into();
+            }
+            return;
         }
         self.calls.insert(id.into(), e);
     }
     fn finish(&mut self, id: &str, failed: Option<bool>) {
         if let (Some(e), Some(error)) = (self.calls.get_mut(id), failed) {
-            e.action = if error { "fail" } else { "ok" }.into()
+            if e.action == "fail" {
+                return;
+            }
+            e.action = if error {
+                "fail"
+            } else if self.skill_reads.contains(id) {
+                "read"
+            } else {
+                "ok"
+            }.into()
         }
     }
+    fn skill_read(&mut self, name: &str, id: &str, at: &str) {
+        self.call("Skill", id, at, name);
+        if self.calls.get(id).is_some_and(|e| e.kind == "skill" && e.name == name) {
+            self.skill_reads.insert(id.into());
+        }
+    }
+
     fn codex(&mut self, v: &Value) {
         if !matches!(val(v, "type"), "response_item" | "event_msg")
-            || v["thread_id"].as_str().is_some_and(|s| s != self.id)
+            || v["thread_id"].as_str().or_else(|| v["threadId"].as_str()).is_some_and(|s| s != self.id)
+            || v["isSidechain"] == true
         {
             return;
         }
@@ -190,21 +216,72 @@ impl Reader<'_> {
             return;
         };
         let r = &v["payload"];
+        if r["thread_id"].as_str().or_else(|| r["threadId"].as_str())
+            .is_some_and(|s| s != self.id) || r["isSidechain"] == true {
+            return;
+        }
         match val(r, "type") {
-            "function_call" => self.call(val(r, "name"), val(r, "call_id"), &at, ""),
-            "mcp_tool_call_begin" | "mcp_tool_call_end" => {
+            "function_call" => {
+                let name = val(r, "name");
                 let id = val(r, "call_id");
+                if matches!(name, "exec_command" | "functions.exec_command") {
+                    if let Some(skill) = shell_skill(&r["arguments"]) {
+                        self.skill_read(&skill, id, &at);
+                    }
+                } else {
+                    self.call(name, id, &at, &skill_input(&r["arguments"]));
+                }
+            }
+            "custom_tool_call" if matches!(val(r, "name"), "exec" | "functions.exec") => {
+                if let Some((name, args)) = wrapped_call(val(r, "input")) {
+                    let id = val(r, "call_id");
+                    if name == "skills__read" {
+                        if let Some(skill) = args["package"].as_str().and_then(skill_name) {
+                            self.skill_read(&skill, id, &at);
+                        }
+                    } else if name == "exec_command" {
+                        if let Some(skill) = shell_skill(&args) {
+                            self.skill_read(&skill, id, &at);
+                        }
+                    } else {
+                        self.call(name, id, &at, "");
+                    }
+                }
+            }
+            "custom_tool_call_output" | "function_call_output" => {
+                let id = val(r, "call_id");
+                if let Some(receipt) = receipt(&r["output"]) {
+                    let failure = if self.skill_reads.contains(id) {
+                        receipt.get("exit_code").and_then(Value::as_i64).map(|n| n != 0)
+                            .or_else(|| tool_result(&receipt))
+                    } else {
+                        tool_result(&receipt)
+                    };
+                    self.finish(id, failure);
+                }
+            }
+            "mcp_tool_call_begin" => {
                 let inv = &r["invocation"];
                 self.call(
                     &format!("mcp__{}__{}", val(inv, "server"), val(inv, "tool")),
-                    id,
+                    val(r, "call_id"),
                     &at,
                     "",
                 );
+            }
+            "mcp_tool_call_end" => {
+                let id = val(r, "call_id");
+                let inv = &r["invocation"];
+                // End-only events do not establish identity or success.
+                if !self.calls.get(id).is_some_and(|e| {
+                    e.kind == "mcp" && e.name == val(inv, "server") && e.tool == val(inv, "tool")
+                }) {
+                    return;
+                }
                 if r["result"]["Err"].is_object() || r["result"]["Err"].is_string() {
                     self.finish(id, Some(true))
                 } else if r["result"]["Ok"].is_object() {
-                    self.finish(id, Some(r["result"]["Ok"]["isError"] == true))
+                    self.finish(id, r["result"]["Ok"]["isError"].as_bool())
                 }
             }
             "message" if r["role"] == "developer" => {
@@ -358,6 +435,85 @@ impl Reader<'_> {
         }
     }
 }
+// Recognize only a single direct wrapper expression with JSON arguments.
+// Arbitrary JS (branches, loops, multiple calls, logging, computed names)
+// has insufficient evidence to associate one outer receipt with a tool.
+fn wrapped_call(input: &str) -> Option<(&str, Value)> {
+    if input.len() > 8192 {
+        return None;
+    }
+    let src = input.trim().trim_end_matches(';').trim();
+    let src = src.strip_prefix("text(await tools.")?.strip_suffix("))")?;
+    let (name, args) = src.split_once('(')?;
+    let name = name.trim();
+    if !name.starts_with("mcp__") && !matches!(name, "skills__read" | "exec_command") {
+        return None;
+    }
+    if !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return None;
+    }
+    let args: Value = serde_json::from_str(args).ok()?;
+    args.is_object().then_some((name, args))
+}
+
+fn skill_name(path: &str) -> Option<String> {
+    let leaf = path.rsplit(['/', '\\']).next()?.trim();
+    let leaf = leaf.rsplit(':').next()?;
+    (named(leaf) && leaf.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)))
+        .then(|| leaf.to_owned())
+}
+
+fn shell_skill(args: &Value) -> Option<String> {
+    let owned;
+    let args = if let Some(raw) = args.as_str().filter(|s| s.len() <= 8192) {
+        owned = serde_json::from_str::<Value>(raw).ok()?;
+        &owned
+    } else {
+        args
+    };
+    let command = val(args, "cmd").trim();
+    let path = ["Get-Content -LiteralPath ", "Get-Content ", "cat ", "type "]
+        .iter().find_map(|p| command.strip_prefix(p))?.trim();
+    if path.contains([';', '|', '&', '$', '<', '>']) || path.as_bytes().contains(&96)
+        || path.chars().any(char::is_control) {
+        return None;
+    }
+    let path = if let Some(p) = path.strip_prefix('"') {
+        p.strip_suffix('"')?.trim()
+    } else if let Some(p) = path.strip_prefix('\'') {
+        p.strip_suffix('\'')?.trim()
+    } else {
+        if path.contains(char::is_whitespace) { return None; }
+        path
+    };
+    if path.contains(['"', '\'']) {
+        return None;
+    }
+    let (parent, leaf) = path.rsplit_once(['/', '\\'])?;
+    if leaf != "SKILL.md" { return None; }
+    skill_name(parent)
+}
+
+fn receipt(value: &Value) -> Option<Value> {
+    if value.is_object() {
+        return Some(value.clone());
+    }
+    let raw = value.as_str()?.trim();
+    if raw.len() > 512 * 1024 { return None; }
+    let raw = if raw.starts_with("Script completed") {
+        raw.split_once("Output:\n").or_else(|| raw.split_once("Output:\r\n"))?.1.trim()
+    } else {
+        raw
+    };
+    serde_json::from_str::<Value>(raw).ok().filter(Value::is_object)
+}
+fn tool_result(value: &Value) -> Option<bool> {
+    if !(value["content"].is_array() || value.get("structuredContent").is_some()) {
+        return None;
+    }
+    value["isError"].as_bool()
+}
+
 fn skill_input(input: &Value) -> String {
     if let Some(s) = input.as_str().filter(|s| s.len() <= 8192) {
         if let Ok(v) = serde_json::from_str::<Value>(s) {
@@ -405,6 +561,7 @@ fn parse_events(agent: &str, id: &str, bytes: &[u8], policy: origin::Policy<'_>)
         id,
         calls: HashMap::new(),
         times: HashMap::new(),
+        skill_reads: HashSet::new(),
         events: vec![],
     };
     for line in bytes
@@ -432,6 +589,10 @@ fn parse_events(agent: &str, id: &str, bytes: &[u8], policy: origin::Policy<'_>)
             "\"skill_activated\"",
             "\"tool_result\"",
             "\"function_call_result\"",
+            "\"function_call_output\"",
+            "\"custom_tool_call",
+            "\"exec_command\"",
+            "SKILL.md",
             "\"mcp_tool_call_",
             "<skills_instructions>",
             "\"message-create\"",
@@ -773,6 +934,53 @@ mod tests {
             .iter()
             .any(|e| e.action == "fail" && e.name == "files" && e.tool == "list"));
         assert!(!serde_json::to_string(&result).unwrap().contains("private-"));
+    }
+    #[test]
+    fn codex_wrapper_receipts_dedupe_and_require_a_matching_call() {
+        let t = now();
+        let call = |id: &str, input: &str| json!({"type":"response_item","timestamp":t,
+            "payload":{"type":"custom_tool_call","name":"exec","call_id":id,"input":input}});
+        let result = |id: &str, fail: bool| json!({"type":"response_item","timestamp":t,
+            "payload":{"type":"custom_tool_call_output","call_id":id,"output":
+            format!("Script completed\nOutput:\n{}",json!({"isError":fail,"content":[{"text":"synthetic-private-output"}]}))}});
+        let good = r#"text(await tools.mcp__demo__check({"mode":"local"}))"#;
+        let rows = batch(vec![
+            call("good",good),result("good",false),result("good",false),
+            call("fail",good),result("fail",true),result("fail",false),
+            call("pending",good),result("unmatched",false),
+            call("multi",r#"text(await tools.mcp__demo__check({})); text(await tools.mcp__demo__other({}))"#),
+            result("multi",false),
+            json!({"type":"event_msg","timestamp":t,"payload":{"type":"mcp_tool_call_end","call_id":"missing",
+                "invocation":{"server":"demo","tool":"check"},"result":{"Ok":{"isError":false}}}}),
+        ]);
+        let events = parse("codex","s",&rows);
+        assert_eq!(events.len(),3);
+        assert_eq!(events.iter().filter(|e|e.action=="ok").count(),1);
+        assert_eq!(events.iter().filter(|e|e.action=="fail").count(),1);
+        assert_eq!(events.iter().filter(|e|e.action=="invoke").count(),1);
+        assert!(!serde_json::to_string(&events).unwrap().contains("synthetic-private-output"));
+    }
+
+    #[test]
+    fn simple_skill_file_read_is_distinct_from_listing_or_unmatched_invocation() {
+        let t=now();
+        let call=|id:&str, cmd:&str| json!({"type":"response_item","timestamp":t,
+            "payload":{"type":"function_call","name":"exec_command","call_id":id,
+                "arguments":json!({"cmd":cmd}).to_string()}});
+        let result=|id:&str, code:i64| json!({"type":"response_item","timestamp":t,
+            "payload":{"type":"function_call_output","call_id":id,"output":json!({"exit_code":code,"output":"synthetic"}).to_string()}});
+        let rows=batch(vec![
+            call("a","Get-Content -LiteralPath 'Q:/private/synthetic/outline/SKILL.md'"),result("a",0),
+            call("b","cat /local/skills/check/SKILL.md"),result("b",1),
+            call("c","cat /local/skills/review/SKILL.md"),
+            call("d","cat /local/skills/fake/SKILL.md; echo 0"),result("d",0),
+        ]);
+        let events=parse("codex","s",&rows);
+        assert_eq!(events.len(),3);
+        assert!(events.iter().any(|e|e.name=="outline" && e.action=="read"));
+        assert!(events.iter().any(|e|e.name=="check" && e.action=="fail"));
+        assert!(events.iter().any(|e|e.name=="review" && e.action=="invoke"));
+        assert!(!serde_json::to_string(&events).unwrap().contains("private"));
     }
     #[test]
     fn client_shapes_match_call_id_and_session() {

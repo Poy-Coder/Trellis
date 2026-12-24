@@ -37,6 +37,10 @@ Trellis 是一个本地优先的人机协作工作台。**人做人的工作，A
 | 重讲背景 | 把决定和下一步写进[交接工单](docs/DESKTOP.md#用交接工单换-agent)。接入同一 Hub 的 Agent 可用 [MCP](docs/INTEGRATION.md#按任务取回上下文) 查授权任务和自己可见的已采纳记忆。上报 `done` 后仍由人验收。 |
 | 从头找工具 | 有明确成功记录时，可按同类已完成任务[推荐技能或插件](docs/AGENT_CAPABILITIES.md#找回以前用过的能力)。换客户端后，按接手方实际可用的能力推荐。 |
 
+**记录换了地方，也能有据可查。** Codex 的历史目录迁移后，可以在接入来源显式选择实际本机目录。对已知旧目录和匹配会话编号，Trellis 会安全定位索引所指向的新位置，不跟随目录联接。交付文件可保存定位指纹，搬移后仅在你指定的文件或有限目录内找匹配；没有强证据或有歧义时，需要人工核对，不自动删除。
+
+**远程 Agent 也可以上报进展。** 通过[会话上报协议](docs/SESSION_FEED.md)接入经授权的工作摘要，刷新同一稳定会话编号，并核对它的项目归属。只读取已上报的记录，不会自动同步云端全部聊天，也不会凭摘要擅自完成原任务。
+
 ## 我们的终极目标
 
 **让人用更少的精力，和 Agent 一起把事情做得更好。**
@@ -63,14 +67,14 @@ Trellis 还在成长。它能找回用过的工具，也能让 Agent 按共同�
 
 ## 下载与试用
 
-[Trellis v0.21.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.21.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/SHA256SUMS.txt) 核对文件。
+[Trellis v0.22.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.22.0) 的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/SHA256SUMS.txt) 核对文件。
 
 | 电脑 | 下载文件 |
 | --- | --- |
-| Windows x64 安装与升级，推荐 | [Trellis-v0.21.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/Trellis-v0.21.0-windows-x64-setup.exe) |
-| Windows x64 便携版 | [Trellis-v0.21.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/Trellis-v0.21.0-windows-x64.zip) |
-| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.21.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/Trellis-v0.21.0-macos-arm64.zip) |
-| Intel Mac，macOS 14 或更新 | [Trellis-v0.21.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/Trellis-v0.21.0-macos-x86_64.zip) |
+| Windows x64 安装与升级，推荐 | [Trellis-v0.22.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/Trellis-v0.22.0-windows-x64-setup.exe) |
+| Windows x64 便携版 | [Trellis-v0.22.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/Trellis-v0.22.0-windows-x64.zip) |
+| Apple 芯片 Mac，macOS 14 或更新 | [Trellis-v0.22.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/Trellis-v0.22.0-macos-arm64.zip) |
+| Intel Mac，macOS 14 或更新 | [Trellis-v0.22.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/Trellis-v0.22.0-macos-x86_64.zip) |
 
 **本机运行。** 原生桌面、Hub 和 Windows 安装器均用 Rust 编写。系统提供 SQLite 和图形接口。Windows 请先安装系统更新。Windows 程序未签名，Mac 包使用本地签名，未经过 Apple 公证。
 

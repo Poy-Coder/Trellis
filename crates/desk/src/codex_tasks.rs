@@ -105,13 +105,14 @@ pub(crate) fn tasks(
                 } else {
                     0
                 };
+                let before_extra = extra;
                 if let Some(result) = crate::file_cache::timed(
-                    file,
+                    &file,
                     "codex-tasks",
                     (&s.id, &s.state, &s.updated_at, i, child, extra),
                     || {
                         let mut remaining = extra;
-                        let mut f = trellis_local::storage::open_regular(file).ok()?;
+                        let mut f = trellis_local::storage::open_regular(&file).ok()?;
                         let bytes = task_tail(&mut f, i, child, &mut remaining)?;
                         Some((events(s, &bytes), remaining))
                     },
@@ -119,24 +120,32 @@ pub(crate) fn tasks(
                 ) {
                     (batch, extra) = result;
                 }
-                // Reuse evidence from the larger window without manufacturing
-                // a second inbox of old requests.
-                if history_limit > MIB {
-                    if let Some((older, scope)) = crate::file_cache::read(
-                        file,
+                // The larger window already includes the current tail. Parse it
+                // as one chronological batch so task identities, rollback and
+                // turn/checklist boundaries remain coherent. Do not merge an
+                // older set of guessed tasks into a newer set.
+                let history = crate::file_cache::cached::<(u64, Batch)>(
+                    &file, "codex-history", (&s.id, &s.state)
+                );
+                let normal_limit = (if i < 10 { MIB } else { MIB / 4 })
+                    + before_extra.saturating_sub(extra);
+                let prior_limit = history.as_ref().map_or(0, |(n, _)| *n);
+                if let Some((_, previous)) = history.filter(|(n, _)| *n >= normal_limit) {
+                    batch = previous;
+                }
+                if history_limit > normal_limit && history_limit > prior_limit {
+                    crate::file_cache::discard(&file, "codex-history");
+                    if let Some((_, complete)) = crate::file_cache::read(
+                        &file,
                         "codex-history",
-                        (&s.id, history_limit),
+                        (&s.id, &s.state),
                         || {
-                            let mut f = trellis_local::storage::open_regular(file).ok()?;
+                            let mut f = trellis_local::storage::open_regular(&file).ok()?;
                             let bytes = tail(&mut f, history_limit).ok()?;
-                            let history = events(s, &bytes);
-                            Some((history.signals, history.scope))
+                            Some((history_limit, events(s, &bytes)))
                         },
                     ) {
-                        batch.scope.merge(scope);
-                        if older.len() > batch.signals.len() {
-                            batch.signals = older;
-                        }
+                        batch = complete;
                     }
                 }
             }
@@ -240,7 +249,7 @@ fn first_requests(row: &rusqlite::Row<'_>, s: &Session) -> Option<Vec<Extracted>
     let text: String = row.get(1).ok()?;
     let at = DateTime::from_timestamp_millis(row.get(2).ok()?)?;
     Some(
-        request_titles(request_body(&text)?)
+        request_titles(&local_request(request_body(&text)?))
             .into_iter()
             .filter_map(|title| task(s, "request", &title, "", at))
             .collect(),
@@ -469,9 +478,37 @@ fn user_request(
     let body = request_body(&text)?;
     if let Some((scope, outline, at)) = scope.filter(|_| plain) {
         scope.observe(body);
-        outline.earlier_at(body, at);
+        // Keep the local evidence and constraints, but omit URLs entirely.
+        outline.earlier_at(&local_request(body), at);
     }
     Some(body.to_owned())
+}
+
+// Only for local display of verified user records, never for permission or
+// model input. Redact the entire URL (including query, fragment, credentials,
+// host and path). Preserve natural-language punctuation and reject other
+// sensitive material through the existing request filters.
+fn local_request(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((at, _)) = rest
+        .match_indices("://")
+        .find(|(at, _)| {
+            let left = rest[..*at].to_ascii_lowercase();
+            left.ends_with("https") || left.ends_with("http")
+        })
+    {
+        let scheme = if rest[..at].to_ascii_lowercase().ends_with("https") { 5 } else { 4 };
+        let start = at - scheme;
+        out.push_str(&rest[..start]);
+        let tail = &rest[at + 3..];
+        let len = tail.find(|c: char| c.is_whitespace() || "，。；！？、）】》".contains(c))
+            .unwrap_or(tail.len());
+        out.push_str("〔链接已省略〕");
+        rest = &tail[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn request_body(text: &str) -> Option<&str> {
@@ -506,7 +543,7 @@ pub(crate) fn recognition_turns(
     if size == 0 {
         return vec![];
     }
-    crate::file_cache::read(file, "recognition-turns", (id, size), || {
+    crate::file_cache::read(&file, "recognition-turns", (id, size), || {
         let bytes = super::rollout_tail(root, path, id, size)?;
         Some(read_turns(&bytes, id))
     })
@@ -714,7 +751,8 @@ fn events(s: &Session, bytes: &[u8]) -> Batch {
                 }
                 let start = batch.requests.len();
                 if let Some(text) = text.as_deref() {
-                    for title in request_titles(text) {
+                    let public = local_request(text);
+                    for title in request_titles(&public) {
                         if batch.requests.len() >= REQUEST_LIMIT {
                             break;
                         }
@@ -1248,6 +1286,33 @@ mod tests {
         assert!(batch.progress.is_none());
     }
 
+    #[test]
+    fn bounded_history_keeps_safe_named_request_and_no_unconfirmed_completion() {
+        let mut s = demo();
+        s.state = "done".into();
+        let path = std::env::temp_dir().join(format!("trellis-history-{}.jsonl", uuid::Uuid::new_v4()));
+        let data = [
+            row("event_msg", json!({"type":"user_message","message":"继续核对示例账套，参考 https://example.com/guide?x=not-a-real-value，只做本机，不发布。"})),
+            row("response_item",json!({"type":"function_call_output","output":"x".repeat(2 * MIB as usize)})),
+            row("event_msg",json!({"type":"task_complete"})),
+        ].join("\n");
+        std::fs::write(&path, &data).unwrap();
+        let mut file=std::fs::File::open(&path).unwrap();
+        let small=events(&s,&tail(&mut file,MIB).unwrap());
+        assert!(small.requests.is_empty());
+        let large=events(&s,&tail(&mut file,4*MIB).unwrap());
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(large.requests.len(),1);
+        let task=&large.requests[0];
+        assert!(task.title.contains("核对示例账套"));
+        assert!(task.title.contains("不发布"));
+        assert_eq!(task.session,s.id);
+        assert!(task.status.is_empty());
+        assert!(!serde_json::to_string(&large.requests).unwrap().contains("example.com"));
+        s.hints.child=true;
+        assert!(events(&s,data.as_bytes()).requests.is_empty());
+    }
     #[test]
     fn attachment_headers_and_other_threads_cannot_supply_tasks() {
         let text = "\n# Files mentioned by the user:\r\n## 制作示例表格: C:/tmp/data.png\r\n## My request:\r\n帮我制作季度报表";

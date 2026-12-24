@@ -74,6 +74,12 @@ python -X utf8 scripts/release.py --verify
 
 将示例版号替换为目标版本。`--candidate` 会提交并验证 Windows 候选包，`--publish` 会提交、推送和正式发布。只有完成授权与核对后才执行发布操作。`--verify` 单独从公开下载地址核验指定版号或当前版。构建和下载产物保存在 `target/releases/`，本机交付记录在 `data/release-evidence.json`。
 
+桌面更新读取 [GitHub 最新正式版校验清单](https://github.com/Poy-Coder/Trellis/releases/latest/download/SHA256SUMS.txt)。保留三段数字版本、现有文件名和双空格分隔格式。官网镜像用 `/downloads/v<版本>/<附件名>` 提供同一份文件。请保留 Windows 安装器的 `--update <绝对目录>` 入口，旧工作台通过它启动新安装器并显示升级确认。官网同步后可运行以下测试，只下载并核对当前平台的发布包。
+
+```powershell
+cargo test --release --locked -p trellis update::tests::live_release -- --ignored
+```
+
 受保护主分支的项目也可以显式追加 `--release-branch release/v<版本>-<名称>`。此模式只接受已提交、版本一致、工作区干净的发行分支，不向 `main` 写入。先推送发行分支并对同一提交手动触发 `macos.yml`。正式发布会检查 `origin/main` 祖先关系、远端主分支和发行分支的提交、工作流分支、事件与产物摘要。任一分支在发布期间变化都需要重新核对。主分支合并另走仓库审查流程。
 
 ## 常见问题

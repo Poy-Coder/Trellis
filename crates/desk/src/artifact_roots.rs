@@ -2,7 +2,6 @@
 //! A message, file reference or remote order never triggers enumeration.
 use super::{check, component, field, rows, Index, Source};
 use crate::{
-    cli::directory,
     delegation::{hash, supported, workspace_label},
 };
 use anyhow::{ensure, Context, Result};
@@ -67,15 +66,13 @@ fn local(path: &Path) -> bool {
         if !matches!(unsafe { GetDriveTypeW(&HSTRING::from(&s[..3])) }, 2 | 3 | 6) {
             return false;
         }
-        directory(path)
-            && path.ancestors().all(|p| {
-                p.symlink_metadata()
-                    .is_ok_and(|m| m.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) == 0)
-            })
+        path.ancestors().collect::<Vec<_>>().into_iter().rev().all(|p| {
+            p.symlink_metadata().is_ok_and(|m| m.is_dir() && m.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) == 0)
+        })
     }
     #[cfg(target_os = "macos")]
     {
-        crate::discovery::local(path).is_ok() && directory(path)
+        crate::discovery::local(path).is_ok() && crate::cli::directory(path)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -191,6 +188,11 @@ fn backup_dir(name: &str) -> bool {
         })
     })
 }
+
+pub(super) fn relocation_folder(dir: &Path, demo: Option<&str>) -> bool {
+    dir.to_str().and_then(super::published_file).is_some() && document_folder(dir,demo) && local(dir)
+}
+pub(super) fn relocation_name(name: &str) -> bool { allowed(name) }
 
 fn document_folder(dir: &Path, demo: Option<&str>) -> bool {
     // A demo may itself live inside AppData/Temp. Only consider directories

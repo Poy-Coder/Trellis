@@ -15,6 +15,56 @@ pub(super) fn track(ui: &Ui, id: &impl std::fmt::Debug, r: egui::Rect) {
 }
 
 #[test]
+fn handoff_grant_previews_the_actual_payload_and_opt_out_removes_it() {
+    for (width, include, changed) in [
+        (880., true, false),
+        (1300., false, false),
+        (880., true, true),
+    ] {
+        let mut t = DeskTest::new(width);
+        let d = &mut Arc::get_mut(&mut t.screen.snapshot).unwrap().data;
+        d["hub"]["task_events"] = json!([{"subject":"design","kind":"mcp.report_progress",
+            "detail": json!({"summary":"已编好交接包","evidence":["reports/设计稿.pdf"]}).to_string()}]);
+        let brief = work::handoff::supplement(d, &d["hub"]["tasks"][0]);
+        assert_eq!(brief.artifact, "reports/设计稿.pdf");
+        t.screen.confirm = Some((
+            "只读 · DSH · 设计交接包".into(),
+            (
+                "mcp-access",
+                json!({
+                    "id":"design","agent":"dsh","action":"read","version":"a","brief":brief,
+                    "include_brief":true
+                }),
+            ),
+        ));
+        t.idle();
+        assert!(t.visible().contains("已编好交接包") && t.visible().contains("设计稿.pdf"));
+        assert_eq!(t.screen.refresh(false).1["read_task"], "design");
+        if changed {
+            Arc::get_mut(&mut t.screen.snapshot).unwrap().data["hub"]["task_events"] = json!([]);
+            t.idle();
+            assert!(t.visible().contains("来源已变化"));
+            assert!(!t.visible().contains("确认变更"));
+            assert!(t.screen.confirm.is_some());
+            continue;
+        }
+        if !include {
+            assert!(t.click_text("随本次授权附上以下接续说明").is_none());
+            t.idle();
+        }
+        let (op, payload) = t.click_text("确认变更").unwrap();
+        assert_eq!(op, "mcp-access");
+        assert_eq!(payload["agent"], "dsh");
+        assert!(payload.get("include_brief").is_none());
+        if include {
+            assert_eq!(payload["brief"], json!(brief));
+        } else {
+            assert!(payload.get("brief").is_none());
+        }
+    }
+}
+
+#[test]
 fn unassigned_work_is_reachable_before_paging_and_excluded_from_project_count() {
     let mut t = DeskTest::new(880.);
     let projects: Vec<_> = (0..15)
@@ -671,6 +721,23 @@ fn launch_requires_the_primary_button_even_while_worker_is_busy() {
 }
 
 #[test]
+fn trellis_update_menu_opens_and_closes_without_network() {
+    let mut test = DeskTest::new(880.);
+    test.press("more-views");
+    assert!(!test.visible().contains("Trellis 更新"));
+    test.press(("menu", 5));
+    test.screen.updates = Some(updates::Updates::default());
+    test.press("more-views");
+    test.click_text("Trellis 更新");
+    assert!(test.visible().contains("当前版本"));
+    assert!(test.visible().contains("检查更新"));
+    assert!(test.visible().contains("源码版"));
+    assert!(!test.screen.modal_free());
+    test.click_text("关闭");
+    assert!(test.screen.modal_free());
+}
+
+#[test]
 fn compact_more_profile_and_appearance_are_accessible() {
     let mut test = DeskTest::new(880.);
     test.press("more-views");
@@ -1270,6 +1337,32 @@ fn three_primary_pages_are_read_only_and_keep_the_detail_views() {
 }
 
 #[test]
+fn accumulation_keeps_old_usage_distinct_from_recommendations() {
+    let mut t = DeskTest::new(1300.);
+    let d = json!({
+        "hub":{"server":{"demo":true},"projects":[],"tasks":[]},
+        "sessions":[{"agent":"codex","id":"learn-old","title":"原使用会话","updated_at":"2026-01-02T00:00:00Z"}],
+        "capabilities":{
+            "items":[{"id":"skill-old","name":"旧技能记录","agent":"codex","kind":"skill","mode":"enabled"}],
+            "events":[{"id":"ev","agent":"codex","kind":"skill","name":"旧技能记录","action":"read","session":"learn-old","at":"2026-01-02T00:00:00Z"}],
+            "sources":[{"agent":"codex","partial":true,"sampled":2,"indexed":5,"coverage":"sampled"}]
+        }
+    });
+    let now = stamp(&json!("2026-12-20T10:00:00Z"));
+    t.screen.snapshot = Arc::new(Snapshot::from_state(d, now));
+    t.press(("primary-nav", LEARN));
+    assert!(t.visible().contains("旧技能记录"));
+    assert!(t.visible().contains("当前可推荐 0 项"));
+    t.click_text("识别覆盖");
+    assert!(t.visible().contains("部分覆盖或读取异常"));
+    t.click_text("识别覆盖");
+    t.click_text("旧技能记录");
+    t.click_text("原使用会话");
+    assert_eq!(t.screen.route.session_focus, Some(("codex".into(), "learn-old".into())));
+    assert!(t.screen.confirm.is_none());
+}
+
+#[test]
 fn forwarded_notes_group_for_display_and_preserve_real_conversations() {
     let mut t = DeskTest::new(970.);
     let mut data = t.screen.snapshot.data.clone();
@@ -1409,6 +1502,43 @@ fn drawer_and_transient_feedback_do_not_displace_or_replace_work() {
 }
 
 #[test]
+fn home_and_assistant_open_same_current_decision_not_old_review_or_external_wait() {
+    let mut t = DeskTest::new(1420.);
+    let mut data = t.screen.snapshot.data.clone();
+    let now = chrono::Utc::now();
+    let fresh = now.to_rfc3339();
+    let past = (now - chrono::Duration::days(60)).to_rfc3339();
+    let due = (now + chrono::Duration::hours(2)).to_rfc3339();
+    data["hub"]["tasks"] = json!([
+        {"id":"urgent","status":"review","title":"临近截止成果核验","updated_at":fresh,"due":due},
+        {"id":"historic","status":"review","title":"较早成果","updated_at":past},
+        {"id":"candidate","status":"doing","blocked":true,"waiting_on":"服务器",
+            "title":"候选包待服务器验证","updated_at":fresh,"priority":"urgent"},
+        {"id":"accepted","status":"done","title":"本机已经验收"},
+        {"id":"paused","status":"review","title":"已暂停的验收"}
+    ]);
+    data["local"] = json!({"pauses":{"paused":{"at":1}}});
+    let report = follow::analyze(&data, now.timestamp_millis());
+    t.screen.snapshot = Arc::new(Snapshot::assemble(data, report));
+    t.idle();
+    assert_eq!(t.screen.pending_count(), 1);
+    assert!(t.visible().contains("较早待验收"));
+    assert!(!t.visible().contains("较早成果"));
+    assert!(t.press("read-task").is_none());
+    assert_eq!(t.screen.route.task_focus, "urgent");
+    t.screen.route = Route::default();
+    t.idle();
+    t.drawer();
+    assert!(t.visible().contains("临近截止成果核验"));
+    assert!(t.visible().contains("较早待验收"));
+    assert!(!t.visible().contains("较早成果"));
+    assert!(t.press(("decision", 0)).is_none());
+    assert_eq!(t.screen.route.task_focus, "urgent");
+    assert_eq!(t.screen.snapshot.data["hub"]["tasks"][2]["status"], "doing");
+    assert_eq!(t.screen.snapshot.data["hub"]["tasks"][3]["status"], "done");
+}
+
+#[test]
 fn snoozed_decisions_leave_the_home_page_but_keep_board_status_and_return_on_change() {
     let mut t = DeskTest::new(1150.);
     t.drawer();
@@ -1474,6 +1604,38 @@ fn model_requests_may_wait_while_closed_and_never_send_on_open() {
     assert!(t.screen.assistant.pending.is_empty() && t.screen.assistant.scope.is_none());
     assert_eq!(t.screen.assistant.draft, "新的草稿");
     assert!(!t.screen.tools.results.contains_key("manager-ask"));
+}
+
+#[test]
+fn project_resume_has_inspectable_evidence_and_keeps_the_two_sources_separate() {
+    for width in [880., 1300.] {
+        let mut t = DeskTest::new(width);
+        let d = json!({
+            "sessions":[
+                {"agent":"codex","id":"a","workspace":"D:/Work/Orchid","title":"标题不是依据","updated_at":"2026-12-08T09:00:00Z",
+                 "view_reading":{"story":[{"line":"项目目标是保留各季度原始数据。","at":105}]},
+                 "view_work":[{"request":"请交给小组上传审计材料","at":110,"answer":"审计材料已生成。","artifact":"报告.pdf","reported":120,"pending":"还剩上传。","later":{"session":"b","agent":"myagents","at":130,"description":"核验结果一致","checked":true}}]},
+                {"agent":"myagents","id":"b","workspace":"D:/Work/Tulip","title":"其他项目里的任务","updated_at":"2026-12-08T10:00:00Z"}],
+            "local":{"tracking":{"revision":0}},"hub":{"server":{"demo":true},"projects":[],"tasks":[]}
+        });
+        t.screen.snapshot = Arc::new(Snapshot::from_state(d, 0));
+        let id = crate::identity::hint(&["folder", "d:/work/orchid"]);
+        t.screen.open_project(&id, &mut None);
+        t.idle();
+        let page = t.visible();
+        assert!(page.contains("各季度原始数据") && page.contains("核验结果一致"));
+        assert!(!page.contains("其他项目里的任务") && !page.contains("还剩上传"));
+        t.click_text("回看依据");
+        t.idle();
+        assert!(t.visible().contains("请交给小组上传审计材料"));
+        t.click_text("myagents 后续");
+        assert_eq!(
+            t.screen.route.session_focus,
+            Some(("myagents".into(), "b".into()))
+        );
+        t.click_text("返回项目详情");
+        assert_eq!(t.screen.route.project_focus, id);
+    }
 }
 
 #[test]

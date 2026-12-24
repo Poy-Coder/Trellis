@@ -25,6 +25,10 @@ Trellis runs on Windows and macOS. Its interface is in Simplified Chinese. Use �
 | Repeating yourself | Put the decision and next step into an [editable handoff](docs/DESKTOP.md#用交接工单换-agent). Agents can use [MCP](docs/INTEGRATION.md#按任务取回上下文) to check authorized tasks and accepted notes they can access. You review the result when an agent reports `done`. |
 | Finding tools again | Trellis can [recommend skills and plugins](docs/AGENT_CAPABILITIES.md#找回以前用过的能力) that succeeded on similar completed tasks. Handoff suggestions reflect the receiving client's own capabilities. |
 
+**Keep track of moved records and deliverables.** For migrated Codex history, explicitly select its actual local directory. Trellis can resolve known old index paths using the session ID without following directory links. Save an optional file fingerprint, then look for a moved deliverable only within a file or bounded folder you choose. Ambiguous matches and missing strong evidence require manual review; files are never deleted automatically.
+
+**Track authorized remote summaries.** Use the [session feed protocol](docs/SESSION_FEED.md) to report a work summary under a stable session ID and review its project association. This does not synchronize all cloud conversations or automatically complete existing tasks.
+
 ## Our ultimate goal
 
 **Help people get better results with agents while spending less mental energy.**
@@ -51,14 +55,14 @@ When you deliver a budget, the spreadsheet is only part of what you gained. You 
 
 ## Download and try the demo
 
-[Trellis v0.21.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.21.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/SHA256SUMS.txt).
+[Trellis v0.22.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.22.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/SHA256SUMS.txt).
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 installer, recommended | [Trellis-v0.21.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/Trellis-v0.21.0-windows-x64-setup.exe) |
-| Windows x64 portable | [Trellis-v0.21.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/Trellis-v0.21.0-windows-x64.zip) |
-| Apple Silicon, macOS 14 or later | [Trellis-v0.21.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/Trellis-v0.21.0-macos-arm64.zip) |
-| Intel, macOS 14 or later | [Trellis-v0.21.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.21.0/Trellis-v0.21.0-macos-x86_64.zip) |
+| Windows x64 installer, recommended | [Trellis-v0.22.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/Trellis-v0.22.0-windows-x64-setup.exe) |
+| Windows x64 portable | [Trellis-v0.22.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/Trellis-v0.22.0-windows-x64.zip) |
+| Apple Silicon, macOS 14 or later | [Trellis-v0.22.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/Trellis-v0.22.0-macos-arm64.zip) |
+| Intel, macOS 14 or later | [Trellis-v0.22.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/Trellis-v0.22.0-macos-x86_64.zip) |
 
 [Native overview](docs/screenshots/desk-overview.png) · [Task board](docs/screenshots/desk-board.png) · [Assistant](docs/screenshots/desk-assistant.png) · [Dark mode](docs/screenshots/desk-dark.png) · [Local clients](docs/screenshots/desk-clients.png)
 

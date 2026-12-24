@@ -8,6 +8,7 @@ impl Screen {
         let snapshot = self.snapshot.clone();
         let now = chrono::Utc::now().timestamp_millis();
         let needs = &snapshot.brief.needs;
+        let active = snapshot.brief.active(now);
         let preview = self.has_preview();
         if preview {
             card(ui, |ui| {
@@ -18,7 +19,7 @@ impl Screen {
                 }
             });
         }
-        if !preview && !needs.iter().any(|n| !n.paused(now)) {
+        if !preview && active.is_empty() {
             card(ui, |ui| {
                 empty(
                     ui,
@@ -34,8 +35,34 @@ impl Screen {
                 }
             });
         }
-        for (i, n) in needs.iter().enumerate().filter(|(_, n)| !n.paused(now)) {
+        for (i, n) in active.into_iter().enumerate() {
             self.decision_row(ui, i, n, now, busy, send);
+        }
+        let older = needs.iter().enumerate()
+            .filter(|(_, n)| n.old_review(now) && !n.paused(now))
+            .collect::<Vec<_>>();
+        if !older.is_empty() {
+            ui.collapsing(format!("较早待验收 · {}", older.iter().map(|(_, n)| n.count).sum::<usize>()), |ui| {
+                let mut sources = std::collections::BTreeMap::new();
+                for (i, n) in older {
+                    sources.entry(n.source_group()).or_insert_with(Vec::new).push((i, n));
+                }
+                for ((agent, source), group) in sources {
+                    if group.len() == 1 {
+                        let (i, n) = group[0];
+                        self.decision_row(ui, needs.len() + i, n, now, busy, send);
+                    } else {
+                        let name = client_name(&snapshot.data["hub"], agent);
+                        ui.push_id(("old-source", agent, source), |ui| {
+                            ui.collapsing(format!("{name} · {} 项", group.len()), |ui| {
+                                for (i, n) in group {
+                                    self.decision_row(ui, needs.len() + i, n, now, busy, send);
+                                }
+                            });
+                        });
+                    }
+                }
+            });
         }
         let deferred = needs.iter().filter(|n| n.paused(now)).count();
         if deferred > 0 {

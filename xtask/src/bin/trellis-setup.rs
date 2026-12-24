@@ -21,6 +21,8 @@ fn run(interactive: bool) -> Result<()> {
     }
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
+        #[cfg(windows)]
+        [mode, dir] if mode == "--update" => gui::update(zip, Path::new(dir)),
         [verify] if verify == "--verify" => Ok(()),
         [dir] if !dir.to_string_lossy().starts_with('-') => install(zip, Path::new(dir)),
         [mode, dir] => {
@@ -38,7 +40,7 @@ fn main() {
     let interactive = env::args_os().len() == 1;
     if let Err(err) = run(interactive) {
         #[cfg(windows)]
-        if interactive {
+        if interactive || env::args_os().nth(1).is_some_and(|arg| arg == "--update") {
             gui::error(&format!("{err:#}"))
         }
         eprintln!("{err:#}");

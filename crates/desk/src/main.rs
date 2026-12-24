@@ -31,6 +31,7 @@ mod myagents;
 mod navigate;
 mod opencode;
 mod project_continuity;
+mod project_history;
 mod project_index;
 mod project_outline;
 mod project_review;
@@ -47,6 +48,7 @@ mod source_db;
 mod source_time;
 mod sources;
 mod transcripts;
+mod update;
 #[cfg(any(windows, target_os = "macos"))]
 mod wake;
 #[cfg(any(windows, target_os = "macos"))]
@@ -179,7 +181,7 @@ impl App {
             | "capability-open"
             | "capability-copy"
             | "capability-restore" => capabilities::command(self, op, &p),
-            "artifacts" | "artifact-reveal" | "artifact-keep" | "artifact-compare"
+            "artifacts" | "artifact-reveal" | "artifact-keep" | "artifact-save-proof" | "artifact-locate-preview" | "artifact-confirm-location" | "artifact-compare"
             | "artifact-diff" => self.artifacts(op, &p),
             "pause" => local::pause_with(&self.local.lock().unwrap(), &p, |from, to| {
                 ensure!(valid_id, "任务编号无效");
@@ -308,24 +310,16 @@ impl App {
     }
 }
 
-fn root() -> Result<PathBuf> {
+fn program_dir() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
-    let dir = exe.parent().context("缺少安装目录")?;
-    // A checkout keeps data beside the Trellis directory. Portable archives
-    // and installer deployments keep it beside the executable.
+    Ok(exe.parent().context("缺少安装目录")?.to_owned())
+}
+
+fn root() -> Result<PathBuf> {
+    let dir = program_dir()?;
     #[cfg(windows)]
-    if dir
-        .file_name()
-        .is_some_and(|s| s.eq_ignore_ascii_case("Trellis"))
-    {
-        if let Some(parent) = dir
-            .parent()
-            .filter(|p| p.join("crates/desk/Cargo.toml").is_file())
-        {
-            return Ok(parent.to_owned());
-        }
-    }
-    Ok(dir.to_owned())
+    let dir = trellis_windows_shell::workspace_root(&dir).to_owned();
+    Ok(dir)
 }
 
 fn data_dir(root: &Path) -> Result<PathBuf> {

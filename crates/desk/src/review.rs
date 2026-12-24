@@ -859,7 +859,7 @@ impl Batch<'_> {
         for path in self.paths.drain() {
             let Some((_, size, modified)) = artifacts::review_file(&path) else {
                 if self.db.files.len() < 4096 || self.db.files.contains_key(&path) {
-                    self.db.files.insert(path, String::new());
+                    self.db.files.entry(path).or_default();
                 }
                 continue;
             };

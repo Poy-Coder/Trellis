@@ -22,6 +22,8 @@ pub(crate) fn file_pick(f: &Value) -> Value {
 }
 #[path = "artifact_roots.rs"]
 mod roots;
+#[path = "artifact_relocate.rs"]
+mod relocate;
 const PATH_LIMIT: usize = 2048;
 const FILE_LIMIT: usize = 8192;
 const SOURCE_LIMIT: usize = 32;
@@ -652,11 +654,15 @@ impl<'a> Index<'a> {
         let mut items = Vec::new();
         let checked = self.files.len();
         for (key, (path, sources)) in self.files {
-            let Some((size, modified)) = metadata(&path) else {
-                continue;
-            };
+            let observed = metadata(&path);
+            let exists = observed.is_some();
+            let (size, modified) = observed.map(|(size, time)| (Some(size), time)).unwrap_or((None, None));
             let name = path.rsplit(['/', '\\']).next().unwrap_or("");
             let (mut kind, mut reason) = kind(name);
+            if !exists && !(kind == "output" && sources.iter().any(|s| !s.agent.is_empty() && (!s.session.is_empty() || !s.task.is_empty()))) {
+                continue;
+            }
+            if !exists { reason = "旧交付引用无法安全核实，保留收据。"; }
             if kind == "other"
                 && sources.iter().any(|s| s.kind == "cache")
                 && matches!(
@@ -674,7 +680,7 @@ impl<'a> Index<'a> {
             items.push(json!({
                 "id": format!("file-{:016x}",crate::identity::text(&key)),
                 "path": path, "name": name, "kind":kind, "reason":reason,
-                "candidate":matches!(kind,"log"|"temp"|"cache"), "size":size, "exists":true,
+                "candidate":matches!(kind,"log"|"temp"|"cache"), "size":size, "exists":exists,
                 "modified_at":modified,"sources":sources
             }));
         }
@@ -803,6 +809,15 @@ pub(crate) fn replay_index(dir: &Path, data: &Value) -> Value {
 
 impl App {
     pub fn artifacts(&self, op: &str, p: &Value) -> Result<Value> {
+        if matches!(op, "artifact-save-proof" | "artifact-locate-preview" | "artifact-confirm-location") {
+            let demo = if self.demo { self.dir.to_str() } else { None };
+            let c = self.local.lock().unwrap();
+            return match op {
+                "artifact-save-proof" => relocate::save_proof(&c, p),
+                "artifact-locate-preview" => relocate::preview(&c, p, demo),
+                _ => relocate::confirm(&c, p, demo),
+            };
+        }
         let folder = p.get("folder");
         let lookup = || match folder {
             Some(anchor) => json!({"folder":anchor}),
@@ -828,6 +843,7 @@ impl App {
             let file = files.next().context("文件未核实，请重新盘点")?;
             ensure!(
                 files.next().is_none()
+                    && file["exists"] == true && file["relocated"] != true
                     && file["stamp"] == p["stamp"]
                     && file["kept"] == p["expected"],
                 "文件或保留条件已变化，请重新核对"
@@ -874,6 +890,7 @@ impl App {
             index.partial.insert("项目目录配置");
         }
         let mut snapshot = index.snapshot(metadata);
+        relocate::overlay(&self.local.lock().unwrap(), &mut snapshot, &state, !reveal)?;
         if !reveal || folder.is_some() {
             check::enrich(&mut snapshot, &state);
         }
@@ -887,7 +904,7 @@ impl App {
         let file = found.next().context("文件或引用已变化，请刷新后重试")?;
         ensure!(found.next().is_none(), "文件标识冲突，请重新核对");
         #[cfg(any(windows, target_os = "macos"))]
-        show_parent(field(file, "path"))?;
+        { ensure!(file["exists"] == true, "原路径不可核实"); show_parent(field(file, "path"))?; }
         Ok(json!({"ok":true}))
     }
 }
@@ -1097,7 +1114,10 @@ mod tests {
         let snap = Index::collect(&state, Some("D:/demo"))
             .snapshot(|path| (!path.ends_with("missing.docx")).then_some((128, None)));
         let items = rows(&snap["items"]);
-        assert_eq!(items.len(), 2);
+        assert_eq!(items.len(), 3);
+        let missing = items.iter().find(|row| field(row,"path").ends_with("missing.docx")).unwrap();
+        assert_eq!(missing["exists"], false);
+        assert_eq!(missing["candidate"], false);
         for item in items {
             assert_eq!(
                 item["sources"][0]["task"],
@@ -1131,8 +1151,10 @@ mod tests {
             (!path.ends_with("missing.txt")).then(|| (128, Some("2026-12-01T00:00:10Z".into())))
         });
         let items = rows(&snap["items"]);
-        assert_eq!(items.len(), 5);
-        let pick = |kind: &str| items.iter().find(|v| v["kind"] == kind).unwrap();
+        assert_eq!(items.len(), 6);
+        let missing = items.iter().find(|v| field(v, "path").ends_with("missing.txt")).unwrap();
+        assert_eq!(missing["exists"], false);
+        let pick = |kind: &str| items.iter().find(|v| v["kind"] == kind && v["exists"] == true).unwrap();
         assert_eq!(rows(&pick("output")["sources"]).len(), 5);
         assert_eq!(pick("output")["candidate"], false);
         assert_eq!(pick("script")["candidate"], false);
@@ -1146,7 +1168,7 @@ mod tests {
         assert_eq!(pick("temp")["candidate"], true);
         assert_eq!(pick("temp")["sources"][0]["task"], "t");
         assert_eq!(snap["truncated"], false);
-        assert!(items.iter().all(|v| v["exists"] == true
+        assert!(items.iter().filter(|v| v["exists"] == true).all(|v| v["exists"] == true
             && v["size"] == 128
             && v["modified_at"] == "2026-12-01T00:00:10Z"));
     }

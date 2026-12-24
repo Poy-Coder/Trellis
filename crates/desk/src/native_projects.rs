@@ -24,6 +24,16 @@ fn sessions<'a>(d: &'a Value, p: &'a Value) -> impl Iterator<Item = &'a Value> {
         .iter()
         .filter_map(|n| items(&d["sessions"]).get(n.as_u64()? as usize))
 }
+fn project_members<'a>(d: &'a Value, id: &str) -> Vec<tasks::Task<'a>> {
+    let mut members: Vec<_> = tasks::task_rows(d)
+        .filter(|t| t.project_id() == id && t.state() != "hidden")
+        .collect();
+    members.sort_by_cached_key(|t| {
+        t.rank()
+            .unwrap_or((u8::MAX, std::cmp::Reverse(stamp(&t.raw["updated_at"]))))
+    });
+    members
+}
 fn summary(d: &Value, p: &Value, tasks: usize) -> String {
     let sources = sessions(d, p)
         .map(|s| text(&s["agent"]))
@@ -172,12 +182,19 @@ impl Screen {
         }
     }
 
+    pub(in crate::window) fn project_readable(&self) -> bool {
+        self.route.page == 6
+            && self.snapshot.data["hub"]["server"]["demo"] == false
+            && crate::project_history::available(&self.snapshot.data, &self.route.project_focus)
+    }
+
     pub(in crate::window) fn open_project(&mut self, id: &str, send: &mut Option<Action>) {
         self.enter_detail(6, send);
         self.route.project_focus = id.to_owned();
         self.route.project_tab = 0;
         self.route.query.clear();
         self.route.limit = 0;
+        *send = self.page_read();
     }
     pub(in crate::window) fn check_project_focus(&mut self) {
         let exists = |r: &Route| {
@@ -401,13 +418,7 @@ impl Screen {
             return;
         }
         let id = text(&p["id"]);
-        let mut members: Vec<_> = tasks::task_rows(d)
-            .filter(|t| t.project_id() == id && t.state() != "hidden")
-            .collect();
-        members.sort_by_cached_key(|t| {
-            t.rank()
-                .unwrap_or((u8::MAX, std::cmp::Reverse(stamp(&t.raw["updated_at"]))))
-        });
+        let members = project_members(d, id);
         let c = colors(ui);
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -423,8 +434,8 @@ impl Screen {
                     &time(p["updated"].as_i64().unwrap_or_default()),
                 ],
             );
-            if !text(&p["description"]).is_empty() {
-                ui.label(text(&p["description"]));
+            if self.route.project_tab == 0 {
+                self.project_digest(ui, d, p, &members, send);
             }
             self.next_step(ui, d, p, &members, send);
             self.project_folders(ui, d, p);

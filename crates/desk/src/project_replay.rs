@@ -75,6 +75,190 @@ fn count(map: &mut BTreeMap<String, usize>, key: String) {
 }
 
 #[test]
+#[ignore = "reads only on local request and prints aggregate counts"]
+fn replay_open_project() -> Result<()> {
+    let (_, data) = replay_input(false)?;
+    let mut snapshot = Snapshot::from_state(data, chrono::Utc::now().timestamp_millis());
+    let d = &mut snapshot.data;
+    let suffix = std::env::var("TRELLIS_REVIEW_SESSION")?;
+    anyhow::ensure!(suffix.len() >= 8);
+    let candidates: Vec<_> = items(&d["sessions"])
+        .iter()
+        .filter(|s| text(&s["id"]).ends_with(&suffix))
+        .collect();
+    anyhow::ensure!(candidates.len() == 1);
+    let key = text(&candidates[0]["view_project"]).to_string();
+    let now = std::time::Instant::now();
+    let mut cache = crate::project_history::Cache::default();
+    cache.project(d, &key, true);
+    let sessions: Vec<_> = items(&d["sessions"])
+        .iter()
+        .filter(|s| s["view_project"] == key)
+        .collect();
+    let work: Vec<_> = sessions
+        .iter()
+        .flat_map(|s| items(&s["view_work"]))
+        .collect();
+    let p = items(&d["project_views"])
+        .iter()
+        .find(|p| p["id"] == key)
+        .context("project missing")?;
+    let answer = Screen::project_answer(d, p).context("no answer")?;
+    if let Ok(ending) = std::env::var("TRELLIS_REVIEW_ACTIVE") {
+        anyhow::ensure!(ending.len() >= 8);
+        let active = sessions
+            .iter()
+            .find(|s| text(&s["id"]).ends_with(&ending))
+            .context("active absent")?;
+        println!("active_read={}", active["view_work"].is_array());
+    }
+    if let Ok(terms) = std::env::var("TRELLIS_REVIEW_EXPECT") {
+        let matched: Vec<_> = terms.split('|').map(|t| answer.contains(t)).collect();
+        println!("visible={matched:?}");
+        anyhow::ensure!(matched.iter().all(|v| *v));
+    }
+    println!(
+        "opened={}ms sources={} readings={} missing={} units={} reports={} pending={} checked={}",
+        now.elapsed().as_millis(),
+        sessions.len(),
+        sessions
+            .iter()
+            .filter(|s| s["view_reading"].is_object())
+            .count(),
+        d["view_opened"]["missing"],
+        work.len(),
+        work.iter()
+            .filter(|w| !text(&w["answer"]).is_empty())
+            .count(),
+        work.iter()
+            .filter(|w| !text(&w["pending"]).is_empty())
+            .count(),
+        work.iter()
+            .filter(|w| w["later"]["checked"] == true)
+            .count()
+    );
+    if let Ok(needle) = std::env::var("TRELLIS_REVIEW_BUILD") {
+        let specific: Vec<_> = work.iter().filter(|w| w["artifact"] == needle).collect();
+        println!(
+            "matching={} with_handoff={} verified={}",
+            specific.len(),
+            specific
+                .iter()
+                .filter(|w| !text(&w["pending"]).is_empty())
+                .count(),
+            specific
+                .iter()
+                .filter(|w| w["later"]["checked"] == true)
+                .count()
+        );
+        anyhow::ensure!(specific.iter().any(|w| w["later"]["checked"] == true));
+        if let Ok(terms) = std::env::var("TRELLIS_REVIEW_SCOPE") {
+            anyhow::ensure!(specific.iter().any(|w| w["later"]["checked"] == true
+                && terms.split('|').all(|term| items(&w["context"])
+                    .iter()
+                    .any(|line| text(line).contains(term)))));
+        }
+    }
+    if let Ok(phrase) = std::env::var("TRELLIS_REVIEW_PHRASE") {
+        anyhow::ensure!(sessions.iter().any(|s| items(&s["view_reading"]["story"])
+            .iter()
+            .any(|p| text(&p["line"]).contains(&phrase))));
+    }
+    let mut screen = Screen::default();
+    screen.snapshot = Arc::new(snapshot);
+    screen.route.page = 6;
+    screen.route.project_focus = key.clone();
+    for question in ["上次做到哪了", "下一步", "查看进度"] {
+        screen.ask_local(question, &mut None);
+        anyhow::ensure!(screen.assistant.history[0].answer == answer);
+    }
+    let d = &mut Arc::get_mut(&mut screen.snapshot).unwrap().data;
+    for s in d["sessions"].as_array_mut().unwrap() {
+        let fields = s.as_object_mut().unwrap();
+        fields.remove("view_reading");
+        fields.remove("view_work");
+    }
+    let then = std::time::Instant::now();
+    cache.project(d, &key, false);
+    println!("refresh={}ms", then.elapsed().as_millis());
+    let p = items(&d["project_views"])
+        .iter()
+        .find(|p| p["id"] == key)
+        .context("project missing")?;
+    anyhow::ensure!(Screen::project_answer(d, p).as_deref() == Some(answer.as_str()));
+    Ok(())
+}
+
+#[test]
+#[ignore = "opens up to eight recent local projects; aggregate output only"]
+fn replay_recent_project_switches() -> Result<()> {
+    let (_, data) = replay_input(false)?;
+    let snapshot = Snapshot::from_state(data, chrono::Utc::now().timestamp_millis());
+    let initial = &snapshot.data;
+    let mut cache = crate::project_history::Cache::default();
+    let mut projects = items(&initial["project_views"])
+        .iter()
+        .filter(|p| crate::project_history::available(initial, text(&p["id"])))
+        .collect::<Vec<_>>();
+    projects.sort_by_key(|p| std::cmp::Reverse(p["updated"].as_i64()));
+    anyhow::ensure!(!projects.is_empty(), "no supported projects");
+    let mut clients = BTreeMap::<String, usize>::new();
+    let mut without_turns = BTreeMap::new();
+    let (mut mixed, mut summarized, mut work, mut missing) = (0, 0, 0, 0);
+    for p in projects.iter().take(8) {
+        let id = text(&p["id"]);
+        let mut data = initial.clone();
+        cache.project(&mut data, id, true);
+        anyhow::ensure!(data["view_opened"]["id"] == id);
+        missing += data["view_opened"]["missing"].as_u64().unwrap_or(0);
+        let mut origins = BTreeSet::new();
+        for s in items(&data["sessions"]) {
+            if s["view_project"] == id {
+                origins.insert(source(text(&s["agent"])));
+                if crate::project_history::eligible(s)
+                    && s["view_issue"].is_null()
+                    && !s["view_work"].is_array()
+                {
+                    count(&mut without_turns, source(text(&s["agent"])).into());
+                }
+            }
+            if s["view_work"].is_array() || s["view_reading"].is_object() {
+                anyhow::ensure!(s["view_project"] == id && s["view_issue"].is_null());
+                anyhow::ensure!(crate::project_history::eligible(s));
+                let agent = source(text(&s["agent"]));
+                count(&mut clients, agent.into());
+                work += items(&s["view_work"]).len();
+                for w in items(&s["view_work"]) {
+                    if w["later"].is_object() {
+                        anyhow::ensure!(w["later"]["at"].as_i64() > w["reported"].as_i64());
+                        anyhow::ensure!(!text(&w["artifact"]).is_empty());
+                    }
+                }
+            }
+        }
+        let answer = Screen::project_answer(&data, p);
+        mixed += usize::from(origins.len() > 1);
+        summarized += usize::from(answer.is_some());
+        let mut refreshed = initial.clone();
+        cache.project(&mut refreshed, id, false);
+        anyhow::ensure!(Screen::project_answer(&refreshed, p) == answer);
+        for field in ["hub", "local", "project_views", "extracted"] {
+            anyhow::ensure!(data[field] == initial[field]);
+        }
+        for (a, b) in items(&data["sessions"])
+            .iter()
+            .zip(items(&initial["sessions"]))
+        {
+            anyhow::ensure!(a["view_outline"] == b["view_outline"]);
+            anyhow::ensure!(a["view_project"] == b["view_project"]);
+        }
+    }
+    println!("projects={} mixed={mixed} summaries={summarized} units={work} missing={missing} readings={clients:?}", projects.len().min(8));
+    println!("ordinary_sources_only={without_turns:?}");
+    Ok(())
+}
+
+#[test]
 #[ignore = "reads installed clients and the specified local workspace; counts only"]
 fn replay_project_quality() -> Result<()> {
     let (_, data) = replay_input(false)?;

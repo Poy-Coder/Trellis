@@ -1,5 +1,6 @@
 //! Local file groups and explicitly confirmed orders share one selection policy.
 use super::*;
+use crate::window::work::{Form, Field::{Choice, Line}};
 use std::collections::HashMap;
 
 fn source(f: &Value) -> [&str; 4] {
@@ -109,6 +110,23 @@ fn file_label(f: &Value) -> &'static str {
     }
 }
 
+pub(in crate::window) fn location_actions(ui:&mut Ui,f:&Value,form:&mut Option<Form>,send:&mut Option<Action>) {
+    if !f["receipt"].is_string() { return; }
+    if f["exists"] == false {
+        ui.label("旧交付收据（原路径不可核实）");
+        if ui.small_button("重新定位").clicked() {
+            *form=Some(Form::new("定位交付文件","artifact-locate-preview",
+                json!({"id":f["id"],"receipt":f["receipt"],"mode":"file"}),
+                vec![Choice("mode","范围",vec![("file".into(),"指定文件".into()),("directory".into(),"指定目录".into())]),Line("path","本机绝对路径")]));
+        }
+    } else if f["relocated"] == true {
+        ui.label(if f["relocation_verified"] == true { "已确认定位" } else { "人工指定，未核实" });
+    } else if f["receipt_can_hash"] == true && f["receipt_fingerprint"] != true {
+        if ui.small_button("保存定位指纹").clicked() {
+            *send=Some(("artifact-save-proof",json!({"id":f["id"],"receipt":f["receipt"]})));
+        }
+    }
+}
 pub(super) fn file_drawers(
     ui: &mut Ui,
     d: &Value,
@@ -116,6 +134,7 @@ pub(super) fn file_drawers(
     q: &str,
     limit: &mut usize,
     confirm: &mut Confirmation,
+    form: &mut Option<Form>,
     send: &mut Option<Action>,
 ) {
     let files = items(&view["items"]);
@@ -176,14 +195,8 @@ pub(super) fn file_drawers(
         .filter_map(|f| f["size"].as_u64())
         .sum::<u64>();
     card(ui, |ui| {
-        meta(
-            ui,
-            &[
-                &format!("{} 个来源", groups.len()),
-                &format!("{count} 份可清理候选，合计 {}", file_size(size)),
-                &format!("{} 组内容相同", sets.len()),
-            ],
-        );
+        title(ui, &format!("文件候选 · {count} 份"));
+        meta(ui, &[&format!("{} 个来源", groups.len()), &file_size(size), "默认保留，核查后再处理"]);
         if view["truncated"] == true || !items(&view["partial"]).is_empty() {
             ui.colored_label(
                 colors(ui).warn,
@@ -196,6 +209,10 @@ pub(super) fn file_drawers(
                 &[&format!("有 {} 份文档未完成比对", compared["skipped"])],
             );
         }
+    });
+    if !sets.is_empty() {
+    card(ui, |ui| {
+        title(ui, &format!("内容相同 · {} 组", sets.len()));
         for (n, set) in sets.iter().enumerate() {
             ui.push_id(("same", text(&set[0]["id"])), |ui| {
                 ui.collapsing(
@@ -229,6 +246,7 @@ pub(super) fn file_drawers(
             });
         }
     });
+    }
     let mut groups = groups.into_iter().collect::<Vec<_>>();
     groups.sort_by_key(|(_, files)| {
         std::cmp::Reverse(files.iter().filter(|f| f["candidate"] == true).count())
@@ -241,14 +259,16 @@ pub(super) fn file_drawers(
             if i > 0 {
                 divider(ui);
             }
-            let [agent, thread, project, _] = *key;
+            let [agent, thread, project, reference] = *key;
             let caption = title_for(files[0]);
+            let suffix = reference.chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<String>();
+            let fallback = if suffix.is_empty() { "其他本机产物".to_owned() } else { format!("其他本机产物 · {suffix}") };
             let name = if !caption.is_empty() {
                 caption
             } else if !project.is_empty() {
                 project
             } else {
-                "其他本机产物"
+                &fallback
             };
             let n = files.iter().filter(|f| f["candidate"] == true).count();
             let candidates = files
@@ -275,9 +295,10 @@ pub(super) fn file_drawers(
                                 ui.horizontal_wrapped(|ui|{
                                     ui.label(strong(ui,text(&f["name"]),14.));
                                     meta(ui,&[file_label(f),&file_size(f["size"].as_u64().unwrap_or_default())]);
-                                    if ui.small_button(if f["kept"]==true{"取消保留"}else{"标为保留"}).clicked(){
+                                    if f["exists"] == true && f["relocated"] != true && ui.small_button(if f["kept"]==true{"取消保留"}else{"标为保留"}).clicked(){
                                         *send=Some(("artifact-keep",json!({"id":f["id"],"stamp":f["stamp"],"expected":f["kept"]})));
                                     }
+                                    location_actions(ui,f,form,send);
                                     if f["dispatchable"]==true && ui.small_button("核查用途").clicked(){
                                         let op=f["document"]["revision"].is_string().then_some("trace");
                                         *confirm=file_order(view,&[f],op,"核查用途");

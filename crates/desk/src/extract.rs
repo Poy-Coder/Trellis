@@ -197,6 +197,11 @@ pub fn request_title(text: &str) -> Option<String> {
         return None;
     }
     let (t, explicit) = topic_body(unnumbered(text));
+    // A specific named continuation may be the only surviving request.
+    // A bare "继续" or pronoun-based follow-up remains non-actionable.
+    let t = t.strip_prefix("继续")
+        .filter(|rest| begins(rest, "核对 核查 复核") && rest.chars().count() >= 6)
+        .unwrap_or(t);
     let first = t
         .split(['\n', '\r', '。', '！', '；', '!', ';'])
         .next()?

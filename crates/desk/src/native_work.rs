@@ -1,6 +1,8 @@
 //! Native editors. Commands are fixed by the view. Fields from agents are
 //! untrusted display values and cannot supply an operation or change a target.
 use super::*;
+#[path = "native_handoff.rs"]
+pub(super) mod handoff;
 #[path = "native_inbox.rs"]
 pub(super) mod inbox;
 #[path = "native_methods.rs"]
@@ -196,7 +198,10 @@ impl Form {
         else {
             return Some(String::new());
         };
-        let next = snippet(t);
+        if tasks::Task::read(d, t).state() == "hidden" {
+            return Some(String::new());
+        }
+        let next = handoff::draft(d, t);
         if self.p["original"] == next {
             return None;
         }
@@ -412,6 +417,7 @@ pub(super) fn query(op: &str, p: &Value) -> bool {
         "history"
         | "handoff-context"
         | "artifacts"
+        | "artifact-locate-preview"
         | "artifact-compare"
         | "artifact-diff"
         | "review-evidence"
@@ -510,7 +516,7 @@ fn edit_task(t: &Value, h: &Value) -> Form {
 #[cfg(test)]
 #[test]
 fn handoff_keeps_user_edits_when_task_changes() {
-    let old = snippet(&json!({"title":"写清单"}));
+    let old = handoff::draft(&Value::Null, &json!({"title":"写清单"}));
     let mut f = Form::new(
         "交接",
         "handoff-copy",
@@ -525,25 +531,6 @@ fn handoff_keeps_user_edits_when_task_changes() {
     assert!(f.refresh_handoff(&d).unwrap().contains("完成核对"));
     assert_eq!(f.p["text"], "用户改写");
     assert_eq!(f.refresh_handoff(&Value::Null), Some(String::new()));
-}
-fn snippet(t: &Value) -> String {
-    let mut result = String::new();
-    for (k, caption) in [
-        ("title", "任务"),
-        ("summary", "目标与现状"),
-        ("next_action", "下一步"),
-        ("blocked_reason", "阻塞"),
-        ("due", "截止日期"),
-    ] {
-        if let Some(s) = t[k]
-            .as_str()
-            .filter(|s| crate::delegation::shareable(s, 300))
-        {
-            result.push_str(&format!("{caption} · {s}\n"));
-        }
-    }
-    result.push_str("先核查已有交付和后续记录，说明依据、差异及仍需决定的事项。未获授权请勿发布、删除或代为验收。");
-    result
 }
 pub(super) fn describe(ui: &mut Ui, v: &Value) {
     fn line(ui: &mut Ui, v: &Value, depth: usize) {
@@ -741,6 +728,10 @@ impl Screen {
         }
         self.tools.form = None;
         match op {
+            "artifact-locate-preview" => {
+                self.confirm = Some((format!("{}：{} → {}。仅记录位置，不移动或删除文件。", text(&v["method"]), text(&v["original"]), text(&v["candidate"])), ("artifact-confirm-location", v)));
+                return;
+            }
             "manager-profile-save" | "manager-profile-remove" | "manager-trust" => {
                 self.messages.success(match op {
                     "manager-profile-save" => "模型配置已保存",

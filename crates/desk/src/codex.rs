@@ -1,6 +1,6 @@
 //! Codex owns the index. Never create or migrate it, and never copy conversations.
-use crate::{source_db::Columns, Session};
-use anyhow::{ensure, Context, Result};
+use crate::{Session, source_db::Columns};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -17,9 +17,9 @@ const EVENT_BYTES: u64 = 64 * 1024;
 
 #[path = "codex_tasks.rs"]
 mod extract;
-pub(crate) use extract::{recognition_turns, tasks, WorkSignals};
+pub(crate) use extract::{WorkSignals, recognition_turns, tasks};
 
-pub(crate) use trellis_local::client_paths::codex as codex_home;
+pub(crate) use crate::client_dirs::codex_home;
 
 pub(crate) fn database(home: &Path, prefix: &str) -> Result<Option<Connection>> {
     if !trellis_local::storage::directory(home)? {
@@ -84,12 +84,12 @@ pub fn scan() -> Result<Vec<Session>> {
                         EVENT_BYTES,
                     );
                     if let Some(current) = crate::file_cache::timed(
-                        path,
+                        &path,
                         "codex-status",
                         version,
                         || {
                             let bytes = tail(
-                                &mut trellis_local::storage::open_regular(path).ok()?,
+                                &mut trellis_local::storage::open_regular(&path).ok()?,
                                 EVENT_BYTES,
                             )
                             .ok()?;
@@ -127,7 +127,7 @@ fn thread_columns(conn: &Connection) -> Result<Columns> {
 // The unqualified Codex fields are seconds, including on legacy indexes.
 // Prefer millisecond timestamps when present, keeping second-based fallback.
 fn thread_stamp(fields: &Columns, ms: &'static str, seconds: &'static str) -> String {
-    use crate::source_db::{timestamp, Unit};
+    use crate::source_db::{Unit, timestamp};
     let a = timestamp(fields.optional(ms), Unit::Millis);
     let b = timestamp(fields.optional(seconds), Unit::Seconds);
     format!("COALESCE({a}, {b})")
@@ -261,35 +261,51 @@ pub(crate) fn rollout_tail(root: &Path, value: &str, id: &str, limit: u64) -> Op
     tail(&mut open_rollout(root, value, id)?, limit).ok()
 }
 
-fn rollout_path<'a>(root: &Path, value: &'a str, id: &str) -> Option<&'a Path> {
-    // Only Codex's own sessions/YYYY/MM/DD/rollout-...-ID.jsonl files.
-    // Reject foreign paths in the index before opening any file.
+pub(crate) fn rollout_path(root: &Path, value: &str, id: &str) -> Option<std::path::PathBuf> {
+    rollout_at(root, value, id, &crate::client_dirs::codex_prior(root))
+}
+
+fn rollout_at(
+    root: &Path,
+    value: &str,
+    id: &str,
+    prior: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
+    // Use only known lexical prefixes; never read or follow an old directory.
     let path = Path::new(value.strip_prefix(r"\\?\").unwrap_or(value));
-    let mut parts = path.strip_prefix(root).ok()?.iter();
+    let suffix = path
+        .strip_prefix(root)
+        .ok()
+        .or_else(|| prior.iter().find_map(|old| path.strip_prefix(old).ok()))?;
+    let mut parts = suffix.iter();
     for n in [4, 2, 2] {
-        let component = parts.next()?.to_str()?;
-        if component.len() != n || !component.bytes().all(|b| b.is_ascii_digit()) {
+        let part = parts.next()?.to_str()?;
+        if part.len() != n || !part.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
     }
     let file = parts.next()?.to_str()?;
     if parts.next().is_some()
+        || id.is_empty()
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         || !file.starts_with("rollout-")
         || !file.ends_with(&format!("-{id}.jsonl"))
         || !file
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-        || !path
-            .canonicalize()
-            .ok()?
-            .starts_with(root.canonicalize().ok()?)
     {
         return None;
     }
-    Some(path)
+    let target = root.join(suffix);
+    if !trellis_local::storage::directory(target.parent()?).ok()?
+        || !trellis_local::storage::regular(&target, false).ok()?
+    {
+        return None;
+    }
+    Some(target)
 }
 pub(crate) fn open_rollout(root: &Path, value: &str, id: &str) -> Option<fs::File> {
-    trellis_local::storage::open_regular(rollout_path(root, value, id)?).ok()
+    trellis_local::storage::open_regular(&rollout_path(root, value, id)?).ok()
 }
 
 // Deserialise only the event header. Message bodies, tool inputs/outputs,

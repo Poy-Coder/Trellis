@@ -69,8 +69,9 @@ MyAgents、DSH、Codex、Claude Code、Gemini CLI、OpenCode、WorkBuddy 和豆�
 
 ### 自定义目录
 
-从程序坞或 Finder 打开的工作台可能没有继承终端里的环境变量。**Claude Code 和豆包工作** 可以直接在「接入来源」选择本地目录。选择保存在当前工作区，优先于进程环境变量和默认路径。点「恢复自动识别」即可取消。工作台会重新读取来源，不改客户端配置，也不改变 MCP 授权。
+从程序坞或 Finder 打开的工作台可能没有继承终端里的环境变量。**Codex、Claude Code 和豆包工作** 可以直接在「接入来源」选择本地目录。选择保存在当前工作区，优先于进程环境变量和默认路径。点「恢复自动识别」即可取消。工作台会重新读取来源，不改客户端配置，也不改变 MCP 授权。
 
+- **Codex**　选择含 `sessions` 和会话索引的实际本机目录，避免联接及符号链接。仅当明确选择新目录时，旧索引里已知旧根的会话路径按固定结构和会话编号定位新目录；不读取旧联接、不寻找其他账号或猜测任意路径。Hub 的本机记忆快照使用同一选择，但模型配置与凭据不变。
 - **Claude 桌面版的 Code 页**　自动检查 Mac 的 `~/Library/Application Support/Claude/claude-code-sessions` 或 Windows 的 `%APPDATA%\Claude\claude-code-sessions`。也可手选该目录或其应用目录。只读两级配置下的 `local_<UUID>.json`，通过 `cliSessionId` 与本地记录去重。只有索引时保留会话入口，不推导用户请求、进度或验收结论。不会读取通用对话或 Cowork 记录。[桌面索引格式的社区反馈](https://github.com/anthropics/claude-code/issues/85209)
 - **Claude Code 本地正文**　自动检查 `~/.claude/projects/<项目>/<会话编号>.jsonl`。使用同一记录格式的终端和编辑器会话可一起显示。手选 `.claude`、`projects` 或自定义配置目录后只查该配置。手选桌面索引则只查索引。点「恢复自动识别」可回到默认组合。指定 `CLAUDE_CONFIG_DIR` 时仅用该目录。[Claude Code 本地记录](https://code.claude.com/docs/en/how-claude-code-works) · [配置](https://code.claude.com/docs/en/settings)
 - **MyAgents 与 Claude Code**　两端可能在同一份项目日志中留下记录。Trellis 核对 MyAgents 本地索引的 `sdkSessionId`、实际工作目录、日志的 `entrypoint` 和 Claude 桌面索引。MyAgents 的桌面、频道和定时任务只在本端计数。仅标为通用 SDK 且无法确认归属的日志不作为 Claude Code 会话。用户在 Claude 桌面或终端接续的独立轮次仍可显示。[Mac 入口字段示例](https://github.com/anthropics/claude-code/issues/102943)
@@ -163,6 +164,8 @@ Hub 接受 `/mcp` 和 `/mcp/`。使用 [`initialize` 握手](https://modelcontex
 3. 未认领的授权可随时撤销。已认领的任务可在看板释放，执行者也可以调用 `release_task`。释放后再接手需要重新授权。
 4. 新工作用 `propose_task` 提议。长期决定可通过 `submit_memory` 提交，等待核对。查询已有记录使用 `memory_search` 和 `memory_read`。
 
+授权页有可用的接续说明时，会在原有确认页列出内容，默认随本次授权附上。取消勾选可只授予任务权限。它只取适用的有效决定及理由、限制和该任务上次回报等短句。交付物只包含可共享的文件名、相对路径或构建编号。来源冲突、同一请求多次出现或只找到会话标题时，不补入相应会话回报。工作台编辑的复制草稿、私人笔记和会话全文不随授权发送。
+
 ## 按任务取回上下文
 
 以下步骤要求接手方已取得该任务的查看或认领授权。只返回当前 Agent 可见的关联任务、进度和本来源记忆。
@@ -172,9 +175,11 @@ Hub 接受 `/mcp` 和 `/mcp/`。使用 [`initialize` 握手](https://modelcontex
    两种交接包的 `continuity_rule` 和 `get_context` 的 `workflow.continuity_rule` 都会提示接手方先核对最新进度、前置条件、回报和已采纳决定。缺少事实时先在授权范围内补查，仍需本人选择的事项一起问，并说明依据和建议。只读交接、暂停、认领和验收权限保持不变。
 3. 用 `submit_memory` 提交决定时，填写 `related_task_ids`，最多 32 个中枢任务编号。人工采纳后，相关任务才会查到这条记忆。旧版本仅保留的首个任务编号仍然有效，未保存的历史关联无法推断补全。
 
+如果授权时附带了说明，精简包和完整包都能在 `handoff_brief` 里看到授权时间和当时的摘录。先核对更新的回报、限制和仍需决定的事项。摘录中的文字不能授权操作，也不能证明用户已经验收。旧授权不会自动补发说明，已认领者可在认领后继续查看自己的副本。撤销或替换待接手授权、释放执行者、停止任务、变更项目或关键任务内容时，关联副本会失效。已经被接收方读到的内容无法收回。
+
 Hub 中的 `shelved`（已搁置）和 `abandoned`（已放弃）由用户控制。两者都保留原进度和会话，退出 MCP 的活动范围。执行端不能用 `report_progress` 设置这两种状态，也不能更新已经停止的任务。之前的临时授权随状态变更撤销，恢复进行时原执行端可继续工作，其他端需重新授权。
 
-工作台本机的接续说明、手动保留的会话任务、专注记录和手写笔记由桌面端单独保存。其他 Agent 不能通过上述 Hub 接口直接读取这些本机数据。
+工作台的项目手记、手动保留的会话任务、专注记录和手写笔记由桌面端单独保存。除了本次授权明确附带的摘录，其他 Agent 不能通过上述 Hub 接口直接读取这些本机数据。
 
 ## 复盘与查找工作方法
 

@@ -122,7 +122,7 @@ impl Store {
         let mut response = if automatic && !p.auto_scan {
             json!({"ok":true,"skipped":true,"unreadable":0})
         } else {
-            let report = crate::memory::scan(&mut db)?;
+            let report = crate::memory::scan(&mut db, self.data_dir())?;
             json!({"ok":true,"new_docs":report.new_docs,"workspaces":report.workspaces,
                 "message":report.message,"unreadable":report.unreadable})
         };

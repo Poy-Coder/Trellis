@@ -13,6 +13,10 @@ pub(crate) struct Outline {
     pub restricted: bool,
     pub hold: bool,
     pub earliest: Option<i64>,
+    // The projection ends before the user's sentence does. Never use this
+    // partial sentence as an instruction, even when it happens to look safe.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clipped: bool,
     #[serde(skip)]
     boundary: bool,
     #[serde(skip)]
@@ -26,7 +30,7 @@ pub(crate) struct Passage {
     line: String,
     at: i64,
 }
-fn local_lines(s: &str) -> Vec<&str> {
+pub(crate) fn local_lines(s: &str) -> Vec<&str> {
     let plain = |l: &str| {
         (4..=168).contains(&l.chars().count())
             && crate::extract::public_message(l)
@@ -58,9 +62,6 @@ fn local_lines(s: &str) -> Vec<&str> {
                 .split(|c: char| !c.is_ascii_digit())
                 .any(|word| word.len() > 6)
     };
-    if plain(s) && s.chars().count() <= 96 {
-        return vec![s];
-    }
     if has(
         &s.to_ascii_lowercase(),
         &[
@@ -84,6 +85,9 @@ fn local_lines(s: &str) -> Vec<&str> {
     ) {
         return vec![];
     }
+    if plain(s) && s.chars().count() <= 96 && !s.starts_with(['“', '「', '"', '-', '*']) {
+        return vec![s];
+    }
     s.split_inclusive(['。', '？', '！', '?', '!', '\n'])
         .map(str::trim)
         .filter(|l| plain(l) && !l.starts_with(['“', '「', '"', '-', '*']))
@@ -94,33 +98,229 @@ fn local_lines(s: &str) -> Vec<&str> {
 fn has(s: &str, words: &[&str]) -> bool {
     words.iter().any(|x| s.contains(x))
 }
-pub(crate) fn stop(s: &str) -> bool {
-    has(
+pub(crate) fn goal(s: &str) -> bool {
+    (has(
         s,
         &[
-            "先停",
-            "暂停",
-            "搁置",
-            "先不做",
-            "暂缓",
-            "别改",
-            "不要改代码",
-            "别写代码",
+            "总体就是要",
+            "这个项目要",
+            "做这个项目是为了",
+            "项目的目的是",
+            "初衷是",
+            "我想实现的是",
+        ],
+    ) || [
+        "项目目标",
+        "核心目标",
+        "最终目标",
+        "主要目标",
+        "总体目标",
+        "项目的目标",
+    ]
+    .iter()
+    .any(|tag| {
+        s.split_once(tag).is_some_and(|(_, tail)| {
+            tail.trim_start().starts_with(['是', '为', '：', ':']) && tail.chars().count() >= 6
+        })
+    })) && !s.contains(['?', '？'])
+        && !has(
+            s,
+            &[
+                "如果",
+                "例如",
+                "假如",
+                "是否",
+                "原先的目标",
+                "以前的目标",
+                "回顾",
+                "看看",
+                "看下",
+                "核对目标",
+                "目标是什么",
+                "总结一下",
+            ],
+        )
+}
+
+pub(crate) fn resume(s: &str) -> bool {
+    !s.contains(['?', '？', '“', '「', '"'])
+        && !has(
+            s,
+            &[
+                "如果", "例如", "假如", "是否", "不要", "不用", "不能", "先别", "等我", "再说",
+            ],
+        )
+        && has(
+            s,
+            &[
+                "恢复执行",
+                "继续实施",
+                "继续执行",
+                "现在可以做",
+                "开始实施",
+                "开始开发",
+                "现在动手",
+                "解除暂停",
+                "按你的方案去实现",
+                "按方案实现",
+            ],
+        )
+}
+pub(crate) fn stop(s: &str) -> bool {
+    s.split(['。', '！', '，', ',', '\n', '；', ';'])
+        .any(|clause| {
+            if has(
+                clause,
+                &[
+                    "要不要暂停",
+                    "要不要先停",
+                    "先停吗",
+                    "暂停吗",
+                    "如果暂停",
+                    "是否暂停",
+                ],
+            ) {
+                return false;
+            }
+            let pause = clause.contains("暂停")
+                && !has(
+                    clause,
+                    &[
+                        "解除暂停",
+                        "取消暂停",
+                        "不再暂停",
+                        "不用暂停",
+                        "无需暂停",
+                        "不要暂停",
+                        "别暂停",
+                    ],
+                );
+            pause
+                || has(
+                    clause,
+                    &[
+                        "先停",
+                        "搁置",
+                        "先不做",
+                        "暂不做",
+                        "别做了",
+                        "暂不推进",
+                        "不进主线",
+                        "不进入主线",
+                        "只算研究",
+                        "暂缓",
+                        "别改",
+                        "不要改代码",
+                        "别写代码",
+                        "只讨论",
+                        "只谈方案",
+                        "不要继续",
+                        "暂时不要",
+                        "不用继续",
+                        "别继续",
+                        "先别",
+                        "停止执行",
+                        "取消任务",
+                        "放弃这个",
+                        "不再推进",
+                        "先讨论",
+                        "不许发布",
+                        "不要发布",
+                        "暂不发布",
+                    ],
+                )
+        })
+}
+
+// Only use an explicit, self-contained object. Pronouns and compound
+// instructions are deliberately not matched to a task by word overlap.
+pub(crate) fn stopped_object(s: &str) -> Option<&str> {
+    let clause = s.split(['。', '，', ',', '！', '\n']).next()?.trim();
+    let (before, after) = [
+        "暂停",
+        "暂缓",
+        "搁置",
+        "先停",
+        "先不做",
+        "暂不推进",
+        "别做了",
+        "只算研究",
+    ]
+    .iter()
+    .find_map(|mark| clause.split_once(mark))?;
+    let before = before
+        .trim()
+        .trim_start_matches("请")
+        .trim_start_matches("先")
+        .trim_start_matches("把")
+        .trim();
+    let after = after
+        .trim()
+        .trim_start_matches(['：', ':'])
+        .trim()
+        .trim_end_matches("一下")
+        .trim();
+    let object = match (before.is_empty(), after.is_empty()) {
+        (true, false) => after,
+        (false, true) => before,
+        _ => return None,
+    }
+    .trim_matches(['「', '」', '“', '”']);
+    ((2..=24).contains(&object.chars().count())
+        && !has(
+            object,
+            &[
+                "暂时", "这件", "那个", "这个", "这条", "一下", "项目", "全部", "所有", "现在",
+                "任务", "继续", "讨论", "修改", "不要", "执行", "之前", "应该", "先别", "别做",
+                "不做", "和", "或者",
+            ],
+        )
+        && object
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')))
+    .then_some(object)
+}
+
+pub(crate) fn resumed(stop: &str, later: &str) -> bool {
+    if !resume(later) {
+        return false;
+    }
+    if let Some(object) = stopped_object(stop) {
+        return ["继续执行", "恢复执行", "继续实施", "解除暂停", "开始实施"]
+            .iter()
+            .any(|action| {
+                later.split_once(action).is_some_and(|(before, after)| {
+                    let after = after.trim().trim_end_matches(['。', '！', '!']);
+                    let before = before
+                        .trim()
+                        .trim_start_matches("请")
+                        .trim_start_matches("把");
+                    (before.is_empty() && after == object) || (after.is_empty() && before == object)
+                })
+            });
+    }
+    has(
+        stop,
+        &[
+            "先别改代码",
             "只讨论",
-            "只谈方案",
-            "不要继续",
-            "暂时不要",
-            "不用继续",
-            "别继续",
-            "先别",
-            "停止执行",
-            "取消任务",
-            "放弃这个",
-            "不再推进",
+            "别急着改代码",
             "先讨论",
-            "不许发布",
+            "别写代码",
+            "只谈方案",
+            "先别动手",
+        ],
+    ) && !has(
+        stop,
+        &[
+            "不进主线",
+            "不发布",
             "不要发布",
-            "暂不发布",
+            "禁止",
+            "不许",
+            "暂停",
+            "不再推进",
+            "先不做",
         ],
     )
 }
@@ -220,8 +420,15 @@ pub(crate) fn topic(s: &str) -> Topic {
     }
 }
 impl Outline {
+    pub(crate) fn hidden(&self) -> bool {
+        self.hidden
+    }
     pub fn empty(&self) -> bool {
-        self.story.is_empty() && self.lines.is_empty() && !self.hold && !self.restricted
+        self.story.is_empty()
+            && self.lines.is_empty()
+            && !self.hold
+            && !self.restricted
+            && !self.clipped
     }
     pub fn see(&mut self, raw: &str) {
         self.see_at(raw, 0)
@@ -284,22 +491,7 @@ impl Outline {
             return;
         }
         let hold = stop(s);
-        if (!reverse || !self.boundary)
-            && (hold
-                || has(
-                    s,
-                    &[
-                        "恢复执行",
-                        "继续实施",
-                        "继续执行",
-                        "现在可以做",
-                        "开始实施",
-                        "开始开发",
-                        "现在动手",
-                        "解除暂停",
-                    ],
-                ))
-        {
+        if (!reverse || !self.boundary) && (hold || resume(s)) {
             self.boundary = true;
             self.hold = hold;
         }
@@ -329,8 +521,14 @@ impl Outline {
                 self.story.push(passage)
             }
             if self.story.len() > 10 {
+                let spare = |n: &usize| {
+                    let line = &self.story[*n].line;
+                    !goal(line) && !stop(line)
+                };
                 let i = (1..8)
+                    .filter(spare)
                     .find(|&n| !decision(&self.story[n].line) && !next(&self.story[n].line))
+                    .or_else(|| (1..8).find(spare))
                     .unwrap_or(1);
                 self.story.remove(i);
             }

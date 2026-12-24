@@ -27,30 +27,27 @@ impl Screen {
         send: &mut Option<Action>,
     ) -> bool {
         let now = chrono::Utc::now().timestamp_millis();
-        let needs = s.brief.needs.iter().filter(|n| !n.paused(now));
-        let active = needs
-            .clone()
-            .filter_map(|n| n.task_id())
-            .collect::<std::collections::HashSet<_>>();
-        let mut tasks = priorities(&s.data);
-        tasks.retain(|t| {
-            !matches!(t.state(), "blocked" | "review" | "unsure") || active.contains(t.id.as_ref())
-        });
-        let upcoming = tasks.get(self.choice % tasks.len().max(1));
+        let needs = s.brief.active(now);
+        let focus = s.brief.focus(&s.data, now, self.choice);
+        let chosen = focus.need;
+        let upcoming = focus.task.as_ref();
+        let count = focus.count;
         let mut shown: Vec<_> = recent(s, self.route.home_tab).take(6).collect();
         let fallback = shown
             .first()
             .filter(|row| row.forwards.is_none())
             .map(|row| &s.data["sessions"][row.index]);
         if upcoming.is_none()
+            && chosen.is_none()
             && !s.report.sessions.iter().any(|r| !r.routine)
-            && needs.clone().next().is_none()
+            && needs.is_empty()
+            && !s.brief.needs.iter().any(|n| n.old_review(now))
         {
             return false;
         }
         let width = ui.available_width();
         let dense = ui.ctx().content_rect().height() < 670.;
-        let featured = upcoming.is_some() || fallback.is_some();
+        let featured = upcoming.is_some() || chosen.is_some() || fallback.is_some();
         if featured {
             let c = colors(ui);
             let r = ui
@@ -60,14 +57,11 @@ impl Screen {
             let origin = r.min + vec2(if dense { 19. } else { 25. }, if dense { 23. } else { 26. });
             let hub = &s.data["hub"];
             let session_meta;
-            let (lead, name, summary, context) = if let Some(t) = upcoming {
-                let lead = match t.state() {
-                    "blocked" => "等你决定",
-                    "review" => "等你验收",
-                    "unsure" => "等你确认",
-                    "todo" => "待开始",
-                    _ => "继续工作",
-                };
+            let (lead, name, summary, context) = if let Some(n) = chosen {
+                let context = upcoming.map_or_else(|| client_name(hub, &n.agent), |t| t.project(hub));
+                (n.label, n.title.as_str(), n.detail.as_str(), context)
+            } else if let Some(t) = upcoming {
+                let lead = if t.state() == "todo" { "待开始" } else { "继续工作" };
                 (lead, t.title(), t.note(), t.project(hub))
             } else {
                 let source = fallback.unwrap();
@@ -93,8 +87,8 @@ impl Screen {
             };
             let max = width
                 - if upcoming.is_none() {
-                    186.
-                } else if tasks.len() > 1 {
+                    if count > 1 { 274. } else { 186. }
+                } else if count > 1 {
                     437.
                 } else {
                     349.
@@ -144,8 +138,8 @@ impl Screen {
             let start = pos2(
                 r.right()
                     - if upcoming.is_none() {
-                        138.
-                    } else if tasks.len() > 1 {
+                        if count > 1 { 226. } else { 138. }
+                    } else if count > 1 {
                         394.
                     } else {
                         307.
@@ -156,6 +150,8 @@ impl Screen {
             let primary = button(0., 112.);
             let caption = if upcoming.is_some() {
                 "查看任务"
+            } else if chosen.is_some() {
+                "查看事项"
             } else {
                 "查看会话"
             };
@@ -164,26 +160,28 @@ impl Screen {
             if let Some(t) = upcoming {
                 let briefing = button(123., 112.);
                 if secondary(ui, briefing, "brief", "接续简报", Glyph::Book) {
-                    self.handoff(t);
+                    self.handoff(t, send);
                 }
                 let later = button(246., 35.);
                 if arrow(ui, later, "later", "稍后接续", Glyph::Clock).clicked() {
                     self.pause_task(t);
                 }
             }
-            if tasks.len() > 1
+            if count > 1
                 && text_link(
                     ui,
-                    button(292., 82.),
+                    button(if upcoming.is_some() { 292. } else { 123. }, 82.),
                     "another",
                     "换一项",
                     Some(Glyph::Right),
                 )
             {
-                self.choice = (self.choice + 1) % tasks.len();
+                self.choice = (self.choice + 1) % count;
             }
             if open.clicked() || body.clicked() {
-                if let Some(t) = upcoming {
+                if let Some(n) = chosen {
+                    n.open(self, send);
+                } else if let Some(t) = upcoming {
                     self.open_task(&t.id, send);
                 } else if let Some(v) = fallback {
                     self.open_session(text(&v["agent"]), text(&v["id"]), send);
@@ -198,9 +196,15 @@ impl Screen {
         if !self.recent_projects(ui, &s.data, dense, send) && featured {
             ui.add_space(if dense { 4. } else { 10. });
         }
-        let queue = needs
-            .filter(|n| !upcoming.is_some_and(|t| n.task_id() == Some(t.id.as_ref())))
+        let queue = needs.into_iter()
+            .filter(|n| !chosen.is_some_and(|current| std::ptr::eq(*n, current)))
             .collect::<Vec<_>>();
+        let older = s.brief.needs.iter()
+            .filter(|n| n.old_review(now) && !n.paused(now))
+            .map(|n| n.count).sum::<usize>();
+        if older > 0 && ui.link(format!("较早待验收 · {older}")).clicked() {
+            self.assistant.open_needs();
+        }
         let counts = if queue.is_empty() {
             state_totals(self.route.tasks(&s.data, ""))
         } else {
@@ -212,7 +216,7 @@ impl Screen {
         } else {
             (width, 0.)
         };
-        if upcoming.is_none() && fallback.is_some() && self.route.home_tab == 0 && shown.len() > 1 {
+        if upcoming.is_none() && chosen.is_none() && fallback.is_some() && self.route.home_tab == 0 && shown.len() > 1 {
             shown.remove(0);
         }
         shown.truncate(5);
@@ -246,7 +250,7 @@ impl Screen {
         if !counts.is_empty() {
             self.progress_panel(ui, aside, &counts, send);
         } else if !queue.is_empty() {
-            let has_featured = upcoming.is_some_and(|t| active.contains(t.id.as_ref()));
+            let has_featured = chosen.is_some();
             self.inbox_panel(ui, aside, &queue, &s.data, has_featured, send);
         }
         true
