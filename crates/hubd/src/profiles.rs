@@ -424,3 +424,23 @@ mod tests {
         Ok(())
     }
 }
+
+impl Store {
+    pub(crate) fn review_config(&self, id: &str, revision: &str) -> Result<hub_core::ModelConfig> {
+        ensure!(!self.demo, "演示模式不调用模型");
+        let db = self.lock();
+        let profile = Profile::current(&db, id, revision)?;
+        ensure!(
+            profile.trusted(&db)? && !profile.key_slot.is_empty(),
+            "请先授权此配置"
+        );
+        let key = SystemVault.get(&profile.slot())?.context("没有可用凭据")?;
+        ensure!(!key.is_empty(), "未配置模型密钥");
+        Ok(hub_core::ModelConfig {
+            protocol: "openai".into(),
+            model: model_endpoint::model(&profile.model)?,
+            base_url: model_endpoint::base_url(&profile.base_url)?,
+            api_key: key,
+        })
+    }
+}

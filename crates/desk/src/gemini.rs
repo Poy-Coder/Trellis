@@ -348,8 +348,16 @@ impl<'a> History<'a> {
                     let Some(text) = user_text(row, scope) else {
                         continue;
                     };
+                    hints.digest = trellis_local::radar::digest(&text, "");
                     if title.is_none() {
                         title = label(&text);
+                    }
+                }
+                Some("gemini") if row.tool_calls.is_none() && row.subagent_metadata.is_none() => {
+                    if let Some(reply) = user_text(row, None) {
+                        hints
+                            .digest
+                            .push_str(&trellis_local::radar::digest("", &reply));
                     }
                 }
                 _ => {}

@@ -351,10 +351,16 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
 // display text, which must pass the same privacy filter as handoffs.
 pub(crate) type ReviewLine = (bool, String, Option<String>);
 #[derive(Default)]
-struct RecentAnswers(std::collections::VecDeque<String>);
+struct RecentAnswers(std::collections::VecDeque<String>, String, String);
 
 impl PublicText for RecentAnswers {
     fn add(&mut self, who: Speaker, text: &str) {
+        if who == User {
+            self.1 = text.chars().take(800).collect();
+            self.2.clear();
+        } else {
+            self.2 = text.chars().take(1400).collect();
+        }
         if who == Assistant && text.contains('.') && self.0.back().is_none_or(|s| s != text) {
             if self.0.len() == 8 {
                 self.0.pop_front();
@@ -380,7 +386,7 @@ impl RecentAnswers {
 /// each index once. No traversal of workspaces or unindexed conversations.
 pub(crate) fn artifact_paths(
     sessions: &[&Value],
-    mut visit: impl FnMut(&Value, Vec<String>),
+    mut visit: impl FnMut(&Value, Vec<String>, String),
 ) -> bool {
     const LIMIT: usize = 512;
     const SAMPLE: u64 = 256 * 1024;
@@ -487,8 +493,9 @@ pub(crate) fn artifact_paths(
             }
             _ => continue,
         }
-        if !out.0.is_empty() {
-            visit(session, out.paths());
+        if !out.0.is_empty() || !out.1.is_empty() || !out.2.is_empty() {
+            let summary = trellis_local::radar::digest(&out.1, &out.2);
+            visit(session, out.paths(), summary);
         }
     }
     truncated

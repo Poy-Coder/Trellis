@@ -14,7 +14,7 @@ pub fn github_token_prefix(lower: &str) -> bool {
         )
 }
 
-fn token(word: &str) -> bool {
+pub(crate) fn opaque_token(word: &str) -> bool {
     let s = word.trim_matches('/');
     if s.len() < 8 {
         return false;
@@ -105,7 +105,7 @@ pub fn sensitive(text: &str) -> bool {
     .any(|w| lower.contains(w))
         || text
             .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '+' | '/'))
-            .any(token)
+            .any(opaque_token)
 }
 
 pub fn safe_text(text: &str) -> bool {

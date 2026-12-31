@@ -733,6 +733,13 @@ fn scan_roots(roots: &[PathBuf]) -> Vec<Session> {
             detail: detail.into(),
             messages: Some(v.messages.max(v.requests.len() as u64)),
             hints: crate::sources::SessionHints {
+                digest: trellis_local::radar::digest(
+                    v.requests.last().map_or("", |q| q.1.as_str()),
+                    v.snippets
+                        .back()
+                        .filter(|x| !x.0)
+                        .map_or("", |x| x.1.as_str()),
+                ),
                 scope: v.scope,
                 project_evidence: Some(v.evidence),
                 output_counts: crate::project_scope::output_counts(&v.confirmed_paths),

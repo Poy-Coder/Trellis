@@ -158,10 +158,17 @@ fn read_at(root: &Path) -> Result<Work> {
             let size = transcripts::window(rank);
             if let Ok((data, gap)) = sample(file, size) {
                 let count = messages(&s.id, &data, gap, |user, raw, ms, _| {
-                    if !user {
-                        return;
+                    if user {
+                        if let Some(t) =
+                            message_text(true, raw, Some((&mut s.hints, ms.unwrap_or_default())))
+                        {
+                            s.hints.digest = trellis_local::radar::digest(&t, "");
+                        }
+                    } else if let Some(t) = message_text(false, raw, None) {
+                        s.hints
+                            .digest
+                            .push_str(&trellis_local::radar::digest("", &t));
                     }
-                    message_text(true, raw, Some((&mut s.hints, ms.unwrap_or_default())));
                 });
                 s.messages = gap.is_none().then_some(count);
             }

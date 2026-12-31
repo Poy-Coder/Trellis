@@ -28,7 +28,7 @@ const CLIENT_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 const VERSION_HEADER: &str = "mcp-protocol-version";
 const INSTRUCTIONS: &str =
-    "用 get_briefing 查清理通知与经验索引，按需检索摘要和全文。当前为骨架版本，尚未连接 Vault。";
+    "用 get_briefing 查待核对清单、通知和经验索引。仅在核对归属并完成可逆清理后，使用 ack_cleanup_notice 回报清单。优先遵循以下个人说明。";
 fn server_info() -> Value {
     json!({"name":"trellis-hub","title":"Trellis","version":env!("CARGO_PKG_VERSION")})
 }
@@ -46,10 +46,20 @@ async fn mcp_post(
     let Some(token) = bearer_token(&headers) else {
         return unauthorized();
     };
-    let Ok(_agent) = ctx.store.authenticate(token) else {
+    let Ok(agent) = ctx.store.authenticate(token) else {
         return unauthorized();
     };
 
+    tokio::task::spawn_blocking(move || dispatch(&ctx.vault, &agent.id, headers, request))
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+fn dispatch(
+    vault: &trellis_local::vault::Vault,
+    agent: &str,
+    headers: HeaderMap,
+    request: Value,
+) -> Response {
     // Keep legacy batches. Reject the entire envelope before executing any
     // member if it would evade a versioned request's header/body checks.
     if let Some(items) = request.as_array() {
@@ -69,7 +79,7 @@ async fn mcp_post(
         }
         let replies: Vec<_> = items
             .iter()
-            .filter_map(|item| handle_request(&headers, item).map(|(_, r)| r))
+            .filter_map(|item| handle_request(vault, agent, &headers, item).map(|(_, r)| r))
             .collect();
         return if replies.is_empty() {
             StatusCode::ACCEPTED.into_response()
@@ -77,7 +87,7 @@ async fn mcp_post(
             Json(replies).into_response()
         };
     }
-    match handle_request(&headers, &request) {
+    match handle_request(vault, agent, &headers, &request) {
         Some((status, response)) => (status, Json(response)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -201,7 +211,12 @@ fn initialize(request: &Value) -> Value {
     })
 }
 
-fn handle_request(headers: &HeaderMap, request: &Value) -> Option<(StatusCode, Value)> {
+fn handle_request(
+    vault: &trellis_local::vault::Vault,
+    agent: &str,
+    headers: &HeaderMap,
+    request: &Value,
+) -> Option<(StatusCode, Value)> {
     let bad = |e| Some((StatusCode::BAD_REQUEST, e));
     let method = request["method"].as_str().unwrap_or_default();
     if request["jsonrpc"] != "2.0"
@@ -242,7 +257,34 @@ fn handle_request(headers: &HeaderMap, request: &Value) -> Option<(StatusCode, V
             if !tools().iter().any(|t| t["name"] == name) {
                 return bad(rpc_error(id, -32602, "Unknown tool"));
             }
-            tool_error("Vault 未接入，未读取或写入任何数据")
+            let schema = &tools().iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+            if args.as_object().unwrap().iter().any(|(key, value)| {
+                match schema["properties"][key]["type"].as_str() {
+                    Some("string") => !value.is_string(),
+                    Some("array") => !value
+                        .as_array()
+                        .is_some_and(|a| a.iter().all(Value::is_string)),
+                    Some("boolean") => !value.is_boolean(),
+                    _ => true,
+                }
+            }) || schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|key| args.get(key.as_str().unwrap()).is_none())
+            {
+                return bad(rpc_error(id, -32602, "Invalid tool arguments"));
+            }
+            match vault.tool(agent, name, args) {
+                Ok(value) => {
+                    let mut result = json!({"isError":false,"content":[{"type":"text","text":value.to_string()}]});
+                    if wire != "2025-03-26" {
+                        result["structuredContent"] = value;
+                    }
+                    result
+                }
+                Err(error) => tool_error(error.to_string()),
+            }
         }
         "resources/list" => json!({"resources":[]}),
         "resources/templates/list" => json!({"resourceTemplates":[]}),
@@ -258,6 +300,10 @@ fn handle_request(headers: &HeaderMap, request: &Value) -> Option<(StatusCode, V
             ))
         }
     };
+    if matches!(method, "initialize" | "server/discover") {
+        let me = vault.me().unwrap_or_else(|_| "个人说明暂不可读".into());
+        result["instructions"] = json!(format!("{INSTRUCTIONS}\n{me}"));
+    }
     if current {
         result["resultType"] = json!("complete");
         result["_meta"][SERVER_INFO] = server_info();
@@ -380,17 +426,21 @@ mod tests {
     }
 
     #[test]
-    fn unconnected_tools_do_not_acknowledge_writes() {
-        let call = |name: &str| {
-            let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":{}}});
-            handle_request(&HeaderMap::new(), &req).unwrap().1
-        };
-        for tool in tools() {
+    fn mcp_never_accepts_a_client_supplied_identity_or_verified_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let v = trellis_local::vault::Vault::open(tmp.path()).unwrap();
+        for args in [
+            json!({"agent":"other"}),
+            json!({"title":"fake","markdown":"body","status":"verified"}),
+        ] {
+            let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"propose_experience","arguments":args}});
             assert_eq!(
-                call(tool["name"].as_str().unwrap())["result"]["isError"],
-                true
+                handle_request(&v, "codex", &HeaderMap::new(), &req)
+                    .unwrap()
+                    .1["error"]["code"],
+                -32602
             );
         }
-        assert_eq!(call("unknown")["error"]["code"], -32602);
+        assert!(v.cards().unwrap().is_empty());
     }
 }

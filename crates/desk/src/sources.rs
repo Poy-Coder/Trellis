@@ -28,6 +28,8 @@ pub struct Session {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionHints {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub digest: String,
     // Kept out of generic session serialization and external imports.
     #[serde(skip)]
     pub(crate) outline: crate::project_outline::Outline,

@@ -354,9 +354,19 @@ fn parse_with_review(
                     if first.is_none() {
                         first = label(&text);
                     }
+                    hints.digest = trellis_local::radar::digest(&text, "");
                     state = ("unknown", "已读取用户请求");
                 }
                 "assistant" => {
+                    if r.api_error != Some(true)
+                        && matches!(m.stop_reason, Some("end_turn" | "stop_sequence"))
+                    {
+                        if let Some(reply) = m.content.and_then(|raw| user_text(raw, None)) {
+                            hints
+                                .digest
+                                .push_str(&trellis_local::radar::digest("", &reply));
+                        }
+                    }
                     if let Some(rows) = review.as_mut() {
                         if r.api_error != Some(true)
                             && matches!(m.stop_reason, Some("end_turn" | "stop_sequence"))

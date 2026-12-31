@@ -166,6 +166,9 @@ impl Transcript<'_> {
     fn request(&mut self, text: &str, at: i64, complete: bool) {
         if text.len() <= 4096 {
             if complete && !text.is_empty() {
+                if self.session.hints.digest.is_empty() {
+                    self.session.hints.digest = trellis_local::radar::digest(text, "");
+                }
                 self.session.hints.scope.observe(text);
                 self.session.hints.outline.see_at(text, at);
             }

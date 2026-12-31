@@ -1,0 +1,742 @@
+//! Metadata-only discovery. A registry entry is never permission to launch a program.
+use crate::{
+    files::*,
+    storage,
+    vault::{Batch, Capability, Memory, Session, Vault},
+};
+use anyhow::{ensure, Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Rule {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub binaries: Vec<String>,
+    pub data_roots: Vec<String>,
+    pub memory_globs: Vec<String>,
+    pub skills_dirs: Vec<String>,
+    pub mcp_configs: Vec<Config>,
+    pub cache_dirs: Vec<String>,
+    pub session_hints: Vec<String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Config {
+    pub path: String,
+    pub format: String,
+    #[serde(alias = "key_path")]
+    pub key: String,
+}
+#[derive(Debug, Default, Serialize)]
+pub struct Report {
+    pub found: Vec<Found>,
+    pub batch: Batch,
+    pub warnings: Vec<String>,
+    pub configs: Vec<Server>,
+    pub caches: Vec<Cache>,
+}
+#[derive(Debug, Serialize)]
+pub struct Found {
+    pub id: String,
+    pub name: String,
+    pub deep: bool,
+    pub roots: Vec<PathBuf>,
+    pub binaries: Vec<PathBuf>,
+}
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Server {
+    pub agent: String,
+    pub file: PathBuf,
+    pub key: String,
+    pub name: String,
+    pub format: String,
+    pub revision: String,
+    pub issues: Vec<String>,
+    pub fingerprint: String,
+}
+#[derive(Debug, Serialize, Clone)]
+pub struct Cache {
+    pub agent: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub age_days: u64,
+}
+pub struct Radar {
+    pub home: PathBuf,
+    pub search: Vec<PathBuf>,
+    pub vars: BTreeMap<String, PathBuf>,
+}
+impl Radar {
+    pub fn local() -> Result<Self> {
+        let home = std::env::home_dir().context("无法定位主目录")?;
+        let vars = BTreeMap::from_iter(
+            ["APPDATA", "LOCALAPPDATA", "PROGRAMFILES"]
+                .into_iter()
+                .filter_map(|k| Some((k.into(), PathBuf::from(std::env::var_os(k)?)))),
+        );
+        let mut search: Vec<_> =
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .filter(|p| p.is_absolute())
+                .collect();
+        search.extend([".local/bin", "bin", ".cargo/bin", ".npm-global/bin"].map(|p| home.join(p)));
+        search.extend(["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"].map(PathBuf::from));
+        if let Some(dir) = vars.get("APPDATA") {
+            search.push(dir.join("npm"))
+        }
+        Ok(Self { home, search, vars })
+    }
+    fn expand(&self, p: &str) -> Option<PathBuf> {
+        if let Some(t) = p.strip_prefix("~/") {
+            return Some(self.home.join(t));
+        }
+        if let Some((k, rest)) = p.strip_prefix('%').and_then(|s| s.split_once('%')) {
+            return Some(self.vars.get(k)?.join(rest.trim_start_matches(['/', '\\'])));
+        }
+        Some(PathBuf::from(p))
+    }
+    fn binaries(&self, bin: &str) -> Vec<PathBuf> {
+        if name(bin).is_err() {
+            return vec![];
+        }
+        let mut paths = vec![];
+        for dir in &self.search {
+            for ext in ["", ".exe", ".cmd", ".ps1", ".bat"] {
+                let p = dir.join(format!("{bin}{ext}"));
+                if p.is_file() {
+                    paths.push(p);
+                    break;
+                }
+            }
+        }
+        for base in ["LOCALAPPDATA", "PROGRAMFILES"] {
+            if let Some(dir) = self.vars.get(base) {
+                for rel in [
+                    format!("Programs/{bin}/{bin}.exe"),
+                    format!("{bin}/{bin}.exe"),
+                ] {
+                    let p = dir.join(rel);
+                    if p.is_file() {
+                        paths.push(p);
+                    }
+                }
+            }
+        }
+        let mac = PathBuf::from(format!("/Applications/{bin}.app/Contents/MacOS/{bin}"));
+        if mac.is_file() {
+            paths.push(mac);
+        }
+        paths
+    }
+    pub fn rules(v: &Vault) -> Result<Vec<Rule>> {
+        let mut rules: Vec<Rule> = serde_json::from_str(include_str!("../agents-registry.json"))?;
+        let local: Vec<Rule> = load(&v.root.join("agents-registry.local.json"))?;
+        for r in local {
+            name(&r.id)?;
+            ensure!(
+                matches!(r.kind.as_str(), "desktop" | "cli" | "ide"),
+                "未知客户端类型"
+            );
+            if let Some(entry) = rules.iter_mut().find(|e| e.id == r.id) {
+                *entry = r
+            } else {
+                rules.push(r)
+            }
+        }
+        Ok(rules)
+    }
+    pub fn preview_directory(&self, root: &Path) -> Result<Rule> {
+        ensure!(
+            root != self.home && root.parent().is_some() && storage::directory(root)?,
+            "请选择单个工具目录"
+        );
+        let mut rule = Self::base_rule()?;
+        rule.id = format!("local-{}", &hash(root.to_string_lossy().as_bytes())[..12]);
+        rule.name = root.file_name().unwrap().to_string_lossy().to_string();
+        rule.data_roots = vec![root.to_string_lossy().to_string()];
+        rule.binaries.clear();
+        rule.memory_globs = vec!["**/*.md".into()];
+        rule.session_hints.clear();
+        rule.mcp_configs.clear();
+        rule.skills_dirs.clear();
+        rule.cache_dirs.clear();
+        walk(root, &mut 3000, 0, &mut |p, is_dir| {
+            let rel = p
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let leaf = p.file_name().unwrap().to_string_lossy().to_lowercase();
+            if is_dir {
+                if leaf == "skills" {
+                    rule.skills_dirs.push(rel);
+                    return false;
+                }
+                if matches!(&*leaf, "cache" | "logs" | "versions" | "old-bin") {
+                    rule.cache_dirs.push(rel);
+                    return false;
+                }
+            } else {
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                if matches!(ext, "json" | "toml") {
+                    for key in ["mcpServers", "mcp_servers", "mcp", "servers"] {
+                        if config_entries(p, ext, key).is_ok_and(|s| !s.is_empty()) {
+                            rule.mcp_configs.push(Config {
+                                path: rel.clone(),
+                                format: ext.into(),
+                                key: key.into(),
+                            });
+                            return false;
+                        }
+                    }
+                }
+                if matches!(ext, "jsonl" | "sqlite" | "sqlite3" | "db")
+                    || ext == "json" && leaf.contains("session")
+                {
+                    rule.session_hints.push(rel);
+                }
+            }
+            true
+        });
+        Ok(rule)
+    }
+    fn base_rule() -> Result<Rule> {
+        Ok(serde_json::from_str::<Vec<Rule>>(include_str!("../agents-registry.json"))?.remove(0))
+    }
+    pub fn register(&self, v: &Vault, root: &Path) -> Result<Rule> {
+        let rule = self.preview_directory(root)?;
+        let _g = v.guard()?;
+        let file = v.root.join("agents-registry.local.json");
+        let mut local: Vec<Rule> = load(&file)?;
+        local.retain(|r| r.id != rule.id);
+        local.push(rule.clone());
+        save(&file, &local)?;
+        Ok(rule)
+    }
+    pub fn scan(&self, rules: &[Rule], events: &[Value]) -> Report {
+        let mut report = Report::default();
+        for rule in rules {
+            let deep = crate::clients::builtin(&rule.id).is_some();
+            let binaries = rule
+                .binaries
+                .iter()
+                .flat_map(|b| self.binaries(b))
+                .collect::<Vec<_>>();
+            let roots: Vec<_> = rule
+                .data_roots
+                .iter()
+                .filter_map(|s| self.expand(s))
+                .filter(|p| {
+                    p.parent().is_some()
+                        && p != &self.home
+                        && storage::directory(p).unwrap_or(false)
+                })
+                .collect();
+            if roots.is_empty() && binaries.is_empty() {
+                continue;
+            }
+            report.batch.agents.push(rule.id.clone());
+            for root in &roots {
+                if let Err(e) = self.read_root(rule, root, deep, &mut report) {
+                    report.warnings.push(format!("{}: {e}", rule.id))
+                }
+            }
+            report.found.push(Found {
+                id: rule.id.clone(),
+                name: rule.name.clone(),
+                deep,
+                roots,
+                binaries,
+            });
+        }
+        assess(&mut report, events);
+        report
+            .caches
+            .sort_by_key(|c| std::cmp::Reverse((c.bytes, c.age_days)));
+        report
+    }
+    fn read_root(&self, r: &Rule, root: &Path, deep: bool, out: &mut Report) -> Result<()> {
+        let agent = &r.id;
+        let patterns = r
+            .memory_globs
+            .iter()
+            .map(|s| glob::Pattern::new(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !patterns.is_empty() {
+            walk(root, &mut 4000, 0, &mut |p, d| {
+                let rel = p.strip_prefix(root).unwrap();
+                if d {
+                    return !matches!(
+                        p.file_name().unwrap().to_str(),
+                        Some(
+                            "skills"
+                                | "cache"
+                                | "logs"
+                                | "sessions"
+                                | "plugins"
+                                | "Cache"
+                                | "versions"
+                        )
+                    );
+                }
+                if p.extension().is_some_and(|x| x == "md")
+                    && patterns.iter().any(|pattern| pattern.matches_path(rel))
+                {
+                    if let Ok(raw) = storage::read_text(p, 512 * 1024) {
+                        out.batch.memories.push(Memory {
+                            agent: agent.clone(),
+                            path: p.display().to_string(),
+                            text: crate::privacy::scrub(&raw),
+                            date: modified(p),
+                            ..Default::default()
+                        });
+                    }
+                }
+                false
+            });
+        }
+        for sub in &r.skills_dirs {
+            let base = path(root, Path::new(sub))?;
+            for p in children(&base)?.into_iter().filter(|p| p.is_dir()) {
+                let file = p.join("SKILL.md");
+                let mut issues = vec![];
+                let s = storage::read_text(&file, 2 * 1024 * 1024).unwrap_or_default();
+                if s.trim().is_empty()
+                    || !s.starts_with("---")
+                    || !s.contains("name:")
+                    || !s.contains("description:")
+                {
+                    issues.push("broken".into())
+                }
+                let mut cap = Capability {
+                    agent: agent.clone(),
+                    kind: "skill".into(),
+                    name: p.file_name().unwrap().to_string_lossy().to_string(),
+                    path: p.display().to_string(),
+                    fingerprint: hash(&s),
+                    bytes: s.len() as u64,
+                    issues,
+                    ..Default::default()
+                };
+                if s.chars().count() > 12000 {
+                    cap.issues.push("high_chars".into())
+                }
+                out.batch.capabilities.push(cap);
+            }
+        }
+        for cfg in &r.mcp_configs {
+            let file = if cfg.path == "~/.claude.json" && agent == "claude-code" {
+                self.home.join(".claude.json")
+            } else {
+                path(root, Path::new(&cfg.path))?
+            };
+            if !file.is_file() {
+                continue;
+            }
+            let entries = match config_entries(&file, &cfg.format, &cfg.key) {
+                Ok(e) => e,
+                Err(_) => {
+                    out.warnings
+                        .push(format!("MCP 配置语法错误 {}", file.display()));
+                    continue;
+                }
+            };
+            let revision = hash(storage::read_limited(&file, 2 * 1024 * 1024)?);
+            for (key, value) in entries {
+                let mut issues = vec![];
+                let cmd = value["command"].as_str().unwrap_or("");
+                let mut args = Vec::new();
+                for part in value["command"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(value["args"].as_array().into_iter().flatten())
+                {
+                    if let Some(s) = part.as_str() {
+                        args.push(s)
+                    }
+                }
+                let program = if cmd.is_empty() {
+                    args.first().copied().unwrap_or("")
+                } else {
+                    cmd
+                };
+                let missing = |arg: &str| {
+                    if arg.starts_with('-') || arg.contains("://") || arg.contains('$') {
+                        return false;
+                    }
+                    let p = self.expand(arg).unwrap_or_else(|| PathBuf::from(arg));
+                    if p.is_absolute() {
+                        !p.is_file()
+                    } else if arg.contains(['\\', '/'])
+                        || arg.ends_with(".js")
+                        || arg.ends_with(".py")
+                    {
+                        !file.parent().unwrap().join(p).is_file()
+                    } else {
+                        arg == program && self.binaries(arg).is_empty()
+                    }
+                };
+                if !program.is_empty()
+                    && (missing(program)
+                        || args.iter().any(|s| {
+                            (s.ends_with(".js")
+                                || s.ends_with(".py")
+                                || s.ends_with(".mjs")
+                                || s.ends_with(".exe"))
+                                && missing(s)
+                        }))
+                {
+                    issues.push("missing_path".into());
+                }
+                if program.is_empty()
+                    && value["url"]
+                        .as_str()
+                        .or_else(|| value["httpUrl"].as_str())
+                        .is_none()
+                {
+                    issues.push("invalid".into());
+                }
+                let fingerprint =
+                    hash(json!([program, args, value["url"], value["httpUrl"]]).to_string());
+                out.configs.push(Server {
+                    agent: agent.clone(),
+                    file: file.clone(),
+                    key: cfg.key.clone(),
+                    name: key.clone(),
+                    format: cfg.format.clone(),
+                    revision: revision.clone(),
+                    issues: issues.clone(),
+                    fingerprint: fingerprint.clone(),
+                });
+                out.batch.capabilities.push(Capability {
+                    agent: agent.clone(),
+                    kind: "mcp".into(),
+                    name: key,
+                    path: file.display().to_string(),
+                    fingerprint,
+                    issues,
+                    ..Default::default()
+                });
+            }
+        }
+        for sub in &r.cache_dirs {
+            let p = path(root, Path::new(sub))?;
+            if !p.is_dir() {
+                continue;
+            }
+            let mut bytes = 0;
+            let mut age = u64::MAX;
+            walk(&p, &mut 100000, 0, &mut |p, d| {
+                if !d {
+                    if let Ok(m) = p.metadata() {
+                        bytes += m.len();
+                        age = age.min(age_days(p));
+                    }
+                }
+                true
+            });
+            out.caches.push(Cache {
+                agent: agent.clone(),
+                path: p.clone(),
+                bytes,
+                age_days: if age == u64::MAX { age_days(&p) } else { age },
+            });
+        }
+        if !deep {
+            for hint in &r.session_hints {
+                let p = path(root, Path::new(hint))?;
+                if p.is_dir() {
+                    walk(&p, &mut 2000, 0, &mut |file, d| {
+                        if !d {
+                            read_sessions(agent, file, out)
+                        }
+                        true
+                    });
+                } else if p.is_file() {
+                    read_sessions(agent, &p, out);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn walk(
+    root: &Path,
+    budget: &mut usize,
+    depth: usize,
+    visit: &mut impl FnMut(&Path, bool) -> bool,
+) {
+    if *budget == 0 || depth > 10 || !storage::directory(root).unwrap_or(false) {
+        return;
+    }
+    let Ok(items) = fs::read_dir(root) else {
+        return;
+    };
+    for item in items.flatten() {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let path = item.path();
+        if matches!(
+            item.file_name().to_str(),
+            Some(".git" | ".ssh" | ".aws" | "node_modules" | "target" | ".venv" | ".gnupg")
+        ) {
+            continue;
+        }
+        let Ok(ty) = item.file_type() else { continue };
+        if !storage::regular(&path, ty.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        if visit(&path, ty.is_dir()) && ty.is_dir() {
+            walk(&path, budget, depth + 1, visit);
+        }
+    }
+}
+pub(crate) fn age_days(p: &Path) -> u64 {
+    p.metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map_or(0, |d| d.as_secs() / 86400)
+}
+fn modified(p: &Path) -> String {
+    p.metadata()
+        .and_then(|m| m.modified())
+        .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
+        .unwrap_or_else(|_| now())
+}
+pub(crate) fn config_entries(p: &Path, format: &str, key: &str) -> Result<BTreeMap<String, Value>> {
+    let raw = storage::read_text(p, 2 * 1024 * 1024)?;
+    let mut out = BTreeMap::new();
+    match format {
+        "json" => {
+            let v: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+            let mut item = &v;
+            for k in key.split('.') {
+                let Some(n) = item.get(k) else { return Ok(out) };
+                item = n;
+            }
+            for (name, server) in item.as_object().context("服务器列表应为对象")? {
+                out.insert(name.clone(), server.clone());
+            }
+        }
+        "toml" => {
+            let doc = raw.parse::<toml_edit::DocumentMut>()?;
+            let mut item = doc.as_item();
+            for k in key.split('.') {
+                let Some(n) = item.get(k) else { return Ok(out) };
+                item = n;
+            }
+            for (name, server) in item.as_table_like().context("服务器列表应为表")?.iter() {
+                let mut v = json!({});
+                for key in ["command", "args", "url", "httpUrl"] {
+                    if let Some(item) = server.get(key) {
+                        if let Some(arr) = item.as_array() {
+                            v[key] =
+                                json!(arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
+                        } else {
+                            v[key] = json!(item.as_str())
+                        }
+                    }
+                }
+                out.insert(name.into(), v);
+            }
+        }
+        _ => anyhow::bail!("MCP 仅支持 JSON/TOML"),
+    }
+    Ok(out)
+}
+pub fn digest(problem: &str, conclusion: &str) -> String {
+    let p = clean(problem, 240);
+    let c = clean(conclusion, 390);
+    match (p.is_empty(), c.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("问题 · {p}"),
+        (true, false) => format!("结论 · {c}"),
+        _ => format!("问题 · {p}\n结论 · {c}"),
+    }
+}
+fn read_sessions(agent: &str, p: &Path, out: &mut Report) {
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let mut append = |v: &Value| {
+        let field = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|k| v[*k].as_str().or_else(|| v[*k]["content"].as_str()))
+                .unwrap_or("")
+        };
+        let mut title = field(&["title", "name", "subject"]);
+        let messages = v["messages"].as_array();
+        let last =
+            |role: &str| messages?.iter().rev().find(|m| m["role"] == role)?["content"].as_str();
+        let problem = last("user").unwrap_or_else(|| field(&["question", "problem", "prompt"]));
+        if title.is_empty() {
+            title = problem
+        }
+        if title.trim().is_empty() {
+            return;
+        }
+        let mut id = field(&["session_id", "id", "sessionId", "thread_id"]).to_string();
+        if id.is_empty() {
+            id = format!("gen-{}", &hash(format!("{}{}", p.display(), title))[..16])
+        }
+        let mut date = field(&["date", "updated_at", "timestamp", "created_at", "time"]).to_owned();
+        if date.len() < 10 || date.bytes().all(|b| b.is_ascii_digit()) {
+            date = ["timestamp", "updated_at", "created_at", "time"]
+                .iter()
+                .find_map(|k| v[*k].as_i64().or_else(|| v[*k].as_str()?.parse().ok()))
+                .and_then(|n| {
+                    DateTime::from_timestamp_millis(if n < 10_000_000_000 {
+                        n.saturating_mul(1000)
+                    } else {
+                        n
+                    })
+                })
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_else(|| modified(p));
+        }
+        let conclusion = last("assistant")
+            .unwrap_or_else(|| field(&["digest", "summary", "conclusion", "answer", "response"]));
+        out.batch.sessions.push(Session {
+            agent: agent.into(),
+            session_id: id,
+            title: clean(title, 240),
+            digest: digest(problem, conclusion),
+            date,
+            workspace: field(&["cwd", "workspace", "directory"]).into(),
+            project: field(&["project"]).into(),
+            ..Default::default()
+        });
+    };
+
+    let result = (|| -> Result<()> {
+        match ext {
+            "jsonl" | "json" => {
+                let input = storage::read_text(p, 8 * 1024 * 1024)?;
+                if ext == "jsonl" {
+                    for line in input.lines().take(4000) {
+                        if let Ok(v) = serde_json::from_str(line) {
+                            append(&v)
+                        }
+                    }
+                } else {
+                    let v: Value = serde_json::from_str(&input)?;
+                    if let Some(entries) = v.as_array().or_else(|| v["sessions"].as_array()) {
+                        for row in entries.iter().take(4000) {
+                            append(row)
+                        }
+                    } else {
+                        append(&v)
+                    }
+                }
+            }
+            "db" | "sqlite" | "sqlite3" => {
+                let db = storage::open_local(p)?.context("无法打开只读索引")?;
+                for table in ["sessions", "session", "conversations", "threads"] {
+                    if !db.table_exists(None, table)? {
+                        continue;
+                    }
+                    let q = db.prepare(&format!("SELECT * FROM {table} LIMIT 0"))?;
+                    let names = q.column_names();
+                    let fields = [
+                        "id",
+                        "session_id",
+                        "title",
+                        "subject",
+                        "name",
+                        "created_at",
+                        "updated_at",
+                        "date",
+                        "timestamp",
+                        "cwd",
+                        "workspace",
+                        "project",
+                        "summary",
+                        "digest",
+                        "conclusion",
+                        "question",
+                    ]
+                    .into_iter()
+                    .filter(|k| names.contains(k))
+                    .collect::<Vec<_>>();
+                    if fields.is_empty() {
+                        continue;
+                    }
+                    let sql = fields
+                        .iter()
+                        .map(|k| format!("substr(\"{k}\",1,2048)"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let mut q = db.prepare(&format!("SELECT {sql} FROM {table} LIMIT 2000"))?;
+                    let mut rows = q.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let mut v = json!({});
+                        for (i, k) in fields.iter().enumerate() {
+                            let s = row.get::<_, String>(i).unwrap_or_default();
+                            v[*k] = json!(s);
+                        }
+                        append(&v);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        out.warnings
+            .push(format!("无法读取会话索引 {}", p.display()));
+    }
+}
+pub fn assess(out: &mut Report, events: &[Value]) {
+    let mut copies = BTreeMap::<_, BTreeSet<_>>::new();
+    for item in &out.batch.capabilities {
+        copies
+            .entry((item.kind.clone(), item.fingerprint.clone()))
+            .or_default()
+            .insert((item.path.clone(), item.name.clone()));
+    }
+    for item in &mut out.batch.capabilities {
+        if copies[&(item.kind.clone(), item.fingerprint.clone())].len() > 1 {
+            item.issues.push("duplicate".into())
+        }
+        let history = events.iter().filter(|e| {
+            e["agent"] == item.agent && e["kind"] == item.kind && e["name"] == item.name
+        });
+        let loaded = history
+            .clone()
+            .any(|e| matches!(e["action"].as_str(), Some("load" | "read" | "available")));
+        let last = history
+            .filter(|e| matches!(e["action"].as_str(), Some("invoke" | "ok" | "connected")))
+            .filter_map(|e| e["at"].as_str())
+            .max();
+        item.last_used = last.unwrap_or("").into();
+        let old = last
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map_or_else(
+                || age_days(Path::new(&item.path)) >= 90,
+                |t| Utc::now().signed_duration_since(t).num_days() >= 90,
+            );
+        if old {
+            item.issues.push("unused_90d".into());
+        }
+        if loaded && last.is_none() && item.issues.iter().any(|s| s == "high_chars") {
+            item.issues.push("loaded_only".into())
+        }
+        if item.kind == "mcp" {
+            for server in &mut out.configs {
+                if server.file == Path::new(&item.path) && server.name == item.name {
+                    server.issues = item.issues.clone();
+                }
+            }
+        }
+    }
+}

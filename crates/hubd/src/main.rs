@@ -4,6 +4,7 @@ mod db;
 mod gateway;
 mod local_models;
 mod mcp;
+mod review;
 use trellis_local::model_endpoint;
 
 use anyhow::{bail, Context, Result};
@@ -16,6 +17,8 @@ use db::Store;
 
 #[derive(Clone)]
 pub struct AppCtx {
+    previews: Arc<review::Previews>,
+    pub vault: trellis_local::vault::Vault,
     pub store: Arc<Store>,
     pub server: ServerInfo,
 }
@@ -136,7 +139,15 @@ async fn run() -> Result<()> {
         endpoint: endpoint.clone(),
         demo: options.demo,
     };
+    let vault_data = if options.demo {
+        options.data_dir.join("demo-v2")
+    } else {
+        options.data_dir.clone()
+    };
+    let vault = trellis_local::vault::Vault::open(&vault_data)?;
     let ctx = AppCtx {
+        previews: Default::default(),
+        vault,
         store,
         server: server.clone(),
     };

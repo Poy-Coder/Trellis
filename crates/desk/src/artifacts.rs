@@ -391,6 +391,7 @@ impl Source {
 
 #[derive(Default)]
 struct Index<'a> {
+    digests: Vec<Value>,
     demo: Option<&'a str>,
     workspaces: HashMap<(&'a str, &'a str), &'a str>,
     myagents_roots: HashMap<&'a str, Option<&'a str>>,
@@ -540,7 +541,10 @@ impl<'a> Index<'a> {
                 })
                 .collect();
             native.sort_by_key(|s| std::cmp::Reverse(field(s, "updated_at")));
-            let truncated = public_text::artifact_paths(&native, |s, paths| {
+            let truncated = public_text::artifact_paths(&native, |s, paths, digest| {
+                index
+                    .digests
+                    .push(json!({"agent":s["agent"],"id":s["id"],"digest":digest}));
                 let mut source = Source::new("session", s, field(s, "agent"), field(s, "id"));
                 source.title = format!("最近答复 · {}", source.title);
                 index.references(&source, field(s, "workspace"), paths);
@@ -595,7 +599,7 @@ impl<'a> Index<'a> {
                 "modified_at":modified,"sources":sources
             }));
         }
-        json!({"items":items,"truncated":!self.partial.is_empty(),"partial":self.partial,"checked":checked})
+        json!({"digests":self.digests,"items":items,"truncated":!self.partial.is_empty(),"partial":self.partial,"checked":checked})
     }
 }
 

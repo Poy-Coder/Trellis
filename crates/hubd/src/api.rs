@@ -10,8 +10,8 @@ use hub_core::Health;
 use serde_json::{json, Value};
 
 pub const REMOTE_SYNC: &str = "/api/remote/sync";
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
-fn api_error(msg: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
+pub(crate) type ApiResult<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
+pub(crate) fn api_error(msg: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
     (
         StatusCode::BAD_REQUEST,
         Json(json!({"error":msg.to_string()})),
@@ -25,23 +25,32 @@ pub fn router(ctx: AppCtx) -> Router {
         .route("/api/agents/{id}/setup", post(agent_setup))
         .route("/api/manager/profiles", get(profiles).post(configure))
         .route("/api/models/local", get(local_models))
+        .route("/api/reviews/preview", post(crate::review::preview))
+        .route("/api/reviews/generate", post(crate::review::generate))
         .route(REMOTE_SYNC, post(remote_sync))
         .route(mcp::PATH, mcp::endpoint())
         .route(mcp::PATH_SLASH, mcp::endpoint())
         .with_state(ctx)
 }
-async fn remote_sync(State(ctx): State<AppCtx>, headers: HeaderMap) -> Response {
-    if mcp::bearer_token(&headers)
-        .and_then(|token| ctx.store.authenticate(token).ok())
-        .is_none()
-    {
+async fn remote_sync(
+    State(ctx): State<AppCtx>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(agent) =
+        mcp::bearer_token(&headers).and_then(|token| ctx.store.authenticate(token).ok())
+    else {
         return mcp::unauthorized();
+    };
+    let Ok(batch) = serde_json::from_slice::<trellis_local::vault::Batch>(&body) else {
+        return api_error("上报字段不符合会话、记忆、产物和能力清单格式").into_response();
+    };
+    let device = format!("remote-{}", agent.id);
+    match tokio::task::spawn_blocking(move || ctx.vault.remote(&agent.id, batch)).await {
+        Ok(Ok(())) => Json(json!({"device":device,"ok":true})).into_response(),
+        Ok(Err(_)) => api_error("上报内容或设备目录无效，未确认写入").into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({"error":"Vault 未接入，未写入任何数据"})),
-    )
-        .into_response()
 }
 async fn agents(State(ctx): State<AppCtx>) -> ApiResult<Value> {
     Ok(Json(
@@ -127,9 +136,12 @@ mod tests {
     use std::{path::Path, sync::Arc};
 
     #[tokio::test]
-    async fn sync_requires_current_per_client_token_and_never_claims_success() -> anyhow::Result<()>
+    async fn sync_requires_current_per_client_token_and_isolates_device_slots() -> anyhow::Result<()>
     {
+        let tmp = tempfile::tempdir()?;
         let ctx = AppCtx {
+            previews: Default::default(),
+            vault: trellis_local::vault::Vault::open(tmp.path())?,
             store: Arc::new(Store::open(Path::new(":memory:"), false)?),
             server: hub_core::ServerInfo {
                 name: "Trellis Hub".into(),
@@ -155,7 +167,11 @@ mod tests {
             );
             Ok(headers)
         };
-        let status = async |h| remote_sync(State(ctx.clone()), h).await.status();
+        let status = async |h| {
+            remote_sync(State(ctx.clone()), h, axum::body::Bytes::from_static(b"{}"))
+                .await
+                .status()
+        };
         assert_eq!(status(HeaderMap::new()).await, StatusCode::UNAUTHORIZED);
         let first = issue("claude-code", false)?;
         let second = issue("gemini-cli", false)?;
@@ -163,13 +179,13 @@ mod tests {
             .store
             .issue_setup("claude-code", &ctx.server.endpoint, false)?
             .is_none());
-        assert_eq!(status(first.clone()).await, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(status(first.clone()).await, StatusCode::OK);
         let rotated = issue("claude-code", true)?;
         assert_eq!(status(first).await, StatusCode::UNAUTHORIZED);
-        assert_eq!(status(rotated.clone()).await, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(status(rotated.clone()).await, StatusCode::OK);
         ctx.store.revoke_agent("claude-code")?;
         assert_eq!(status(rotated).await, StatusCode::UNAUTHORIZED);
-        assert_eq!(status(second).await, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(status(second).await, StatusCode::OK);
         assert!(ctx
             .store
             .issue_setup("doubao", &ctx.server.endpoint, false)

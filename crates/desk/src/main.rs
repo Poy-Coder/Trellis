@@ -2,6 +2,7 @@
 mod artifacts;
 mod bridge;
 mod capabilities;
+mod capture;
 mod claude;
 mod cli;
 mod client_dirs;
@@ -83,6 +84,7 @@ impl App {
         };
         let artifacts = artifacts::inventory(&self.dir, &native);
         let comparison = artifacts::similar_documents(&artifacts);
+        let (extra, warnings) = capture::record(&self.dir, &native, &artifacts, &inventory)?;
         let count = |v: &Value| records::rows(v).len();
         let failures = records::rows(&inventory["sources"])
             .iter()
@@ -90,12 +92,12 @@ impl App {
             .count();
         Ok(format!(
             "{} 个会话   ·   {} 条记忆   ·   {} 个产物引用   ·   {} 组重复文档   ·   {} 项 Skill / MCP   ·   {} 处读取异常",
-            count(&native["sessions"]),
+            count(&native["sessions"])+extra,
             count(&native["memories"]),
             count(&artifacts["items"]),
             count(&comparison["sets"]),
             count(&inventory["items"]),
-            count(&native["errors"]) + failures
+            count(&native["errors"]) + failures+warnings
         ))
     }
     fn command(&self, op: &str, p: Value) -> Result<Value> {

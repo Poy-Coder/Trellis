@@ -17,13 +17,13 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
             "get_briefing",
-            "L0 · 获取当前客户端未确认的清理通知与已验证经验标题",
+            "L0 · 获取原端待核对清单、未确认清理通知及已验证经验标题",
             json!({"project":text,"query":text}),
             &[],
         ),
         tool(
             "ack_cleanup_notice",
-            "确认当前客户端收到的清理通知",
+            "回报已执行的清单并触发本机复核，或确认收到清理通知",
             json!({"cleanup_ids":{"type":"array","items":text,"minItems":1},"memory_updated":{"type":"boolean"}}),
             &["cleanup_ids"],
         ),
