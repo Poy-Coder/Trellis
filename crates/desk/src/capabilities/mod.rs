@@ -1,6 +1,4 @@
 //! Desk-only capability inventory. A file on disk is not an invocation.
-//! Only an explicit handoff produces a narrow maintenance request in the Hub.
-mod dispatch;
 mod inventory;
 #[cfg(test)]
 mod tests;
@@ -399,16 +397,14 @@ fn rule(c: &mut Connection, p: &Value, demo: bool) -> Result<()> {
                 .as_str()
                 .is_some_and(|s| s.is_empty() || s.parse::<chrono::NaiveDate>().is_ok()),
             "ignored" => v.as_str().is_some_and(|s| s.len() <= 128),
-            "projects" | "excluded" | "tasks" | "dismissed" | "jobs" => {
-                v.as_array().is_some_and(|a| {
-                    a.len() <= 100
-                        && a.iter().all(|x| {
-                            x.as_str().is_some_and(|s| {
-                                !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
-                            })
+            "projects" | "excluded" | "dismissed" => v.as_array().is_some_and(|a| {
+                a.len() <= 100
+                    && a.iter().all(|x| {
+                        x.as_str().is_some_and(|s| {
+                            !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
                         })
-                })
-            }
+                    })
+            }),
             _ => false,
         };
         ensure!(valid, "偏好内容不受支持，请检查日期或别名");
@@ -478,7 +474,7 @@ pub(crate) fn command(app: &App, op: &str, p: &Value) -> Result<Value> {
                 return Ok(json!({"message":"设置已保存，请重新盘点核对最新状态"}));
             }
         }
-        _ => return dispatch::handle(app, op, p),
+        _ => bail!("未知盘点操作"),
     }
     Ok(json!({"ok":true}))
 }

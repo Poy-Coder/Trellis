@@ -1,11 +1,6 @@
-//! One destination-bound credential and authorization policy for both the
-//! default Hub model and named profiles. No model keys are stored in SQLite.
-#[path = "project_model.rs"]
-pub(super) mod project_model;
 use super::Store;
-use crate::{api::manager::Turn, credentials, model_endpoint};
+use crate::{credentials, model_endpoint};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use hub_core::ModelSettings;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -49,65 +44,7 @@ pub(super) fn init(c: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn prepare_turn(
-    db: &Connection,
-    mut body: Value,
-    vault: &impl Vault,
-) -> Result<(Turn, hub_core::ModelConfig)> {
-    let fields = body.as_object_mut().context("模型请求无效")?;
-    let id = fields.remove("profile_id").context("缺少配置编号")?;
-    let revision = fields.remove("revision").context("缺少配置版本")?;
-    let p = Profile::current(
-        db,
-        id.as_str().context("配置编号无效")?,
-        revision.as_str().context("配置版本无效")?,
-    )?;
-    let request: Turn = serde_json::from_value(body).map_err(|_| anyhow!("模型请求格式无效"))?;
-    let mut config = request.checked_config(ModelSettings {
-        base_url: model_endpoint::base_url(&p.base_url)?,
-        model: model_endpoint::model(&p.model)?,
-        protocol: "openai".into(),
-        has_key: false,
-    })?;
-    ensure!(
-        !p.key_slot.is_empty() && p.trusted(db)?,
-        "请先在管理助手中确认授权此配置"
-    );
-    config.api_key = vault
-        .get(&p.slot())?
-        .filter(|k| !k.is_empty())
-        .context("请重新填写该配置的 API Key")?;
-    Ok((request, config))
-}
-
 struct SystemVault;
-
-pub(super) fn learning_profile(db: &Connection, id: &str, revision: &str) -> Result<Value> {
-    let p = Profile::current(db, id, revision)?;
-    ensure!(
-        !p.key_slot.is_empty() && p.trusted(db)?,
-        "请在管理助手中授权已配置的模型"
-    );
-    p.public(db)
-}
-
-pub(super) fn learning_config(
-    db: &Connection,
-    id: &str,
-    revision: &str,
-) -> Result<hub_core::ModelConfig> {
-    let p = Profile::current(db, id, revision)?;
-    ensure!(!p.key_slot.is_empty() && p.trusted(db)?, "模型授权已改变");
-    Ok(hub_core::ModelConfig {
-        protocol: "openai".into(),
-        base_url: model_endpoint::base_url(&p.base_url)?,
-        model: model_endpoint::model(&p.model)?,
-        api_key: SystemVault
-            .get(&p.slot())?
-            .filter(|s| !s.is_empty())
-            .context("模型密钥不可用")?,
-    })
-}
 
 impl Vault for SystemVault {
     fn get(&self, slot: &str) -> Result<Option<String>> {
@@ -345,11 +282,6 @@ fn run(db: &mut Connection, op: &str, body: Value, vault: &impl Vault) -> Result
             }
             tx.commit()?;
         }
-        #[cfg(test)]
-        "profile-turn" => {
-            let (request, config) = prepare_turn(db, body, vault)?;
-            return request.send(config);
-        }
         _ => bail!("不支持的模型配置操作"),
     }
     let mut query = db.prepare(&format!("{SELECT} ORDER BY rowid"))?;
@@ -363,16 +295,9 @@ fn run(db: &mut Connection, op: &str, body: Value, vault: &impl Vault) -> Result
 impl Store {
     pub(crate) fn profile_request(&self, op: &str, body: Value) -> Result<Value> {
         ensure!(!self.demo, "演示模式不支持外部模型配置");
-        if op == "profile-turn" {
-            // Never keep the SQLite mutex while waiting on the provider.
-            let (request, config) = prepare_turn(&self.lock(), body, &SystemVault)?;
-            request.send(config)
-        } else {
-            run(&mut self.lock(), op, body, &SystemVault)
-        }
+        run(&mut self.lock(), op, body, &SystemVault)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,12 +345,6 @@ mod tests {
         )
     }
 
-    fn request(profile: &Value) -> Value {
-        json!({"profile_id":profile["id"], "revision":profile["revision"],
-            "base_url":profile["base_url"], "model":profile["model"], "protocol":"openai",
-            "messages":[{"role":"user","content":"test"}], "tools":[]})
-    }
-
     #[test]
     fn shared_profile_requires_fresh_enrollment_and_revocable_grants() -> Result<()> {
         let db = &mut Connection::open_in_memory()?;
@@ -438,26 +357,25 @@ mod tests {
         assert_eq!(hub["id"], "hub");
         assert_eq!(hub["has_key"], false);
         assert!(trust(db, hub, true, vault).is_err());
-        assert!(prepare_turn(db, request(hub), vault).is_err());
+        assert_eq!(hub["trusted"], false);
         assert_eq!(vault.reads.get(), 0);
         let mut enroll = fresh();
         enroll["id"] = json!("hub");
         enroll["revision"] = hub["revision"].clone();
         let saved = run(db, "profile-save", enroll.clone(), vault)?;
         let p = &saved["profiles"][0];
-        assert!(prepare_turn(db, request(p), vault).is_err());
-        trust(db, p, true, vault)?;
+
+        assert_eq!(trust(db, p, true, vault)?["profiles"][0]["trusted"], true);
         init(db)?;
-        assert!(prepare_turn(db, request(p), vault).is_ok());
-        trust(db, p, false, vault)?;
-        assert!(prepare_turn(db, request(p), vault).is_err());
+
+        assert_eq!(trust(db, p, false, vault)?["profiles"][0]["trusted"], false);
+
         trust(db, p, true, vault)?;
         enroll["revision"] = p["revision"].clone();
         enroll["api_key"] = json!("new-demo-key");
         let changed = run(db, "profile-save", enroll, vault)?;
         assert_eq!(changed["profiles"][0]["trusted"], false);
-        assert!(prepare_turn(db, request(p), vault).is_err());
-        assert!(prepare_turn(db, request(&changed["profiles"][0]), vault).is_err());
+
         Ok(())
     }
 
@@ -503,77 +421,6 @@ mod tests {
         assert_eq!(left["profiles"], json!([both["profiles"][1]]));
         assert_eq!(vault.keys.borrow().len(), 1);
         assert!(vault.keys.borrow().values().any(|k| k == "demo-value-two"));
-        Ok(())
-    }
-
-    #[test]
-    fn stale_routes_and_unsupported_tools_fail_before_reading_a_key() -> Result<()> {
-        let db = &mut Connection::open_in_memory()?;
-        let vault = &TestVault::default();
-        let p = run(db, "profile-save", fresh(), vault)?;
-        let turn = request(&p["profiles"][0]);
-        vault.reads.set(0);
-        for field in [
-            "profile_id",
-            "revision",
-            "base_url",
-            "model",
-            "protocol",
-            "api_key",
-        ] {
-            let mut changed = turn.clone();
-            changed[field] = json!("unexpected");
-            assert!(run(db, "profile-turn", changed, vault).is_err());
-        }
-        let mut edited = turn.clone();
-        edited["tools"] = json!([{"type":"function","function":{"name":"execute_task"}}]);
-        assert!(run(db, "profile-turn", edited, vault).is_err());
-        assert_eq!(vault.reads.get(), 0);
-        assert!(prepare_turn(db, turn.clone(), vault).is_err());
-        assert_eq!(vault.reads.get(), 0);
-        trust(db, &p["profiles"][0], true, vault)?;
-        vault.keys.borrow_mut().clear();
-        assert!(run(db, "profile-turn", turn, vault).is_err());
-        assert_eq!(vault.reads.get(), 1);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn sends_only_the_selected_credential_and_never_reflects_it() -> Result<()> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}", listener.local_addr()?);
-        let handler = |h: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
-            assert_eq!(h["Authorization"], "Bearer demo-value-two");
-            assert!(!body.to_string().contains("demo-value"));
-            let content = if body["messages"][0]["content"] == "reflect" {
-                "demo-value-two"
-            } else {
-                "ok"
-            };
-            axum::Json(json!({"choices":[{"message":{"role":"assistant","content":content}}]}))
-        };
-        let app = axum::Router::new().route("/chat/completions", axum::routing::post(handler));
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let db = &mut Connection::open_in_memory()?;
-            let vault = &TestVault::default();
-            let mut add = fresh();
-            add["base_url"] = json!(url);
-            run(db, "profile-save", add.clone(), vault)?;
-            add["api_key"] = json!("demo-value-two");
-            add["name"] = json!("另外一个");
-            let p = run(db, "profile-save", add, vault)?;
-            trust(db, &p["profiles"][1], true, vault)?;
-            let mut turn = request(&p["profiles"][1]);
-            let response = run(db, "profile-turn", turn.clone(), vault)?;
-            assert_eq!(response["message"]["content"], "ok");
-            turn["messages"][0]["content"] = json!("reflect");
-            let error = run(db, "profile-turn", turn, vault).unwrap_err();
-            assert!(!error.to_string().contains("demo-value"));
-            Ok(())
-        })
-        .await??;
-        server.abort();
         Ok(())
     }
 }

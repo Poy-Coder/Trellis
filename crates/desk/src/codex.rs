@@ -1,6 +1,6 @@
 //! Codex owns the index. Never create or migrate it, and never copy conversations.
-use crate::{Session, source_db::Columns};
-use anyhow::{Context, Result, ensure};
+use crate::{source_db::Columns, Session};
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -14,10 +14,6 @@ use std::{
 const LIMIT: usize = 300;
 const EVENT_LIMIT: usize = 50;
 const EVENT_BYTES: u64 = 64 * 1024;
-
-#[path = "codex_tasks.rs"]
-mod extract;
-pub(crate) use extract::{WorkSignals, recognition_turns, tasks};
 
 pub(crate) use crate::client_dirs::codex_home;
 
@@ -127,7 +123,7 @@ fn thread_columns(conn: &Connection) -> Result<Columns> {
 // The unqualified Codex fields are seconds, including on legacy indexes.
 // Prefer millisecond timestamps when present, keeping second-based fallback.
 fn thread_stamp(fields: &Columns, ms: &'static str, seconds: &'static str) -> String {
-    use crate::source_db::{Unit, timestamp};
+    use crate::source_db::{timestamp, Unit};
     let a = timestamp(fields.optional(ms), Unit::Millis);
     let b = timestamp(fields.optional(seconds), Unit::Seconds);
     format!("COALESCE({a}, {b})")

@@ -1,6 +1,6 @@
 //! Stateless loopback transport. Both generations dispatch through one
 //! authenticated tool path. Client metadata is never an identity or grant.
-use super::{handle_verified_call, tool_definitions, Agent, AppCtx};
+use super::{tool_definitions, AppCtx};
 use crate::gateway::header_once;
 use axum::{
     extract::State,
@@ -27,17 +27,15 @@ const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 const VERSION_HEADER: &str = "mcp-protocol-version";
-const INSTRUCTIONS: &str = "先用 get_context 查授权任务与经验问答。需要其他 Agent 的做法时，按 experience.grants 主动用 ask_experience 询问，收到问题用 read_experience 核对并用 reply_experience 脱敏回答或婉拒。经验不授予执行权限。用户要找回工作时，即使活动任务为空也用 search_tasks 按项目或工作词查找，核对既有决定和适用范围。检索不授权，只有用户明确要求接手且缺少权限时才用 request_handoff。按需用 get_resume_packet、memory_search、memory_read 查依据。认领后用 report_progress 报告进度、证据、阻塞与下一步。done 仅进入待验收。新任务和记忆建议用 propose_task、submit_memory 提交，保留原始记录。";
-
+const INSTRUCTIONS: &str =
+    "用 get_briefing 查清理通知与经验索引，按需检索摘要和全文。当前为骨架版本，尚未连接 Vault。";
 fn server_info() -> Value {
-    json!({"name":"trellis-hub","title":"Trellis 任务与记忆中枢","version":env!("CARGO_PKG_VERSION")})
+    json!({"name":"trellis-hub","title":"Trellis","version":env!("CARGO_PKG_VERSION")})
 }
 
-fn tools(enabled: bool) -> &'static [Value] {
-    static BASE: OnceLock<Vec<Value>> = OnceLock::new();
-    static METHODS: OnceLock<Vec<Value>> = OnceLock::new();
-    let cache = if enabled { &METHODS } else { &BASE };
-    cache.get_or_init(|| tool_definitions(enabled))
+fn tools() -> &'static [Value] {
+    static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+    TOOLS.get_or_init(tool_definitions)
 }
 
 async fn mcp_post(
@@ -48,7 +46,7 @@ async fn mcp_post(
     let Some(token) = bearer_token(&headers) else {
         return unauthorized();
     };
-    let Ok((agent, stamp)) = ctx.store.authenticate_with_stamp(token) else {
+    let Ok(_agent) = ctx.store.authenticate(token) else {
         return unauthorized();
     };
 
@@ -71,7 +69,7 @@ async fn mcp_post(
         }
         let replies: Vec<_> = items
             .iter()
-            .filter_map(|item| handle_request(&ctx, &agent, &stamp, &headers, item).map(|(_, r)| r))
+            .filter_map(|item| handle_request(&headers, item).map(|(_, r)| r))
             .collect();
         return if replies.is_empty() {
             StatusCode::ACCEPTED.into_response()
@@ -79,7 +77,7 @@ async fn mcp_post(
             Json(replies).into_response()
         };
     }
-    match handle_request(&ctx, &agent, &stamp, &headers, &request) {
+    match handle_request(&headers, &request) {
         Some((status, response)) => (status, Json(response)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -104,7 +102,7 @@ async fn mcp_get() -> Response {
         .into_response()
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = header_once(headers, header::AUTHORIZATION.as_str())?.trim();
     let (scheme, token) = raw.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") || token.trim().is_empty() {
@@ -113,7 +111,7 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     Some(token.trim())
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -203,13 +201,7 @@ fn initialize(request: &Value) -> Value {
     })
 }
 
-fn handle_request(
-    ctx: &AppCtx,
-    agent: &Agent,
-    stamp: &str,
-    headers: &HeaderMap,
-    request: &Value,
-) -> Option<(StatusCode, Value)> {
+fn handle_request(headers: &HeaderMap, request: &Value) -> Option<(StatusCode, Value)> {
     let bad = |e| Some((StatusCode::BAD_REQUEST, e));
     let method = request["method"].as_str().unwrap_or_default();
     if request["jsonrpc"] != "2.0"
@@ -233,7 +225,7 @@ fn handle_request(
         }),
         "initialize" if !current => initialize(request),
         "ping" if !current => json!({}),
-        "tools/list" => json!({"tools": tools(ctx.store.methods_enabled())}),
+        "tools/list" => json!({"tools": tools()}),
         "tools/call" => {
             let params = &request["params"];
             let Some(name) = params["name"].as_str() else {
@@ -247,17 +239,10 @@ fn handle_request(
             if !args.is_object() {
                 return bad(rpc_error(id, -32602, "Tool arguments must be an object"));
             }
-            if current
-                && !tools(ctx.store.methods_enabled())
-                    .iter()
-                    .any(|t| t["name"] == name)
-            {
+            if !tools().iter().any(|t| t["name"] == name) {
                 return bad(rpc_error(id, -32602, "Unknown tool"));
             }
-            match handle_verified_call(ctx, agent, stamp, name, args) {
-                Ok(value) => tool_ok(value, wire),
-                Err(error) => tool_error(error),
-            }
+            tool_error("Vault 未接入，未读取或写入任何数据")
         }
         "resources/list" => json!({"resources":[]}),
         "resources/templates/list" => json!({"resourceTemplates":[]}),
@@ -303,17 +288,6 @@ fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
     })
 }
 
-fn tool_ok(value: Value, wire: &str) -> Value {
-    let mut out = json!({
-        "content": [{"type":"text","text":value.to_string()}],
-        "isError":false
-    });
-    if wire == CURRENT || (wire != "2025-03-26" && value.is_object()) {
-        out["structuredContent"] = value;
-    }
-    out
-}
-
 fn tool_error(message: impl Into<String>) -> Value {
     json!({
         "content": [{ "type": "text", "text": message.into() }],
@@ -325,98 +299,6 @@ fn tool_error(message: impl Into<String>) -> Value {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
-
-    #[tokio::test]
-    async fn experience_flows_between_authenticated_clients_and_survives_no_active_tasks(
-    ) -> anyhow::Result<()> {
-        use crate::{gateway::DesktopRequest, Store};
-        use std::{path::Path, sync::Arc};
-
-        let ctx = AppCtx {
-            store: Arc::new(Store::open(Path::new(":memory:"), false)?),
-            server: hub_core::ServerInfo {
-                name: "test".into(),
-                version: "1".into(),
-                port: 1,
-                endpoint: "http://127.0.0.1:1/mcp".into(),
-                demo: false,
-            },
-        };
-        let connect = |client| -> anyhow::Result<HeaderMap> {
-            let cfg = ctx
-                .store
-                .issue_setup(client, &ctx.server.endpoint, false)?
-                .unwrap();
-            let cfg: Value = serde_json::from_str(&cfg.snippet)?;
-            let server = if client == "myagents" {
-                &cfg
-            } else {
-                &cfg["mcpServers"]["trellis"]
-            };
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::AUTHORIZATION,
-                server["headers"]["Authorization"]
-                    .as_str()
-                    .unwrap()
-                    .parse()?,
-            );
-            headers.insert(VERSION_HEADER, HeaderValue::from_static(LEGACY));
-            Ok(headers)
-        };
-        let a = connect("claude-code")?;
-        let b = connect("myagents")?;
-        let call = async |h: &HeaderMap, name: &str, args: Value| -> Value {
-            let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,
-                "params":{"name":name,"arguments":args}});
-            let response = mcp_post(State(ctx.clone()), h.clone(), Json(request)).await;
-            assert_eq!(response.status(), StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), 1_000_000)
-                .await
-                .unwrap();
-            let result: Value = serde_json::from_slice(&body).unwrap();
-            if result["result"]["isError"] == true {
-                return Value::Null;
-            }
-            result["result"]["structuredContent"].clone()
-        };
-        let q =
-            json!({"target":"myagents","question":"如何核对交付清单？","request_permission":true});
-        let id = call(&a, "ask_experience", q).await["id"].clone();
-        assert!(id.is_string());
-        assert!(call(&b, "get_context", json!({}))
-            .await
-            .get("experience")
-            .is_none());
-        let read = json!({"id":id});
-        assert!(call(&b, "read_experience", read.clone()).await.is_null());
-        let desk = ctx.store.desk_experience()?;
-        ctx.store.manage_experience(
-            DesktopRequest::fixture(),
-            &json!({
-                "action":"allow_once","id":id,"revision":desk["items"][0]["revision"]
-            }),
-        )?;
-        let incoming = call(&b, "get_context", json!({})).await;
-        assert_eq!(incoming["active_tasks"], json!([]));
-        assert_eq!(incoming["experience"]["incoming"][0]["id"], id);
-        assert_eq!(
-            call(&b, "read_experience", read.clone()).await["status"],
-            "seen"
-        );
-        let r=call(&b,"reply_experience",json!({"id":id,"method":"按目录核验每份交付。","evidence":"检查结果与清单一致。","caveat":"只核验了文件数量。"})).await;
-        assert_eq!(r["status"], "answered");
-        let outgoing = call(&a, "get_context", json!({})).await;
-        assert_eq!(outgoing["experience"]["outgoing"][0]["status"], "answered");
-        assert_eq!(
-            call(&a, "read_experience", read).await["answer"]["caveat"],
-            "只核验了文件数量。"
-        );
-        let hits = call(&a, "search_tasks", json!({"query":"交付清单"})).await;
-        assert_eq!(hits["results"][0]["source"], "myagents");
-        Ok(())
-    }
-
     #[test]
     fn credentials_and_routing_headers_must_be_unambiguous() {
         let mut h = HeaderMap::new();
@@ -431,11 +313,11 @@ mod tests {
         );
         assert_eq!(bearer_token(&h), None);
         let req = json!({"id":"id","method":"tools/call","params":{
-            "name":"get_context", "_meta":{(VERSION):CURRENT, (CLIENT_CAPS):{}}
+            "name":"get_briefing", "_meta":{(VERSION):CURRENT, (CLIENT_CAPS):{}}
         }});
         h.insert(VERSION_HEADER, HeaderValue::from_static(CURRENT));
         h.insert("mcp-method", HeaderValue::from_static("tools/call"));
-        h.insert("mcp-name", HeaderValue::from_static("get_context"));
+        h.insert("mcp-name", HeaderValue::from_static("get_briefing"));
         assert_eq!(version(&h, &req).unwrap(), CURRENT);
         for header in [VERSION_HEADER, "mcp-method", "mcp-name", "mcp-param-extra"] {
             let mut bad = h.clone();
@@ -476,27 +358,39 @@ mod tests {
     }
 
     #[test]
-    fn tool_catalog_follows_local_opt_in_even_after_a_cached_listing() {
-        for enabled in [true, false, true] {
-            let list = tools(enabled);
-            let mut names = std::collections::HashSet::new();
-            for tool in list {
-                assert!(names.insert(tool["name"].as_str().unwrap()));
-                let schema = &tool["inputSchema"];
-                assert_eq!(schema["type"], "object");
-                assert!(["oneOf", "anyOf", "allOf"]
-                    .iter()
-                    .all(|k| schema.get(*k).is_none()));
-            }
-            for required in [
-                "get_context",
-                "ask_experience",
+    fn catalog_is_exactly_the_six_v2_tools() {
+        let names: Vec<_> = tools()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "get_briefing",
+                "ack_cleanup_notice",
+                "search_experiences",
                 "read_experience",
-                "reply_experience",
-            ] {
-                assert!(names.contains(required));
-            }
-            assert_eq!(names.contains("find_work_methods"), enabled);
+                "search_work_history",
+                "propose_experience"
+            ]
+        );
+        for t in tools() {
+            assert_eq!(t["inputSchema"]["additionalProperties"], false);
         }
+    }
+
+    #[test]
+    fn unconnected_tools_do_not_acknowledge_writes() {
+        let call = |name: &str| {
+            let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":{}}});
+            handle_request(&HeaderMap::new(), &req).unwrap().1
+        };
+        for tool in tools() {
+            assert_eq!(
+                call(tool["name"].as_str().unwrap())["result"]["isError"],
+                true
+            );
+        }
+        assert_eq!(call("unknown")["error"]["code"], -32602);
     }
 }

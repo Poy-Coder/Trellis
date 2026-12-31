@@ -1,20 +1,85 @@
 //! Evidence for sessions whose native working directory is shared.
 //! Parse at the adapter's user-role boundary. Never keep a user message,
 //! open a path from a prompt, or turn a mention into a directory rule.
-use crate::{
-    artifacts::published_file,
-    follow,
-    identity::hint,
-    records::{field, rows},
-};
+use crate::{artifacts::published_file, identity::hint};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeSet;
 
 #[path = "project_activity.rs"]
 mod activity;
-pub(crate) use activity::{Activity, Audit, Evidence};
-
+pub(crate) use activity::{Activity, Evidence};
+pub(crate) fn folder(raw: &str) -> Option<String> {
+    let path = raw.trim().replace('\\', "/");
+    let path = path.trim_end_matches('/');
+    let win = path.as_bytes().first()?.is_ascii_alphabetic() && path.get(1..3) == Some(":/");
+    let relative = if win {
+        &path[3..]
+    } else {
+        path.strip_prefix('/')?
+    };
+    let parts: Vec<_> = relative.split('/').collect();
+    if parts.iter().any(|s| matches!(*s, "" | "." | ".."))
+        || path.chars().any(char::is_control)
+        || (parts.len() == 2 && matches!(parts[0].to_lowercase().as_str(), "users" | "home"))
+    {
+        return None;
+    }
+    let leaf = parts.last()?.to_lowercase();
+    let generic="myagent myagents my-agents my-agent my_agents my_agent agent agents codex dsh claude claude-code opencode workbuddy doubao gemini default workspace workspaces project projects repo repos code src desktop document documents user users public home root tmp temp download downloads file files data logs output inbox test misc chat main general shared 收件箱 桌面 下载 文档 杂项 测试 备忘 待办 待办事项 进度 规划 总结 复盘 文件 记忆 下一步 待确认 待验收 已完成";
+    if !(2..=80).contains(&leaf.encode_utf16().count())
+        || leaf.trim() != leaf
+        || leaf.chars().all(|x| x.is_ascii_digit())
+        || leaf.contains(['@', '#', '?', '<', '>', '{', '}', '\u{60}'])
+        || generic.split_whitespace().any(|s| s == leaf)
+        || [".", "未命名", "新建文件夹", "临时目录", "新建项目"]
+            .iter()
+            .any(|s| leaf.starts_with(s))
+        || [
+            "",
+            "我的",
+            "本地",
+            "默认",
+            "全部",
+            "临时",
+            "个人",
+            "公共",
+            "共享",
+            "通用",
+            "其他",
+            "其它",
+            "未分类",
+            "未分配",
+            "日常",
+            "新建",
+        ]
+        .iter()
+        .any(|p| {
+            leaf.strip_prefix(p).is_some_and(|s| {
+                matches!(
+                    s,
+                    "" | "项目"
+                        | "项目集"
+                        | "工作空间"
+                        | "工作区"
+                        | "工作台"
+                        | "任务"
+                        | "文件夹"
+                        | "资料"
+                        | "会话"
+                        | "目录"
+                        | "工作"
+                )
+            })
+        })
+    {
+        return None;
+    }
+    Some(if win {
+        path.to_lowercase()
+    } else {
+        path.to_owned()
+    })
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Scope {
@@ -152,123 +217,11 @@ impl Scope {
         .find_map(|(l, r)| target.strip_prefix(l)?.strip_suffix(r))
         .unwrap_or(target);
         published_file(target.trim_end_matches(['/', '\\']))
-            .and_then(|p| follow::folder(&p))
+            .and_then(|p| folder(&p))
             .map(|path| Self::Directory(hint(&["folder", &path])))
             .unwrap_or(Self::Unclear)
     }
 }
-
-/// Two distinct review entries must share a file and independently
-/// identify the same subproject. Never group by a common ancestor.
-#[derive(Default)]
-pub(crate) struct Reviews {
-    keys: BTreeSet<String>,
-    directory: Option<String>,
-    lists: Vec<BTreeSet<String>>,
-    marker: bool,
-    invalid: bool,
-    different: bool,
-}
-
-impl Reviews {
-    pub(crate) fn add(&mut self, review: &Value) {
-        let files = rows(&review["files"]);
-        let key = field(review, "key");
-        if files.is_empty() || key.is_empty() || !self.keys.insert(key.to_owned()) {
-            return;
-        }
-        let mut batch = BTreeSet::new();
-        for raw in files {
-            let Some((dir, name)) = raw.as_str().and_then(file_parts) else {
-                self.invalid = true;
-                continue;
-            };
-            let Some(folder) = follow::folder(&dir) else {
-                self.invalid = true;
-                continue;
-            };
-            if let Some(other) = &self.directory {
-                self.different |= follow::folder(other).as_ref() != Some(&folder);
-            } else {
-                self.directory = Some(dir);
-            }
-            self.marker |= matches!(
-                name.to_ascii_lowercase().as_str(),
-                "readme.md"
-                    | "package.json"
-                    | "cargo.toml"
-                    | "pyproject.toml"
-                    | "go.mod"
-                    | "pom.xml"
-                    | "cmakelists.txt"
-            );
-            batch.insert(name);
-        }
-        self.lists.push(batch);
-    }
-
-    pub(crate) fn conflict(&self) -> bool {
-        self.different && self.keys.len() >= 2
-    }
-
-    pub(crate) fn root(&self, raw: &str) -> Option<&str> {
-        if self.invalid || self.different || !self.marker || self.lists.len() < 2 {
-            return None;
-        }
-        let first = self.lists.first()?;
-        if first.len() < 2
-            || self
-                .lists
-                .iter()
-                .any(|b| b.len() < 2 || b.is_disjoint(first))
-            || !self
-                .lists
-                .iter()
-                .any(|b| !b.is_subset(first) && !first.is_subset(b))
-        {
-            return None;
-        }
-        let dir = self.directory.as_deref()?;
-        let path = follow::folder(dir)?;
-        let raw = raw.replace('\\', "/");
-        let base = raw.trim_end_matches('/');
-        let base = if base.get(1..3) == Some(":/") {
-            base.to_lowercase()
-        } else {
-            base.to_owned()
-        };
-        if base.len() < 3 || !path.strip_prefix(&base)?.starts_with('/') {
-            return None;
-        }
-        if path.split('/').any(|s| {
-            matches!(
-                s.to_ascii_lowercase().as_str(),
-                "appdata"
-                    | "node_modules"
-                    | "target"
-                    | "dist"
-                    | "build"
-                    | "cache"
-                    | "temp"
-                    | "tmp"
-                    | "backups"
-                    | "backup"
-                    | "output"
-                    | "outputs"
-                    | "exports"
-                    | "附件"
-                    | "下载"
-                    | "备份"
-                    | "产物"
-                    | "输出"
-            )
-        }) {
-            return None;
-        }
-        Some(dir)
-    }
-}
-
 fn file_parts(raw: &str) -> Option<(String, String)> {
     let file = published_file(raw)?.replace('\\', "/");
     let (dir, name) = file.rsplit_once('/')?;

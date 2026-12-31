@@ -1,16 +1,13 @@
 //! OpenCode v1 and v2 store different session projections in opencode.db.
 //! Read fixed fields locally without starting the service or invoking its CLI.
 use crate::source_db::{millis, stamp, Columns};
-use crate::{
-    extract::{ordinary_request, request_titles},
-    Extracted, Session,
-};
+use crate::Session;
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use std::{env, path::Path};
 
-type Work = (Vec<Session>, Vec<Extracted>);
+type Work = Vec<Session>;
 
 pub fn scan() -> Result<Work> {
     let filename = env::var_os("OPENCODE_DB")
@@ -87,28 +84,12 @@ fn read(db: &Connection) -> Result<Work> {
             "session_message",
             &["id", "session_id", "type", "seq", "time_created", "data"],
         )?;
-    let separate = modern
-        && supports(
-            "session_part",
-            &["message_id", "session_id", "type", "ordinal", "data"],
-        )?;
     let legacy = !v2
         && supports("message", &["id", "session_id", "time_created", "data"])?
         && supports("part", &["id", "session_id", "message_id", "data"])?;
-    let todos = !v2
-        && supports(
-            "todo",
-            &[
-                "session_id",
-                "content",
-                "status",
-                "time_updated",
-                "position",
-            ],
-        )?;
     let mut q = db.prepare(&sql)?;
     let mut list = q.query([])?;
-    let (mut sessions, mut tasks) = Work::default();
+    let mut sessions = Work::default();
     while let Some(row) = list.next()? {
         let Ok(id) = row.get::<_, String>(0) else {
             continue;
@@ -126,7 +107,7 @@ fn read(db: &Connection) -> Result<Work> {
         let title = row
             .get::<_, String>(1)
             .ok()
-            .filter(|t| ordinary_request(t))
+            .filter(|t| crate::extract::ordinary_request(t))
             .map(|t| {
                 t.split_whitespace()
                     .collect::<Vec<_>>()
@@ -163,91 +144,31 @@ fn read(db: &Connection) -> Result<Work> {
                 sessions.push(s);
                 continue;
             }
-            let mut task_list = Tasks {
-                session: &mut s,
-                rows: Vec::new(),
-            };
+            let mut reader = Transcript { session: &mut s };
             if modern {
-                task_list.modern(db, revert.as_deref(), separate)?;
+                reader.modern(db, revert.as_deref())?;
             } else if !v2 {
                 if legacy {
-                    task_list.legacy(db, revert.as_deref())?;
-                }
-                // v1's mutable todo table has no link to the message that wrote it.
-                if todos && revert.is_none() {
-                    let mut todos = db.prepare_cached("SELECT content,status,time_updated FROM todo
-                        WHERE session_id=?1 AND length(content) BETWEEN 1 AND 512 ORDER BY position LIMIT 64")?;
-                    let mut entries = todos.query([&task_list.session.id])?;
-                    while let Some(t) = entries.next()? {
-                        if let (Ok(text), Ok(status), Ok(at)) = (t.get(0), t.get(1), t.get(2)) {
-                            task_list.todo(text, status, at);
-                        }
-                    }
+                    reader.legacy(db, revert.as_deref())?;
                 }
             }
-            tasks.extend(task_list.rows);
         }
         sessions.push(s);
     }
-    Ok((sessions, tasks))
+    Ok(sessions)
 }
 
-struct Tasks<'a> {
+struct Transcript<'a> {
     session: &'a mut Session,
-    rows: Vec<Extracted>,
 }
 
-impl Tasks<'_> {
-    fn add(&mut self, title: String, status: &str, at: i64, topic_order: u64) {
-        // Read newest first. Repeated mentions keep the newest chronology
-        // and the same local key, including when a todo later confirms them.
-        if let Some(existing) = self.rows.iter_mut().find(|r| r.title == title) {
-            if !status.is_empty() {
-                existing.source = "会话待办".into();
-                existing.status = status.into();
-                existing.updated_at = stamp(at).unwrap_or_else(|| self.session.updated_at.clone());
-            }
-            return;
-        }
-        self.rows.push(Extracted {
-            agent: "opencode".into(),
-            session: self.session.id.clone(),
-            key: format!("item-{:016x}", crate::identity::text(&title)),
-            title,
-            status: status.into(),
-            blocked: false,
-            source: if status.is_empty() {
-                "用户请求"
-            } else {
-                "会话待办"
-            }
-            .into(),
-            updated_at: stamp(at).unwrap_or_else(|| self.session.updated_at.clone()),
-            topic_order,
-        });
-    }
-
-    fn request(&mut self, text: &str, at: i64, order: u64, complete: bool) {
+impl Transcript<'_> {
+    fn request(&mut self, text: &str, at: i64, complete: bool) {
         if text.len() <= 4096 {
             if complete && !text.is_empty() {
                 self.session.hints.scope.observe(text);
                 self.session.hints.outline.see_at(text, at);
             }
-            for title in request_titles(text) {
-                if self.rows.len() >= 48 {
-                    break;
-                }
-                self.add(title, "", at, order);
-            }
-        }
-    }
-
-    fn todo(&mut self, text: String, status: String, at: i64) {
-        let Some(status) = crate::extract::checklist_status(&status) else {
-            return;
-        };
-        if text.chars().count() <= 512 && ordinary_request(&text) {
-            self.add(text.trim().chars().take(120).collect(), status, at, 0);
         }
     }
 
@@ -275,7 +196,6 @@ impl Tasks<'_> {
         let mut current = String::new();
         let mut input = String::new();
         let mut created = 0;
-        let mut order = 65;
         let mut part_count = 0;
         let mut eligible = false;
         while let Some(row) = rows.next()? {
@@ -284,8 +204,7 @@ impl Tasks<'_> {
                 continue;
             };
             if current != id {
-                self.request(&input, created, order, eligible);
-                order -= 1;
+                self.request(&input, created, eligible);
                 current = id;
                 created = at;
                 eligible = row.get(3).unwrap_or(false);
@@ -296,11 +215,11 @@ impl Tasks<'_> {
             }
         }
         // The v1 part limit can cut the oldest message in mid-directory.
-        self.request(&input, created, order, eligible && part_count < 128);
+        self.request(&input, created, eligible && part_count < 128);
         Ok(())
     }
 
-    fn modern(&mut self, db: &Connection, revert: Option<&str>, parts: bool) -> Result<()> {
+    fn modern(&mut self, db: &Connection, revert: Option<&str>) -> Result<()> {
         let end = if let Some(id) = revert {
             db.query_row(
                 "SELECT seq FROM session_message WHERE session_id=?1 AND id=?2",
@@ -323,55 +242,10 @@ impl Tasks<'_> {
         )?;
         let mut rows = q.query(params![self.session.id, end])?;
         while let Some(row) = rows.next()? {
-            if let (Ok(text), Ok(at), Ok(seq)) =
+            if let (Ok(text), Ok(at), Ok(_seq)) =
                 (row.get::<_, String>(1), row.get(0), row.get::<_, i64>(2))
             {
-                self.request(
-                    &text,
-                    at,
-                    seq.max(0) as u64 + 1,
-                    row.get(3).unwrap_or(false),
-                );
-            }
-        }
-        // Mirror OpenCode's TUI: only the last completed todowrite before
-        // the revert boundary is authoritative. Older v2 stored parts inline.
-        let separate = if parts {
-            "UNION ALL SELECT m.seq,p.ordinal,m.time_created,p.data
-             FROM recent m CROSS JOIN session_part p ON p.message_id=m.id AND p.session_id=?1
-             WHERE p.type='tool' AND length(CAST(p.data AS BLOB))<=131072"
-        } else {
-            ""
-        };
-        let sql = format!(
-            "WITH recent AS MATERIALIZED (
-                SELECT id,seq,time_created, CASE WHEN length(CAST(data AS BLOB))<=131072 AND json_valid(data)
-                    THEN CASE WHEN json_type(data,'$.content')='array' THEN json_extract(data,'$.content') END END AS content
-                FROM session_message WHERE session_id=?1 AND type='assistant' AND seq<?2
-                ORDER BY seq DESC LIMIT 96),
-              calls(seq,ordinal,at,data) AS (
-                SELECT m.seq,c.key,m.time_created,c.value FROM recent m,json_each(m.content) c WHERE c.type='object'
-                {separate})
-             SELECT at,json_extract(data,'$.state.input.todos') FROM calls
-             WHERE CASE WHEN json_valid(data) THEN json_extract(data,'$.type')='tool'
-                AND json_extract(data,'$.name')='todowrite' AND json_extract(data,'$.state.status')='completed' END
-             ORDER BY seq DESC, ordinal DESC LIMIT 1");
-        let mut q = db.prepare_cached(&sql)?;
-        let mut rows = q.query(params![self.session.id, end])?;
-        if let Some(row) = rows.next()? {
-            let Ok(at) = row.get(0) else { return Ok(()) };
-            if let Some(items) = row
-                .get::<_, String>(1)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
-            {
-                for item in items.iter().take(64) {
-                    if let (Some(name), Some(status)) =
-                        (item["content"].as_str(), item["status"].as_str())
-                    {
-                        self.todo(name.into(), status.into(), at);
-                    }
-                }
+                self.request(&text, at, row.get(3).unwrap_or(false));
             }
         }
         Ok(())
@@ -443,12 +317,11 @@ mod tests {
               ('ses_private',1700000999000, NULL, 1), ('ses_child',1700000999000,'ses_new',NULL);",
         )
         .unwrap();
-        let (sessions, tasks) = read(&db).unwrap();
+        let sessions = read(&db).unwrap();
         assert_eq!(
             sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             ["ses_new", "ses_old"]
         );
-        assert!(tasks.is_empty());
         assert_eq!(sessions[0].updated_at, "2023-11-14T22:15:20.000Z");
         db.execute_batch("CREATE TABLE session_v2(id);").unwrap();
         assert!(read(&db).is_err(), "never fall back to superseded sessions");
@@ -461,17 +334,16 @@ mod tests {
         db.execute_batch("INSERT INTO todo VALUES ('ses_1','异常条目',NULL,9,900);
             INSERT INTO message VALUES ('m5','ses_1',NULL,'{\"role\":\"user\"}');
             INSERT INTO part VALUES ('p11','ses_1','m5','{\"type\":\"text\",\"text\":\"无效日期\"}');").unwrap();
-        assert_eq!(read(&db).unwrap().1.len(), 3);
+        assert_eq!(read(&db).unwrap()[0].id, "ses_1");
         db.execute_batch(V2).unwrap();
         db.execute("UPDATE session_v2 SET revert=?1", [r#"{"messageId":"m8"}"#])
             .unwrap();
-        assert_eq!(read(&db).unwrap().1.len(), 2);
+        assert_eq!(read(&db).unwrap()[0].id, "ses_2");
         for val in ["{", "{}", r#"{"messageID":123}"#] {
             db.execute("UPDATE session_v2 SET revert=?1", [val])
                 .unwrap();
-            let (sessions, tasks) = read(&db).unwrap();
+            let sessions = read(&db).unwrap();
             assert_eq!(sessions.len(), 1);
-            assert!(tasks.is_empty());
         }
     }
 
@@ -487,63 +359,38 @@ mod tests {
             UPDATE part SET data='{"type":"text","text":"项目目录：D:/Clients/Other"}' WHERE id='p4';
             UPDATE part SET data='{"type":"text","text":"项目目录：D:/Clients/Lily"}' WHERE id='p1';
             UPDATE todo SET content='项目目录：D:/Clients/Other';"#).unwrap();
-        assert_eq!(read(&db).unwrap().0[0].hints.scope, expected);
+        assert_eq!(read(&db).unwrap()[0].hints.scope, expected);
         db.execute_batch(V2).unwrap();
         db.execute_batch(r#"
             UPDATE session_message SET data='{"text":"项目目录：D:/Clients/Lily"}' WHERE id='m3';
             UPDATE session_message SET data='{"text":"项目目录：D:/Clients/Other"}' WHERE id='m8';
             UPDATE session_message SET data='{"text":"项目目录：D:/Clients/Other","synthetic":true}' WHERE id='m7';"#).unwrap();
-        assert_eq!(read(&db).unwrap().0[0].hints.scope, expected);
+        assert_eq!(read(&db).unwrap()[0].hints.scope, expected);
         db.execute("UPDATE session_v2 SET revert=NULL", []).unwrap();
         assert!(matches!(
-            read(&db).unwrap().0[0].hints.scope,
+            read(&db).unwrap()[0].hints.scope,
             crate::project_scope::Scope::Multiple(_)
         ));
     }
 
     #[test]
-    fn v1_user_text_and_todos_keep_separate_progress() {
+    fn v1_reads_session_metadata() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(V1).unwrap();
-        let (sessions, tasks) = read(&db).unwrap();
+        let sessions = read(&db).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title, "采购讨论");
-        assert_eq!(tasks.len(), 3);
-        assert_eq!(tasks[2].title, "取消操作");
-        assert_eq!(tasks[2].status, "abandoned");
-        assert_eq!(tasks[0].title, "部署公司主页");
-        assert!(tasks[0].status.is_empty());
-        assert!(tasks[0].topic_order > tasks[1].topic_order);
-        assert_eq!(tasks[1].status, "done");
-        db.execute("DELETE FROM todo", []).unwrap();
-        assert_eq!(read(&db).unwrap().1[1].key, tasks[1].key);
     }
 
     #[test]
-    fn v2_migration_revert_and_todo_storage_variants() {
+    fn v2_migration_and_revert() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(V1).unwrap();
         db.execute_batch(V2).unwrap();
-        let (sessions, tasks) = read(&db).unwrap();
+        let sessions = read(&db).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "ses_2");
         assert_eq!(sessions[0].state, "done");
-        assert_eq!(tasks.len(), 2);
-        assert_eq!(tasks[0].title, "起草会议纪要");
-        assert!(tasks[0].status.is_empty());
-        assert!(tasks[0].topic_order > tasks[1].topic_order);
-        assert_eq!(tasks[1].status, "doing");
-        db.execute_batch(r#"
-            CREATE TABLE session_part(message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT);
-            INSERT INTO session_part VALUES
-                ('m6','ses_2',0,'tool','{"type":"tool","name":"todowrite","state":{"status":"completed","input":{"todos":[{"content":"编制销售报表","status":"completed"}]}}}'),
-                ('m6','ses_2',1,'tool','{"type":"tool","name":"todowrite","state":{"status":"failed","input":{"todos":[]}}}'),
-                ('m6','ses_2',2,'tool','{"type":"tool","name":"different","state":{"status":"completed","input":{"todos":[]}}}');
-        "#).unwrap();
-        let changed = read(&db).unwrap().1;
-        assert_eq!(changed[1].key, tasks[1].key);
-        assert_eq!(changed[1].status, "done");
-        assert!(changed[0].status.is_empty());
     }
 
     #[test]
@@ -552,12 +399,12 @@ mod tests {
         #[cfg(not(windows))]
         let base = base.canonicalize().unwrap();
         let path = base.join(format!("opencode-#%-{}.db", uuid::Uuid::new_v4()));
-        assert!(read_at(&path).unwrap().0.is_empty());
+        assert!(read_at(&path).unwrap().is_empty());
         assert!(!path.exists());
         let db = Connection::open(&path).unwrap();
         db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
         db.execute_batch(V2).unwrap();
-        let check = || assert_eq!(read_at(&path).unwrap().1.len(), 2);
+        let check = || assert_eq!(read_at(&path).unwrap()[0].id, "ses_2");
         check();
         crate::wal_test::check_closed(db, &path, check);
         fs::remove_file(path).unwrap();

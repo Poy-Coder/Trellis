@@ -1,7 +1,7 @@
 //! Local comparisons of verified documents. Return opaque ID sets or structural counts.
 //! The request cannot supply a path, expected digest, or bytes to compare.
+use super::hash;
 use super::{check, field, metadata, rows};
-use crate::delegation::hash;
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};

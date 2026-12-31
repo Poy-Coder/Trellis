@@ -159,8 +159,6 @@ pub(super) fn hit(
     id: impl std::hash::Hash + std::fmt::Debug,
     name: &str,
 ) -> Response {
-    #[cfg(test)]
-    super::interactions::track(ui, &id, r);
     let res = ui
         .interact(r, ui.scope_id().with(id), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -329,20 +327,6 @@ pub(super) fn status_mark(ui: &Ui, center: Pos2, caption: &str, state: &str, men
         galley,
         ink,
     );
-}
-pub(super) fn ago(stamp: &Value) -> String {
-    let when = super::stamp(stamp);
-    if when <= 0 {
-        return String::new();
-    }
-    let delta = (chrono::Utc::now().timestamp_millis() - when) / 60000;
-    match delta {
-        0 => "刚刚".into(),
-        1..=59 => format!("{delta} 分钟前"),
-        60..=1439 => format!("{} 小时前", delta / 60),
-        1440..=10079 => format!("{} 天前", delta / 1440),
-        _ => time(when).chars().take(5).collect(),
-    }
 }
 
 pub(super) fn texture(

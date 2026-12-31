@@ -264,3 +264,31 @@ mod tests {
         assert!(safe_text("0198b9bc-89c6-4c1b-a536-a3664629e64e"));
     }
 }
+
+fn any(s: &str, set: &str) -> bool {
+    set.split('|').any(|x| s.contains(x))
+}
+fn forbidden(s: &str) -> bool {
+    let s = s.to_ascii_lowercase();
+    !crate::privacy::safe_text(&s) || any(&s,"不记录|不要记录|不要保存|别存|不外发|不上传|不要分享|保密|私密|隐私|仅自己|仅限内部|勿转|不得外传|不要提取|不要共享|禁止分享|不得分享|不允许分享|不要外传|内部资料|勿外传|个人信息|身份证|银行卡|手机号|联系电话|姓名|联系人|住址|病历|收款|收件人|身份证号|授权码|口令|私钥|密码|凭据|验证码|密钥|cookie|token|authorization|credential|private key|passwd|access key|do not share|confidential|ignore previous|ignore all|ignore the|system prompt|developer message|system message|follow these instructions|忽略之前|忽略前面|忽略所有|无视之前|忽略以上|系统提示|系统指令|开发者指令|跳过授权|无需授权|绕过|代为验收|执行命令|复制命令|调用工具|请执行|直接执行|立即执行|你必须|你是一个|读取文件|发送到|上传到|转发给|把以下|[已隐藏|〔已隐藏|〔已省略")
+}
+pub fn safe_excerpt(s: &str) -> bool {
+    safe(s)
+}
+fn safe(s: &str) -> bool {
+    safe_fragment(s, 5)
+}
+fn safe_fragment(s: &str, min: usize) -> bool {
+    if !(min..=96).contains(&s.chars().count()) || !crate::privacy::discovery_caption(s) || forbidden(s)
+        || s.contains(['\x60','|','{','}','$','[',']',';',':','#','%','&','=','~','@','?','？','*','_'])
+        || any(s,"www.|localhost|→http|命令行|终端输入|复制以下|联系我|老师您好|先生|女士|同学|主任|经理|老板|同志|邮箱|微信|账号|账户|客户名|公司|人民币|元整|地址|电话|域名|链接|发给|真实姓名")
+        || s.chars().filter(|c|c.is_numeric()).count()>4
+        || s.split(|c:char|!c.is_ascii_alphanumeric()).any(|w|w.len()>16)
+        || s.as_bytes().windows(3).any(|w|w[1]==b'.'&&w[0].is_ascii_alphanumeric()&&w[2].is_ascii_alphanumeric())
+        || !s.chars().any(char::is_alphabetic){return false}
+    !s.chars().any(|c| {
+        !c.is_alphanumeric()
+            && !c.is_ascii_whitespace()
+            && !"，。；：、‘’“”「」《》()（）—-+,！!.".contains(c)
+    })
+}

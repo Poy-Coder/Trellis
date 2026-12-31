@@ -1,5 +1,5 @@
 //! Read DSH's projection cache. Never open the raw *.jsonl.zstd sessions.
-use crate::{Extracted, Session};
+use crate::Session;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{
@@ -9,9 +9,6 @@ use serde::{
 use serde_json::Value;
 use std::{fs, path::Path};
 
-#[path = "dsh_tasks.rs"]
-mod extraction;
-
 pub(crate) const MAX_PROJECTION_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) fn index_dir() -> Result<std::path::PathBuf> {
@@ -19,67 +16,75 @@ pub(crate) fn index_dir() -> Result<std::path::PathBuf> {
 }
 
 pub fn scan() -> Result<Vec<Session>> {
-    Ok(scan_dir(&index_dir()?, None)?.0)
+    scan_dir(&index_dir()?)
 }
-
-pub fn scan_work(hub: &Value) -> Result<(Vec<Session>, Vec<Extracted>)> {
-    scan_dir(&index_dir()?, Some(hub))
-}
-
-fn scan_dir(dir: &Path, hub: Option<&Value>) -> Result<(Vec<Session>, Vec<Extracted>)> {
+fn scan_dir(dir: &Path) -> Result<Vec<Session>> {
     let now = Utc::now().timestamp_millis();
     let mut result = Vec::new();
-    let mut tasks = Vec::new();
-    // Only a completed DSH receipt affects interpretation of the projection.
-    let revision = crate::file_cache::fingerprint(hub.map(|state| {
-        state["tasks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|t| t["driver_agent"] == "dsh" && t["status"] == "done" && t["blocked"] != true)
-            .map(|t| (t["id"].as_str(), t["updated_at"].as_str()))
-            .collect::<Vec<_>>()
-    }));
     visit(
         dir,
         |path, id| {
             crate::file_cache::timed(
                 path,
-                if hub.is_some() {
-                    "dsh-work"
-                } else {
-                    "dsh-session"
-                },
-                revision,
-                || {
-                    let record = read::<Rows>(path)?;
-                    let turn = record.rows.last_turn();
-                    let Some(mut session) = record.session(id, now) else {
-                        return Some(None);
-                    };
-                    let mut board = Vec::new();
-                    if let Some(hub) = hub {
-                        extraction::read_board(record.rows, &mut session, turn, hub, &mut board);
-                    }
-                    Some(Some((session, board)))
-                },
-                |item| {
-                    item.as_ref()
-                        .and_then(|pair| crate::file_cache::session_lifetime(&pair.0))
-                },
+                "dsh-session",
+                (),
+                || read::<Rows>(path)?.session(id, now),
+                crate::file_cache::session_lifetime,
             )
         },
-        |_, item| {
-            if let Some((s, mut board)) = item {
-                result.push(s);
-                tasks.append(&mut board);
-            }
-        },
+        |_, s| result.push(s),
     )?;
     result.sort_unstable_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    Ok((result, tasks))
+    Ok(result)
+}
+#[derive(Deserialize, Default)]
+struct Goal {
+    current: Option<Current>,
+    failure: Option<serde::de::IgnoredAny>,
 }
 
+#[derive(Deserialize)]
+struct Current {
+    goal: Objective,
+    #[serde(rename = "updatedAt")]
+    updated_at: i64,
+}
+
+#[derive(Deserialize)]
+struct Objective {
+    phase: String,
+}
+
+#[derive(Deserialize, Default)]
+struct Outline {
+    #[serde(default)]
+    turns: Vec<Preview>,
+}
+
+#[derive(Deserialize)]
+struct Preview {
+    #[serde(default)]
+    seq: u64,
+    prompt: Option<String>,
+    turn: Option<u64>,
+}
+
+impl Outline {
+    fn clipped(self, last: u64) -> Option<Vec<(u64, String)>> {
+        if self.turns.len() as u64 != last || last > 4096 {
+            return None;
+        }
+        let mut result = Vec::new();
+        for (i, turn) in self.turns.into_iter().enumerate() {
+            if turn.turn != Some(i as u64 + 1) {
+                return None;
+            }
+            let text = turn.prompt.unwrap_or_default();
+            result.push((turn.seq, text.trim_end_matches('…').to_owned()));
+        }
+        Some(result)
+    }
+}
 fn read<R: DeserializeOwned>(path: &Path) -> Option<Record<R>> {
     Some(
         trellis_local::storage::read_json::<Projection<R>>(path, MAX_PROJECTION_BYTES)
@@ -171,20 +176,16 @@ struct Rows {
     turn_boundary: Row,
     subagent: Row,
     user_questions: Row<Questions>,
-    todos: Row<Vec<extraction::Item>>,
-    agent_team: Row<extraction::Board>,
-    goal: Row<extraction::Goal>,
-    turn_outline: Row<extraction::Outline>,
+    goal: Row<Goal>,
+    turn_outline: Row<Outline>,
 }
 
 struct LastTurn {
     number: u64,
-    prompt_ms: i64,
-    end_ms: i64,
 }
 
 impl Rows {
-    fn current_goal(&self) -> Option<&extraction::Current> {
+    fn current_goal(&self) -> Option<&Current> {
         self.goal
             .val
             .as_ref()
@@ -220,8 +221,6 @@ impl Rows {
         let end_ms = self.time_context.val.as_ref()?["lastMessageTime"].as_i64()?;
         (end_ms >= prompt_ms).then_some(LastTurn {
             number: boundary["lastTurn"].as_u64()?,
-            prompt_ms,
-            end_ms,
         })
     }
 }
@@ -317,25 +316,6 @@ struct Active {
     active: Vec<IgnoredAny>,
 }
 
-use extraction::Item;
-fn summarize(items: &[Item], name: &str, parts: &mut Vec<String>) {
-    let total = items.iter().filter(|t| t.status != "deleted").count();
-    if total == 0 {
-        return;
-    }
-    let done = items.iter().filter(|t| t.status == "completed").count();
-    parts.push(format!("{name}已完成 {done}/{total}"));
-    let blocked = items
-        .iter()
-        .filter(|t| {
-            !matches!(t.status.as_str(), "completed" | "deleted") && !t.blocked_by.is_empty()
-        })
-        .count();
-    if blocked > 0 {
-        parts.push(format!("{blocked} 项有前置依赖"));
-    }
-}
-
 impl Record {
     fn session(&self, id: &str, now: i64) -> Option<Session> {
         let rows = &self.rows;
@@ -420,12 +400,6 @@ impl Record {
         if let Some(turns) = boundary["lastTurn"].as_u64().filter(|n| *n > 0) {
             parts.push(format!("{turns} 轮对话"));
         }
-        if let Some(items) = &rows.todos.val {
-            summarize(items, "待办", &mut parts);
-        }
-        if let Some(team) = &rows.agent_team.val {
-            summarize(&team.tasks, "团队任务", &mut parts);
-        }
         Some(Session {
             agent: "dsh".into(),
             id: id.into(),
@@ -475,102 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn closed_team_needs_a_matching_hub_receipt_and_preserves_independent_todos() {
-        let (r, hub) = closing_project();
-        let (session, tasks) = board(&r, &hub);
-        assert_eq!(session.state, "done");
-        assert!(session.detail.contains("项目已结项"));
-        assert_eq!(tasks.len(), 4);
-        assert!(tasks[..3].iter().all(|t| t.status == "done" && !t.blocked));
-        assert_eq!(tasks[0].source, "团队任务");
-        assert!(tasks[1].source.contains("原进行中"));
-        assert!(tasks[2].source.contains("原待办"));
-        assert_eq!(tasks[3].status, "todo");
-        let mut reopened = hub.clone();
-        reopened["tasks"][0]["status"] = json!("doing");
-        let (session, active) = board(&r, &reopened);
-        assert_eq!(session.state, "idle");
-        assert_eq!(active[1].status, "doing");
-        assert_eq!(active[1].key, tasks[1].key);
-        assert!(active[2].blocked);
-    }
-
-    fn closing_project() -> (Value, Value) {
-        let mut r = rows();
-        r["turnOutline"] = json!({"val":{"turns":[
-            {"turn":1,"seq":5,"prompt":"制作月报"},
-            {"turn":2,"seq":42,"prompt":"请把这个项目标记为已完成。","response":"已把 Trellis 里的任务标记为已完成。任务 `t-0a1b2c3d`"}
-        ]}});
-        r["agentTeam"] = json!({"val":{"id":"session-1","tasks":[
-            {"id":"1","subject":"核对数据","status":"completed"},
-            {"id":"2","subject":"编制报表","status":"in_progress"},
-            {"id":"3","subject":"交付","status":"pending","blockedBy":["2"]}
-        ]}});
-        r["todos"] = json!({"val":[{"content":"整理下个月的选题","status":"pending"}]});
-        let hub = json!({"tasks":[{"id":"t-0a1b2c3d","driver_agent":"dsh","status":"done","updated_at":"1970-01-01T00:00:06Z"}]});
-        (r, hub)
-    }
-
-    fn board(rows: &Value, hub: &Value) -> (Session, Vec<Extracted>) {
-        let bytes = serde_json::to_vec(&json!({"record":{"identity":{},"rows":rows}})).unwrap();
-        let p: Projection = serde_json::from_slice(&bytes).unwrap();
-        let turn = p.record.rows.last_turn();
-        let mut session = p.record.session("session-1", 8000).unwrap();
-        let mut tasks = Vec::new();
-        extraction::read_board(p.record.rows, &mut session, turn, hub, &mut tasks);
-        (session, tasks)
-    }
-
-    #[test]
-    fn no_project_completion_from_an_idle_turn_or_ambiguous_receipt() {
-        let (r, hub) = closing_project();
-        for (key, value) in [
-            ("prompt", json!("把这一个任务标记为已完成")),
-            ("prompt", json!("项目标记为已完成了吗？")),
-            ("prompt", json!("先不要把项目标记为已完成")),
-            (
-                "response",
-                json!("已尝试标记为已完成，但失败了。t-0a1b2c3d"),
-            ),
-            ("response", json!("已标为已完成。t-0a1b2c3d 和 t-00000000")),
-            ("response", json!("已标记为已完成。t-0a1b2c3d-extra")),
-            ("response", Value::Null),
-            ("turn", json!(1)),
-        ] {
-            let mut changed = r.clone();
-            changed["turnOutline"]["val"]["turns"][1][key] = value;
-            assert_eq!(board(&changed, &hub).1[1].status, "doing");
-        }
-        for (key, value) in [
-            ("id", json!("t-00000000")),
-            ("driver_agent", json!("codex")),
-            ("status", json!("review")),
-            ("blocked", json!(true)),
-            ("updated_at", json!("1970-01-01T00:00:04Z")),
-            ("updated_at", json!("1970-01-01T00:00:08Z")),
-        ] {
-            let mut changed = hub.clone();
-            changed["tasks"][0][key] = value;
-            assert_eq!(board(&r, &changed).1[1].status, "doing");
-        }
-        for (key, value) in [
-            ("subagent", json!({"identity":{"label":"子任务"}})),
-            ("userQuestions", json!({"questions":{"active":[{}]}})),
-            (
-                "turnBoundary",
-                json!({"openTurnStartSeq":45,"lastStepBoundary":{"kind":"end"},"lastTurn":2}),
-            ),
-        ] {
-            let mut changed = r.clone();
-            changed[key] = json!({"val":value});
-            assert_eq!(board(&changed, &hub).1[1].status, "doing");
-        }
-        let mut changed = r.clone();
-        changed["agentTeam"]["val"]["id"] = json!("session-2");
-        assert_eq!(board(&changed, &hub).1[1].status, "doing");
-    }
-
-    #[test]
     fn idle_until_current_goal_is_explicitly_complete() {
         let mut r = rows();
         r["goal"] = json!({"val":{"current":{"updatedAt":4000,"goal":{"phase":"complete"}}}});
@@ -612,10 +490,8 @@ mod tests {
         let scan = |rows: &Value| {
             let projection = json!({"record":{"identity":{}, "rows":rows}});
             fs::write(&path, projection.to_string()).unwrap();
-            let (sessions, tasks) = scan_dir(&dir, Some(&json!({}))).unwrap();
+            let sessions = scan_dir(&dir).unwrap();
             assert_eq!(sessions.len(), 1);
-            assert_eq!(tasks.len(), 1);
-            assert_eq!(tasks[0].status, "doing");
             sessions[0].state.clone()
         };
         let mut r = rows();
@@ -663,25 +539,5 @@ mod tests {
         let s = read(r, 7100).unwrap();
         assert_eq!(s.state, "waiting");
         assert_eq!(s.detail, "1 个问题待回答 · 2 轮对话");
-    }
-
-    #[test]
-    fn summarizes_team_status_without_descriptions_or_inferred_completion() {
-        let mut r = rows();
-        r["title"]["val"] = Value::Null;
-        r["subagent"] = json!({"val":{"identity":{"label":"示例子任务"}}});
-        r["agentTeam"] = json!({"val":{"tasks":[
-            {"status":"completed","subject":"private"},
-            {"status":"pending","blockedBy":["1"]}
-        ]}});
-        let s = read(r.clone(), 7100).unwrap();
-        assert_eq!(s.title, "示例子任务");
-        assert_eq!(s.state, "idle");
-        assert_eq!(
-            s.detail,
-            "子 Agent · 2 轮对话 · 团队任务已完成 1/2 · 1 项有前置依赖"
-        );
-        r["sessionListMetadata"]["val"]["blank"] = json!(true);
-        assert!(read(r, 7100).is_none());
     }
 }

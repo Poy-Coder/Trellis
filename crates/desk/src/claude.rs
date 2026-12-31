@@ -6,10 +6,10 @@ mod desktop;
 pub(crate) mod origin;
 
 use crate::{
-    extract::{public_message, request_label as label, request_titles, safe_text},
+    extract::{public_message, request_label as label, safe_text},
     myagents::regular_path,
     transcripts::{self, sample},
-    Extracted, Session,
+    Session,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -19,13 +19,11 @@ use std::{collections::HashSet, fs, path::Path};
 
 const AGENT: &str = "claude-code";
 const KIB: usize = 1024;
-pub fn scan() -> Result<(Vec<Session>, Vec<Extracted>)> {
+pub fn scan() -> Result<Vec<Session>> {
     scan_excluding_sdk(&mut HashSet::new())
 }
 
-pub(crate) fn scan_excluding_sdk(
-    excluded: &mut HashSet<String>,
-) -> Result<(Vec<Session>, Vec<Extracted>)> {
+pub(crate) fn scan_excluding_sdk(excluded: &mut HashSet<String>) -> Result<Vec<Session>> {
     let roots = crate::client_dirs::claude_roots()?;
     let metadata = desktop::read(roots.index.as_deref());
     let bodies = roots
@@ -37,7 +35,7 @@ pub(crate) fn scan_excluding_sdk(
         })
         .transpose();
     // If one store is missing or not readable, keep valid rows from the other.
-    let (mut sessions, tasks) = match bodies {
+    let mut sessions = match bodies {
         Ok(pair) => pair.unwrap_or_default(),
         Err(_) if metadata.as_ref().is_ok_and(|r| !r.is_empty()) => Default::default(),
         Err(e) => return Err(e),
@@ -54,7 +52,7 @@ pub(crate) fn scan_excluding_sdk(
         }
     }
     sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    Ok((sessions, tasks))
+    Ok(sessions)
 }
 
 pub fn desktop_id(id: &str) -> Option<String> {
@@ -70,27 +68,20 @@ fn scan_home(
     home: &Path,
     index: &origin::Index,
     excluded: &mut HashSet<String>,
-) -> Result<(Vec<Session>, Vec<Extracted>)> {
+) -> Result<Vec<Session>> {
     let files = index.files(home, 128, excluded).context(
         "无法读取 Claude Code 目录。请将 CLAUDE_CONFIG_DIR 指向本机实际目录，避开软链接或目录联接",
     )?;
     let found = !files.is_empty();
     let mut sessions = vec![];
-    let mut rows = vec![];
     let mut seen = HashSet::new();
-    let tasks = home.join("tasks");
-    let mut budget = if regular_path(&tasks, true) {
-        4 * 1024 * KIB
-    } else {
-        0
-    };
     for (rank, (at, id, path)) in files.into_iter().enumerate() {
         if seen.contains(&id) {
             continue;
         }
         let limit = transcripts::window(rank);
         let policy = index.policy(&id);
-        let Some((session, requests)) = crate::file_cache::timed(
+        let Some(session) = crate::file_cache::timed(
             &path,
             "claude-session",
             (limit, policy),
@@ -98,26 +89,17 @@ fn scan_home(
                 let (data, gap) = sample(&path, limit).ok()?;
                 parse_with_review(&id, &data, gap, at.into(), policy, None)
             },
-            |pair| crate::file_cache::session_lifetime(&pair.0),
+            crate::file_cache::session_lifetime,
         ) else {
             continue;
         };
         seen.insert(id);
-        // Per-ID checklist files have no entrypoint. Do not borrow them
-        // from MyAgents when a native client later resumes that same log.
-        let mut list = if policy.is_shared(Some(&session.workspace)) {
-            vec![]
-        } else {
-            transcripts::read_tasks(&tasks, &session.id, &mut budget, AGENT, "Claude Code 任务")
-        };
-        transcripts::merge_requests(&mut list, requests);
         sessions.push(session);
-        rows.extend(list);
     }
     if found && sessions.is_empty() {
         anyhow::bail!("找到了 Claude Code 记录，未读到可显示的请求，请核对目录和权限");
     }
-    Ok((sessions, rows))
+    Ok(sessions)
 }
 
 #[derive(Deserialize)]
@@ -229,16 +211,11 @@ fn stamp(at: DateTime<Utc>) -> String {
 }
 
 #[cfg(test)]
-fn parse(
-    id: &str,
-    data: &[u8],
-    gap: Option<usize>,
-    modified: DateTime<Utc>,
-) -> Option<(Session, Vec<Extracted>)> {
+fn parse(id: &str, data: &[u8], gap: Option<usize>, modified: DateTime<Utc>) -> Option<Session> {
     parse_with_review(id, data, gap, modified, origin::Policy::default(), None)
 }
 
-pub(crate) fn review_lines(id: &str) -> Vec<crate::handoff::ReviewLine> {
+pub(crate) fn review_lines(id: &str) -> Vec<crate::public_text::ReviewLine> {
     let mut lines = vec![];
     if uuid::Uuid::try_parse(id).is_err() {
         return lines;
@@ -283,8 +260,8 @@ fn parse_with_review(
     gap: Option<usize>,
     modified: DateTime<Utc>,
     policy: origin::Policy<'_>,
-    mut review: Option<&mut Vec<crate::handoff::ReviewLine>>,
-) -> Option<(Session, Vec<Extracted>)> {
+    mut review: Option<&mut Vec<crate::public_text::ReviewLine>>,
+) -> Option<Session> {
     let mut custom = None;
     let mut generated = None;
     let mut summary = None;
@@ -293,7 +270,6 @@ fn parse_with_review(
     let mut workspace = String::new();
     let mut messages = 0;
     let mut hints = crate::sources::SessionHints::default();
-    let mut requests: Vec<Extracted> = Vec::new();
     let mut state = ("unknown", "本地会话记录");
     let now = Utc::now();
     let split = gap.unwrap_or_default();
@@ -379,16 +355,6 @@ fn parse_with_review(
                         first = label(&text);
                     }
                     state = ("unknown", "已读取用户请求");
-                    for title in request_titles(&text) {
-                        transcripts::push_request(
-                            &mut requests,
-                            AGENT,
-                            id,
-                            title,
-                            stamp(at),
-                            messages + 1,
-                        );
-                    }
                 }
                 "assistant" => {
                     if let Some(rows) = review.as_mut() {
@@ -442,20 +408,17 @@ fn parse_with_review(
     if review.is_none() && gap.is_none() {
         hints.project_evidence = crate::sdk_evidence::native(id, data, &workspace);
     }
-    Some((
-        Session {
-            agent: AGENT.into(),
-            id: id.into(),
-            title,
-            workspace,
-            updated_at: stamp(modified),
-            state: state.0.into(),
-            detail: state.1.into(),
-            messages: gap.is_none().then_some(messages),
-            hints,
-        },
-        requests,
-    ))
+    Some(Session {
+        agent: AGENT.into(),
+        id: id.into(),
+        title,
+        workspace,
+        updated_at: stamp(modified),
+        state: state.0.into(),
+        detail: state.1.into(),
+        messages: gap.is_none().then_some(messages),
+        hints,
+    })
 }
 
 #[cfg(test)]
@@ -490,31 +453,11 @@ mod tests {
             json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn",
                 "content":[{"type":"text","text":"起草商务合同"}]}}),
         ]);
-        let (s, tasks) = parse(ID, &data, None, Utc::now()).unwrap();
+        let s = parse(ID, &data, None, Utc::now()).unwrap();
         assert_eq!(s.title, "财务工作");
         assert_eq!(s.workspace, "/demo");
         assert_eq!(s.state, "done");
         assert_eq!(s.messages, Some(4));
-        assert_eq!(tasks.len(), 2);
-        assert_eq!(tasks[1].title, "部署公司主页");
-        assert!(tasks[1].topic_order > tasks[0].topic_order);
-        assert!(tasks
-            .iter()
-            .all(|r| r.status.is_empty() && r.agent == AGENT && r.session == ID));
-        let (_, repeated) = parse(
-            ID,
-            &log(&[
-                user("部署公司主页"),
-                user("核对季度采购清单"),
-                user("部署公司主页"),
-            ]),
-            None,
-            Utc::now(),
-        )
-        .unwrap();
-        assert_eq!(repeated.len(), 2);
-        assert_eq!(repeated[1].key, tasks[1].key);
-        assert!(repeated[1].topic_order > repeated[0].topic_order);
     }
 
     #[test]
@@ -523,8 +466,7 @@ mod tests {
             json!({"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use"}});
         let check = |r: &Value| {
             let data = log(&[user("编制年度预算报告"), r.clone()]);
-            let (s, tasks) = parse(ID, &data, None, Utc::now()).unwrap();
-            assert!(tasks[0].status.is_empty());
+            let s = parse(ID, &data, None, Utc::now()).unwrap();
             s.state
         };
         assert_eq!(check(&reply), "unknown");
@@ -546,9 +488,8 @@ mod tests {
             "检查 @company",
             "打开 E:\\private\\sample",
         ] {
-            let (s, tasks) = parse(ID, &log(&[user(value)]), None, Utc::now()).unwrap();
+            let s = parse(ID, &log(&[user(value)]), None, Utc::now()).unwrap();
             assert!(s.title.starts_with("Claude Code 会话"));
-            assert!(tasks.is_empty());
         }
     }
     #[test]
@@ -577,11 +518,11 @@ mod tests {
     }
 
     #[test]
-    fn a_dated_stop_is_evidence_and_does_not_become_an_extra_task() {
+    fn dated_stop_remains_visible_in_public_text() {
         let mut u = user("搁置：核对年度预算");
         u["timestamp"] = json!("2026-02-18T10:00:00+08:00");
         let mut review = vec![];
-        let (_, tasks) = parse_with_review(
+        let _ = parse_with_review(
             ID,
             &log(&[user("请核对年度预算"), u]),
             None,
@@ -590,7 +531,6 @@ mod tests {
             Some(&mut review),
         )
         .unwrap();
-        assert_eq!(tasks.len(), 1);
         assert_eq!(
             review[1],
             (
@@ -612,7 +552,7 @@ mod tests {
         native["uuid"] = json!("own");
         let data = log(&[sdk.clone(), native.clone()]);
         let mut lines = vec![];
-        let (s, tasks) = parse_with_review(
+        let s = parse_with_review(
             ID,
             &data,
             None,
@@ -624,8 +564,6 @@ mod tests {
         assert_eq!(s.title, "请整理季度工作简报");
         assert_eq!(s.messages, Some(1));
         assert_eq!(lines, vec![(true, s.title.clone(), None)]);
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].title, s.title);
         for entry in ["sdk-ts", "sdk-py", "sdk", "myagents"] {
             sdk["entrypoint"] = json!(entry);
             assert!(parse(ID, &log(&[sdk.clone()]), None, Utc::now()).is_none());
@@ -659,12 +597,11 @@ mod tests {
         for i in 2..=132 {
             write(i, "sdk-ts")?;
         }
-        assert!(scan_home(&dir, &index, &mut HashSet::new())?.0.is_empty());
+        assert!(scan_home(&dir, &index, &mut HashSet::new())?.is_empty());
         write(1, "cli")?;
-        let (sessions, tasks) = scan_home(&dir, &index, &mut HashSet::new())?;
+        let sessions = scan_home(&dir, &index, &mut HashSet::new())?;
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, uuid::Uuid::from_u128(1).to_string());
-        assert_eq!(tasks.len(), 1);
         fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -680,7 +617,7 @@ mod tests {
         c["uuid"] = json!("c");
         c["parentUuid"] = json!("a");
         let other = "项目目录：D:/Clients/Other";
-        let (s, _) = parse(ID, &log(&[
+        let s = parse(ID, &log(&[
             a,b,c,
             json!({"type":"assistant","message":{"role":"assistant","content":other}}),
             json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result"},{"type":"text","text":other}]}}),
@@ -704,14 +641,12 @@ mod tests {
         let mut c = user("部署公司主页");
         c["parentUuid"] = json!("a");
         c["uuid"] = json!("c");
-        let (_, rows) = parse(ID, &log(&[a, b, c]), None, Utc::now()).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].title, "起草产品手册");
-        assert_eq!(rows[1].title, "部署公司主页");
+        let session = parse(ID, &log(&[a, b, c]), None, Utc::now()).unwrap();
+        assert_eq!(session.messages, Some(2));
     }
 
     #[test]
-    fn read_native_checklist_and_large_gapped_session_only() {
+    fn read_large_gapped_session() {
         let dir = std::env::temp_dir()
             .canonicalize()
             .unwrap()
@@ -720,7 +655,6 @@ mod tests {
         assert!(
             scan_home(&dir, &origin::Index::default(), &mut HashSet::new())
                 .unwrap()
-                .0
                 .is_empty()
         );
         let project = dir.join("projects").join("-demo");
@@ -737,48 +671,9 @@ mod tests {
             log(&[user("起草产品手册")]),
         )
         .unwrap();
-        let list = dir.join("tasks").join(ID);
-        fs::create_dir_all(&list).unwrap();
-        let one = list.join("1.json");
-        let save = |status: &str| {
-            fs::write(
-                &one,
-                json!({"id":"1","status":status,"subject":"核对季度采购清单"}).to_string(),
-            )
-            .unwrap()
-        };
-        save("in_progress");
-        fs::write(
-            list.join("2.json"),
-            json!({"id":"2","subject":"提交采购报告","status":"pending","blockedBy":["1"]})
-                .to_string(),
-        )
-        .unwrap();
-        fs::write(
-            list.join("3.json"),
-            json!({"id":"3","subject":"检查密码","status":"in_progress"}).to_string(),
-        )
-        .unwrap();
-        fs::write(
-            list.join("4.json"),
-            json!({"id":"5","subject":"其他会话任务","status":"completed"}).to_string(),
-        )
-        .unwrap();
-        let (sessions, items) =
-            scan_home(&dir, &origin::Index::default(), &mut HashSet::new()).unwrap();
+        let sessions = scan_home(&dir, &origin::Index::default(), &mut HashSet::new()).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].messages, None);
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0].key, "task-1");
-        assert_eq!(items[0].status, "doing");
-        assert!(items[1].blocked);
-        assert_eq!(items[2].title, "部署公司主页");
-        assert!(items[2].topic_order > items[0].topic_order);
-        save("completed");
-        let (_, updates) = scan_home(&dir, &origin::Index::default(), &mut HashSet::new()).unwrap();
-        assert_eq!(items[0].key, updates[0].key);
-        assert_eq!(updates[0].status, "done");
-        assert!(!updates[1].blocked);
         assert_eq!(fs::read(&file).unwrap(), data);
         fs::remove_dir_all(&dir).unwrap();
     }

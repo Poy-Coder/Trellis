@@ -101,7 +101,6 @@ impl App {
     }
     pub(crate) fn hub_request(&self, route: &str, body: Option<&Value>) -> Result<Value> {
         let seconds = match route {
-            "manager/turn" => 100,
             "health" => 3,
             _ => 20,
         };

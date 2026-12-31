@@ -32,7 +32,7 @@ fn candidate(s: &Session) -> bool {
 pub(crate) fn collect(sessions: &mut [Session]) {
     if !sessions
         .iter()
-        .any(|s| candidate(s) && crate::follow::folder(&s.workspace).is_none())
+        .any(|s| candidate(s) && crate::project_scope::folder(&s.workspace).is_none())
     {
         return;
     }
@@ -74,7 +74,7 @@ fn fill(sessions: &mut [Session], v2: &Path, root: &Path) {
     let mut pending: Vec<_> = sessions
         .iter_mut()
         .filter(|s| candidate(s) && !excluded.contains(&s.id.to_ascii_lowercase()))
-        .map(|s| (crate::follow::folder(&s.workspace).is_some(), s))
+        .map(|s| (crate::project_scope::folder(&s.workspace).is_some(), s))
         .filter(|(peer, s)| *peer || missing_v2(s))
         .collect();
     if pending.iter().all(|(peer, _)| *peer) {

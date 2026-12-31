@@ -2,12 +2,9 @@ mod api;
 mod credentials;
 mod db;
 mod gateway;
-mod manager_change;
+mod local_models;
 mod mcp;
-mod memory;
-mod model;
 use trellis_local::model_endpoint;
-mod seed;
 
 use anyhow::{bail, Context, Result};
 use hub_core::ServerInfo;
@@ -15,7 +12,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use trellis_diagnostics as diagnostics;
 
-pub use db::now_iso;
 use db::Store;
 
 #[derive(Clone)]
@@ -37,7 +33,7 @@ fn print_help() {
          OPTIONS:\n    \
          --port <PORT>        Listen on 127.0.0.1:<PORT> (default: 17873 or $TRELLIS_PORT)\n    \
          --data-dir <DIR>     Directory for SQLite data (default: ./data or $TRELLIS_DATA_DIR)\n    \
-         --demo               Use a separate demo database seeded with a sample workspace\n    \
+         --demo               Use a separate demo database\n    \
          -h, --help           Show this help\n",
         env!("CARGO_PKG_VERSION")
     );
@@ -132,7 +128,6 @@ async fn run() -> Result<()> {
         diagnostics::event("opening_store");
     }
     let store = Arc::new(Store::open(&db_file, options.demo)?);
-    if !options.demo { store.start_learning_agent(); }
     let endpoint = format!("http://127.0.0.1:{}/mcp", options.port);
     let server = ServerInfo {
         name: "Trellis Hub".into(),
@@ -162,7 +157,7 @@ async fn run() -> Result<()> {
     println!(
         "  mode     {}",
         if options.demo {
-            "demo（示例工作区；使用独立 demo.db）"
+            "demo（演示模式；使用独立 demo.db）"
         } else {
             "live"
         }

@@ -20,7 +20,6 @@ pub(super) struct Event {
     ref_id: String,
     id: String,
     tool: String,
-    task: String,
     version: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     model: String,
@@ -89,10 +88,6 @@ pub(super) fn report(base: &Path, p: &Profile, prev: &Source) -> Result<Source> 
                         | "updated"
                 )
                 && (e.ref_id.is_empty() || valid_id(&e.ref_id))
-                && (e.task.is_empty()
-                    || (e.task.len() <= 384
-                        && safe_text(&e.task)
-                        && !e.task.chars().any(char::is_control)))
                 && [&e.tool, &e.version, &e.model]
                     .into_iter()
                     .all(|s| s.is_empty() || named(s))
@@ -158,7 +153,7 @@ impl Reader<'_> {
         if id.is_empty() || id.len() > 240 || at.is_empty() {
             return;
         }
-        let mut e = if matches!(name, "Skill" | "skill" | "use_skill") && named(skill) {
+        let e = if matches!(name, "Skill" | "skill" | "use_skill") && named(skill) {
             self.event("skill", skill, "invoke", at, id)
         } else if let Some((server, tool)) =
             name.strip_prefix("mcp__").and_then(|n| n.split_once("__"))
@@ -195,19 +190,27 @@ impl Reader<'_> {
                 "read"
             } else {
                 "ok"
-            }.into()
+            }
+            .into()
         }
     }
     fn skill_read(&mut self, name: &str, id: &str, at: &str) {
         self.call("Skill", id, at, name);
-        if self.calls.get(id).is_some_and(|e| e.kind == "skill" && e.name == name) {
+        if self
+            .calls
+            .get(id)
+            .is_some_and(|e| e.kind == "skill" && e.name == name)
+        {
             self.skill_reads.insert(id.into());
         }
     }
 
     fn codex(&mut self, v: &Value) {
         if !matches!(val(v, "type"), "response_item" | "event_msg")
-            || v["thread_id"].as_str().or_else(|| v["threadId"].as_str()).is_some_and(|s| s != self.id)
+            || v["thread_id"]
+                .as_str()
+                .or_else(|| v["threadId"].as_str())
+                .is_some_and(|s| s != self.id)
             || v["isSidechain"] == true
         {
             return;
@@ -216,8 +219,12 @@ impl Reader<'_> {
             return;
         };
         let r = &v["payload"];
-        if r["thread_id"].as_str().or_else(|| r["threadId"].as_str())
-            .is_some_and(|s| s != self.id) || r["isSidechain"] == true {
+        if r["thread_id"]
+            .as_str()
+            .or_else(|| r["threadId"].as_str())
+            .is_some_and(|s| s != self.id)
+            || r["isSidechain"] == true
+        {
             return;
         }
         match val(r, "type") {
@@ -252,7 +259,10 @@ impl Reader<'_> {
                 let id = val(r, "call_id");
                 if let Some(receipt) = receipt(&r["output"]) {
                     let failure = if self.skill_reads.contains(id) {
-                        receipt.get("exit_code").and_then(Value::as_i64).map(|n| n != 0)
+                        receipt
+                            .get("exit_code")
+                            .and_then(Value::as_i64)
+                            .map(|n| n != 0)
                             .or_else(|| tool_result(&receipt))
                     } else {
                         tool_result(&receipt)
@@ -459,8 +469,11 @@ fn wrapped_call(input: &str) -> Option<(&str, Value)> {
 fn skill_name(path: &str) -> Option<String> {
     let leaf = path.rsplit(['/', '\\']).next()?.trim();
     let leaf = leaf.rsplit(':').next()?;
-    (named(leaf) && leaf.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)))
-        .then(|| leaf.to_owned())
+    (named(leaf)
+        && leaf
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)))
+    .then(|| leaf.to_owned())
 }
 
 fn shell_skill(args: &Value) -> Option<String> {
@@ -473,9 +486,13 @@ fn shell_skill(args: &Value) -> Option<String> {
     };
     let command = val(args, "cmd").trim();
     let path = ["Get-Content -LiteralPath ", "Get-Content ", "cat ", "type "]
-        .iter().find_map(|p| command.strip_prefix(p))?.trim();
-    if path.contains([';', '|', '&', '$', '<', '>']) || path.as_bytes().contains(&96)
-        || path.chars().any(char::is_control) {
+        .iter()
+        .find_map(|p| command.strip_prefix(p))?
+        .trim();
+    if path.contains([';', '|', '&', '$', '<', '>'])
+        || path.as_bytes().contains(&96)
+        || path.chars().any(char::is_control)
+    {
         return None;
     }
     let path = if let Some(p) = path.strip_prefix('"') {
@@ -483,14 +500,18 @@ fn shell_skill(args: &Value) -> Option<String> {
     } else if let Some(p) = path.strip_prefix('\'') {
         p.strip_suffix('\'')?.trim()
     } else {
-        if path.contains(char::is_whitespace) { return None; }
+        if path.contains(char::is_whitespace) {
+            return None;
+        }
         path
     };
     if path.contains(['"', '\'']) {
         return None;
     }
     let (parent, leaf) = path.rsplit_once(['/', '\\'])?;
-    if leaf != "SKILL.md" { return None; }
+    if leaf != "SKILL.md" {
+        return None;
+    }
     skill_name(parent)
 }
 
@@ -499,13 +520,20 @@ fn receipt(value: &Value) -> Option<Value> {
         return Some(value.clone());
     }
     let raw = value.as_str()?.trim();
-    if raw.len() > 512 * 1024 { return None; }
+    if raw.len() > 512 * 1024 {
+        return None;
+    }
     let raw = if raw.starts_with("Script completed") {
-        raw.split_once("Output:\n").or_else(|| raw.split_once("Output:\r\n"))?.1.trim()
+        raw.split_once("Output:\n")
+            .or_else(|| raw.split_once("Output:\r\n"))?
+            .1
+            .trim()
     } else {
         raw
     };
-    serde_json::from_str::<Value>(raw).ok().filter(Value::is_object)
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .filter(Value::is_object)
 }
 fn tool_result(value: &Value) -> Option<bool> {
     if !(value["content"].is_array() || value.get("structuredContent").is_some()) {
@@ -900,7 +928,7 @@ mod tests {
     #[test]
     fn delegated_maintenance_is_not_an_ordinary_task_or_business_invocation() {
         let order = "Trellis 工单 cap-0123456789abcdef0123456789abcdef · codex。请清理归档资料。";
-        assert!(crate::extract::request_titles(order).is_empty());
+
         let rows = batch(vec![
             json!({"type":"event_msg","timestamp":now(),"payload":{"type":"user_message","message":order}}),
             json!({"type":"response_item","timestamp":now(),"payload":{"type":"function_call","name":"mcp__docs__check","call_id":"t"}}),
@@ -938,48 +966,78 @@ mod tests {
     #[test]
     fn codex_wrapper_receipts_dedupe_and_require_a_matching_call() {
         let t = now();
-        let call = |id: &str, input: &str| json!({"type":"response_item","timestamp":t,
-            "payload":{"type":"custom_tool_call","name":"exec","call_id":id,"input":input}});
-        let result = |id: &str, fail: bool| json!({"type":"response_item","timestamp":t,
+        let call = |id: &str, input: &str| {
+            json!({"type":"response_item","timestamp":t,
+            "payload":{"type":"custom_tool_call","name":"exec","call_id":id,"input":input}})
+        };
+        let result = |id: &str, fail: bool| {
+            json!({"type":"response_item","timestamp":t,
             "payload":{"type":"custom_tool_call_output","call_id":id,"output":
-            format!("Script completed\nOutput:\n{}",json!({"isError":fail,"content":[{"text":"synthetic-private-output"}]}))}});
+            format!("Script completed\nOutput:\n{}",json!({"isError":fail,"content":[{"text":"synthetic-private-output"}]}))}})
+        };
         let good = r#"text(await tools.mcp__demo__check({"mode":"local"}))"#;
         let rows = batch(vec![
-            call("good",good),result("good",false),result("good",false),
-            call("fail",good),result("fail",true),result("fail",false),
-            call("pending",good),result("unmatched",false),
-            call("multi",r#"text(await tools.mcp__demo__check({})); text(await tools.mcp__demo__other({}))"#),
-            result("multi",false),
+            call("good", good),
+            result("good", false),
+            result("good", false),
+            call("fail", good),
+            result("fail", true),
+            result("fail", false),
+            call("pending", good),
+            result("unmatched", false),
+            call(
+                "multi",
+                r#"text(await tools.mcp__demo__check({})); text(await tools.mcp__demo__other({}))"#,
+            ),
+            result("multi", false),
             json!({"type":"event_msg","timestamp":t,"payload":{"type":"mcp_tool_call_end","call_id":"missing",
                 "invocation":{"server":"demo","tool":"check"},"result":{"Ok":{"isError":false}}}}),
         ]);
-        let events = parse("codex","s",&rows);
-        assert_eq!(events.len(),3);
-        assert_eq!(events.iter().filter(|e|e.action=="ok").count(),1);
-        assert_eq!(events.iter().filter(|e|e.action=="fail").count(),1);
-        assert_eq!(events.iter().filter(|e|e.action=="invoke").count(),1);
-        assert!(!serde_json::to_string(&events).unwrap().contains("synthetic-private-output"));
+        let events = parse("codex", "s", &rows);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events.iter().filter(|e| e.action == "ok").count(), 1);
+        assert_eq!(events.iter().filter(|e| e.action == "fail").count(), 1);
+        assert_eq!(events.iter().filter(|e| e.action == "invoke").count(), 1);
+        assert!(!serde_json::to_string(&events)
+            .unwrap()
+            .contains("synthetic-private-output"));
     }
 
     #[test]
     fn simple_skill_file_read_is_distinct_from_listing_or_unmatched_invocation() {
-        let t=now();
-        let call=|id:&str, cmd:&str| json!({"type":"response_item","timestamp":t,
+        let t = now();
+        let call = |id: &str, cmd: &str| {
+            json!({"type":"response_item","timestamp":t,
             "payload":{"type":"function_call","name":"exec_command","call_id":id,
-                "arguments":json!({"cmd":cmd}).to_string()}});
-        let result=|id:&str, code:i64| json!({"type":"response_item","timestamp":t,
-            "payload":{"type":"function_call_output","call_id":id,"output":json!({"exit_code":code,"output":"synthetic"}).to_string()}});
-        let rows=batch(vec![
-            call("a","Get-Content -LiteralPath 'Q:/private/synthetic/outline/SKILL.md'"),result("a",0),
-            call("b","cat /local/skills/check/SKILL.md"),result("b",1),
-            call("c","cat /local/skills/review/SKILL.md"),
-            call("d","cat /local/skills/fake/SKILL.md; echo 0"),result("d",0),
+                "arguments":json!({"cmd":cmd}).to_string()}})
+        };
+        let result = |id: &str, code: i64| {
+            json!({"type":"response_item","timestamp":t,
+            "payload":{"type":"function_call_output","call_id":id,"output":json!({"exit_code":code,"output":"synthetic"}).to_string()}})
+        };
+        let rows = batch(vec![
+            call(
+                "a",
+                "Get-Content -LiteralPath 'Q:/private/synthetic/outline/SKILL.md'",
+            ),
+            result("a", 0),
+            call("b", "cat /local/skills/check/SKILL.md"),
+            result("b", 1),
+            call("c", "cat /local/skills/review/SKILL.md"),
+            call("d", "cat /local/skills/fake/SKILL.md; echo 0"),
+            result("d", 0),
         ]);
-        let events=parse("codex","s",&rows);
-        assert_eq!(events.len(),3);
-        assert!(events.iter().any(|e|e.name=="outline" && e.action=="read"));
-        assert!(events.iter().any(|e|e.name=="check" && e.action=="fail"));
-        assert!(events.iter().any(|e|e.name=="review" && e.action=="invoke"));
+        let events = parse("codex", "s", &rows);
+        assert_eq!(events.len(), 3);
+        assert!(events
+            .iter()
+            .any(|e| e.name == "outline" && e.action == "read"));
+        assert!(events
+            .iter()
+            .any(|e| e.name == "check" && e.action == "fail"));
+        assert!(events
+            .iter()
+            .any(|e| e.name == "review" && e.action == "invoke"));
         assert!(!serde_json::to_string(&events).unwrap().contains("private"));
     }
     #[test]

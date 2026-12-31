@@ -1,7 +1,5 @@
-//! Work with verified file metadata only. Attribution is computed before any
-//! UI filter so hiding a second source cannot turn shared work into private work.
-use super::{field, rows};
-use crate::delegation::{hash, shareable, supported, thread, workspace_label};
+//! Read-only safety assessment for local artifact previews.
+use super::{field, hash, rows, shareable, thread, workspace_label};
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -93,79 +91,6 @@ fn enrich_with(
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    let mut protected = HashSet::new();
-    let mut keep_sessions = HashSet::new();
-    let mut keep_roots = HashSet::new();
-    // An idle client is not evidence that a particular document was accepted.
-    // Keep explicit completion separate from the ordinary file retention policy.
-    let mut finished = HashSet::new();
-    for task in rows(&state["hub"]["tasks"])
-        .iter()
-        .filter(|t| t["status"] == "done")
-    {
-        finished.insert(field(task, "id").to_owned());
-    }
-    for (list, reviewed) in [
-        (&state["review"]["items"], true),
-        (&state["extracted"], false),
-    ] {
-        for t in rows(list) {
-            let id = if reviewed {
-                crate::identity::review_id(t)
-            } else {
-                crate::identity::auto_id(t)
-            };
-            let status = state["local"]["flags"][&id]
-                .as_str()
-                .filter(|s| *s != "hidden")
-                .unwrap_or_else(|| field(t, "status"));
-            if status == "done" {
-                finished.insert(id);
-            } else if !field(t, "session").is_empty() {
-                keep_sessions.insert((field(t, "agent"), field(t, "session")));
-            }
-        }
-    }
-    finished.remove("");
-    for item in rows(&state["local"]["upkeep"])
-        .iter()
-        .filter(|x| matches!(field(x, "state"), "active" | "paused"))
-    {
-        for r in rows(&item["refs"]) {
-            let key = field(r, "id");
-            if !key.is_empty() {
-                protected.insert(key);
-            }
-            if r["kind"] == "session" {
-                keep_sessions.insert((field(r, "agent"), key));
-            }
-            if let Some(v) = r["workspace"].as_str().filter(|s| !s.is_empty()) {
-                keep_roots.insert(v);
-            }
-        }
-    }
-    for t in rows(&state["hub"]["tasks"])
-        .iter()
-        .filter(|t| t["status"] != "done")
-    {
-        protected.insert(field(t, "id"));
-        if !field(t, "session_ref").is_empty() {
-            keep_sessions.insert((field(t, "driver_agent"), field(t, "session_ref")));
-        }
-    }
-    for link in rows(&state["local"]["links"]) {
-        if protected.contains(field(link, "task")) {
-            keep_sessions.insert((field(link, "agent"), field(link, "session")));
-        }
-    }
-    for t in state["local"]["pauses"]
-        .as_object()
-        .into_iter()
-        .flat_map(|m| m.values())
-    {
-        keep_sessions.insert((field(t, "agent"), field(t, "session")));
-    }
-    protected.remove("");
     for mut f in snapshot["items"]
         .take()
         .as_array_mut()
@@ -173,7 +98,10 @@ fn enrich_with(
         .flatten()
         .map(Value::take)
     {
-        if f["exists"] == false || f["relocated"] == true { unique.push((f, None, false)); continue; }
+        if f["exists"] == false || f["relocated"] == true {
+            unique.push((f, None, false));
+            continue;
+        }
         if let Some((key, linked)) = identify(field(&f, "path")) {
             if let Some(&index) = seen.get(&key) {
                 let (first, _, shared) = &mut unique[index];
@@ -231,7 +159,11 @@ fn enrich_with(
             directory
                 .and_then(|s| field(s, "title").split(" · ").next())
                 .filter(|s| shareable(s, 64))
-                .or_else(|| f["receipt_project"].as_str().filter(|s| shareable(s,64) && !s.is_empty()))
+                .or_else(|| {
+                    f["receipt_project"]
+                        .as_str()
+                        .filter(|s| shareable(s, 64) && !s.is_empty())
+                })
                 .unwrap_or("本机项目")
         } else {
             workspace_label(root)
@@ -254,17 +186,12 @@ fn enrich_with(
                     Some("路径数量或标识长度" | "单条记录的路径" | "记录文本总量")
                 )
             });
-        let protected = sources
-            .iter()
-            .any(|s| protected.contains(field(s, "task")) || protected.contains(field(s, "id")))
-            || keys.iter().any(|key| keep_sessions.contains(key))
-            || keep_roots.contains(root)
-            || session.is_some_and(|s| {
-                matches!(
-                    field(s, "state"),
-                    "running" | "doing" | "active" | "busy" | "waiting"
-                )
-            });
+        let protected = session.is_some_and(|s| {
+            matches!(
+                field(s, "state"),
+                "running" | "doing" | "active" | "busy" | "waiting"
+            )
+        });
         let path = field(&f, "path");
         let lower = path.replace('\\', "/").to_lowercase();
         let disk = if super::drive(path) {
@@ -294,12 +221,14 @@ fn enrich_with(
         let pin = pin_ref(path);
         let kept = manual.contains(pin.as_str());
         let unavailable = f["exists"] == false || f["relocated"] == true;
-        let (policy, reason) = if unavailable { ("keep", "仅保留交付收据，不参与清理。") } else if kept {
+        let (policy, reason) = if unavailable {
+            ("keep", "仅保留交付收据，不参与清理。")
+        } else if kept {
             ("keep", "已手动保留此位置，后续盘点也会保留。")
         } else if shared {
             ("keep", "同一文件存在多处来源或硬链接，保留并核对其他用途。")
         } else if protected {
-            ("keep", "仍关联未结任务、活跃会话或长期维护，请保留。")
+            ("keep", "仍关联活跃会话，请保留。")
         } else if backup {
             ("keep", "备份、共享依赖或交付位置，需核对用途和留存策略。")
         } else if f["kind"] == "output" {
@@ -313,7 +242,7 @@ fn enrich_with(
         } else if f["candidate"] == true {
             (
                 "candidate",
-                "临时文件、日志或构建中间文件，请原端核对清理条件。",
+                "临时文件、日志或构建中间文件，请核对清理条件。",
             )
         } else {
             ("unknown", "用途或保留条件未确认，请先核对。")
@@ -327,27 +256,20 @@ fn enrich_with(
             policy
         ]));
         let share_name = shareable(field(&f, "name"), 120);
-        let allowed = !unavailable && !unverified && supported(owner) && !linked && share_name;
         let mut extra = json!({"owner":owner,"thread":thread_id,"group_ref":group,"project":project,"disk":disk,
             "kept":kept,"system":!system.is_empty() && disk.eq_ignore_ascii_case(&system),"policy":policy,"candidate":policy=="candidate",
-            "assessment":reason,"shared":shared,"share_name":share_name,"dispatchable":allowed,"stamp":stamp});
+            "assessment":reason,"shared":shared,"share_name":share_name,"stamp":stamp});
         if let Some(ext) = trellis_local::documents::extension(field(&f, "name")) {
-            let mut tasks = sources
-                .iter()
-                .map(|s| field(s, "task"))
-                .filter(|s| !s.is_empty())
-                .peekable();
-            let completed = tasks.peek().is_some() && tasks.all(|t| finished.contains(t));
             let state = if protected {
                 "active"
-            } else if completed {
-                "completed"
             } else if session.is_some_and(|s| s["state"] == "done") {
                 "ended"
             } else {
                 "unknown"
             };
-            let guard = if unavailable { "incomplete" } else if kept {
+            let guard = if unavailable {
+                "incomplete"
+            } else if kept {
                 "kept"
             } else if shared {
                 "shared"
@@ -360,7 +282,7 @@ fn enrich_with(
             } else {
                 ""
             };
-            let revision = hash(json!([stamp, state, guard, ext, owner, allowed]));
+            let revision = hash(json!([stamp, state, guard, ext, owner]));
             extra["document"] = json!({"ext":ext,"state":state,"guard":guard,"revision":revision});
         }
         f.as_object_mut()
@@ -370,71 +292,4 @@ fn enrich_with(
     }
     snapshot["items"] = json!(result);
     snapshot["checked_at"] = json!(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn document_completion_requires_a_link_and_yields_to_current_use() {
-        let task = format!("auto:{}", json!(["codex", "s", "receipt"]));
-        let item = json!({"id":"doc","name":"旧稿.docx","path":"旧稿.docx",
-            "kind":"output","size":11,"modified_at":"2026-12-10T10:00:00Z",
-            "sources":[{"agent":"codex","id":task,"task":task,"session":"s"}]});
-        let mut state = json!({"sessions":[{"agent":"codex","id":"s","state":"done"}],
-            "extracted":[{"agent":"codex","session":"s","key":"receipt","status":"doing"}]});
-        let get = |state: &Value, item: &Value| {
-            let mut snap = json!({"items":[item]});
-            enrich_with(&mut snap, state, |_| Some(("fileid".into(), false)));
-            snap["items"][0]["document"].clone()
-        };
-        let active = get(&state, &item);
-        assert_eq!(active["guard"], "active");
-        state["local"]["flags"][&task] = json!("done");
-        let done = get(&state, &item);
-        assert_eq!(done["state"], "completed");
-        assert_eq!(done["guard"], "");
-        assert_ne!(done["revision"], active["revision"]);
-        let mut no_link = item.clone();
-        no_link["sources"][0]["task"] = json!("");
-        assert_eq!(get(&state, &no_link)["state"], "ended");
-        state["sessions"][0]["state"] = json!("running");
-        assert_eq!(get(&state, &item)["guard"], "active");
-        state["local"]["kept_files"] = json!([pin_ref("旧稿.docx")]);
-        let held = get(&state, &item);
-        assert_eq!(held["guard"], "kept");
-        assert_ne!(held["revision"], done["revision"]);
-        state["local"]["kept_files"] = json!([]);
-        state["sessions"][0]["state"] = json!("done");
-        state["local"]["upkeep"] =
-            json!([{"state":"paused","refs":[{"kind":"session","agent":"codex","id":"s"}]}]);
-        assert_eq!(get(&state, &item)["state"], "active");
-    }
-    #[test]
-    fn identity_shared_maintenance_unreadable_and_keep_reasons() {
-        let item = |name: &str, sid: &str| {
-            json!({"id":name,"path":name,"name":name,"kind":"log","candidate":true,"size":11,
-            "modified_at":"2026-12-10T10:00:00Z","sources":[{"agent":"codex","id":sid,"session":sid}]})
-        };
-        let mut snapshot = json!({"items":[item("a.log","one"),item("a-link.log","two"),item("build.log","active"),
-            item("备份.log","one"),item("blocked.log","one"),item("unit.log","one"),item("open.tmp","task_live"),item("file@example.tmp","one")]});
-        let state = json!({"hub":{"tasks":[{"id":"t","driver_agent":"codex","session_ref":"task_live","status":"todo"}]},"local":{"upkeep":[{"state":"active","refs":[{"kind":"session","agent":"codex","id":"active"}]}]}});
-        enrich_with(&mut snapshot, &state, |s| match s {
-            "a.log" | "a-link.log" => Some(("same".into(), true)),
-            "blocked.log" => None,
-            _ => Some((s.to_owned(), false)),
-        });
-        let items = rows(&snapshot["items"]);
-        assert_eq!(items.len(), 7);
-        assert_eq!(items.iter().filter(|f| f["candidate"] == true).count(), 2);
-        assert_eq!(items[0]["shared"], true);
-        assert_eq!(items[0]["dispatchable"], false);
-        assert_eq!(items[1]["policy"], "keep");
-        assert_eq!(items[2]["policy"], "keep");
-        assert_eq!(items[3]["policy"], "unknown");
-        assert_eq!(items[4]["dispatchable"], true);
-        assert_eq!(items[5]["policy"], "keep");
-        assert_eq!(items[6]["share_name"], false);
-        assert_eq!(items[6]["dispatchable"], false);
-    }
 }

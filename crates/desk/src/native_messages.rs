@@ -123,13 +123,12 @@ impl Messages {
         }
         self.stack.retain(|b| b.remaining > 0.);
     }
-    pub(super) fn show(&mut self, ctx: &egui::Context, top: f32, drawer: bool) {
+    pub(super) fn show(&mut self, ctx: &egui::Context, top: f32) {
         if self.stack.is_empty() {
             return;
         }
         self.advance(ctx.input(|i| i.time));
         let width = ctx.content_rect().width();
-        let reserved = if drawer { assistant::width(width) } else { 0. };
         let mut y = top.max(12.);
         let mut close = None;
         for b in &mut self.stack {
@@ -140,7 +139,7 @@ impl Messages {
                 Kind::Info => (c.accent, c.tint, Glyph::Spark),
                 Kind::Error | Kind::Sync => (c.danger, c.danger_bg, Glyph::Alert),
             };
-            let max = (width - reserved - 128.).clamp(130., 440.);
+            let max = (width - 128.).clamp(130., 440.);
             let mut job = egui::text::LayoutJob::simple(b.text.clone(), regular(14.), c.ink, max);
             job.wrap.max_rows = 3;
             job.wrap.break_anywhere = true;
@@ -152,7 +151,7 @@ impl Messages {
             egui::Area::new(id)
                 .order(egui::Order::Tooltip)
                 .movable(false)
-                .anchor(Align2::CENTER_TOP, vec2(-reserved * 0.5, y))
+                .anchor(Align2::CENTER_TOP, vec2(0., y))
                 .default_size(size)
                 .show(ctx, |ui| {
                     let r = ui.allocate_space(size).1;
