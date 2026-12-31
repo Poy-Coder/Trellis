@@ -189,8 +189,22 @@ pub fn scan(dir: &Path, demo: bool, cache: &std::sync::Mutex<crate::cli::Cache>)
         errors.append(&mut native.errors);
         extras.append(&mut native.docs);
     }
+    read_feeds(path, &mut sessions, &mut extras, &mut errors, &mut feeds);
+    let roots = crate::client_dirs::status(&sessions, demo);
+    sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    json!({"sessions":sessions,"memories":extras,"errors":errors,"feeds":feeds,"client_roots":roots})
+}
+
+pub(crate) fn read_feeds(
+    path: std::path::PathBuf,
+    sessions: &mut Vec<Session>,
+    extras: &mut Vec<Value>,
+    errors: &mut Vec<Value>,
+    feeds: &mut Vec<Value>,
+) {
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries
+            .take(512)
             .flatten()
             .filter(|ent| {
                 ent.file_type().is_ok_and(|t| t.is_file())
@@ -216,9 +230,6 @@ pub fn scan(dir: &Path, demo: bool, cache: &std::sync::Mutex<crate::cli::Cache>)
             }
         }
     }
-    let roots = crate::client_dirs::status(&sessions, demo);
-    sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    json!({"sessions":sessions,"memories":extras,"errors":errors,"feeds":feeds,"client_roots":roots})
 }
 impl Session {
     pub(crate) fn expire_activity(&mut self) {
@@ -235,7 +246,7 @@ impl Session {
         }
     }
 }
-fn not_installed(e: &anyhow::Error) -> bool {
+pub(crate) fn not_installed(e: &anyhow::Error) -> bool {
     e.downcast_ref::<std::io::Error>()
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }

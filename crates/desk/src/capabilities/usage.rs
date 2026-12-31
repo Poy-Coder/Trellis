@@ -822,6 +822,7 @@ pub(super) fn native(p: &Profile, prev: &Source, force: bool) -> Result<Source> 
     let mut seen = HashSet::new();
     out.partial = files.len() < index.len() || index.len() >= RECENT;
     for (idx, (id, f)) in files.into_iter().enumerate() {
+        ensure!(!trellis_local::budget::expired(), "事件扫描超时");
         if !seen.insert(id.clone()) {
             continue;
         }

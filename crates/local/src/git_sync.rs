@@ -338,6 +338,11 @@ impl<'a> Sync<'a> {
         Ok(())
     }
     pub fn sync(&self) -> Result<Outcome> {
+        self.sync_with(|_, _| Ok(()))
+    }
+    /// Check cancellation only between Git operations, never inside rebase or push.
+    pub fn sync_with(&self, mut step: impl FnMut(usize, &str) -> Result<()>) -> Result<Outcome> {
+        step(5, "检查 Vault 与分支")?;
         let _g = self.vault.guard()?;
         self.repo()?;
         let root = self.root();
@@ -354,6 +359,7 @@ impl<'a> Sync<'a> {
         }
         let branch = git(root, &["symbolic-ref", "--short", "HEAD"])?;
         let files = self.validate()?;
+        step(20, "提交本机记录")?;
         git(root, &["add", "-u"])?;
         git(root, &["add", "--", ".gitignore"])?;
         for chunk in files.chunks(32) {
@@ -376,6 +382,7 @@ impl<'a> Sync<'a> {
             git(root, &["remote", "get-url", "--push", "origin"])? == url,
             "拉取与推送地址不同，已停止"
         );
+        step(45, "核对远端分支")?;
         let heads = exec(root, &["ls-remote", "--heads", "origin"])?;
         if !heads.status.success() {
             return Ok(Outcome::Offline);
@@ -389,6 +396,7 @@ impl<'a> Sync<'a> {
                     .any(|l| l.ends_with(&format!("\t{reference}"))),
                 "远端分支不同，请确认目标分支，未推送"
             );
+            step(60, "拉取并检查冲突")?;
             if !exec(root, &["pull", "--rebase", "origin", &branch])?
                 .status
                 .success()
@@ -415,6 +423,7 @@ impl<'a> Sync<'a> {
         } else {
             self.preflight("HEAD")?;
         }
+        step(85, "推送本机提交")?;
         let push = exec(root, &["push", "origin", &format!("HEAD:{reference}")])?;
         if !push.status.success() {
             if !self.probe(&url)? {

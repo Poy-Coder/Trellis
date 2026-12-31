@@ -38,15 +38,8 @@ fn origin(workspace: &str) -> String {
     }
     String::new()
 }
-pub fn record(
-    data: &Path,
-    native: &Value,
-    files: &Value,
-    usage: &Value,
-) -> Result<(usize, trellis_local::radar::Report)> {
-    let v = Vault::open(data)?;
-    let radar = Radar::local()?;
-    let mut rules = Radar::rules(&v)?;
+pub fn rules(v: &Vault, usage: &Value) -> Result<Vec<trellis_local::radar::Rule>> {
+    let mut rules = Radar::rules(v)?;
     for rule in &mut rules {
         let configured = match rule.id.as_str() {
             "codex" => crate::codex::codex_home().ok(),
@@ -73,9 +66,22 @@ pub fn record(
             }
         }
     }
-    let report = radar.scan(&rules, rows(&usage["events"]));
-    let mut batch = report.batch.clone();
-    let extra = batch.sessions.len();
+    Ok(rules)
+}
+pub fn project(
+    native: &Value,
+    files: &Value,
+    usage: &Value,
+    full: bool,
+) -> trellis_local::vault::Batch {
+    let mut batch = trellis_local::vault::Batch::default();
+    let mut by_session = BTreeMap::new();
+    for event in rows(&usage["events"]) {
+        by_session
+            .entry((field(event, "agent"), field(event, "session")))
+            .or_insert_with(BTreeSet::new)
+            .insert(field(event, "name").to_owned());
+    }
     let mut digests = BTreeMap::new();
     for row in rows(&files["digests"]) {
         digests.insert(
@@ -92,15 +98,15 @@ pub fn record(
             .get(&(agent, id))
             .copied()
             .unwrap_or_else(|| field(row, "digest"));
-        let references = rows(&usage["events"])
-            .iter()
-            .filter(|e| e["agent"] == agent && e["session"] == id)
-            .map(|e| field(e, "name").to_owned())
-            .collect::<BTreeSet<_>>();
-        let remote = origins
-            .entry(workspace)
-            .or_insert_with(|| origin(workspace))
-            .clone();
+        let references = by_session.remove(&(agent, id)).unwrap_or_default();
+        let remote = if full {
+            origins
+                .entry(workspace)
+                .or_insert_with(|| origin(workspace))
+                .clone()
+        } else {
+            String::new()
+        };
         batch.sessions.push(Session {
             session_id: id.into(),
             agent: agent.into(),
@@ -133,12 +139,21 @@ pub fn record(
             text: field(doc, "content").into(),
         });
     }
+    let mut remaining = 128 * 1024 * 1024u64;
     for f in rows(&files["items"]) {
+        if trellis_local::budget::expired() {
+            break;
+        }
         let p = Path::new(field(f, "path"));
-        let signature = if f["size"].as_u64().is_some_and(|n| n <= 8 * 1024 * 1024) {
+        let signature = if full
+            && f["size"]
+                .as_u64()
+                .is_some_and(|n| n <= (8 * 1024 * 1024).min(remaining))
+        {
             storage::read_limited(p, 8 * 1024 * 1024)
                 .ok()
                 .map(|b| {
+                    remaining = remaining.saturating_sub(b.len() as u64);
                     use sha2::{Digest, Sha256};
                     format!("{:x}", Sha256::digest(b))
                 })
@@ -190,7 +205,5 @@ pub fn record(
             });
         }
     }
-    v.record(batch)?;
-    v.rebuild()?;
-    Ok((extra, report))
+    batch
 }

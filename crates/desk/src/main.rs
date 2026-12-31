@@ -25,6 +25,7 @@ mod project_outline;
 mod project_scope;
 mod public_text;
 mod records;
+mod scan;
 mod sdk_evidence;
 #[cfg(windows)]
 mod shortcuts;
@@ -67,44 +68,6 @@ impl App {
     fn reset_scan(&self) {
         file_cache::reset();
         *self.cache.lock().unwrap() = Default::default();
-    }
-    fn inventory(&self) -> Result<(String, trellis_local::radar::Report, Vec<PathBuf>)> {
-        anyhow::ensure!(!self.demo, "演示模式不读取本机数据");
-        self.reset_scan();
-        let mut native = sources::scan(&self.dir, false, &self.cache);
-        self.command("capability-scan", serde_json::json!({}))?;
-        let inventory = {
-            let db = self.local.lock().unwrap();
-            let mut q = db.prepare("SELECT reference FROM kept_files_v1")?;
-            let kept = q
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            native["local"] = serde_json::json!({"kept_files":kept});
-            capabilities::read(&db, false, &Value::Null)?
-        };
-        let artifacts = artifacts::inventory(&self.dir, &native);
-        let comparison = artifacts::similar_documents(&artifacts);
-        let (extra, report) = capture::record(&self.dir, &native, &artifacts, &inventory)?;
-        let count = |v: &Value| records::rows(v).len();
-        let failures = records::rows(&inventory["sources"])
-            .iter()
-            .filter(|source| source["error"].as_str().is_some_and(|m| !m.is_empty()))
-            .count();
-        let roots = records::rows(&native["sessions"])
-            .iter()
-            .filter_map(|s| s["workspace"].as_str())
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute() && p.parent().is_some() && p.is_dir())
-            .collect::<std::collections::BTreeSet<_>>();
-        Ok((format!(
-            "{} 个会话   ·   {} 条记忆   ·   {} 个产物引用   ·   {} 组重复文档   ·   {} 项 Skill / MCP   ·   {} 处读取异常",
-            count(&native["sessions"])+extra,
-            count(&native["memories"]),
-            count(&artifacts["items"]),
-            count(&comparison["sets"]),
-            count(&inventory["items"]),
-            count(&native["errors"]) + failures+report.warnings.len()
-        ),report,roots.into_iter().collect()))
     }
     fn command(&self, op: &str, p: Value) -> Result<Value> {
         match op {
@@ -324,7 +287,10 @@ async fn native_demo_smoke() -> Result<()> {
                     records::rows(&data["agents"]).len() == 8,
                     "内置客户端清单不完整"
                 );
-                anyhow::ensure!(app.inventory().is_err(), "演示模式必须隔离");
+                anyhow::ensure!(
+                    app.inventory(&Default::default()).is_err(),
+                    "演示模式必须隔离"
+                );
                 return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     window::verify_demo(Arc::new(app))
                 }))

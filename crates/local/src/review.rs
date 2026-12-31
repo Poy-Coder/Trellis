@@ -396,7 +396,15 @@ fn annual_context(v: &Vault, period: &Period) -> Result<String> {
     // period. Keep a separate allowance for deliveries and verified cards.
     data.timeline = sample(&data.timeline, 24, 225);
     data.deliveries = sample(&data.deliveries, 12, 155);
-    let mut content = clip(&data.markdown(period), 8500);
+    let mut display = period.clone();
+    display.device = period.device.as_ref().map(|id| v.device_label(id));
+    for id in v.devices()? {
+        let label = v.device_label(&id);
+        for row in data.timeline.iter_mut().chain(&mut data.deliveries) {
+            *row = row.replace(&format!("（{id} / "), &format!("（{label} / "));
+        }
+    }
+    let mut content = clip(&data.markdown(&display), 8500);
     content += "\n时间线和交付为抽样摘录，统计数字覆盖整个区间。\n已验证经验\n";
     let (from, to) = (period.since.to_string(), period.until.to_string());
     for c in v.cards()?.into_iter().filter(|c| {

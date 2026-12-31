@@ -472,6 +472,9 @@ impl<'a> Index<'a> {
             ..Self::default()
         };
         for s in sessions {
+            if trellis_local::budget::expired() {
+                break;
+            }
             let agent = field(s, "agent");
             let id = field(s, "id");
             index.workspaces.insert((agent, id), field(s, "workspace"));
@@ -499,6 +502,9 @@ impl<'a> Index<'a> {
         }
         for docs in [&state["memories"], &hub["memory_docs"]] {
             for doc in rows(docs) {
+                if trellis_local::budget::expired() {
+                    break;
+                }
                 let source = Source::new(
                     "memory",
                     doc,
@@ -520,6 +526,9 @@ impl<'a> Index<'a> {
                 index.partial.insert("工作会话产物");
             }
             for session in office.into_iter().take(128) {
+                if trellis_local::budget::expired() {
+                    break;
+                }
                 let agent = field(session, "agent");
                 let id = field(session, "id");
                 let files = if agent == "workbuddy" {
@@ -560,6 +569,9 @@ impl<'a> Index<'a> {
         let mut items = Vec::new();
         let checked = self.files.len();
         for (key, (path, sources)) in self.files {
+            if trellis_local::budget::expired() {
+                break;
+            }
             let observed = metadata(&path);
             let exists = observed.is_some();
             let (size, modified) = observed

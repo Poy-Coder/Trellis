@@ -2,7 +2,11 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Clean {
     pub(super) root: Option<PathBuf>,
-    pub(super) archive: bool,
+    view: usize,
+    filter: Option<usize>,
+    selected: BTreeSet<usize>,
+    by_time: bool,
+    detail: Option<usize>,
     pub(super) diff: Option<(PathBuf, String)>,
 }
 fn size(bytes: u64) -> String {
@@ -40,7 +44,12 @@ fn reasons(p: &Checklist) -> String {
         .join("、")
 }
 impl Inventory {
-    pub(super) fn scan(app: &App, v: &Vault, selected: Option<PathBuf>) -> Result<Self> {
+    pub(super) fn scan(
+        app: &App,
+        v: &Vault,
+        selected: Option<PathBuf>,
+        ctl: &Control,
+    ) -> Result<Self> {
         let (summary, mut report, roots, root) = if app.demo {
             let (report, root) = trellis_local::demo::scan(&app.dir)?;
             (
@@ -50,17 +59,61 @@ impl Inventory {
                 Some(root),
             )
         } else {
-            let (summary, report, roots) = app.inventory()?;
+            let (summary, report, roots) = app.inventory(ctl)?;
             (summary, report, roots, selected)
         };
-        let mut candidates = match cleanup::scan_tools(&report) {
-            Ok(c) => c,
-            Err(e) => {
-                report.warnings.push(e.to_string());
-                vec![]
+        ctl.check()?;
+        ctl.step(91, "B · 核对 Skill、MCP 与缓存候选");
+        let mut candidates = vec![];
+        let mut tools = Report::default();
+        tools.batch.capabilities = report
+            .batch
+            .capabilities
+            .iter()
+            .filter(|c| c.kind == "skill" && !c.issues.is_empty())
+            .cloned()
+            .collect();
+        tools.configs = report
+            .configs
+            .iter()
+            .filter(|c| !c.issues.is_empty())
+            .cloned()
+            .collect();
+        tools.caches = report.caches.clone();
+        let start = Instant::now();
+        let tools = Arc::new(tools);
+        let n = tools.batch.capabilities.len() + tools.configs.len() + tools.caches.len();
+        for i in 0..n {
+            ctl.check()?;
+            if start.elapsed() > Duration::from_secs(6) {
+                report
+                    .warnings
+                    .push("工具候选检查超时，已跳过剩余目录".into());
+                break;
             }
-        };
+            ctl.step(
+                91 + i * 3 / n,
+                format!("B · 核对 Skill、MCP 与缓存候选 ({}/{n})", i + 1),
+            );
+            let name = if let Some(cap) = tools.batch.capabilities.get(i) {
+                cap.name.clone()
+            } else if let Some(cfg) = tools.configs.get(i - tools.batch.capabilities.len()) {
+                cfg.name.clone()
+            } else {
+                tools.caches[i - tools.batch.capabilities.len() - tools.configs.len()]
+                    .path
+                    .display()
+                    .to_string()
+            };
+            let t = tools.clone();
+            match ctl.read(1200, move || cleanup::scan_tool(&t, i)) {
+                Ok(Some(c)) => candidates.push(c),
+                Ok(None) => (),
+                Err(e) => report.warnings.push(format!("工具候选 {name} · {e}")),
+            }
+        }
         if let Some(root) = root {
+            ctl.step(94, "B · 工作区废稿与开发残留");
             let keep = v
                 .snapshot(&v.device)?
                 .artifacts
@@ -73,24 +126,41 @@ impl Inventory {
                 })
                 .map(|a| PathBuf::from(a.path))
                 .collect();
-            match cleanup::scan_project(&root, &keep, &Default::default()) {
+            let path = root.clone();
+            match ctl.read(6000, move || {
+                cleanup::scan_project(&path, &keep, &Default::default())
+            }) {
                 Ok(list) => candidates.extend(list),
-                Err(e) => report.warnings.push(e.to_string()),
+                Err(e) => report.warnings.push(format!("工作区 · {e}")),
             }
-            if root.join(".git").is_dir() {
-                match cleanup::worktrees(&root) {
-                    Ok(list) => candidates.extend(list),
-                    Err(e) => report.warnings.push(e.to_string()),
+            match ctl.read(1800, move || {
+                if root.join(".git").is_dir() {
+                    cleanup::worktrees(&root)
+                } else {
+                    Ok(vec![])
                 }
+            }) {
+                Ok(list) => candidates.extend(list),
+                Err(e) => report.warnings.push(format!("工作树 · {e}")),
             }
         }
-        let engine = Engine::new(v)?;
+        ctl.step(96, "B · 校验候选归属与保护状态");
         let mut items = vec![];
         let mut seen = BTreeSet::new();
-        candidates.retain(|c| !(c.protected() && c.issues() == ["keep"]));
-        for result in engine.inspect(candidates)? {
+        candidates
+            .retain(|c| !c.protected() && (!c.issues().is_empty() || c.kind() == "dependency"));
+        let vault = v.clone();
+        let results = ctl
+            .read(4500, move || Engine::new(&vault)?.inspect(candidates))
+            .unwrap_or_else(|e| {
+                report.warnings.push(format!("候选归属 · {e}"));
+                vec![]
+            });
+        for result in results {
             match result {
-                Ok((c, p)) if seen.insert((p.target.clone(), p.name.clone())) => items.push((c, p)),
+                Ok((c, p)) if !p.protected && seen.insert((p.target.clone(), p.name.clone())) => {
+                    items.push((c, p))
+                }
                 Ok(_) => (),
                 Err(e) => report.warnings.push(e.to_string()),
             }
@@ -169,334 +239,665 @@ fn difference(p: &Checklist, other: &Path) -> Result<String> {
             .join("\n"),
     })
 }
+
+const NAMES: [&str; 4] = ["废稿与重复", "开发残留与缓存", "Skill 清理", "MCP 清理"];
+fn category(p: &Checklist) -> usize {
+    match p.kind.as_str() {
+        "file" => 0,
+        "skill" => 2,
+        "mcp" => 3,
+        _ => 1,
+    }
+}
+#[derive(Default)]
+struct Totals {
+    bytes: [u64; 4],
+    count: usize,
+    owned: usize,
+}
+impl Totals {
+    fn sum<'a>(plans: impl Iterator<Item = &'a Checklist>) -> Self {
+        let mut t = Self::default();
+        for p in plans.filter(|p| !p.protected) {
+            t.bytes[category(p)] += p.bytes;
+            t.owned += usize::from(p.owner.is_some());
+            t.count += 1;
+        }
+        t
+    }
+    fn total(&self) -> u64 {
+        self.bytes.iter().sum()
+    }
+}
+impl Clean {
+    pub(super) fn reset(&mut self) {
+        self.selected.clear();
+        self.diff = None;
+        self.detail = None;
+    }
+}
+fn short_path(ui: &Ui, path: &str, width: f32) -> String {
+    let fit = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.into(), regular(12.), colors(ui).muted)
+            .size()
+            .x
+            <= width
+    };
+    if fit(path) {
+        return path.into();
+    }
+    let start = path.chars().take(7).collect::<String>();
+    let mut tail = String::new();
+    for ch in path.chars().rev().take(140) {
+        let s = format!("{ch}{tail}");
+        if !fit(&format!("{start}…{s}")) {
+            break;
+        }
+        tail = s;
+    }
+    format!("{start}…{tail}")
+}
 impl Work {
-    fn clean_action(&mut self, c: &Candidate, p: &Checklist, dest: Option<Destination>) {
-        let (c, p, root) = (c.clone(), p.clone(), self.clean.root.clone());
-        self.start("复核目标与归属", move |app, v| {
+    fn batch(&mut self, dest: Option<Destination>) {
+        let list = self
+            .clean
+            .selected
+            .iter()
+            .filter_map(|i| self.inventory.items.get(*i))
+            .filter(|(_, p)| dest.is_some() || p.owner.is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        let root = self.clean.root.clone();
+        self.controlled("复核目标与归属", move |app, v, ctl| {
             let engine = Engine::new(v)?;
-            if let Some(dest) = dest {
-                engine.apply_confirmed(&c, dest, &p)?;
-                let mut change = Change::reload(
-                    app,
-                    v,
-                    if p.kind == "mcp" {
-                        "原配置已备份，服务已移除"
+            let mut selection = cleanup::Selection::default();
+            let mut copies = vec![];
+            let mut failed = vec![];
+            let mut done = 0;
+            for (i, (c, p)) in list.iter().enumerate() {
+                ctl.step(
+                    i * 100 / list.len(),
+                    format!("正在复核目标与归属 ({}/{})", i + 1, list.len()),
+                );
+                if ctl.check().is_err() {
+                    break;
+                }
+                let result = (|| -> Result<()> {
+                    if let Some(dest) = dest {
+                        selection.apply(&engine, c, dest, p)?;
                     } else {
-                        "已清理并记账"
-                    },
-                )?;
-                change.inventory = Some(Inventory::scan(app, v, root)?);
-                Ok(change)
-            } else {
-                ensure!(engine.plan(&c, "", None)? == p, "归属已变化，请刷新");
-                let pending = engine.send_back(&c, &reasons(&p), None)?;
-                let info = engine.copy_and_jump(field(&pending, "id"))?;
-                Ok(Change {
-                    copy: field(&info, "text").into(),
-                    ..Change::say("清单已复制，支持 MCP 的原端也可在下次会话读取")
-                })
+                        ensure!(engine.plan(c, "", None)? == *p, "目标已变化，请刷新");
+                        let pending = engine.send_back(c, &reasons(p), None)?;
+                        let info = engine.copy_and_jump(field(&pending, "id"))?;
+                        copies.push(field(&info, "text").to_owned());
+                    }
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => done += 1,
+                    Err(e) => failed.push(format!("{} · {e}", p.name)),
+                }
             }
-        })
+            let msg = format!(
+                "已处理 {done} 项，未完成 {} 项{}",
+                list.len() - done,
+                if copies.is_empty() {
+                    ""
+                } else {
+                    " · 已复制核对清单"
+                }
+            );
+            let mut change = Change::reload(app, v, msg)?;
+            change.copy = copies.join("\n\n");
+            let mut inv = if ctl.check().is_ok() {
+                Inventory::scan(app, v, root, ctl).unwrap_or_else(|e| {
+                    failed.push(format!("请重新扫描 · {e}"));
+                    Inventory::default()
+                })
+            } else {
+                Inventory::default()
+            };
+            inv.report.warnings.extend(failed);
+            change.inventory = Some(inv);
+            Ok(change)
+        });
     }
     fn restore(&mut self, id: String) {
         let root = self.clean.root.clone();
-        self.start("还原原件", move |app, v| {
+        self.controlled("还原原件", move |app, v, ctl| {
             Engine::new(v)?.restore(&id)?;
             let mut change = Change::reload(app, v, "已还原")?;
-            change.inventory = Some(Inventory::scan(app, v, root)?);
+            change.inventory = Some(Inventory::scan(app, v, root, ctl)?);
             Ok(change)
         })
     }
     pub(super) fn cleanup(&mut self, ui: &mut Ui, m: &mut Messages) {
         let inv = self.inventory.clone();
         let lib = self.lib.clone();
-        let bytes = inv
-            .items
+        let c = colors(ui);
+        let active = lib
+            .entries
             .iter()
-            .filter(|(_, p)| !p.protected && p.kind != "mcp" && !p.reasons.is_empty())
-            .map(|(_, p)| p.bytes)
-            .sum();
-        card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(strong(ui, &size(bytes), 26.));
-                ui.label("预计可回收");
-                ui.weak("不含受保护项和配置备份，隔离后仍占用磁盘。");
+            .rev()
+            .filter(|e| !e.restored && !e.purged)
+            .collect::<Vec<_>>();
+        let pending = lib
+            .notices
+            .iter()
+            .filter(|(_, n)| !n.restored)
+            .map(|(_, n)| {
+                n.agents
+                    .iter()
+                    .filter(|a| !n.acknowledgements.contains_key(*a))
+                    .count()
+            })
+            .sum::<usize>();
+        ui.horizontal(|ui| {
+            ui.label(strong(ui, "大扫除", 23.));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(self.job.is_none(), |ui| {
+                    if primary(ui, "重新扫描", None) {
+                        self.refresh(true)
+                    }
+                });
+                if ui.button(format!("告知追踪 ({pending} 待送达)")).clicked() {
+                    self.clean.view = 2;
+                }
+                if ui
+                    .button(format!("本机隔离箱 ({})", active.len()))
+                    .clicked()
+                {
+                    self.clean.view = 1;
+                }
             });
-            if !self.app.demo {
-                ui.horizontal_wrapped(|ui| {
-                    let current = self
-                        .clean
-                        .root
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    egui::ComboBox::from_id_salt("root")
-                        .width(200.)
-                        .selected_text(if current.is_empty() {
-                            "选择会话工作区"
-                        } else {
-                            &current
-                        })
-                        .show_ui(ui, |ui| {
-                            for p in &inv.roots {
+        });
+        if self.clean.view > 0 || self.clean.detail.is_some() {
+            if ui.button("返回清理列表").clicked() {
+                self.clean.view = 0;
+                self.clean.detail = None;
+                self.clean.diff = None;
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                if self.clean.view == 1 {
+                    card(ui, |ui| {
+                        section(
+                            ui,
+                            Glyph::Tray,
+                            "本机隔离箱",
+                            Some(active.len()),
+                            |ui| {
+                                if ui.button("打开目录").clicked() {
+                                    open_file(&self.vault.data.join("quarantine"), m)
+                                }
+                            },
+                        );
+                        if active.is_empty() {
+                            ui.weak("暂无可还原的文件或配置");
+                        }
+                        for e in active {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui
-                                    .selectable_label(
-                                        self.clean.root.as_ref() == Some(p),
-                                        p.display().to_string(),
+                                    .add_enabled(
+                                        self.job.is_none(),
+                                        egui::Button::new(if e.kind == "mcp" {
+                                            "回滚原配置"
+                                        } else {
+                                            "还原"
+                                        }),
                                     )
                                     .clicked()
                                 {
-                                    self.clean.root = Some(p.clone());
+                                    self.restore(e.id.clone())
+                                }
+                                ui.weak(stamp(&e.at));
+                                ui.label(e.original.display().to_string());
+                            });
+                        }
+                    });
+                } else if self.clean.view == 2 {
+                    card(ui, |ui| {
+                        ui.heading("清理告知追踪");
+                        if lib.notices.is_empty() {
+                            ui.weak("暂无清理告知");
+                        }
+                        for (d, n) in lib.notices.iter().rev().filter(|(_, n)| !n.restored) {
+                            ui.separator();
+                            ui.strong(format!("{} · {}", self.label(d), n.target));
+                            for a in &n.agents {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(client(a));
+                                    if n.acknowledgements.contains_key(a) {
+                                        ui.colored_label(c.success, "已获知");
+                                    } else if trellis_local::supports_mcp(a) {
+                                        ui.colored_label(c.warn, "待下次会话送达");
+                                    } else {
+                                        ui.weak("需手动转达");
+                                    }
+                                    if ui.button("复制告知").clicked() {
+                                        m.copy(ui, cleanup::message(n));
+                                    }
+                                });
+                            }
+                        }
+                    });
+                } else if let Some((_, p)) = self.clean.detail.and_then(|i| inv.items.get(i)) {
+                    card(ui, |ui| {
+                        ui.heading(&p.name);
+                        ui.label(p.target.display().to_string());
+                        ui.weak(format!(
+                            "{} · {} · {} · {}",
+                            stamp(&p.modified),
+                            size(p.bytes),
+                            reasons(p),
+                            p.owner
+                                .as_deref()
+                                .map(client)
+                                .or(p.unowned_reason.as_deref())
+                                .unwrap_or("无主")
+                        ));
+                        if !p.sessions.is_empty() {
+                            ui.label(format!("关联会话   {}", p.sessions.join("、")));
+                        }
+                        if p.related.is_empty() {
+                            ui.weak("没有可比对的关联版本");
+                        }
+                        for other in &p.related {
+                            ui.label(format!("关联版本   {}", other.display()));
+                            if p.kind == "file" && ui.button("比对差异").clicked() {
+                                match difference(p, other) {
+                                    Ok(body) => self.clean.diff = Some((p.target.clone(), body)),
+                                    Err(e) => m.error(e.to_string()),
+                                }
+                            }
+                        }
+                        if let Some((_, body)) = &self.clean.diff {
+                            ui.label(body);
+                        }
+                    });
+                }
+            });
+            return;
+        }
+        let totals = Totals::sum(inv.items.iter().map(|(_, p)| p));
+        let shades = [c.primary, rgb(0x22ae9d), rgb(0xeca52d), rgb(0xe85571)];
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(strong(ui, &format!("{} 可清理", size(totals.total())), 23.));
+                ui.weak(format!("共 {} 项", totals.count));
+                if !inv.report.warnings.is_empty() {
+                    ui.menu_button(format!("{} 条告警", inv.report.warnings.len()), |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(205.)
+                            .show(ui, |ui| {
+                                for s in &inv.report.warnings {
+                                    ui.label(s);
+                                }
+                            });
+                    });
+                }
+                if !self.app.demo {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_enabled_ui(self.job.is_none(), |ui| {
+                            if ui.button("选择文件夹").clicked() {
+                                if let Some(root) = pick(m) {
+                                    self.clean.root = Some(root);
                                     self.refresh(true);
                                 }
                             }
-                        });
-                    if ui.button("选择文件夹扫描").clicked() {
-                        if let Some(root) = pick(m) {
-                            self.clean.root = Some(root);
-                            self.refresh(true)
-                        }
-                    }
-                    if self.clean.root.is_none() {
-                        ui.weak("先刷新获取工作区，选择后扫描文档和开发残留。");
-                    }
-                });
-                if let Some(p) = &self.clean.root {
-                    ui.weak(p.display().to_string());
-                }
-            }
-            if !inv.report.warnings.is_empty() {
-                ui.collapsing(
-                    format!("{} 处扫描异常", inv.report.warnings.len()),
-                    |ui| {
-                        for s in &inv.report.warnings {
-                            ui.label(s);
-                        }
-                    },
-                );
-            }
-        });
-        if self.clean.archive {
-            card(ui, |ui| {
-                section(ui, Glyph::Tray, "本机隔离箱", None, |ui| {
-                    if ui.button("打开目录").clicked() {
-                        open_file(&self.vault.data.join("quarantine"), m)
-                    }
-                });
-                let mut any = false;
-                for e in lib
-                    .entries
-                    .iter()
-                    .rev()
-                    .filter(|e| !e.restored && !e.purged)
-                {
-                    any = true;
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .button(if e.kind == "mcp" {
-                                "回滚配置"
-                            } else {
-                                "还原"
-                            })
-                            .clicked()
-                        {
-                            self.restore(e.id.clone());
-                        }
-                        ui.weak(stamp(&e.at));
-                        ui.label(e.original.display().to_string());
-                    });
-                }
-                if !any {
-                    ui.weak("暂无可还原的文件或配置");
-                }
-            });
-        }
-        for (g, title, kinds) in [
-            (Glyph::Files, "废稿与重复文档", &["file"][..]),
-            (
-                Glyph::Folder,
-                "开发残留与客户端存储",
-                &["dependency", "worktree", "cache"][..],
-            ),
-            (Glyph::Blocks, "Skill 清理", &["skill"][..]),
-            (Glyph::Link, "MCP Server 清理", &["mcp"][..]),
-        ] {
-            let list = inv
-                .items
-                .iter()
-                .filter(|(_, p)| kinds.contains(&p.kind.as_str()))
-                .collect::<Vec<_>>();
-            section(ui, g, title, Some(list.len()), |_| {});
-            if list.is_empty() {
-                ui.weak(if inv.summary.is_empty() {
-                    "刷新扫描后显示本机结果"
-                } else {
-                    "当前范围没有候选项"
-                });
-            } else {
-                card(ui, |ui| {
-                    if kinds[0] == "mcp" {
-                        ui.colored_label(
-                            colors(ui).warn,
-                            "移除前自动备份并校验原配置。只移除选中服务，可在隔离箱回滚。",
-                        );
-                    }
-                    for (i, (c, p)) in list.into_iter().enumerate() {
-                        if i > 0 {
-                            ui.separator();
-                        }
-                        ui.push_id((&p.target, &p.name), |ui| {
-                            let owner = p.owner.as_deref().map(client).unwrap_or("无主");
-                            let reason = reasons(p);
-                            let title = format!(
-                                "{}     ·     {}     ·     {}     ·     {}",
-                                p.name,
-                                size(p.bytes),
-                                owner,
-                                if p.protected {
-                                    "已保护"
-                                } else if reason.is_empty() && p.kind == "dependency" {
-                                    "依赖目录"
-                                } else if reason.is_empty() {
-                                    "未发现异常"
-                                } else {
-                                    &reason
+                            ui.menu_button("会话工作区", |ui| {
+                                if ui.button("仅本机工具与缓存").clicked() {
+                                    self.clean.root = None;
+                                    self.refresh(true);
+                                    ui.close();
                                 }
-                            );
-                            let open = egui::CollapsingHeader::new(strong(ui, &title, 15.))
-                                .id_salt("details")
-                                .default_open(i == 0 && p.kind == "file")
-                                .show(ui, |ui| {
-                                    ui.label(p.target.display().to_string());
-                                    ui.weak(format!(
-                                        "修改于 {}    ·    Git {}    ·    {}",
-                                        stamp(&p.modified),
-                                        if p.git_tracked {
-                                            "已跟踪"
-                                        } else {
-                                            "未跟踪"
-                                        },
-                                        p.unowned_reason.as_deref().unwrap_or("来源已匹配")
-                                    ));
-                                    if !p.sessions.is_empty() {
-                                        ui.weak(format!("来源会话   {}", p.sessions.join("、")));
-                                    }
-                                    for other in &p.related {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(format!("关联版本   {}", other.display()));
-                                            if p.kind == "file" && ui.button("比对差异").clicked()
-                                            {
-                                                match difference(p, other) {
-                                                    Ok(text) => {
-                                                        self.clean.diff =
-                                                            Some((p.target.clone(), text))
-                                                    }
-                                                    Err(e) => m.error(e.to_string()),
-                                                }
-                                            }
-                                        });
-                                    }
-                                    if let Some((target, body)) = &self.clean.diff {
-                                        if target == &p.target {
-                                            inset(ui, |ui| {
-                                                ui.label(body);
-                                            });
-                                        }
-                                    }
-                                    if p.protected {
-                                        ui.weak("受 Git、交付记录、多端归属或工作树状态保护。");
-                                        return;
-                                    }
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(if p.owner.is_some() {
-                                            "我已确认"
-                                        } else {
-                                            "直接清理"
-                                        });
-                                        if !matches!(p.kind.as_str(), "mcp" | "worktree")
-                                            && ui.button("移入回收站").clicked()
-                                        {
-                                            self.clean_action(c, p, Some(Destination::Recycle));
-                                        }
-                                        if ui
-                                            .button(if p.kind == "mcp" {
-                                                "备份并移除服务"
-                                            } else {
-                                                "移入隔离箱"
-                                            })
-                                            .clicked()
-                                        {
-                                            self.clean_action(c, p, Some(Destination::Quarantine));
-                                        }
-                                        if p.owner.is_some() {
-                                            ui.separator();
-                                            ui.weak("拿不准");
-                                            if ui.button("派回原 Agent 核对清理").clicked() {
-                                                self.clean_action(c, p, None);
+                                egui::ScrollArea::vertical()
+                                    .max_height(220.)
+                                    .show(ui, |ui| {
+                                        for root in &inv.roots {
+                                            if ui.button(root.display().to_string()).clicked() {
+                                                self.clean.root = Some(root.clone());
+                                                self.refresh(true);
+                                                ui.close();
                                             }
                                         }
                                     });
-                                });
-                            if open.body_returned.is_none() {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(p.target.display().to_string())
-                                            .color(colors(ui).muted),
-                                    )
-                                    .truncate(),
-                                );
-                            }
+                            })
+                            .response
+                            .on_hover_text(
+                                self.clean.root.as_ref().map_or(
+                                    "选择工作区扫描文档与开发残留".into(),
+                                    |p| p.display().to_string(),
+                                ),
+                            );
                         });
-                    }
-                });
-            }
-            if kinds[0] == "dependency" && !inv.report.caches.is_empty() {
-                ui.collapsing("客户端缓存体积排行", |ui| {
-                    for c in &inv.report.caches {
-                        ui.label(format!(
-                            "{}    {}    {} 天前    {}",
-                            size(c.bytes),
-                            client(&c.agent),
-                            c.age_days,
-                            c.path.display()
-                        ));
-                    }
-                });
-            }
-        }
-        section(ui, Glyph::Send, "清理告知追踪", None, |_| {});
-        card(ui, |ui| {
-            if lib.notices.is_empty() {
-                ui.weak("清理后会在这里显示各端的确认状态");
-            }
-            for (d, n) in lib.notices.iter().rev().filter(|(_, n)| !n.restored) {
-                ui.label(strong(
-                    ui,
-                    &format!("{}   ·   {}", self.label(d), n.target),
-                    15.,
-                ));
-                for a in &n.agents {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(client(a));
-                        if n.acknowledgements.contains_key(a) {
-                            let r = ui.allocate_space(egui::vec2(17., 18.)).1;
-                            icon(ui, r.center(), Glyph::Check, 17., colors(ui).success);
-                            ui.colored_label(colors(ui).success, "已获知");
-                        } else if trellis_local::supports_mcp(a) {
-                            let r = ui.allocate_space(egui::vec2(17., 18.)).1;
-                            icon(ui, r.center(), Glyph::Clock, 17., colors(ui).warn);
-                            ui.colored_label(colors(ui).warn, "待下次会话送达");
-                        } else {
-                            ui.weak("需手动转达");
-                        }
-                        if ui.button("一键复制告知").clicked() {
-                            m.copy(ui, cleanup::message(n));
-                        }
                     });
+                }
+            });
+            let bar = ui.allocate_space(vec2(ui.available_width(), 12.)).1;
+            ui.painter().rect_filled(bar, 5, c.inset);
+            let mut x = bar.left();
+            let nonempty = totals.bytes.iter().filter(|n| **n > 0).count() as f32;
+            // Keep even tiny configuration slices usable as click targets.
+            let scale = (bar.width() - nonempty * 12.).max(0.);
+            for (i, bytes) in totals.bytes.iter().enumerate() {
+                if *bytes == 0 {
+                    continue;
+                }
+                let width = 12. + scale * *bytes as f32 / totals.total() as f32;
+                let r = Rect::from_min_size(pos2(x, bar.top()), vec2((width - 2.).max(1.), 12.));
+                ui.painter().rect_filled(r, 3, shades[i]);
+                if hit(ui, r, ("category", i), NAMES[i])
+                    .on_hover_text(format!("{} · {}", NAMES[i], size(*bytes)))
+                    .clicked()
+                {
+                    self.clean.filter = Some(i)
+                }
+                x += width;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                ui.selectable_value(&mut self.clean.filter, None, "全部");
+                for i in 0..4 {
+                    ui.colored_label(shades[i], "●");
+                    ui.selectable_value(
+                        &mut self.clean.filter,
+                        Some(i),
+                        format!("{} ({})", NAMES[i], size(totals.bytes[i])),
+                    );
+                }
+            });
+        });
+        let mut list = inv
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, p))| self.clean.filter.is_none_or(|i| i == category(p)))
+            .collect::<Vec<_>>();
+        list.sort_by(|(_, (_, a)), (_, (_, b))| {
+            if self.clean.by_time {
+                b.modified.cmp(&a.modified)
+            } else {
+                b.bytes.cmp(&a.bytes)
+            }
+        });
+        let narrow = ui.available_width() < 1020.;
+        let mut area = ui.available_rect_before_wrap().shrink(1.);
+        let footer = Rect::from_min_max(
+            pos2(area.left(), area.bottom() - if narrow { 80. } else { 54. }),
+            area.max,
+        );
+        area.max.y = footer.top() - 7.;
+        ui.painter().rect(
+            area,
+            8,
+            c.surface,
+            Stroke::new(1., c.border),
+            StrokeKind::Inside,
+        );
+        let mut foot = pane(ui, footer, "footer");
+        let mut table = pane(ui, area.shrink2(vec2(10., 2.)), "items");
+        let ui = &mut table;
+        let w = ui.available_width();
+        let agent = w * 0.43;
+        let tags = agent + if narrow { 110. } else { 145. };
+        let amount = w - 80.;
+        let mut all = !list.is_empty() && list.iter().all(|(i, _)| self.clean.selected.contains(i));
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut all, "")
+                .on_hover_text("全选或取消当前分类")
+                .changed()
+            {
+                for (i, _) in &list {
+                    if all {
+                        self.clean.selected.insert(*i);
+                    } else {
+                        self.clean.selected.remove(i);
+                    }
+                }
+            }
+            ui.weak("文件 / 资产路径");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak("操作");
+                ui.add_space(16.);
+                ui.selectable_value(&mut self.clean.by_time, false, "体积");
+                ui.selectable_value(&mut self.clean.by_time, true, "时间");
+            });
+        });
+        let y = ui.min_rect().bottom() - 15.;
+        at(
+            ui,
+            pos2(ui.max_rect().left() + agent, y),
+            "归属 Agent",
+            regular(13.),
+            c.muted,
+        );
+        at(
+            ui,
+            pos2(ui.max_rect().left() + tags, y),
+            "属性标签",
+            regular(13.),
+            c.muted,
+        );
+        ui.spacing_mut().item_spacing.y = 0.;
+        if list.is_empty() {
+            empty(
+                ui,
+                Glyph::Tray,
+                if inv.summary.is_empty() {
+                    "点击重新扫描获取本机候选"
+                } else {
+                    "当前范围没有可清理项"
+                },
+            );
+        }
+        let area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        #[cfg(windows)]
+        let area = if self.shots.as_ref().is_some_and(|(_, i, _)| *i == 10) {
+            area.vertical_scroll_offset((53. * list.len() as f32 - ui.available_height()).max(0.))
+        } else {
+            area
+        };
+        area.show_rows(ui, 53., list.len(), |ui, rows| {
+            for j in rows {
+                let (i, (_, p)) = list[j];
+                let r = ui.allocate_space(vec2(ui.available_width(), 53.)).1;
+                let a = r.left_center();
+                rule(ui, r.left_top(), r.right_top());
+                let mut selected = self.clean.selected.contains(&i);
+                let mut check = pane(
+                    ui,
+                    Rect::from_min_size(r.min + vec2(0., 11.), vec2(30., 32.)),
+                    ("check", i),
+                );
+                if check.checkbox(&mut selected, "").changed() {
+                    if selected {
+                        self.clean.selected.insert(i);
+                    } else {
+                        self.clean.selected.remove(&i);
+                    }
+                }
+                let width = agent - 48.;
+                line(ui, a + vec2(33., -10.), width, &p.name, weight(14.), c.ink);
+                let path = p.target.display().to_string();
+                line(
+                    ui,
+                    a + vec2(33., 11.),
+                    width,
+                    &short_path(ui, &path, width),
+                    regular(12.),
+                    c.muted,
+                );
+                ui.interact(
+                    Rect::from_min_size(r.min + vec2(32., 0.), vec2(width, 52.)),
+                    ui.scope_id().with(("path", i)),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(format!("{}\n修改于 {}", path, stamp(&p.modified)));
+                let reason = match p.kind.as_str() {
+                    "file" => format!("Git 未跟踪 · {}", reasons(p)),
+                    "dependency" if p.reasons.is_empty() => "依赖目录".into(),
+                    "skill" => format!("Skill · {}", reasons(p)),
+                    "mcp" => format!("MCP · {}", reasons(p)),
+                    _ => reasons(p),
+                };
+                for (x, width, text, fg, bg) in [
+                    (
+                        agent,
+                        tags - agent - 10.,
+                        p.owner.as_deref().map(client).unwrap_or("无主"),
+                        if p.owner.is_some() { c.accent } else { c.muted },
+                        if p.owner.is_some() { c.tint } else { c.inset },
+                    ),
+                    (
+                        tags,
+                        amount - tags - 85.,
+                        reason.as_str(),
+                        [c.danger, c.success, c.warn, c.danger][category(p)],
+                        [c.danger_bg, c.success_bg, c.warn_bg, c.danger_bg][category(p)],
+                    ),
+                ] {
+                    let width = width.min(
+                        ui.painter()
+                            .layout_no_wrap(text.into(), regular(12.), fg)
+                            .size()
+                            .x
+                            + 16.,
+                    );
+                    let badge = Rect::from_min_size(a + vec2(x, -11.), vec2(width, 22.));
+                    ui.painter().rect_filled(badge, 8, bg);
+                    line(
+                        ui,
+                        badge.left_center() + vec2(7., 0.),
+                        width - 12.,
+                        text,
+                        regular(12.),
+                        fg,
+                    );
+                    if x == tags {
+                        ui.interact(
+                            badge,
+                            ui.scope_id().with(("reason", i)),
+                            egui::Sense::hover(),
+                        )
+                        .on_hover_text(text);
+                    }
+                }
+                right(
+                    ui,
+                    a + vec2(amount, 0.),
+                    &size(p.bytes),
+                    regular(13.),
+                    c.ink,
+                );
+                let button =
+                    Rect::from_center_size(r.right_center() - vec2(28., 0.), vec2(49., 30.));
+                at(
+                    ui,
+                    button.left_center() + vec2(10., 0.),
+                    "比对",
+                    regular(13.),
+                    c.accent,
+                );
+                if hit(ui, button, ("compare", i), "比对")
+                    .on_hover_text("查看属性、来源与关联版本差异")
+                    .clicked()
+                {
+                    self.clean.detail = Some(i);
                 }
             }
         });
+        self.footer(&mut foot, narrow);
+    }
+    fn footer(&mut self, ui: &mut Ui, narrow: bool) {
+        let inv = self.inventory.clone();
+        let plans = || self.clean.selected.iter().map(|i| &inv.items[*i].1);
+        let t = Totals::sum(plans());
+        let recycle = plans().all(|p| !matches!(p.kind.as_str(), "mcp" | "worktree"));
+        let enabled = self.job.is_none() && t.count > 0;
+        let c = colors(ui);
+        let status = format!(
+            "已选 {} 项 · 预计释放 {}（含 {} 项有主、{} 项无主）",
+            t.count,
+            size(t.total()),
+            t.owned,
+            t.count - t.owned
+        );
+        let mut commands = |ui: &mut Ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        enabled && t.owned > 0,
+                        egui::Button::new(
+                            RichText::new("拿不准：派回原 Agent 核对").color(c.accent),
+                        ),
+                    )
+                    .on_hover_text("只派回选中的有主项，无主项保持原状")
+                    .on_disabled_hover_text("请至少选择一项有主候选")
+                    .clicked()
+                {
+                    self.batch(None);
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        enabled,
+                        egui::Button::new(RichText::new("移入隔离箱（可还原）").color(c.accent))
+                            .fill(c.tint),
+                    )
+                    .on_hover_text("隔离仍占用磁盘，MCP 先备份再移除选中服务")
+                    .clicked()
+                {
+                    self.batch(Some(Destination::Quarantine));
+                }
+                if ui
+                    .add_enabled(
+                        enabled && recycle,
+                        egui::Button::new(RichText::new("移入回收站").color(c.danger))
+                            .fill(c.danger_bg),
+                    )
+                    .on_disabled_hover_text("请选择文件、缓存或 Skill，MCP 和工作树仅支持隔离")
+                    .clicked()
+                {
+                    self.batch(Some(Destination::Recycle));
+                }
+            });
+        };
+        if narrow {
+            ui.label(status);
+            ui.horizontal(commands);
+        } else {
+            ui.horizontal_centered(|ui| {
+                ui.label(status);
+                commands(ui);
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn total_includes_fresh_dependency_and_matches_select_all() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let v = Vault::open(&root.join("data")).unwrap();
+        let dir = root.join("project");
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join("node_modules/file"), vec![1; 224000]).unwrap();
+        std::fs::write(dir.join("draft.tmp"), vec![1; 3000]).unwrap();
+        let list = cleanup::scan_project(&dir, &Default::default(), &Default::default()).unwrap();
+        let items = Engine::new(&v)
+            .unwrap()
+            .inspect(list)
+            .unwrap()
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        let t = Totals::sum(items.iter().map(|(_, p)| p));
+        assert_eq!(t.total(), 227000);
+        assert_eq!(t.bytes, [3000, 224000, 0, 0]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

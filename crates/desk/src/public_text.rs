@@ -473,6 +473,9 @@ fn sample_sessions(
         .ok()
         .filter(|d| has("dsh") && crate::cli::directory(d));
     for session in sessions {
+        if trellis_local::budget::expired() {
+            return true;
+        }
         let id = session["id"].as_str().unwrap_or("");
         if id.is_empty()
             || id.len() > 256

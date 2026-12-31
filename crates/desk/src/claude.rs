@@ -76,6 +76,9 @@ fn scan_home(
     let mut sessions = vec![];
     let mut seen = HashSet::new();
     for (rank, (at, id, path)) in files.into_iter().enumerate() {
+        if trellis_local::budget::expired() {
+            break;
+        }
         if seen.contains(&id) {
             continue;
         }

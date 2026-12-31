@@ -492,7 +492,7 @@ fn skill_duplicate_stale_loaded_only_and_full_directory_restore() -> Result<()> 
     let (t, v) = setup()?;
     let r = radar(t.path());
     let root = t.path().join("custom");
-    for name in ["a", "b", "broken"] {
+    for name in ["a", "b", "broken", ".system"] {
         let p = root.join("skills").join(name);
         fs::create_dir_all(&p)?;
         if name != "broken" {
@@ -514,6 +514,7 @@ fn skill_duplicate_stale_loaded_only_and_full_directory_restore() -> Result<()> 
     ];
     let scan = r.scan(&[rule], &events);
     let all = scan_tools(&scan)?;
+    assert!(!all.iter().any(|item| item.target().ends_with(".system")));
     for (name, problem) in [
         ("a", "duplicate"),
         ("a", "loaded_only"),
@@ -1194,5 +1195,98 @@ fn desktop_demo_scopes_notes_and_reversible_actions() -> Result<()> {
     let reopened = trellis_local::demo::open(tmp.path())?;
     assert_eq!(reopened.cards()?.len(), 3);
     assert_eq!(reopened.me()?, "新偏好");
+    Ok(())
+}
+
+#[test]
+fn cancelled_memory_write_keeps_previous_indexes() -> Result<()> {
+    let (_tmp, v) = setup()?;
+    v.record(Batch {
+        sessions: vec![session("previous")],
+        ..Default::default()
+    })?;
+    let batch = Batch {
+        sessions: vec![session("cancelled")],
+        memories: (0..12)
+            .map(|i| Memory {
+                agent: "dsh".into(),
+                path: format!("note-{i}"),
+                text: format!("sample {i}"),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut progress = vec![];
+    let result = v.record_with(batch, |n, total| {
+        progress.push((n, total));
+        ensure!(n == 0, "cancelled");
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(progress, [(0, 12), (8, 12)]);
+    let batch = v.snapshot(&v.device)?;
+    assert_eq!(batch.sessions.len(), 1);
+    assert_eq!(batch.sessions[0].session_id, "previous");
+    assert!(batch.memories.is_empty());
+    assert!(!v
+        .files()?
+        .iter()
+        .any(|p| p.contains("memories/") && p.ends_with(".md")));
+    Ok(())
+}
+
+#[test]
+fn demo_timestamps_and_outgoing_device_labels() -> Result<()> {
+    let tmp = tempdir()?;
+    let v = trellis_local::demo::open(tmp.path())?;
+    let today = chrono::Local::now();
+    for (_, b) in v.merged()? {
+        for s in b.sessions {
+            assert!(chrono::DateTime::parse_from_rfc3339(&s.date)? < today);
+        }
+    }
+    let period = Period {
+        since: today.date_naive() - chrono::Days::new(29),
+        until: today.date_naive(),
+        local: false,
+        device: None,
+    };
+    let preview = review::preview(&v, &Input::Annual { period })?.to_string();
+    assert!(preview.contains("家里电脑") && preview.contains("单位工作机"));
+    assert!(!preview.contains(&v.device));
+    Ok(())
+}
+
+#[test]
+fn batch_removes_only_selected_servers_and_restores_in_reverse_order() -> Result<()> {
+    let (tmp, v) = setup()?;
+    let r = radar(tmp.path());
+    let root = tmp.path().join("tools");
+    fs::create_dir(&root)?;
+    let file = root.join("mcp.json");
+    let raw = r#"{"mcpServers":{"a":{"command":"missing-a"},"b":{"command":"missing-b"},"keep":{"command":"stay"}}}"#;
+    fs::write(&file, raw)?;
+    let mut rule = r.preview_directory(&root)?;
+    rule.id = "shared".into();
+    let e = Engine::new(&v)?;
+    let items = e
+        .inspect(scan_tools(&r.scan(&[rule], &[]))?)?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let mut selection = Selection::default();
+    let mut ids = vec![];
+    for (c, p) in &items {
+        if p.name != "keep" {
+            ids.push(selection.apply(&e, c, Destination::Quarantine, p)?.id);
+        }
+    }
+    assert_eq!(ids.len(), 2);
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+    assert_eq!(after, json!({"mcpServers":{"keep":{"command":"stay"}}}));
+    for id in ids.iter().rev() {
+        e.restore(id)?;
+    }
+    assert_eq!(fs::read_to_string(&file)?, raw);
     Ok(())
 }

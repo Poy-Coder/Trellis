@@ -8,7 +8,7 @@ pub(super) struct Settings {
     pub(super) snippet: Option<(String, String)>,
     new_client: String,
     confirm: Option<(String, String)>,
-    rule: Option<trellis_local::radar::Rule>,
+    pub(super) rule: Option<trellis_local::radar::Rule>,
     zip: String,
     dest: String,
     name: String,
@@ -40,12 +40,20 @@ impl Work {
                 "本机 Agent 与 CLI",
                 Some(inv.report.found.len()),
                 |ui| {
-                    if !self.app.demo && ui.button("接入通用目录").clicked() {
+                    if !self.app.demo
+                        && ui
+                            .add_enabled(self.job.is_none(), egui::Button::new("接入通用目录"))
+                            .clicked()
+                    {
                         if let Some(root) = pick(m) {
-                            match Radar::local().and_then(|r| r.preview_directory(&root)) {
-                                Ok(rule) => self.settings.rule = Some(rule),
-                                Err(e) => m.error(e.to_string()),
-                            }
+                            self.controlled("核对目录", move |_, _, ctl| {
+                                let rule = ctl
+                                    .read(3500, move || Radar::local()?.preview_directory(&root))?;
+                                Ok(Change {
+                                    rule: Some(rule),
+                                    ..Default::default()
+                                })
+                            });
                         }
                     }
                 },
@@ -67,15 +75,23 @@ impl Work {
                         rule.mcp_configs.len()
                     ));
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("写入 agents-registry.local.json").clicked() {
+                        if ui
+                            .add_enabled(
+                                self.job.is_none(),
+                                egui::Button::new("写入 agents-registry.local.json"),
+                            )
+                            .clicked()
+                        {
                             let root = PathBuf::from(&rule.data_roots[0]);
-                            match Radar::local().and_then(|r| r.register(&self.vault, &root)) {
-                                Ok(_) => {
-                                    self.settings.rule = None;
-                                    self.refresh(true)
-                                }
-                                Err(e) => m.error(e.to_string()),
-                            }
+                            self.settings.rule = None;
+                            let selected = self.clean.root.clone();
+                            self.controlled("接入通用目录", move |app, v, ctl| {
+                                Radar::local()?.register_preview(v, &root, &rule)?;
+                                let inventory = Inventory::scan(app, v, selected, ctl)?;
+                                let mut c = Change::reload(app, v, "已接入并扫描")?;
+                                c.inventory = Some(inventory);
+                                Ok(c)
+                            });
                         }
                         if ui.button("取消").clicked() {
                             self.settings.rule = None;
@@ -125,12 +141,18 @@ impl Work {
                                 ui.weak(p.display().to_string());
                             }
                             let mut body = None;
-                            if ui.button("选择目录").clicked() {
+                            if ui
+                                .add_enabled(self.job.is_none(), egui::Button::new("选择目录"))
+                                .clicked()
+                            {
                                 if let Some(path) = pick(m) {
                                     body = Some(json!({"id":id,"path":path}));
                                 }
                             }
-                            if ui.button("恢复默认").clicked() {
+                            if ui
+                                .add_enabled(self.job.is_none(), egui::Button::new("恢复默认"))
+                                .clicked()
+                            {
                                 body = Some(json!({"id":id,"reset":true}));
                             }
                             if let Some(body) = body {
@@ -167,6 +189,7 @@ impl Work {
                 },
             );
             ui.label(self.vault.root.display().to_string());
+            ui.weak("GitHub 请使用私有仓库。NAS 可填写已挂载的裸仓库路径，云服务器可填写私有 SSH 地址。");
             ui.horizontal_wrapped(|ui| {
                 for (id, date) in &self.lib.seen {
                     ui.colored_label(colors(ui).success, format!("•  {}", self.label(id)));
@@ -232,14 +255,23 @@ impl Work {
                     {
                         self.connect(url, false)
                     }
-                    if primary(ui, "立即同步", Some(Glyph::Refresh)) {
+                    if ui
+                        .add_enabled_ui(self.job.is_none(), |ui| {
+                            primary(ui, "立即同步", Some(Glyph::Refresh))
+                        })
+                        .inner
+                    {
                         if self.settings.url.trim() != field(&g, "url") {
                             m.error("地址已改变，请先保存远程地址");
                         } else {
-                            self.start("同步 Vault", |app, v| {
+                            self.controlled("同步 Vault", |app, v, ctl| {
                                 let git = Sync::new(v);
                                 git.init()?;
-                                let status = match git.sync()? {
+                                let status = match git.sync_with(|n, label| {
+                                    ctl.check()?;
+                                    ctl.step(n, format!("同步 · {label}"));
+                                    Ok(())
+                                })? {
                                     Outcome::Local => "已提交到本机，尚未连接远程仓库".into(),
                                     Outcome::Published => "远程同步完成".into(),
                                     Outcome::Offline => "远端暂不可用，本机提交已保留".into(),
@@ -353,9 +385,12 @@ impl Work {
             for p in rows(&lib.models["profiles"]) {
                 ui.horizontal_wrapped(|ui| {
                     let trusted = p["trusted"] == true;
-                    ui.label(strong(ui, field(p, "name"), 15.));
-                    ui.label(field(p, "model"));
-                    ui.weak(field(p, "base_url"));
+                    let label = [field(p, "name"), field(p, "model"), field(p, "base_url")]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("  ·  ");
+                    ui.add(egui::Label::new(strong(ui, &label, 15.)).truncate());
                     if ui
                         .button(if trusted {
                             "取消授权"
@@ -395,7 +430,10 @@ impl Work {
                 );
                 let edit = !s.edit.is_null();
                 if ui
-                    .button(if edit { "保存修改" } else { "添加模型" })
+                    .add_enabled(
+                        self.job.is_none(),
+                        egui::Button::new(if edit { "保存修改" } else { "添加模型" }),
+                    )
                     .clicked()
                 {
                     let body = json!({

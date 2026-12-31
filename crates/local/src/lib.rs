@@ -1,6 +1,7 @@
 //! Local policies shared by the desktop and Hub. Wire types stay in hub-core.
 pub mod association;
 pub mod bridge;
+pub mod budget;
 pub mod client_paths;
 pub mod clients;
 pub mod documents;

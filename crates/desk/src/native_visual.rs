@@ -72,8 +72,8 @@ pub(super) fn theme(ctx: &egui::Context) {
         ] {
             style.text_styles.insert(role, font);
         }
-        style.spacing.button_padding = vec2(12., 7.);
-        style.spacing.item_spacing = vec2(9., 10.);
+        style.spacing.button_padding = vec2(10., 5.);
+        style.spacing.item_spacing = vec2(8., 7.);
         style.spacing.interact_size = vec2(32., 30.);
         style.spacing.menu_margin = egui::Margin::same(7);
         style.spacing.window_margin = egui::Margin::same(22);
@@ -84,7 +84,7 @@ pub(super) fn theme(ctx: &egui::Context) {
 pub(super) fn panel(ui: &Ui) -> egui::Frame {
     egui::Frame::new()
         .fill(colors(ui).surface)
-        .corner_radius(14)
+        .corner_radius(9)
         .stroke(Stroke::new(1., colors(ui).border))
         .shadow(egui::epaint::Shadow {
             offset: [0, 2],
@@ -119,7 +119,7 @@ pub(super) fn modal(ctx: &egui::Context, id: &'static str) -> egui::Modal {
         )
 }
 pub(super) fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
-    panel(ui).inner_margin(18).show(ui, |ui| {
+    panel(ui).inner_margin(15).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 9.;
         content(ui)

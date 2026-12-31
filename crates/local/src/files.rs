@@ -73,6 +73,10 @@ pub fn dir(p: &Path) -> Result<()> {
     Ok(())
 }
 pub fn atomic(p: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+    stage(p, bytes)?.persist(p)?;
+    Ok(())
+}
+pub fn stage(p: &Path, bytes: impl AsRef<[u8]>) -> Result<tempfile::NamedTempFile> {
     check(p)?;
     let parent = p.parent().unwrap();
     dir(parent)?;
@@ -87,8 +91,7 @@ pub fn atomic(p: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
         tmp.as_file()
             .set_permissions(fs::metadata(p)?.permissions())?;
     }
-    tmp.persist(p)?;
-    Ok(())
+    Ok(tmp)
 }
 pub fn save(p: &Path, value: &impl Serialize) -> Result<()> {
     atomic(p, serde_json::to_vec_pretty(value)?)

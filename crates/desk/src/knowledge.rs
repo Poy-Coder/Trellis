@@ -5,41 +5,501 @@ pub(super) struct Knowledge {
     pub(super) me: String,
     pub(super) modified: bool,
     pub(super) original: String,
-    query: String,
-    project: String,
-    tag: String,
     pub(super) editing: Option<ExperienceCard>,
+    query: String,
+    pub(super) current: String,
     extract: bool,
     scope: String,
     selected: Option<(String, String, String)>,
-    device: String,
-    agent: String,
-    workspace: String,
+}
+fn row(ui: &mut Ui, title: &str, hint: &str, selected: bool, warn: bool) -> bool {
+    let c = colors(ui);
+    let (r, res) = item(ui, 59., selected);
+    let p = r.min + vec2(13., 17.);
+    let width = r.width() - 26.;
+    let font = weight(14.5);
+    line(ui, p, width, title, font.clone(), c.ink);
+    line(
+        ui,
+        p + vec2(0., 24.),
+        width,
+        hint,
+        regular(12.5),
+        if warn { c.warn } else { c.muted },
+    );
+    let clicked = res.clicked();
+    if ui
+        .painter()
+        .layout_no_wrap(title.into(), font, c.ink)
+        .size()
+        .x
+        > width
+    {
+        res.on_hover_text(title);
+    }
+    clicked
+}
+fn stale(lib: &Library, device: &str, s: &vault::Memory, n: usize, line: &str) -> bool {
+    lib.notices.iter().any(|(d, item)| {
+        d == device
+            && !item.restored
+            && (item
+                .stale_memory_refs
+                .iter()
+                .any(|r| r["path"] == s.path && r["agent"] == s.agent && r["line"] == n + 1)
+                || (!item.target.is_empty() && line.contains(&item.target)))
+    })
+}
+fn credentials(ui: &mut Ui, body: &str, compact: bool) {
+    let Some((_, locations)) = body.split_once("### 凭据位置") else {
+        return;
+    };
+    let rows = locations
+        .lines()
+        .filter(|l| l.starts_with('|') && !l.starts_with("|---"))
+        .skip(1)
+        .filter_map(|l| {
+            let fields = l.trim_matches('|').split('|').collect::<Vec<_>>();
+            (fields.len() == 4).then_some(fields)
+        })
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        if !compact {
+            ui.weak("尚未登记凭据位置");
+        }
+        return;
+    }
+    let c = colors(ui);
+    egui::Frame::new()
+        .inner_margin(12)
+        .corner_radius(7)
+        .fill(if compact { c.warn_bg } else { c.rail })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.colored_label(
+                if compact { c.warn } else { c.ink },
+                "密钥与凭据位置索引 · 仅记录位置",
+            );
+            if compact {
+                for r in rows {
+                    ui.colored_label(c.warn, format!("{}  →  {}", r[0], r[1]));
+                }
+            } else {
+                let width = (ui.available_width() - 26.).min(540.);
+                for r in std::iter::once(vec!["凭据名称", "位置", "设备", "Agent"]).chain(rows)
+                {
+                    ui.horizontal_top(|ui| {
+                        for (j, ratio) in [(0, 0.26), (1, 0.42), (3, 0.32)] {
+                            ui.vertical(|ui| {
+                                ui.set_width(width * ratio);
+                                if j == 3 {
+                                    ui.label(format!("{} · {}", r[3], r[2]));
+                                } else {
+                                    ui.label(r[j]);
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+        });
 }
 impl Work {
     pub(super) fn knowledge(&mut self, ui: &mut Ui, m: &mut Messages) {
+        let lib = self.lib.clone();
+        let c = colors(ui);
+        let (mut left, mut right) = split(ui, 0.34);
+        let inner = left.max_rect().shrink2(vec2(12., 14.));
+        let mut catalog = pane(&mut left, inner, "directory");
+        let ui = &mut catalog;
+        let k = &mut self.knowledge;
+        let (r, res) = item(ui, 59., k.tab == 1);
+        ui.painter()
+            .rect_stroke(r, 7, Stroke::new(1., c.primary), StrokeKind::Inside);
+        at(
+            ui,
+            r.min + vec2(13., 17.),
+            "个人说明书 (me.md)",
+            weight(15.),
+            c.ink,
+        );
+        at(
+            ui,
+            r.min + vec2(13., 41.),
+            &format!(
+                "{} 字  ·  MCP 自动注入{}",
+                k.me.chars().count(),
+                if k.modified { "  ·  未保存" } else { "" }
+            ),
+            regular(12.5),
+            c.accent,
+        );
+        if res.on_hover_text("编辑个人说明书").clicked() {
+            k.tab = 1;
+            k.extract = false
+        }
+        let drafts = lib
+            .cards
+            .iter()
+            .filter(|a| a.status == Status::Draft)
+            .count();
+        let narrow = ui.available_width() < 340.;
         ui.horizontal(|ui| {
-            for (i, title) in [(1, "个人说明书"), (0, "经验卡"), (2, "原生记忆与项目配置")]
-            {
-                ui.selectable_value(&mut self.knowledge.tab, i, title);
+            ui.spacing_mut().button_padding.x = 4.;
+            ui.spacing_mut().item_spacing.x = 3.;
+            let title = if narrow {
+                format!("经验卡 ({drafts})")
+            } else {
+                format!("经验卡 ({drafts} 待确认)")
+            };
+            for (i, label) in [(0, title.as_str()), (2, "原生记忆"), (3, "项目配置")] {
+                if ui
+                    .selectable_label(k.tab == i || (k.tab == 1 && i == 0), label)
+                    .clicked()
+                {
+                    k.tab = i;
+                    k.query.clear();
+                    k.current.clear();
+                    k.extract = false;
+                }
             }
         });
-        match self.knowledge.tab {
-            0 => self.cards(ui, m),
-            1 => self.me(ui, m),
-            _ => self.memories(ui),
+        text_box(
+            ui,
+            &mut k.query,
+            "搜索标题、标签、项目或正文",
+            ui.available_width() - 8.,
+        );
+        let q = k.query.to_lowercase();
+        let matches = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
+        let mut card_selected = None;
+        let mut memory = None;
+        let mut project = None;
+        let mut next = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("list", k.tab))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.;
+                match k.tab {
+                    0 | 1 => {
+                        for (status, title) in [
+                            (Status::Draft, "待确认草稿"),
+                            (Status::Verified, "已验证经验"),
+                        ] {
+                            let list = lib
+                                .cards
+                                .iter()
+                                .filter(|a| {
+                                    a.status == status
+                                        && (matches(&a.title)
+                                            || matches(&a.markdown)
+                                            || a.tags.iter().any(|t| matches(t))
+                                            || a.project.as_deref().is_some_and(matches))
+                                })
+                                .collect::<Vec<_>>();
+                            ui.add_space(6.);
+                            ui.horizontal(|ui| {
+                                if status == Status::Draft {
+                                    ui.colored_label(rgb(0xe9a137), "●");
+                                }
+                                ui.weak(format!("{title} ({})", list.len()));
+                            });
+                            for a in list {
+                                if card_selected.is_none() || k.current == a.id {
+                                    card_selected = Some(a);
+                                }
+                                let hint = format!(
+                                    "{}   ·   {}",
+                                    a.sources.first().map_or("Trellis", |s| client(&s.agent)),
+                                    vault::date_of(&a.updated_at)
+                                );
+                                if row(
+                                    ui,
+                                    &a.title,
+                                    &hint,
+                                    k.tab == 0 && !k.extract && k.current == a.id,
+                                    false,
+                                ) {
+                                    next = Some((0, a.id.clone()));
+                                }
+                            }
+                        }
+                        ui.add_space(8.);
+                        if ui.button("从会话或项目提炼").clicked() {
+                            k.extract = true;
+                            k.tab = 0;
+                        }
+                    }
+                    2 => {
+                        for (d, b) in &lib.devices {
+                            for (i, s) in b.memories.iter().enumerate() {
+                                if !matches(&s.path)
+                                    && !matches(&s.project)
+                                    && !matches(client(&s.agent))
+                                    && !matches(&s.text)
+                                {
+                                    continue;
+                                }
+                                let key = format!("{d}/{i}");
+                                if memory.is_none() || k.current == key {
+                                    memory = Some((d, s, key.clone()));
+                                }
+                                if !ui.is_rect_visible(Rect::from_min_size(
+                                    ui.cursor().min,
+                                    vec2(ui.available_width(), 59.),
+                                )) {
+                                    ui.allocate_space(vec2(ui.available_width(), 59.));
+                                    continue;
+                                }
+                                let warn = !lib.notices.is_empty()
+                                    && s.text
+                                        .lines()
+                                        .enumerate()
+                                        .any(|(n, line)| stale(&lib, d, s, n, line));
+                                let hint = format!(
+                                    "{}{} · {}",
+                                    if warn { "过时引用 · " } else { "" },
+                                    lib.labels.get(d).unwrap_or(d),
+                                    client(&s.agent)
+                                );
+                                if row(
+                                    ui,
+                                    s.path.rsplit(['/', '\\']).next().unwrap_or(&s.path),
+                                    &hint,
+                                    k.current == key,
+                                    warn,
+                                ) {
+                                    next = Some((2, key));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for (key, body) in &lib.notes {
+                            let Some(name) = key
+                                .strip_prefix("projects/")
+                                .and_then(|s| s.strip_suffix(".md"))
+                            else {
+                                continue;
+                            };
+                            if !matches(name) && !matches(body) {
+                                continue;
+                            }
+                            if project.is_none() || k.current == *key {
+                                project = Some((name, body, key));
+                            }
+                            if row(ui, name, "运维配置 · 凭据位置", k.current == *key, false)
+                            {
+                                next = Some((3, key.clone()));
+                            }
+                        }
+                    }
+                }
+            });
+        if let Some((tab, key)) = next {
+            k.tab = tab;
+            k.current = key;
+            k.extract = false;
+            ui.ctx().request_repaint();
+            return;
+        }
+        let key = match k.tab {
+            0 => card_selected.map(|a| a.id.clone()),
+            2 => memory.as_ref().map(|x| x.2.clone()),
+            3 => project.map(|x| x.2.clone()),
+            _ => None,
+        };
+        if let Some(key) = key {
+            if k.current != key {
+                k.current = key;
+                ui.ctx().request_repaint();
+            }
+        }
+        let tab = k.tab;
+        egui::ScrollArea::vertical()
+            .id_salt(("document", tab, k.current.clone(), k.extract))
+            .auto_shrink([false, false])
+            .show(&mut right, |ui| {
+                ui.spacing_mut().item_spacing.y = 11.;
+                if self.knowledge.extract {
+                    self.extract(ui);
+                    return;
+                }
+                match tab {
+                    1 => self.me(ui, m),
+                    0 => {
+                        if let Some(a) = card_selected {
+                            self.detail(ui, m, a)
+                        } else {
+                            ui.weak("没有符合条件的经验卡");
+                        }
+                    }
+                    2 => {
+                        if let Some((d, s, _)) = memory {
+                            ui.label(strong(ui, "原生记忆 · 只读", 20.));
+                            ui.weak(format!(
+                                "{} · {} · {}",
+                                self.label(d),
+                                client(&s.agent),
+                                s.path
+                            ));
+                            ui.separator();
+                            for (n, line) in s.text.lines().enumerate() {
+                                if stale(&lib, d, s, n, line) {
+                                    ui.label(
+                                        RichText::new(format!("过时引用  {}  {line}", n + 1))
+                                            .background_color(c.warn_bg)
+                                            .color(c.warn),
+                                    );
+                                } else {
+                                    ui.label(line);
+                                }
+                            }
+                        } else {
+                            ui.weak("暂无匹配的原生记忆");
+                        }
+                    }
+                    _ => {
+                        if let Some((name, body, _)) = project {
+                            ui.label(strong(ui, name, 21.));
+                            let info = body.split("### 凭据位置").next().unwrap_or(body);
+                            ui.label(strong(ui, "非敏感运维配置", 16.));
+                            markdown(
+                                ui,
+                                info.split_once("### 运维配置")
+                                    .map_or(info, |(_, v)| v.trim()),
+                            );
+                            credentials(ui, body, false);
+                        } else {
+                            ui.weak("暂无匹配的项目档案");
+                        }
+                    }
+                }
+            });
+    }
+    fn detail(&mut self, ui: &mut Ui, m: &mut Messages, a: &ExperienceCard) {
+        let draft = a.status == Status::Draft;
+        let mut save = None;
+        if let Some(edit) = &mut self.knowledge.editing {
+            if edit.id != a.id {
+                ui.colored_label(colors(ui).warn, "另有一张经验卡正在编辑，修改已暂存。");
+                if ui.button("返回编辑").clicked() {
+                    self.knowledge.current = edit.id.clone();
+                    self.knowledge.query.clear();
+                }
+                return;
+            }
+            text_box(ui, &mut edit.title, "标题", ui.available_width() - 8.);
+            text_box(ui, edit.project.get_or_insert_default(), "项目", 250.);
+            let mut tags = edit.tags.join(",");
+            text_box(ui, &mut tags, "标签，用逗号分隔", 300.);
+            edit.tags = tags.split([',', '，']).map(str::to_owned).collect();
+            editor(ui, &mut edit.markdown, 12);
+            if ui
+                .add_enabled_ui(self.job.is_none(), |ui| primary(ui, "保存修改", None))
+                .inner
+            {
+                edit.tags.retain(|s| !s.trim().is_empty());
+                save = Some(edit.clone());
+            }
+            if ui.button("取消编辑").clicked() {
+                self.knowledge.editing = None;
+            }
+        } else {
+            ui.label(strong(ui, &a.title, 22.));
+            for s in &a.sources {
+                if ui
+                    .link(format!(
+                        "来源   {}   ·   {}   ·   {}",
+                        self.label(&s.device),
+                        client(&s.agent),
+                        stamp(&s.date)
+                    ))
+                    .on_hover_text("定位原会话")
+                    .clicked()
+                {
+                    self.jump(ui, m, s);
+                }
+            }
+            if a.sources.is_empty() {
+                ui.weak(format!("Trellis · {}", stamp(&a.updated_at)));
+            }
+            ui.horizontal_wrapped(|ui| {
+                if draft
+                    && ui
+                        .add_enabled_ui(self.job.is_none(), |ui| primary(ui, "确认收录", None))
+                        .inner
+                {
+                    let mut x = a.clone();
+                    x.status = Status::Verified;
+                    save = Some(x);
+                }
+                if ui.button("编辑").clicked() {
+                    self.knowledge.editing = Some(a.clone());
+                }
+                ui.menu_button("导出给新 AI  ▼", |ui| {
+                    if draft {
+                        ui.weak("确认收录后可导出文件");
+                    }
+                    if ui.button("复制 Markdown").clicked() {
+                        m.copy(ui, a.markdown.clone());
+                        ui.close();
+                    }
+                    if !draft {
+                        for file in ["AGENTS.md", "CLAUDE.md", "SKILL.md"] {
+                            if ui.button(file).clicked() {
+                                if let Some(dir) = pick(m) {
+                                    match self
+                                        .vault
+                                        .export_cards(std::slice::from_ref(&a.id), &dir.join(file))
+                                    {
+                                        Ok(()) => m.success(format!("已导出 {file}")),
+                                        Err(e) => m.error(e.to_string()),
+                                    }
+                                }
+                                ui.close();
+                            }
+                        }
+                    }
+                });
+                if draft
+                    && ui
+                        .add_enabled(self.job.is_none(), egui::Button::new("丢弃"))
+                        .on_hover_text("归档这份草稿")
+                        .clicked()
+                {
+                    let mut x = a.clone();
+                    x.status = Status::Archived;
+                    save = Some(x);
+                }
+            });
+            ui.separator();
+            ui.add_space(4.);
+            markdown(ui, &a.markdown);
+            ui.add_space(10.);
+            if let Some(body) = a
+                .project
+                .as_ref()
+                .and_then(|p| self.lib.notes.get(&format!("projects/{p}.md")))
+            {
+                credentials(ui, body, true);
+            }
+        }
+        if let Some(c) = save {
+            self.save_card(c)
         }
     }
     fn me(&mut self, ui: &mut Ui, m: &mut Messages) {
         let k = &mut self.knowledge;
-        card(ui, |ui| {
+        ui.scope(|ui| {
             section(
                 ui,
                 Glyph::Person,
                 "个人说明书   /   me.md",
                 None,
                 |ui| {
-                    if primary(ui, "保存说明", Some(Glyph::Check)) {
+                    if ui.add_enabled_ui(self.job.is_none(),|ui|primary(ui, "保存说明", Some(Glyph::Check))).inner {
                         match self.vault.save_note("me.md", &k.original, &k.me) {
                             Ok(()) => {
                                 k.modified = false;
@@ -84,183 +544,6 @@ impl Work {
             change.saved_card = Some(id);
             Ok(change)
         });
-    }
-    fn cards(&mut self, ui: &mut Ui, m: &mut Messages) {
-        let lib = self.lib.clone();
-        let k = &mut self.knowledge;
-        ui.horizontal_wrapped(|ui| {
-            text_box(ui, &mut k.query, "搜索标题或正文", 185.);
-            let verified = || lib.cards.iter().filter(|c| c.status == Status::Verified);
-            choose(
-                ui,
-                "project",
-                &mut k.project,
-                "全部项目",
-                options(verified().filter_map(|c| c.project.as_deref())),
-            );
-            choose(
-                ui,
-                "tag",
-                &mut k.tag,
-                "全部标签",
-                options(verified().flat_map(|c| c.tags.iter().map(String::as_str))),
-            );
-            if primary(ui, "从会话或项目提炼", Some(Glyph::Spark)) {
-                k.extract = !k.extract;
-            }
-        });
-        if k.extract {
-            self.extract(ui)
-        }
-        let k = &mut self.knowledge;
-        let mut save = None;
-        if let Some(edit) = &mut k.editing {
-            let mut close = false;
-            card(ui, |ui| {
-                ui.label(strong(ui, "编辑经验卡", 16.));
-                text_box(ui, &mut edit.title, "标题", ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    text_box(ui, edit.project.get_or_insert_default(), "项目", 200.);
-                    let mut tags = edit.tags.join(",");
-                    text_box(ui, &mut tags, "标签，用逗号分隔", 350.);
-                    edit.tags = tags.split([',', '，']).map(str::to_owned).collect();
-                });
-                editor(ui, &mut edit.markdown, 6);
-                ui.collapsing("Markdown 预览", |ui| markdown(ui, &edit.markdown));
-                ui.horizontal(|ui| {
-                    if primary(ui, "保存修改", None) {
-                        edit.tags.retain(|t| !t.trim().is_empty());
-                        save = Some(edit.clone());
-                    }
-                    if ui.button("取消").clicked() {
-                        close = true;
-                    }
-                });
-            });
-            if close {
-                k.editing = None;
-            }
-        }
-        let k = &self.knowledge;
-        let q = k.query.to_lowercase();
-        let matches = |c: &&ExperienceCard| {
-            c.status == Status::Verified
-                && (k.project.is_empty() || c.project.as_ref() == Some(&k.project))
-                && (k.tag.is_empty() || c.tags.contains(&k.tag))
-                && (c.title.to_lowercase().contains(&q) || c.markdown.to_lowercase().contains(&q))
-        };
-        let verified = lib.cards.iter().filter(matches).collect::<Vec<_>>();
-        let drafts = lib
-            .cards
-            .iter()
-            .filter(|c| c.status == Status::Draft)
-            .collect::<Vec<_>>();
-        for (draft, group) in [(true, drafts), (false, verified)] {
-            section(
-                ui,
-                if draft { Glyph::Idea } else { Glyph::Book },
-                if draft {
-                    "待确认草稿"
-                } else {
-                    "已验证经验"
-                },
-                Some(group.len()),
-                |_| {},
-            );
-            if group.is_empty() {
-                ui.weak(if draft {
-                    "暂无待确认草稿。MCP 提案与模型提炼结果会出现在这里。"
-                } else {
-                    "没有符合筛选条件的经验。"
-                });
-                continue;
-            }
-            for c in group {
-                ui.push_id(&c.id, |ui| {
-                    card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let width =
-                                (ui.available_width() - if draft { 285. } else { 100. }).max(120.);
-                            column(ui, &c.title, width, weight(16.), colors(ui).ink);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if draft
-                                        && ui.button("丢弃").on_hover_text("标记为已归档").clicked()
-                                    {
-                                        let mut x = c.clone();
-                                        x.status = Status::Archived;
-                                        save = Some(x);
-                                    }
-                                    if ui.button("编辑").clicked() {
-                                        self.knowledge.editing = Some(c.clone());
-                                    }
-                                    if draft && primary(ui, "确认收录", Some(Glyph::Check)) {
-                                        let mut x = c.clone();
-                                        x.status = Status::Verified;
-                                        save = Some(x);
-                                    }
-                                },
-                            );
-                        });
-                        ui.add(
-                            egui::Label::new(
-                                c.markdown.lines().find(|s| !s.is_empty()).unwrap_or(""),
-                            )
-                            .truncate(),
-                        );
-                        let detail = format!(
-                            "{}    ·    {}    ·    {}",
-                            c.project.as_deref().unwrap_or("通用"),
-                            c.tags.join("  /  "),
-                            if draft {
-                                "预览与来源"
-                            } else {
-                                "全文、来源与导出"
-                            }
-                        );
-                        ui.collapsing(detail, |ui| {
-                            markdown(ui, &c.markdown);
-                            for s in &c.sources {
-                                if ui
-                                    .link(format!(
-                                        "{}   /   {}   /   {}   /   {}",
-                                        self.label(&s.device),
-                                        client(&s.agent),
-                                        s.session_id,
-                                        stamp(&s.date)
-                                    ))
-                                    .clicked()
-                                {
-                                    self.jump(ui, m, s);
-                                }
-                            }
-                            if !draft {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.weak("导出至新文件");
-                                    for file in ["AGENTS.md", "CLAUDE.md", "SKILL.md"] {
-                                        if ui.button(file).clicked() {
-                                            if let Some(dir) = pick(m) {
-                                                match self.vault.export_cards(
-                                                    std::slice::from_ref(&c.id),
-                                                    &dir.join(file),
-                                                ) {
-                                                    Ok(()) => m.success(format!("已导出 {file}")),
-                                                    Err(e) => m.error(e.to_string()),
-                                                }
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                    })
-                });
-            }
-        }
-        if let Some(c) = save {
-            self.save_card(c)
-        }
     }
     fn extract(&mut self, ui: &mut Ui) {
         let lib = self.lib.clone();
@@ -309,7 +592,9 @@ impl Work {
                 sessions.retain(|(d, s)| k.selected.as_ref().is_none_or(|id| id == &key(d, s)));
                 if (!k.scope.is_empty() || k.selected.is_some())
                     && !sessions.is_empty()
-                    && ui.button("预览发送内容").clicked()
+                    && ui
+                        .add_enabled(self.job.is_none(), egui::Button::new("预览发送内容"))
+                        .clicked()
                 {
                     let mut refs = vec![];
                     let mut turns = vec![];
@@ -344,137 +629,5 @@ impl Work {
                 self.prepare(input)
             }
         });
-    }
-    fn memories(&mut self, ui: &mut Ui) {
-        let lib = &self.lib;
-        let devices = lib
-            .devices
-            .iter()
-            .map(|(id, _)| (id.clone(), self.label(id)))
-            .collect::<Vec<_>>();
-        let k = &mut self.knowledge;
-        let all = || {
-            lib.devices
-                .iter()
-                .flat_map(|(d, b)| b.memories.iter().map(move |s| (d, s)))
-        };
-        ui.horizontal_wrapped(|ui| {
-            choose(ui, "memory-device", &mut k.device, "全部设备", devices);
-            choose(
-                ui,
-                "memory-agent",
-                &mut k.agent,
-                "全部客户端",
-                options(all().map(|(_, s)| s.agent.as_str())),
-            );
-            choose(
-                ui,
-                "memory-project",
-                &mut k.workspace,
-                "全部项目",
-                options(
-                    all().map(|(_, s)| s.project.as_str()).chain(
-                        lib.notes
-                            .keys()
-                            .filter_map(|p| p.strip_prefix("projects/")?.strip_suffix(".md")),
-                    ),
-                ),
-            );
-        });
-        section(ui, Glyph::Folder, "项目档案", None, |_| {});
-        for (key, body) in &lib.notes {
-            let Some(project) = key
-                .strip_prefix("projects/")
-                .and_then(|p| p.strip_suffix(".md"))
-            else {
-                continue;
-            };
-            if !k.workspace.is_empty() && k.workspace != project {
-                continue;
-            }
-            card(ui, |ui| {
-                ui.label(strong(ui, project, 16.));
-                let (info, locations) = body.split_once("### 凭据位置").unwrap_or((body, ""));
-                ui.label("非敏感运维配置");
-                markdown(
-                    ui,
-                    info.split_once("### 运维配置")
-                        .map_or(info, |(_, s)| s.trim()),
-                );
-                ui.separator();
-                ui.label("密钥与凭据位置索引   ·   不存明文密钥");
-                for row in locations
-                    .lines()
-                    .filter(|r| r.starts_with('|') && !r.starts_with("|---"))
-                {
-                    let cells = row.trim_matches('|').split('|').collect::<Vec<_>>();
-                    if cells.len() == 4 {
-                        ui.columns(3, |cols| {
-                            for (i, j) in [0, 1, 3].into_iter().enumerate() {
-                                cols[i].label(cells[j]);
-                            }
-                        });
-                    }
-                }
-            });
-        }
-        section(ui, Glyph::Book, "原生记忆   /   只读", None, |_| {});
-        let filter = |value: &str, actual: &str| value.is_empty() || value == actual;
-        let device = k.device.clone();
-        let agent = k.agent.clone();
-        let project = k.workspace.clone();
-        for (i, (d, s)) in all()
-            .filter(|(d, s)| {
-                filter(&device, d) && filter(&agent, &s.agent) && filter(&project, &s.project)
-            })
-            .enumerate()
-        {
-            let stale = |n: usize, line: &str| {
-                lib.notices.iter().any(|(id, item)| {
-                    id == d
-                        && !item.restored
-                        && (item.stale_memory_refs.iter().any(|r| {
-                            r["path"] == s.path && r["agent"] == s.agent && r["line"] == n + 1
-                        }) || (!item.target.is_empty() && line.contains(&item.target)))
-                })
-            };
-            ui.push_id(i, |ui| {
-                card(ui, |ui| {
-                    ui.label(strong(
-                        ui,
-                        &format!(
-                            "{}   ·   {}   ·   {}",
-                            self.label(d),
-                            client(&s.agent),
-                            s.project
-                        ),
-                        15.,
-                    ));
-                    let count = s
-                        .text
-                        .lines()
-                        .enumerate()
-                        .filter(|(n, l)| stale(*n, l))
-                        .count();
-                    if count > 0 {
-                        ui.colored_label(colors(ui).warn, format!("{count} 行引用已清理的项目"));
-                    }
-                    egui::CollapsingHeader::new(&s.path)
-                        .default_open(count > 0)
-                        .show(ui, |ui| {
-                            for (n, line) in s.text.lines().enumerate() {
-                                if stale(n, line) {
-                                    ui.colored_label(
-                                        colors(ui).warn,
-                                        format!("过时引用   {}    {line}", n + 1),
-                                    );
-                                } else {
-                                    ui.label(line);
-                                }
-                            }
-                        });
-                })
-            });
-        }
     }
 }

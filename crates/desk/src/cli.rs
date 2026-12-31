@@ -10,7 +10,7 @@ use std::{
 };
 
 type Reader = fn() -> anyhow::Result<Vec<Session>>;
-const READERS: [(&str, Reader); 4] = [
+pub(crate) const READERS: [(&str, Reader); 4] = [
     ("gemini-cli", crate::gemini::scan),
     ("opencode", crate::opencode::scan),
     ("workbuddy", crate::workbuddy::scan),
@@ -152,7 +152,7 @@ fn custom_folder(setting: &str) -> Option<PathBuf> {
     Some(folder)
 }
 
-fn memory(
+pub(crate) fn memory(
     claude: Option<&Path>,
     gemini: &Path,
     opencode: &Path,

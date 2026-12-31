@@ -48,7 +48,7 @@ pub fn open(data: &Path) -> Result<Vault> {
         )?,
     )?;
     atomic(&tools.join("cache/data.bin"), vec![1; 1024 * 1024])?;
-    let today = Local::now().date_naive();
+    let start = Local::now() - Duration::minutes(15);
     let mut batches = [Batch::default(), Batch::default()];
     for (i, (name, agent, title, answer)) in [
         (
@@ -108,15 +108,31 @@ pub fn open(data: &Path) -> Result<Vault> {
             agent: agent.into(),
             title: title.into(),
             project: name.into(),
-            date: format!(
-                "{}T{:02}:20:00+08:00",
-                today - Duration::days((i / 2) as i64),
-                16 - i % 2 * 5
-            ),
+            date: (start - Duration::hours(i as i64 * 11)).to_rfc3339(),
             digest: crate::radar::digest(title, answer),
             ..Default::default()
         };
         batches[i % 2].sessions.push(s);
+    }
+    // Vary density throughout the year so the demo exercises every heatmap level.
+    for days in 31..365i64 {
+        let count = match (days * 73 + days * days * 17) % 113 {
+            0..=47 => 0,
+            48..=82 => 1,
+            83..=102 => 2,
+            103..=109 => 4,
+            _ => 8,
+        };
+        for slot in 0..count {
+            let batch = &mut batches[((days + slot) % 2) as usize];
+            let sample = &batch.sessions[((days + slot) % 4) as usize];
+            batch.sessions.push(Session {
+                session_id: format!("archive-{days}-{slot}"),
+                date: (start - Duration::days(days) - Duration::minutes(slot * 32)).to_rfc3339(),
+                title: format!("{} · 第 {} 次核对", sample.title, slot + 1),
+                ..sample.clone()
+            });
+        }
     }
     batches[0].artifacts.push(Artifact {
         agent: "codex".into(),
@@ -165,7 +181,7 @@ pub fn open(data: &Path) -> Result<Vault> {
     for (i, (title, body, tag)) in [
         (
             "跨日统计先核对站点时区",
-            "按站点当地日期汇总。用午夜前后各一条记录验证分组，保留原始时间戳。",
+            "## 触发场景\n\n同一批观测数据在两台电脑上汇总时，午夜附近的记录被分到了不同的日期。\n\n## 共同验证有效的做法\n\n- 按站点当地日期汇总，保留原始时间戳。\n- 用午夜前后各一条记录验证分组，核对两台设备的统计结果。\n\n## 踩过的坑与边界\n\n站点时区缺失时先核对站点配置，避免直接套用电脑的本地时区。",
             "数据校验",
         ),
         (
@@ -198,7 +214,7 @@ pub fn open(data: &Path) -> Result<Vault> {
                 device: if i == 1 { work.clone() } else { home.clone() },
                 agent: ["codex", "claude-code", "gemini-cli"][i].into(),
                 session_id: format!("field-{:02}", i + 1),
-                date: today.to_string(),
+                date: (start - Duration::hours(i as i64 * 11)).date_naive().to_string(),
             }],
         )?;
         if i > 0 {

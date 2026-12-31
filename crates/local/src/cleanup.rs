@@ -128,6 +128,7 @@ fn fingerprint(p: &Path) -> Result<(String, u64)> {
     let mut remaining = 200000usize;
     let mut queue = vec![p.to_path_buf()];
     while let Some(item) = queue.pop() {
+        ensure!(!crate::budget::expired(), "指纹扫描超时");
         remaining = remaining
             .checked_sub(1)
             .context("目录过大，拒绝不完整检查")?;
@@ -145,6 +146,7 @@ fn fingerprint(p: &Path) -> Result<(String, u64)> {
             let mut f = storage::open_regular(&item)?;
             let mut buf = [0u8; 65536];
             loop {
+                ensure!(!crate::budget::expired(), "文件扫描超时");
                 let n = f.read(&mut buf)?;
                 if n == 0 {
                     break;
@@ -216,6 +218,7 @@ pub fn scan_project(
     let mut versions = BTreeMap::<_, Vec<usize>>::new();
     while let Some(d) = dirs.pop() {
         for entry in fs::read_dir(&d)? {
+            ensure!(!crate::budget::expired(), "工作区扫描超时");
             if budget == 0 {
                 bail!("工作区超出扫描上限，请缩小范围")
             }
@@ -397,18 +400,30 @@ fn clean_tree(p: &Path) -> Result<bool> {
     Ok(git(p, &["status", "--porcelain=v1", "--untracked-files=all"])?.is_empty())
 }
 pub fn scan_tools(report: &Report) -> Result<Vec<Candidate>> {
-    let mut out = vec![];
-    for cap in &report.batch.capabilities {
+    let n = report.batch.capabilities.len() + report.configs.len() + report.caches.len();
+    (0..n)
+        .filter_map(|i| scan_tool(report, i).transpose())
+        .collect()
+}
+pub fn scan_tool(report: &Report, index: usize) -> Result<Option<Candidate>> {
+    if let Some(cap) = report.batch.capabilities.get(index) {
         if cap.kind != "skill" {
-            continue;
+            return Ok(None);
         }
         let p = Path::new(&cap.path);
+        // Hidden containers such as Codex skills/.system manage multiple
+        // built-ins and are never an individually removable Skill.
+        if p.file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+        {
+            return Ok(None);
+        }
         let root = p.parent().context("Skill 目录无效")?;
         if !root
             .file_name()
             .is_some_and(|s| s.eq_ignore_ascii_case("skills"))
         {
-            continue;
+            return Ok(None);
         }
         let mut c = make(root, p, "skill", cap.issues.clone(), false)?;
         c.related = report
@@ -423,9 +438,10 @@ pub fn scan_tools(report: &Report) -> Result<Vec<Candidate>> {
             .map(|other| PathBuf::from(&other.path))
             .collect();
         c.agent = cap.agent.clone();
-        out.push(c)
+        return Ok(Some(c));
     }
-    for server in &report.configs {
+    let index = index - report.batch.capabilities.len();
+    if let Some(server) = report.configs.get(index) {
         ensure!(
             matches!(
                 server.key.rsplit('.').next(),
@@ -447,12 +463,16 @@ pub fn scan_tools(report: &Report) -> Result<Vec<Candidate>> {
             .filter(|other| other.file != server.file && other.fingerprint == server.fingerprint)
             .map(|other| other.file.clone())
             .collect();
+        let raw = storage::read_limited(&server.file, 2 * 1024 * 1024)?;
+        c.bytes = raw
+            .len()
+            .saturating_sub(without_server(server, &raw)?.len()) as u64;
         c.config = Some(server.clone());
         c.label = server.name.clone();
         c.agent = server.agent.clone();
-        out.push(c)
+        return Ok(Some(c));
     }
-    for cache in &report.caches {
+    if let Some(cache) = report.caches.get(index - report.configs.len()) {
         if cache.age_days >= 30 {
             if let Ok(mut c) = make(
                 cache.path.parent().context("缓存路径无效")?,
@@ -462,11 +482,11 @@ pub fn scan_tools(report: &Report) -> Result<Vec<Candidate>> {
                 false,
             ) {
                 c.agent = cache.agent.clone();
-                out.push(c)
+                return Ok(Some(c));
             }
         }
     }
-    Ok(out)
+    Ok(None)
 }
 fn without_server(cfg: &radar::Server, raw: &[u8]) -> Result<Vec<u8>> {
     let s = std::str::from_utf8(raw)?;
@@ -527,6 +547,47 @@ fn without_server(cfg: &radar::Server, raw: &[u8]) -> Result<Vec<u8>> {
     Ok(format!("{bom}{body}").into_bytes())
 }
 
+/// Tracks edits from one reviewed selection. Multiple services can share
+/// a file. Accept only the exact bytes produced by our previous removal.
+#[derive(Default)]
+pub struct Selection {
+    configs: BTreeMap<PathBuf, (String, String)>,
+}
+impl Selection {
+    pub fn apply(
+        &mut self,
+        engine: &Engine<'_>,
+        candidate: &Candidate,
+        dest: Destination,
+        reviewed: &Checklist,
+    ) -> Result<Notice> {
+        let Some(config) = &candidate.config else {
+            return engine.apply_confirmed(candidate, dest, reviewed);
+        };
+        let mut current = candidate.clone();
+        let mut plan = reviewed.clone();
+        let raw = storage::read_limited(candidate.target(), 2 * 1024 * 1024)?;
+        if let Some((original, after)) = self.configs.get(candidate.target()) {
+            ensure!(
+                original == &candidate.revision
+                    && hash(&raw) == *after
+                    && reviewed.source_revision == *original,
+                "配置已变化，请重新核对"
+            );
+            current.revision = after.clone();
+            current.config.as_mut().unwrap().revision = after.clone();
+            plan.source_revision = after.clone();
+            plan.modified =
+                DateTime::<Utc>::from(fs::metadata(candidate.target())?.modified()?).to_rfc3339();
+        }
+        ensure!(hash(&raw) == current.revision, "原配置已变更");
+        let after = hash(without_server(config, &raw)?);
+        let notice = engine.apply_confirmed(&current, dest, &plan)?;
+        self.configs
+            .insert(current.target, (candidate.revision.clone(), after));
+        Ok(notice)
+    }
+}
 pub struct Engine<'a> {
     v: &'a Vault,
     box_dir: PathBuf,

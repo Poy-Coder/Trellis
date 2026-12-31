@@ -158,6 +158,9 @@ fn selected(root: &Path, ids: &HashSet<String>) -> Option<Vec<(String, PathBuf)>
     let mut remaining = 50000usize;
     let mut matches = HashMap::new();
     for workspace in fs::read_dir(root).ok()? {
+        if trellis_local::budget::expired() {
+            return None;
+        }
         remaining = remaining.checked_sub(1)?;
         let workspace = workspace.ok()?;
         if !workspace.file_type().ok()?.is_dir()
@@ -658,6 +661,9 @@ impl Session {
         let mut frame = Vec::new();
         let mut header = false;
         for _ in 0..FRAMES {
+            if trellis_local::budget::expired() {
+                return None;
+            }
             if bytes.is_empty() {
                 break;
             }

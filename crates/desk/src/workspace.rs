@@ -1,9 +1,12 @@
 use super::*;
 use crate::records::{field, rows};
+use crate::scan::Control;
 use anyhow::{ensure, Context};
 use chrono::{Local, NaiveDate};
+use egui::{pos2, vec2, Rect, Stroke, StrokeKind};
 use hub_core::{ExperienceCard, ExperienceStatus as Status, SourceRef};
 use messages::Messages;
+use std::sync::atomic::Ordering;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -27,6 +30,7 @@ mod settings;
 #[derive(Clone, Default)]
 struct Library {
     devices: Vec<(String, Batch)>,
+    labels: BTreeMap<String, String>,
     seen: BTreeMap<String, String>,
     cards: Vec<ExperienceCard>,
     notes: BTreeMap<String, String>,
@@ -50,6 +54,7 @@ impl Library {
             lib.models = app.hub_request("manager/profiles", None)?;
         }
         for (id, _) in &lib.devices {
+            lib.labels.insert(id.clone(), v.device_label(id));
             lib.seen.insert(id.clone(), v.last_seen(id)?);
             lib.notices
                 .extend(v.notices(id)?.into_iter().map(|n| (id.clone(), n)));
@@ -81,6 +86,7 @@ type Job = std::thread::JoinHandle<Result<Change>>;
 #[derive(Default)]
 struct Change {
     library: Option<Library>,
+    rule: Option<trellis_local::radar::Rule>,
     saved_card: Option<String>,
     inventory: Option<Inventory>,
     message: String,
@@ -113,6 +119,7 @@ pub(super) struct Work {
     inventory: Arc<Inventory>,
     job: Option<Job>,
     busy: String,
+    control: Option<Control>,
     history: history::History,
     knowledge: knowledge::Knowledge,
     clean: housekeeping::Clean,
@@ -135,6 +142,7 @@ impl Work {
             vault: v,
             job: None,
             busy: String::new(),
+            control: None,
             lib: Default::default(),
             inventory: Default::default(),
             history: Default::default(),
@@ -154,7 +162,7 @@ impl Work {
         w.start("正在打开资料库", |app, v| {
             let mut change = Change::reload(app, v, "")?;
             if app.demo {
-                change.inventory = Some(Inventory::scan(app, v, None)?);
+                change.inventory = Some(Inventory::scan(app, v, None, &Default::default())?);
             } else {
                 change.git = Some(git_status(v));
             }
@@ -168,6 +176,7 @@ impl Work {
         f: impl FnOnce(&App, &Vault) -> Result<Change> + Send + 'static,
     ) {
         if self.job.is_some() {
+            self.problem = format!("「{}」进行中，完成后可{}", self.busy, label);
             return;
         }
         let a = self.app.clone();
@@ -177,9 +186,55 @@ impl Work {
         self.job = Some(std::thread::spawn(move || f(&a, &v)));
     }
     pub(super) fn poll(&mut self, ctx: &egui::Context, m: &mut Messages) {
+        if let Some(ctl) = &self.control {
+            ctx.request_repaint_after(Duration::from_millis(60));
+            let parts = std::mem::take(&mut ctl.state.lock().unwrap().ready);
+            for mut part in parts {
+                if part.sessions.is_empty() && part.memories.is_empty() {
+                    continue;
+                }
+                let devices = &mut Arc::make_mut(&mut self.lib).devices;
+                let pos = devices
+                    .iter()
+                    .position(|(id, _)| id == &self.vault.device)
+                    .unwrap_or_else(|| {
+                        devices.push((self.vault.device.clone(), Batch::default()));
+                        devices.len() - 1
+                    });
+                let b = &mut devices[pos].1;
+                let keys = part
+                    .sessions
+                    .iter()
+                    .map(|s| (&s.agent, &s.session_id))
+                    .collect::<BTreeSet<_>>();
+                b.sessions
+                    .retain(|s| !keys.contains(&(&s.agent, &s.session_id)) || s.model_digest);
+                let old = b
+                    .sessions
+                    .iter()
+                    .filter(|s| s.model_digest)
+                    .map(|s| (&s.agent, &s.session_id))
+                    .collect::<BTreeSet<_>>();
+                part.sessions
+                    .retain(|s| !old.contains(&(&s.agent, &s.session_id)));
+                b.sessions.extend(part.sessions);
+                let keys = part
+                    .memories
+                    .iter()
+                    .map(|s| (&s.agent, &s.path, &s.session_id))
+                    .collect::<BTreeSet<_>>();
+                b.memories
+                    .retain(|s| !keys.contains(&(&s.agent, &s.path, &s.session_id)));
+                b.memories.extend(part.memories);
+            }
+        }
         if self.job.as_ref().is_none_or(|j| !j.is_finished()) {
             return;
         }
+        let cancelled = self
+            .control
+            .take()
+            .is_some_and(|ctl| ctl.cancel.load(Ordering::Relaxed));
         let result = self
             .job
             .take()
@@ -188,12 +243,17 @@ impl Work {
             .unwrap_or_else(|_| Err(anyhow::anyhow!("后台操作意外停止")));
         let change = match result {
             Ok(c) => c,
+            Err(_) if cancelled => {
+                m.info("已停止后续扫描或同步，保留已完成的结果");
+                return;
+            }
             Err(e) => {
                 self.problem = format!("{e:#}");
                 m.error(&self.problem);
                 return;
             }
         };
+        self.problem.clear();
         m.sync("");
         if let Some(lib) = change.library {
             if !self.knowledge.modified {
@@ -210,9 +270,12 @@ impl Work {
             }
             self.lib = Arc::new(lib);
         }
+        if let Some(rule) = change.rule {
+            self.settings.rule = Some(rule);
+        }
         if let Some(inv) = change.inventory {
             self.inventory = Arc::new(inv);
-            self.clean.diff = None;
+            self.clean.reset();
         }
         if let Some(p) = change.preview {
             self.preview = Some(p)
@@ -237,40 +300,55 @@ impl Work {
             m.success(change.message)
         }
     }
+    fn controlled(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&App, &Vault, &Control) -> Result<Change> + Send + 'static,
+    ) {
+        if self.job.is_some() {
+            return;
+        }
+        let ctl = Control::default();
+        ctl.step(0, label);
+        self.control = Some(ctl.clone());
+        self.start(label, move |a, v| f(a, v, &ctl));
+    }
     fn refresh(&mut self, scan: bool) {
+        if !scan {
+            self.start("读取 Vault", |a, v| Change::reload(a, v, "已刷新"));
+            return;
+        }
         let root = self.clean.root.clone();
-        self.start(
-            if scan {
-                "扫描本机记录与工具"
-            } else {
-                "读取 Vault"
-            },
-            move |app, v| {
-                let inventory = if scan {
-                    Some(Inventory::scan(app, v, root)?)
-                } else {
-                    None
-                };
-                let mut c = Change::reload(app, v, "已刷新")?;
-                c.inventory = inventory;
-                Ok(c)
-            },
-        );
+        self.controlled("扫描本机记录", move |app, v, ctl| {
+            let began = Instant::now();
+            crate::diagnostics::event("scan_started");
+            let inventory = Inventory::scan(app, v, root, ctl)?;
+            ctl.check()?;
+            ctl.step(98, "B · 合并设备记录");
+            let mut c = Change::reload(
+                app,
+                v,
+                format!(
+                    "扫描完成 · {} · {} 条告警",
+                    inventory.summary,
+                    inventory.report.warnings.len()
+                ),
+            )?;
+            c.inventory = Some(inventory);
+            crate::diagnostics::code("scan_complete_ms", Some(began.elapsed().as_millis() as i32));
+            ctl.step(100, "扫描完成");
+            Ok(c)
+        });
     }
     fn label(&self, id: &str) -> String {
-        if self.app.demo {
-            if id == self.vault.device {
-                return "家里电脑".into();
-            }
-            if id == "office" {
-                return "单位工作机".into();
-            }
+        if id == self.vault.device || self.app.demo || id.starts_with("remote-") {
+            return self.vault.device_label(id);
         }
-        if id == self.vault.device {
-            format!("{id} · 本机")
-        } else {
-            id.into()
-        }
+        self.lib
+            .labels
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| id.into())
     }
     fn jump(&mut self, ui: &mut Ui, m: &mut Messages, s: &SourceRef) {
         if self.app.demo || s.device != self.vault.device {
@@ -400,7 +478,14 @@ impl Work {
                 .show(ui, |ui| {
                     for msg in rows(&p["messages"]) {
                         ui.separator();
-                        ui.label(field(msg, "content"));
+                        if field(msg, "role") == "system" {
+                            ui.collapsing("模型系统指令", |ui| {
+                                ui.label(field(msg, "content"));
+                            });
+                        } else {
+                            ui.strong("待发送的数据");
+                            ui.label(field(msg, "content"));
+                        }
                     }
                 });
             ui.horizontal(|ui| {
@@ -440,126 +525,206 @@ impl Work {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(c.canvas))
             .show(ui, |ui| {
-                egui::Frame::new()
-                    .fill(c.surface)
-                    .inner_margin(egui::Margin::symmetric(30, 14))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let rect = ui.allocate_space(egui::vec2(31., 31.)).1;
-                            ui.painter().rect_filled(rect, 9, c.primary);
-                            icon(ui, rect.center(), Glyph::Blocks, 22., Color32::WHITE);
-                            ui.label(strong(ui, "Trellis", 21.));
-                            ui.add_space(22.);
-                            for p in [Page::History, Page::Knowledge, Page::Cleanup] {
-                                nav(ui, page, p);
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    nav(ui, page, Page::Settings);
-                                    if self.app.demo {
-                                        ui.weak("演示模式");
-                                    }
-                                    if self.job.is_some() {
-                                        ui.spinner();
-                                        ui.label(&self.busy);
-                                    }
-                                },
+                let rect = ui.max_rect();
+                let header = Rect::from_min_size(rect.min, vec2(rect.width(), 56.));
+                ui.painter().rect_filled(header, 0, c.surface);
+                rule(ui, header.left_bottom(), header.right_bottom());
+                let mut top = pane(ui, header.shrink2(vec2(20., 8.)), "nav");
+                top.horizontal_centered(|ui| {
+                    let mark = ui.allocate_space(vec2(26., 26.)).1;
+                    for i in [-5., 0., 5.] {
+                        for sign in [-1., 1.] {
+                            ui.painter().line_segment(
+                                [
+                                    mark.center() + vec2(-8. + i, -8. * sign),
+                                    mark.center() + vec2(8. + i, 8. * sign),
+                                ],
+                                Stroke::new(1.6, c.primary),
                             );
-                        });
-                    });
-                let top = ui.cursor().min.y;
-                rule(
-                    ui,
-                    egui::pos2(0., top - 10.),
-                    egui::pos2(ui.max_rect().right(), top - 10.),
-                );
-                let pad = ((ui.available_width() - 1150.) / 2.).max(26.) as i8;
-                let area = egui::ScrollArea::vertical();
-                #[cfg(windows)]
-                let area = if self.shots.as_ref().is_some_and(|(_, i, _)| *i >= 10) {
-                    area.animated(false)
-                } else {
-                    area
-                };
-                area.id_salt(("page", *page as u8))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(pad, 17))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(strong(ui, page.title(), 26.));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.add_enabled_ui(self.job.is_none(), |ui| {
-                                                if primary(
-                                                    ui,
-                                                    match page {
-                                                        Page::Settings => "扫描本机",
-                                                        Page::Cleanup => "刷新扫描",
-                                                        _ => "汇聚本机记录",
-                                                    },
-                                                    Some(Glyph::Refresh),
-                                                ) {
-                                                    self.refresh(true);
-                                                }
-                                                if *page == Page::Cleanup {
-                                                    ui.toggle_value(
-                                                        &mut self.clean.archive,
-                                                        "本机隔离箱",
-                                                    );
-                                                } else if *page == Page::Settings {
-                                                    let mut dark = ui.visuals().dark_mode;
-                                                    if ui.checkbox(&mut dark, "深色外观").changed()
-                                                    {
-                                                        match crate::local::set_dark_mode(
-                                                            &self.app.local.lock().unwrap(),
-                                                            dark,
-                                                        ) {
-                                                            Ok(()) => ctx.set_theme(if dark {
-                                                                egui::Theme::Dark
-                                                            } else {
-                                                                egui::Theme::Light
-                                                            }),
-                                                            Err(e) => m.error(e.to_string()),
-                                                        }
-                                                    }
-                                                    if let Some(u) = updates {
-                                                        if dialog::update_button(ui) {
-                                                            u.open = true;
-                                                        }
-                                                    }
-                                                } else if ui.button("刷新 Vault").clicked() {
-                                                    self.refresh(false)
-                                                }
-                                            });
-                                        },
-                                    );
-                                });
-                                if !self.problem.is_empty() {
-                                    ui.colored_label(c.danger, &self.problem);
+                        }
+                    }
+                    ui.label(strong(ui, "Trellis", 20.));
+                    ui.add_space(12.);
+                    for p in [Page::History, Page::Knowledge, Page::Cleanup] {
+                        nav(ui, page, p);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        nav(ui, page, Page::Settings);
+                        if matches!(page, Page::History | Page::Knowledge) {
+                            ui.add_enabled_ui(self.job.is_none(), |ui| {
+                                if ui
+                                    .button("扫描本机")
+                                    .on_hover_text("汇聚本机记录、工具与缓存")
+                                    .clicked()
+                                {
+                                    self.refresh(true)
                                 }
-                                ui.add_space(6.);
-                                ui.add_enabled_ui(self.job.is_none(), |ui| {
-                                    ui.set_width(ui.available_width());
-                                    match page {
-                                        Page::History => self.history(ui, m),
-                                        Page::Knowledge => self.knowledge(ui, m),
-                                        Page::Cleanup => self.cleanup(ui, m),
-                                        Page::Settings => self.settings(ui, m),
-                                    }
-                                });
-                                ui.add_space(38.);
-                                #[cfg(windows)]
-                                if self.shots.as_ref().is_some_and(|(_, i, _)| *i >= 10) {
-                                    ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                                if ui
+                                    .button("刷新 Vault")
+                                    .on_hover_text("重新读取已保存的资料")
+                                    .clicked()
+                                {
+                                    self.refresh(false)
                                 }
                             });
+                        }
+                        if self.app.demo && rect.width() > 980. {
+                            ui.weak("演示模式");
+                        }
                     });
+                });
+                let mut y = header.bottom() + 14.;
+                if let Some(ctl) = &self.control {
+                    let s = ctl.state.lock().unwrap();
+                    let bar = Rect::from_min_size(pos2(18., y), vec2(rect.width() - 36., 46.));
+                    ui.painter()
+                        .rect(bar, 7, c.tint, Stroke::new(1., c.focus), StrokeKind::Inside);
+                    let mut inner = pane(ui, bar.shrink2(vec2(12., 4.)), "progress");
+                    inner.horizontal_centered(|ui| {
+                        let stopped = ctl.cancel.load(Ordering::Relaxed);
+                        let text = if stopped {
+                            "正在安全停止…"
+                        } else {
+                            &s.label
+                        };
+                        column(
+                            ui,
+                            text,
+                            (bar.width() * 0.52).min(465.),
+                            regular(14.),
+                            c.ink,
+                        );
+                        let width = ui.available_width() - 133.;
+                        ui.add(
+                            egui::ProgressBar::new(s.percent as f32 / 100.)
+                                .desired_width(width)
+                                .desired_height(7.)
+                                .fill(c.primary),
+                        );
+                        ui.label(format!("{}%", s.percent));
+                        if ui
+                            .add_enabled(!stopped && s.percent < 100, egui::Button::new("取消"))
+                            .on_hover_text("停止后续读取，等待当前写入或 Git 操作完成")
+                            .clicked()
+                        {
+                            ctl.cancel.store(true, Ordering::Relaxed);
+                        }
+                    });
+                    y = bar.bottom() + 12.;
+                }
+                let bottom = rect.bottom() - 26.;
+                rule(ui, pos2(0., bottom), pos2(rect.right(), bottom));
+                let pt = pos2(22., bottom + 13.);
+                let sync = if self.app.demo {
+                    "演示库 · 本机保存".to_owned()
+                } else if !self.settings.sync.is_empty() {
+                    self.settings.sync.lines().next().unwrap_or("").to_owned()
+                } else if field(&self.settings.git, "url").is_empty() {
+                    "仅本机".into()
+                } else if let Some(last) = self.settings.git["last"].as_str() {
+                    format!("上次同步 {}", stamp(last))
+                } else {
+                    "已连接 · 尚未同步".into()
+                };
+                ui.painter().circle_filled(pt, 3.5, c.success);
+                let status = format!(
+                    "Vault {sync}    ·    已汇聚 {} 台设备    ·    MCP  127.0.0.1:{}",
+                    self.lib.devices.len(),
+                    self.app.port
+                );
+                line(
+                    ui,
+                    pt + vec2(11., 0.),
+                    rect.width() - 240.,
+                    &status,
+                    regular(12.),
+                    c.muted,
+                );
+                if self.job.is_some() && self.control.is_none() {
+                    right(
+                        ui,
+                        pos2(rect.right() - 20., pt.y),
+                        &self.busy,
+                        regular(12.),
+                        c.accent,
+                    );
+                } else {
+                    right(
+                        ui,
+                        pos2(rect.right() - 20., pt.y),
+                        concat!("v", env!("CARGO_PKG_VERSION"), "   ·   Rust egui"),
+                        regular(12.),
+                        c.muted,
+                    );
+                }
+                if !self.problem.is_empty() {
+                    line(
+                        ui,
+                        pos2(20., y + 9.),
+                        rect.width() - 45.,
+                        &self.problem,
+                        regular(13.),
+                        c.danger,
+                    );
+                    y += 26.;
+                }
+                let content =
+                    Rect::from_min_max(pos2(18., y), pos2(rect.right() - 18., bottom - 10.));
+                let mut body = pane(ui, content, ("page", *page as usize));
+                let ui = &mut body;
+                match page {
+                    Page::History => self.history(ui, m),
+                    Page::Knowledge => self.knowledge(ui, m),
+                    Page::Cleanup => self.cleanup(ui, m),
+                    Page::Settings => {
+                        let scroll = egui::ScrollArea::vertical();
+                        #[cfg(windows)]
+                        let scroll = if self.shots.as_ref().is_some_and(|(_, i, _)| *i == 11) {
+                            scroll.animated(false)
+                        } else {
+                            scroll
+                        };
+                        scroll.auto_shrink([false, false]).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(strong(ui, "设置", 23.));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_enabled_ui(self.job.is_none(), |ui| {
+                                            if primary(ui, "扫描本机", Some(Glyph::Refresh)) {
+                                                self.refresh(true)
+                                            }
+                                        });
+                                        let mut dark = ui.visuals().dark_mode;
+                                        if ui.checkbox(&mut dark, "深色外观").changed() {
+                                            match crate::local::set_dark_mode(
+                                                &self.app.local.lock().unwrap(),
+                                                dark,
+                                            ) {
+                                                Ok(()) => ctx.set_theme(if dark {
+                                                    egui::Theme::Dark
+                                                } else {
+                                                    egui::Theme::Light
+                                                }),
+                                                Err(e) => m.error(e.to_string()),
+                                            }
+                                        }
+                                        if let Some(u) = updates {
+                                            if dialog::update_button(ui) {
+                                                u.open = true;
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                            self.settings(ui, m);
+                            #[cfg(windows)]
+                            if self.shots.as_ref().is_some_and(|(_, i, _)| *i == 11) {
+                                ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                            }
+                        });
+                    }
+                }
             });
         self.preview(&ctx);
     }
@@ -579,12 +744,12 @@ impl Work {
             Page::Cleanup,
             Page::Settings,
         ];
-        if *i >= 12 {
+        if *i >= 13 {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
         *page = match *i {
-            8 | 9 => Page::Knowledge,
+            8 | 9 | 12 => Page::Knowledge,
             10 => Page::Cleanup,
             11 => Page::Settings,
             _ => pages[*i % 4],
@@ -592,8 +757,12 @@ impl Work {
         if *i == 8 {
             self.knowledge.tab = 1;
         }
+        if *i == 12 {
+            self.knowledge.tab = 3;
+        }
         if *i == 9 {
             self.knowledge.tab = 2;
+            self.knowledge.current = format!("{}/0", self.vault.device);
         }
         ctx.set_theme(if *i < 4 {
             egui::Theme::Light
@@ -611,7 +780,7 @@ impl Work {
             } else {
                 format!(
                     "detail-{}.png",
-                    ["me", "memory", "cleanup", "settings"][*i - 8]
+                    ["me", "memory", "cleanup", "settings", "project"][*i - 8]
                 )
             });
             ctx.request_screenshot(move |img| {
@@ -632,6 +801,58 @@ impl Work {
             *frames = 0;
         }
     }
+}
+fn pane(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Ui {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id)
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child
+}
+fn split(ui: &mut Ui, ratio: f32) -> (Ui, Ui) {
+    let c = colors(ui);
+    let r = ui.available_rect_before_wrap().shrink(1.);
+    let x = (r.left() + ratio * r.width()).round();
+    ui.painter().rect(
+        r,
+        9,
+        c.surface,
+        Stroke::new(1., c.border),
+        StrokeKind::Inside,
+    );
+    rule(ui, pos2(x, r.top()), pos2(x, r.bottom()));
+    (
+        pane(
+            ui,
+            Rect::from_min_max(r.min + vec2(1., 1.), pos2(x - 1., r.bottom() - 1.)),
+            "catalog",
+        ),
+        pane(
+            ui,
+            Rect::from_min_max(pos2(x + 1., r.top()), r.max - vec2(1., 1.)).shrink2(vec2(18., 14.)),
+            "reader",
+        ),
+    )
+}
+fn item(ui: &mut Ui, height: f32, selected: bool) -> (Rect, egui::Response) {
+    let c = colors(ui);
+    let (r, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click());
+    if selected || response.hovered() {
+        ui.painter()
+            .rect_filled(r, 5, if selected { c.tint } else { c.hover });
+    }
+    if selected {
+        ui.painter().rect_filled(
+            Rect::from_min_size(r.min, vec2(3., r.height())),
+            2,
+            c.primary,
+        );
+    }
+    (r, response.on_hover_cursor(egui::CursorIcon::PointingHand))
 }
 fn nav(ui: &mut Ui, page: &mut Page, p: Page) {
     let c = colors(ui);
@@ -675,8 +896,10 @@ fn stamp(s: &str) -> String {
 }
 fn column(ui: &mut Ui, s: &str, width: f32, font: egui::FontId, color: Color32) {
     let (rect, hover) = ui.allocate_exact_size(egui::vec2(width, 26.), egui::Sense::hover());
-    line(ui, rect.left_center(), width, s, font, color);
-    hover.on_hover_text(s);
+    line(ui, rect.left_center(), width, s, font.clone(), color);
+    if ui.painter().layout_no_wrap(s.into(), font, color).size().x > width {
+        hover.on_hover_text(s);
+    }
 }
 fn choose(
     ui: &mut Ui,
@@ -726,13 +949,14 @@ fn editor(ui: &mut Ui, text: &mut String, lines: usize) -> bool {
 }
 fn markdown(ui: &mut Ui, text: &str) {
     ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 5.;
+        ui.spacing_mut().item_spacing.y = 8.;
         for l in text.lines() {
             if l.starts_with('#') {
+                ui.add_space(6.);
                 ui.label(strong(
                     ui,
                     l.trim_start_matches('#').trim(),
-                    if l.starts_with("# ") { 19. } else { 16. },
+                    if l.starts_with("# ") { 20. } else { 18. },
                 ));
             } else if let Some(s) = l.strip_prefix("- ") {
                 ui.label(format!("•  {s}"));

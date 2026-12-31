@@ -260,6 +260,41 @@ impl Vault {
     pub fn notices(&self, device: &str) -> Result<Vec<Notice>> {
         lines(&self.slot(device)?.join("cleanup-ledger.jsonl"))
     }
+    pub fn device_label(&self, device: &str) -> String {
+        let demo = self.data.ends_with("demo-v2");
+        if device == self.device {
+            return if demo { "家里电脑" } else { "本机" }.into();
+        }
+        if demo && device == "office" {
+            return "单位工作机".into();
+        }
+        if let Some(agent) = device.strip_prefix("remote-") {
+            return format!(
+                "远程 · {}",
+                crate::clients::builtin(agent).map_or(agent, |a| a.name.as_str())
+            );
+        }
+        if let Some((os, suffix)) = device.rsplit_once('-') {
+            if suffix.len() == 12 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let n = self
+                    .devices()
+                    .unwrap_or_default()
+                    .iter()
+                    .position(|id| id == device)
+                    .unwrap_or(0)
+                    + 1;
+                return format!(
+                    "{} 设备 {n}",
+                    match os {
+                        "windows" => "Windows",
+                        "macos" => "Mac",
+                        _ => os,
+                    }
+                );
+            }
+        }
+        device.into()
+    }
     pub fn last_seen(&self, device: &str) -> Result<String> {
         let file = self.slot(device)?.join("device.json");
         if !file.try_exists()? {
@@ -305,13 +340,25 @@ impl Vault {
         Ok(batch)
     }
     pub fn record(&self, batch: Batch) -> Result<()> {
-        self.record_as(None, batch)
+        self.record_with(batch, |_, _| Ok(()))
+    }
+    pub fn record_with(
+        &self,
+        batch: Batch,
+        progress: impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        self.record_as(None, batch, progress)
     }
     pub fn remote(&self, agent: &str, batch: Batch) -> Result<()> {
         ensure!(crate::supports_mcp(agent), "未注册客户端");
-        self.record_as(Some(agent), batch)
+        self.record_as(Some(agent), batch, |_, _| Ok(()))
     }
-    fn record_as(&self, agent: Option<&str>, mut batch: Batch) -> Result<()> {
+    fn record_as(
+        &self,
+        agent: Option<&str>,
+        mut batch: Batch,
+        mut progress: impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
         let _guard = self.guard()?;
         let device = agent.map_or_else(|| self.device.clone(), |a| format!("remote-{a}"));
         let root = self.slot(&device)?;
@@ -409,15 +456,43 @@ impl Vault {
                 m,
             );
         }
+        // Stage immutable Markdown objects before changing any visible index.
+        // Flushing small files individually can otherwise dominate the first scan.
         let mut entries = vec![];
+        let mut pending = BTreeMap::new();
         for mut m in memories.into_values() {
             let digest = hash(&m.text);
             let file = path(&root, &PathBuf::from(format!("memories/{digest}.md")))?;
             if !file.try_exists()? {
-                atomic(&file, m.text.as_bytes())?;
+                pending.insert(file, m.text);
             }
             m.text = digest;
             entries.push(m);
+        }
+        let pending = pending.into_iter().collect::<Vec<_>>();
+        let mut staged = Vec::with_capacity(pending.len());
+        for chunk in pending.chunks(8) {
+            progress(staged.len(), pending.len())?;
+            std::thread::scope(|scope| -> Result<()> {
+                let jobs = chunk
+                    .iter()
+                    .map(|(file, body)| scope.spawn(move || stage(file, body.as_bytes())))
+                    .collect::<Vec<_>>();
+                for job in jobs {
+                    staged.push(
+                        job.join()
+                            .map_err(|_| anyhow::anyhow!("写入记忆文件失败"))??
+                            .into_temp_path(),
+                    );
+                }
+                Ok(())
+            })?;
+        }
+        progress(staged.len(), pending.len())?;
+        // No cancellation between publishing the objects and their indexes.
+        for (tmp, (file, _)) in staged.into_iter().zip(pending) {
+            check(&file)?;
+            tmp.persist_noclobber(file)?;
         }
         if !batch.capabilities.is_empty() || agent.is_none() {
             prev.capabilities = batch.capabilities;
@@ -829,6 +904,12 @@ impl Vault {
         Ok(list)
     }
     pub fn rebuild(&self) -> Result<usize> {
+        self.rebuild_with(|_, _| Ok(()))
+    }
+    pub fn rebuild_with(
+        &self,
+        mut progress: impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<usize> {
         let _g = self.guard()?;
         let dbfile = self.data.join("index.db");
         check(&dbfile)?;
@@ -836,7 +917,8 @@ impl Vault {
         let tx = db.transaction()?;
         tx.execute_batch("DROP TABLE IF EXISTS documents; CREATE TABLE documents(path TEXT PRIMARY KEY,kind TEXT,body TEXT NOT NULL); CREATE INDEX idx_kind ON documents(kind);")?;
         let files = self.files()?;
-        for rel in &files {
+        for (index, rel) in files.iter().enumerate() {
+            progress(index, files.len())?;
             let file = path(&self.root, Path::new(rel))?;
             let body = String::from_utf8(storage::read_limited(&file, 64 * 1024 * 1024)?)?;
             tx.execute(

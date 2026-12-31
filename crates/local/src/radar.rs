@@ -68,6 +68,7 @@ pub struct Cache {
     pub bytes: u64,
     pub age_days: u64,
 }
+#[derive(Clone)]
 pub struct Radar {
     pub home: PathBuf,
     pub search: Vec<PathBuf>,
@@ -211,15 +212,34 @@ impl Radar {
     }
     pub fn register(&self, v: &Vault, root: &Path) -> Result<Rule> {
         let rule = self.preview_directory(root)?;
+        self.register_preview(v, root, &rule)?;
+        Ok(rule)
+    }
+    pub fn register_preview(&self, v: &Vault, root: &Path, rule: &Rule) -> Result<()> {
+        ensure!(
+            root != self.home
+                && root.parent().is_some()
+                && storage::directory(root)?
+                && rule.id == format!("local-{}", &hash(root.to_string_lossy().as_bytes())[..12])
+                && rule.data_roots == [root.to_string_lossy().to_string()],
+            "目录与预览不一致"
+        );
         let _g = v.guard()?;
         let file = v.root.join("agents-registry.local.json");
         let mut local: Vec<Rule> = load(&file)?;
         local.retain(|r| r.id != rule.id);
         local.push(rule.clone());
-        save(&file, &local)?;
-        Ok(rule)
+        save(&file, &local)
     }
     pub fn scan(&self, rules: &[Rule], events: &[Value]) -> Report {
+        let mut report = self.discover(rules);
+        assess(&mut report, events);
+        report
+            .caches
+            .sort_by_key(|c| std::cmp::Reverse((c.bytes, c.age_days)));
+        report
+    }
+    pub fn discover(&self, rules: &[Rule]) -> Report {
         let mut report = Report::default();
         for rule in rules {
             let deep = crate::clients::builtin(&rule.id).is_some();
@@ -235,7 +255,10 @@ impl Radar {
                 .filter(|p| {
                     p.parent().is_some()
                         && p != &self.home
-                        && storage::directory(p).unwrap_or(false)
+                        && storage::directory(p).unwrap_or_else(|e| {
+                            report.warnings.push(format!("{} · {e}", rule.id));
+                            false
+                        })
                 })
                 .collect();
             if roots.is_empty() && binaries.is_empty() {
@@ -255,10 +278,6 @@ impl Radar {
                 binaries,
             });
         }
-        assess(&mut report, events);
-        report
-            .caches
-            .sort_by_key(|c| std::cmp::Reverse((c.bytes, c.age_days)));
         report
     }
     fn read_root(&self, r: &Rule, root: &Path, deep: bool, out: &mut Report) -> Result<()> {
@@ -269,9 +288,18 @@ impl Radar {
             .map(|s| glob::Pattern::new(s))
             .collect::<Result<Vec<_>, _>>()?;
         if !patterns.is_empty() {
-            walk(root, &mut 4000, 0, &mut |p, d| {
+            let mut remaining = 4000;
+            let mut bytes = 16 * 1024 * 1024usize;
+            walk(root, &mut remaining, 0, &mut |p, d| {
                 let rel = p.strip_prefix(root).unwrap();
                 if d {
+                    // Avoid walking unrelated application trees for anchored globs.
+                    if !r.memory_globs.iter().any(|glob| {
+                        let head = glob.split('/').next().unwrap_or("");
+                        head.contains(['*', '?', '[']) || rel.starts_with(head)
+                    }) {
+                        return false;
+                    }
                     return !matches!(
                         p.file_name().unwrap().to_str(),
                         Some(
@@ -285,10 +313,12 @@ impl Radar {
                         )
                     );
                 }
-                if p.extension().is_some_and(|x| x == "md")
+                if bytes > 0
+                    && p.extension().is_some_and(|x| x == "md")
                     && patterns.iter().any(|pattern| pattern.matches_path(rel))
                 {
                     if let Ok(raw) = storage::read_text(p, 512 * 1024) {
+                        bytes = bytes.saturating_sub(raw.len());
                         out.batch.memories.push(Memory {
                             agent: agent.clone(),
                             path: p.display().to_string(),
@@ -300,6 +330,11 @@ impl Radar {
                 }
                 false
             });
+            if remaining == 0 || bytes == 0 {
+                out.warnings.push(format!(
+                    "{agent} · 原生记忆目录超限或不可读，已保留部分结果"
+                ));
+            }
         }
         for sub in &r.skills_dirs {
             let base = path(root, Path::new(sub))?;
@@ -433,7 +468,8 @@ impl Radar {
             }
             let mut bytes = 0;
             let mut age = u64::MAX;
-            walk(&p, &mut 100000, 0, &mut |p, d| {
+            let mut left = 20000;
+            walk(&p, &mut left, 0, &mut |p, d| {
                 if !d {
                     if let Ok(m) = p.metadata() {
                         bytes += m.len();
@@ -442,6 +478,11 @@ impl Radar {
                 }
                 true
             });
+            if left == 0 {
+                out.warnings
+                    .push(format!("缓存目录过大或不可读，已跳过 {}", p.display()));
+                continue;
+            }
             out.caches.push(Cache {
                 agent: agent.clone(),
                 path: p.clone(),
@@ -475,12 +516,21 @@ pub(crate) fn walk(
     visit: &mut impl FnMut(&Path, bool) -> bool,
 ) {
     if *budget == 0 || depth > 10 || !storage::directory(root).unwrap_or(false) {
+        *budget = 0;
         return;
     }
     let Ok(items) = fs::read_dir(root) else {
+        *budget = 0;
         return;
     };
-    for item in items.flatten() {
+    for item in items {
+        let Ok(item) = item else {
+            *budget = 0;
+            break;
+        };
+        if crate::budget::expired() {
+            *budget = 0;
+        }
         if *budget == 0 {
             break;
         }
@@ -697,6 +747,20 @@ fn read_sessions(agent: &str, p: &Path, out: &mut Report) {
     }
 }
 pub fn assess(out: &mut Report, events: &[Value]) {
+    let mut usage = BTreeMap::new();
+    for e in events {
+        let (Some(agent), Some(kind), Some(name)) =
+            (e["agent"].as_str(), e["kind"].as_str(), e["name"].as_str())
+        else {
+            continue;
+        };
+        let (loaded, last) = usage.entry((agent, kind, name)).or_insert((false, None));
+        match e["action"].as_str() {
+            Some("load" | "read" | "available") => *loaded = true,
+            Some("invoke" | "ok" | "connected") => *last = (*last).max(e["at"].as_str()),
+            _ => (),
+        }
+    }
     let mut copies = BTreeMap::<_, BTreeSet<_>>::new();
     for item in &out.batch.capabilities {
         copies
@@ -708,16 +772,10 @@ pub fn assess(out: &mut Report, events: &[Value]) {
         if copies[&(item.kind.clone(), item.fingerprint.clone())].len() > 1 {
             item.issues.push("duplicate".into())
         }
-        let history = events.iter().filter(|e| {
-            e["agent"] == item.agent && e["kind"] == item.kind && e["name"] == item.name
-        });
-        let loaded = history
-            .clone()
-            .any(|e| matches!(e["action"].as_str(), Some("load" | "read" | "available")));
-        let last = history
-            .filter(|e| matches!(e["action"].as_str(), Some("invoke" | "ok" | "connected")))
-            .filter_map(|e| e["at"].as_str())
-            .max();
+        let (loaded, last) = usage
+            .get(&(item.agent.as_str(), item.kind.as_str(), item.name.as_str()))
+            .copied()
+            .unwrap_or_default();
         item.last_used = last.unwrap_or("").into();
         let old = last
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())

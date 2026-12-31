@@ -13,8 +13,16 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FILES_PER_SOURCE: usize = 1200;
 
 pub(crate) fn collect(docs: &mut Vec<Value>, errors: &mut Vec<Value>) {
-    docs.extend(global_rules());
+    for id in ["myagents", "codex", "dsh", "workbuddy"] {
+        collect_for(id, docs, errors);
+    }
+}
+pub(crate) fn collect_for(which: &str, docs: &mut Vec<Value>, errors: &mut Vec<Value>) {
+    docs.extend(global_rules(which));
     for (id, reader) in [("myagents", myagents as Reader), ("codex", codex)] {
+        if id != which {
+            continue;
+        }
         let mut missed = 0;
         match reader(docs, &mut missed) {
             Err(e) => errors.push(json!({"id":id,"error":e.to_string()})),
@@ -25,7 +33,7 @@ pub(crate) fn collect(docs: &mut Vec<Value>, errors: &mut Vec<Value>) {
         }
     }
 }
-fn global_rules() -> Vec<Value> {
+fn global_rules(which: &str) -> Vec<Value> {
     let mut out = vec![];
     use trellis_local::client_paths;
     for (agent, root, names) in [
@@ -41,6 +49,9 @@ fn global_rules() -> Vec<Value> {
             ["AGENTS.md", "WORKBUDDY.md"],
         ),
     ] {
+        if agent != which {
+            continue;
+        }
         let Ok(root) = root else { continue };
         if !crate::cli::directory(&root) {
             continue;
