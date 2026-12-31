@@ -49,6 +49,7 @@ impl Messages {
         ui.ctx().copy_text(content);
         self.success("已复制");
     }
+    #[cfg(test)]
     pub(super) fn issue(&self) -> &str {
         &self.sync_issue
     }

@@ -68,7 +68,7 @@ impl App {
         file_cache::reset();
         *self.cache.lock().unwrap() = Default::default();
     }
-    fn inventory(&self) -> Result<String> {
+    fn inventory(&self) -> Result<(String, trellis_local::radar::Report, Vec<PathBuf>)> {
         anyhow::ensure!(!self.demo, "演示模式不读取本机数据");
         self.reset_scan();
         let mut native = sources::scan(&self.dir, false, &self.cache);
@@ -84,21 +84,27 @@ impl App {
         };
         let artifacts = artifacts::inventory(&self.dir, &native);
         let comparison = artifacts::similar_documents(&artifacts);
-        let (extra, warnings) = capture::record(&self.dir, &native, &artifacts, &inventory)?;
+        let (extra, report) = capture::record(&self.dir, &native, &artifacts, &inventory)?;
         let count = |v: &Value| records::rows(v).len();
         let failures = records::rows(&inventory["sources"])
             .iter()
             .filter(|source| source["error"].as_str().is_some_and(|m| !m.is_empty()))
             .count();
-        Ok(format!(
+        let roots = records::rows(&native["sessions"])
+            .iter()
+            .filter_map(|s| s["workspace"].as_str())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.parent().is_some() && p.is_dir())
+            .collect::<std::collections::BTreeSet<_>>();
+        Ok((format!(
             "{} 个会话   ·   {} 条记忆   ·   {} 个产物引用   ·   {} 组重复文档   ·   {} 项 Skill / MCP   ·   {} 处读取异常",
             count(&native["sessions"])+extra,
             count(&native["memories"]),
             count(&artifacts["items"]),
             count(&comparison["sets"]),
             count(&inventory["items"]),
-            count(&native["errors"]) + failures+warnings
-        ))
+            count(&native["errors"]) + failures+report.warnings.len()
+        ),report,roots.into_iter().collect()))
     }
     fn command(&self, op: &str, p: Value) -> Result<Value> {
         match op {
@@ -145,7 +151,7 @@ fn hub_executable() -> Result<PathBuf> {
     Ok(std::env::current_exe()?.with_file_name(format!("hubd{}", std::env::consts::EXE_SUFFIX)))
 }
 
-fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
+fn start_hub(app: &App, port: u16, root: &Path) -> Result<Option<std::process::Child>> {
     let check = || app.hub_request("health", None);
     if std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
@@ -157,7 +163,7 @@ fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
         for _ in 0..3 {
             if check().is_ok() {
                 diagnostics::event("existing_hub");
-                return Ok(());
+                return Ok(None);
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -165,7 +171,7 @@ fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
             format!("端口 {port} 上的 Hub 无法通过验证，请确认工作台和 Hub 已一起升级")
         })?;
         diagnostics::event("existing_hub");
-        return Ok(());
+        return Ok(None);
     }
     diagnostics::event("launching_hub");
     let exe = hub_executable()?;
@@ -189,7 +195,9 @@ fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(150));
         if check().is_ok() {
-            if !app.demo {
+            if app.demo {
+                return Ok(Some(child));
+            } else {
                 diagnostics::event("hub_ready");
                 // Observe only the child we launched. Do not kill a shared Hub
                 // on tray exit or override an operator's intentional shutdown.
@@ -200,7 +208,7 @@ fn start_hub(app: &App, port: u16, root: &Path) -> Result<()> {
                         Err(_) => diagnostics::event("hub_wait_failed"),
                     });
             }
-            return Ok(());
+            return Ok(None);
         }
         if let Some(status) = child.try_wait()? {
             diagnostics::code("hub_start_failed", status.code());
@@ -254,9 +262,14 @@ async fn run() -> Result<()> {
         capabilities: Mutex::default(),
     });
     diagnostics::event("connecting_hub");
-    start_hub(&app, port, &root)?;
+    let demo_hub = start_hub(&app, port, &root)?;
     diagnostics::event("opening_window");
-    window::open(app, demo, instance)
+    let result = window::open(app, demo, instance);
+    if let Some(mut child) = demo_hub {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
 }
 fn main() {
     let result = run();
@@ -312,7 +325,10 @@ async fn native_demo_smoke() -> Result<()> {
                     "内置客户端清单不完整"
                 );
                 anyhow::ensure!(app.inventory().is_err(), "演示模式必须隔离");
-                return Ok(());
+                return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    window::verify_demo(Arc::new(app))
+                }))
+                .map_err(|_| anyhow::anyhow!("原生界面渲染测试异常"))?;
             }
             std::thread::sleep(Duration::from_millis(100));
         }

@@ -351,10 +351,21 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
 // display text, which must pass the same privacy filter as handoffs.
 pub(crate) type ReviewLine = (bool, String, Option<String>);
 #[derive(Default)]
-struct RecentAnswers(std::collections::VecDeque<String>, String, String);
+struct RecentAnswers(
+    std::collections::VecDeque<String>,
+    String,
+    String,
+    Option<Vec<trellis_local::review::Turn>>,
+);
 
 impl PublicText for RecentAnswers {
     fn add(&mut self, who: Speaker, text: &str) {
+        if let Some(turns) = &mut self.3 {
+            turns.push(trellis_local::review::Turn {
+                role: if who == User { "user" } else { "assistant" }.into(),
+                text: text.to_string(),
+            });
+        }
         if who == User {
             self.1 = text.chars().take(800).collect();
             self.2.clear();
@@ -387,6 +398,35 @@ impl RecentAnswers {
 pub(crate) fn artifact_paths(
     sessions: &[&Value],
     mut visit: impl FnMut(&Value, Vec<String>, String),
+) -> bool {
+    sample_sessions(sessions, false, |s, out| {
+        let summary = trellis_local::radar::digest(&out.1, &out.2);
+        visit(s, out.paths(), summary)
+    })
+}
+
+// Only a user-selected local session is expanded. Keep its public turns in
+// memory until ranking and scrubbing, never in the portable snapshot.
+pub(crate) fn review_turns(agent: &str, id: &str) -> Vec<trellis_local::review::Turn> {
+    if agent == "claude-code" {
+        return crate::claude::review_lines(id)
+            .into_iter()
+            .map(|(user, text, _)| trellis_local::review::Turn {
+                role: if user { "user" } else { "assistant" }.into(),
+                text,
+            })
+            .collect();
+    }
+    let row = serde_json::json!({"agent":agent,"id":id});
+    let mut turns = vec![];
+    sample_sessions(&[&row], true, |_, out| turns = out.3.unwrap_or_default());
+    turns
+}
+
+fn sample_sessions(
+    sessions: &[&Value],
+    review: bool,
+    mut visit: impl FnMut(&Value, RecentAnswers),
 ) -> bool {
     const LIMIT: usize = 512;
     const SAMPLE: u64 = 256 * 1024;
@@ -443,6 +483,9 @@ pub(crate) fn artifact_paths(
             continue;
         }
         let mut out = RecentAnswers::default();
+        if review {
+            out.3 = Some(vec![]);
+        }
         let limit = if session["agent"] == "dsh" {
             PROJECTION
         } else {
@@ -494,8 +537,7 @@ pub(crate) fn artifact_paths(
             _ => continue,
         }
         if !out.0.is_empty() || !out.1.is_empty() || !out.2.is_empty() {
-            let summary = trellis_local::radar::digest(&out.1, &out.2);
-            visit(session, out.paths(), summary);
+            visit(session, out);
         }
     }
     truncated

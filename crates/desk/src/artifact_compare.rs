@@ -18,7 +18,7 @@ const MAX_READ: u64 = 256 * 1024 * 1024;
 const CHANGED: &str = "文档、引用或保留条件已变化，请重新核对";
 
 #[path = "artifact_diff.rs"]
-mod diff;
+pub(crate) mod diff;
 
 fn check_handle(file: &File, row: &Value) -> Result<SystemTime> {
     let path = field(row, "path");

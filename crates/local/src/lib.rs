@@ -49,6 +49,7 @@ pub fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 pub mod cleanup;
+pub mod demo;
 mod files;
 pub mod git_sync;
 pub mod radar;

@@ -1,11 +1,11 @@
 Trellis @VERSION@ · Windows x64
 
 完整解压后打开 Trellis.exe。无需安装浏览器组件、Node.js 或 .NET。
-首次运行会读取本机支持的 Agent 记录。只想体验示例时，请用 Trellis.exe --demo。
+点击「汇聚本机记录」读取已支持的 Agent 记录。只想体验示例时，请用 Trellis.exe --demo。
 窗口关闭后保留在托盘，从托盘菜单可退出。Hub 继续提供本机 Agent 接入。
 
 个人数据默认在程序旁的 data 文件夹。请勿将它或接入配置发给他人。
-默认自动检查和下载新版，安装前会询问。可在「设置与记录 → Trellis 更新」关闭。
+默认自动检查和下载新版，安装前会询问。可在「设置 → 检查更新」关闭。
 升级前保存工作，备份 data，再运行安装器并选择原程序所在目录。
 便携版请保留同目录的 hubd.exe 和 .trellis-native.sha256。
 

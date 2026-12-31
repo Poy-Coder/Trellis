@@ -24,7 +24,7 @@ fn primary(ext: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-pub(super) fn limit(ext: &str) -> Option<u64> {
+pub(crate) fn limit(ext: &str) -> Option<u64> {
     match ext {
         "txt" | "md" | "markdown" | "mdown" | "html" | "htm" | "csv" | "tsv" => Some(4 * MIB),
         _ => primary(ext).map(|_| 16 * MIB),
@@ -145,7 +145,7 @@ fn parts(main: &str, bytes: &[u8]) -> Result<BTreeMap<String, [u8; 32]>> {
     Ok(result)
 }
 
-pub(super) fn summary(ext: &str, a: &[u8], b: &[u8]) -> Result<Value> {
+pub(crate) fn summary(ext: &str, a: &[u8], b: &[u8]) -> Result<Value> {
     let max = limit(ext).context("不支持此格式")?;
     ensure!(a.len() as u64 <= max && b.len() as u64 <= max, "文件过大");
     if a == b {

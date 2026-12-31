@@ -67,7 +67,13 @@ pub enum Destination {
     Recycle,
 }
 fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"])
@@ -335,6 +341,12 @@ pub fn scan_project(
     for group in versions.values().filter(|v| v.len() > 1) {
         for &i in group {
             out[i].issues.push("version".into());
+            for &j in group.iter().filter(|&&j| j != i).take(32) {
+                let path = out[j].target.clone();
+                if !out[i].related.contains(&path) {
+                    out[i].related.push(path);
+                }
+            }
         }
     }
     out.retain(|c| !c.issues.is_empty() || c.kind == "dependency");
@@ -1042,8 +1054,34 @@ impl Engine<'_> {
         reason: &str,
         replacement: Option<String>,
     ) -> Result<Checklist> {
-        validate(&c.root, &c.target)?;
         let batch = self.v.snapshot(&self.v.device)?;
+        self.plan_from(&batch, c, reason, replacement)
+    }
+
+    /// Use one device snapshot to display the list. apply_confirmed and
+    /// send_back still re-read current ownership before every action.
+    pub fn inspect(
+        &self,
+        candidates: Vec<Candidate>,
+    ) -> Result<Vec<Result<(Candidate, Checklist)>>> {
+        let batch = self.v.snapshot(&self.v.device)?;
+        Ok(candidates
+            .into_iter()
+            .map(|c| {
+                let plan = self.plan_from(&batch, &c, "", None)?;
+                Ok((c, plan))
+            })
+            .collect())
+    }
+
+    fn plan_from(
+        &self,
+        batch: &crate::vault::Batch,
+        c: &Candidate,
+        reason: &str,
+        replacement: Option<String>,
+    ) -> Result<Checklist> {
+        validate(&c.root, &c.target)?;
         let mut owners = BTreeMap::<String, BTreeSet<String>>::new();
         let mut protected = c.protected;
         if c.kind == "file" {

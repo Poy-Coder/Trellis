@@ -3003,6 +3003,7 @@ dependencies = [
  "chrono",
  "eframe",
  "http-body-util",
+ "hub-core",
  "hyper",
  "hyper-util",
  "image",

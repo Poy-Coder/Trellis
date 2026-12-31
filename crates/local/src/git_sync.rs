@@ -135,9 +135,19 @@ fn valid_remote(s: &str) -> Result<()> {
     }
     Ok(())
 }
+fn cli(bin: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
 pub fn availability() -> Value {
     let run = |bin: &str, args: &[&str]| {
-        Command::new(bin)
+        cli(bin)
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -154,7 +164,7 @@ pub fn create_private(owner_repo: &str) -> Result<()> {
     );
     ensure!(availability()["gh_logged_in"] == true, "请先登录 gh");
     ensure!(
-        Command::new("gh")
+        cli("gh")
             .args(["repo", "create", owner_repo, "--private"])
             .stdin(Stdio::null())
             .output()?
@@ -209,6 +219,21 @@ impl<'a> Sync<'a> {
             atomic(&path, format!("{old}\n{IGNORE}"))?;
         }
         Ok(())
+    }
+    pub fn remote(&self) -> Result<String> {
+        if !self.root().join(".git").try_exists()? {
+            return Ok(String::new());
+        }
+        self.repo()?;
+        if !git(self.root(), &["remote"])?
+            .lines()
+            .any(|n| n == "origin")
+        {
+            return Ok(String::new());
+        }
+        let url = git(self.root(), &["remote", "get-url", "origin"])?;
+        valid_remote(&url)?;
+        Ok(url)
     }
     pub fn init(&self) -> Result<()> {
         let _g = self.vault.guard()?;
@@ -397,6 +422,7 @@ impl<'a> Sync<'a> {
             }
             bail!("推送被拒绝，已保留本地提交，请核对远端权限和分支状态");
         }
+        atomic(&self.vault.data.join("last-sync.txt"), now())?;
         Ok(Outcome::Published)
     }
 }

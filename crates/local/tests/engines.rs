@@ -727,6 +727,7 @@ fn period_counts_cross_device_report_and_correction_priority() -> Result<()> {
         });
     }
     let input = Input::Experience {
+        additional: vec![],
         turns,
         source: ref1(),
         project: "net".into(),
@@ -1119,5 +1120,79 @@ fn model_input_is_compact_and_includes_early_questions_and_late_outcomes() -> Re
             && content.contains("2026-12-10")
     );
     assert!(content.chars().count() < 9000);
+    Ok(())
+}
+
+#[test]
+fn desktop_demo_scopes_notes_and_reversible_actions() -> Result<()> {
+    let tmp = tempdir()?;
+    let v = trellis_local::demo::open(tmp.path())?;
+    let (report, root) = trellis_local::demo::scan(tmp.path())?;
+    assert_eq!(report.found.len(), 3);
+    assert_eq!(v.devices()?.len(), 2);
+    assert_eq!(v.cards()?.len(), 3);
+    assert!(v
+        .read_note("projects/潮汐手册.md")?
+        .contains("钥匙串:tide-release"));
+    assert!(v.read_note("../device-id").is_err());
+    let me = v.read_note("me.md")?;
+    v.save_note("me.md", &me, "新偏好")?;
+    assert!(v.save_note("me.md", &me, "覆盖").is_err());
+    assert_eq!(v.me()?, "新偏好");
+    let mut p = Period::for_date(chrono::Local::now().date_naive(), "year", false)?;
+    p.device = Some("office".into());
+    let key = review::basic(&v, &p)?;
+    let rel = format!("reviews/{key}");
+    let body = v.read_note(&rel)?;
+    assert!(body.contains("office") && !body.contains(&v.device));
+    let preview = review::preview(&v, &Input::Annual { period: p })?.to_string();
+    assert!(!preview.contains(&v.device) && !preview.contains("tide-release"));
+    v.save_note(&rel, &body, "编辑后")?;
+    let repeat = Period::for_date(chrono::Local::now().date_naive(), "year", false)?;
+    assert_ne!(
+        key,
+        review::basic(
+            &v,
+            &Period {
+                device: Some("office".into()),
+                ..repeat
+            }
+        )?
+    );
+    assert_eq!(v.read_note(&rel)?, "编辑后");
+    let candidates = scan_project(&root, &Default::default(), &Default::default())?;
+    let engine = Engine::new(&v)?;
+    let owned = candidates
+        .iter()
+        .find(|c| c.target().ends_with("潮汐手册-v1.md"))
+        .unwrap();
+    let plan = engine.plan(owned, "", None)?;
+    assert_eq!(plan.owner.as_deref(), Some("codex"));
+    assert_eq!(plan.related.len(), 1);
+    let n = engine.apply_confirmed(owned, Destination::Quarantine, &plan)?;
+    engine.restore(&n.id)?;
+    assert!(owned.target().exists());
+    let loose = candidates
+        .iter()
+        .find(|c| c.target().ends_with("站点草稿.tmp"))
+        .unwrap();
+    assert!(engine.plan(loose, "", None)?.owner.is_none());
+    let tools = scan_tools(&report)?;
+    assert!(tools
+        .iter()
+        .any(|c| c.issues().contains(&"loaded_only".to_owned())));
+    let server = tools.iter().find(|c| c.kind() == "mcp").unwrap();
+    let before = fs::read(server.target())?;
+    let n = engine.apply_confirmed(
+        server,
+        Destination::Quarantine,
+        &engine.plan(server, "", None)?,
+    )?;
+    assert_ne!(fs::read(server.target())?, before);
+    engine.restore(&n.id)?;
+    assert_eq!(fs::read(server.target())?, before);
+    let reopened = trellis_local::demo::open(tmp.path())?;
+    assert_eq!(reopened.cards()?.len(), 3);
+    assert_eq!(reopened.me()?, "新偏好");
     Ok(())
 }

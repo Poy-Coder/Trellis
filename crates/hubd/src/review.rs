@@ -201,6 +201,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let vault = trellis_local::vault::Vault::open(tmp.path())?;
         let input = Input::Experience {
+            additional: vec![],
             source: hub_core::SourceRef {
                 agent: "dsh".into(),
                 device: vault.device.clone(),

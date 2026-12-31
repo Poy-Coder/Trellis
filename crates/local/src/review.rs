@@ -15,6 +15,8 @@ pub struct Period {
     pub since: NaiveDate,
     pub until: NaiveDate,
     pub local: bool,
+    #[serde(default)]
+    pub device: Option<String>,
 }
 impl Period {
     pub fn for_date(date: NaiveDate, kind: &str, local: bool) -> Result<Self> {
@@ -45,6 +47,7 @@ impl Period {
             since,
             until,
             local,
+            device: None,
         })
     }
     pub fn key(&self) -> String {
@@ -81,7 +84,9 @@ impl Stats {
             "# 人机协作总结\n\n{} 至 {} · {} · 活跃 {} 天 · {} 个会话\n\n## 各 AI 使用占比\n\n",
             p.since,
             p.until,
-            if p.local { "本机" } else { "全部设备" },
+            p.device
+                .as_deref()
+                .unwrap_or(if p.local { "本机" } else { "全部设备" }),
             self.active_days,
             self.sessions
         );
@@ -115,7 +120,7 @@ pub fn stats(v: &Vault, p: &Period) -> Result<Stats> {
     let mut out = Stats::default();
     let in_range = |d: &str| range(d, &p.since.to_string(), &p.until.to_string());
     for (device, batch) in v.merged()? {
-        if p.local && device != v.device {
+        if (p.local && device != v.device) || p.device.as_ref().is_some_and(|d| d != &device) {
             continue;
         }
         for s in batch.sessions {
@@ -170,7 +175,9 @@ pub fn save(v: &Vault, p: &Period, deep: bool, body: &str) -> Result<String> {
     let key = format!(
         "{}{}{}.md",
         p.key(),
-        if p.local {
+        if let Some(device) = &p.device {
+            format!("-{}", name(device)?)
+        } else if p.local {
             format!("-{}", v.device)
         } else {
             String::new()
@@ -178,7 +185,13 @@ pub fn save(v: &Vault, p: &Period, deep: bool, body: &str) -> Result<String> {
         if deep { "-deep" } else { "" }
     );
     let _guard = v.guard()?;
-    atomic(&v.root.join("reviews").join(&key), body)?;
+    let mut key = key;
+    let dir = v.root.join("reviews");
+    if dir.join(&key).try_exists()? {
+        let base = key.trim_end_matches(".md");
+        key = format!("{base}-{}.md", &id()[..8]);
+    }
+    atomic(&dir.join(&key), body)?;
     Ok(key)
 }
 pub fn basic(v: &Vault, p: &Period) -> Result<String> {
@@ -196,6 +209,8 @@ pub enum Input {
         source: SourceRef,
         project: String,
         turns: Vec<Turn>,
+        #[serde(default)]
+        additional: Vec<SourceRef>,
     },
     Annual {
         period: Period,
@@ -250,6 +265,15 @@ pub fn prioritize(turns: &[Turn]) -> Vec<String> {
 }
 
 fn excerpts(turns: &[Turn], digest: bool) -> Vec<String> {
+    selected(turns, digest)
+        .into_iter()
+        .map(|(i, t)| format!("{} · {} · {}", i + 1, t.role, t.text))
+        .collect()
+}
+pub fn selected_turns(turns: &[Turn]) -> Vec<(usize, Turn)> {
+    selected(turns, false)
+}
+fn selected(turns: &[Turn], digest: bool) -> Vec<(usize, Turn)> {
     let mut weights = BTreeMap::new();
     let mut failures = 0;
     for (i, t) in turns.iter().enumerate() {
@@ -327,8 +351,15 @@ fn excerpts(turns: &[Turn], digest: bool) -> Vec<String> {
                 return None;
             }
             let text = compact(&t.text, if t.role == "tool" { 300 } else { 600 });
-            (!text.is_empty() && text != privacy::HIDDEN && text != privacy::CODE)
-                .then(|| format!("{} · {} · {}", i + 1, t.role, text))
+            (!text.is_empty() && text != privacy::HIDDEN && text != privacy::CODE).then(|| {
+                (
+                    i,
+                    Turn {
+                        role: t.role.clone(),
+                        text,
+                    },
+                )
+            })
         })
         .collect()
 }
@@ -370,14 +401,19 @@ fn annual_context(v: &Vault, period: &Period) -> Result<String> {
     let (from, to) = (period.since.to_string(), period.until.to_string());
     for c in v.cards()?.into_iter().filter(|c| {
         c.status == ExperienceStatus::Verified
-            && c.sources
-                .iter()
-                .any(|s| (!period.local || s.device == v.device) && range(&s.date, &from, &to))
+            && c.sources.iter().any(|s| {
+                period.device.as_ref().is_none_or(|d| &s.device == d)
+                    && (!period.local || s.device == v.device)
+                    && range(&s.date, &from, &to)
+            })
     }) {
         if content.chars().count() > 11500 {
             break;
         }
         content += &format!("{} {}\n", clean(&c.title, 100), compact(&c.markdown, 400));
+    }
+    if period.device.is_some() || period.local {
+        return Ok(privacy::scrub(&content));
     }
     content += "\n项目档案\n";
     for p in children(&v.root.join("projects"))?
@@ -534,7 +570,10 @@ pub fn accept(v: &Vault, input: &Input, response: &str) -> Result<Value> {
             Ok(json!({"review":save(v,period,true,&privacy::scrub(response))?}))
         }
         Input::Experience {
-            source, project, ..
+            source,
+            project,
+            additional,
+            ..
         } => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -569,7 +608,9 @@ pub fn accept(v: &Vault, input: &Input, response: &str) -> Result<Value> {
                         &d.markdown,
                         Some(project.clone()),
                         vec![],
-                        vec![source.clone()],
+                        std::iter::once(source.clone())
+                            .chain(additional.iter().cloned())
+                            .collect(),
                     )?
                     .id,
                 );

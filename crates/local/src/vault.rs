@@ -240,6 +240,33 @@ impl Vault {
         }
         Ok(result)
     }
+    pub fn read_note(&self, rel: &str) -> Result<String> {
+        ensure!(
+            rel == "me.md" || rel.starts_with("reviews/") || rel.starts_with("projects/"),
+            "未知文档"
+        );
+        Ok(String::from_utf8(portable_bytes(&self.root, rel)?)?)
+    }
+    pub fn save_note(&self, rel: &str, original: &str, body: &str) -> Result<()> {
+        let _g = self.guard()?;
+        ensure!(rel == "me.md" || rel.starts_with("reviews/"), "只读文档");
+        ensure!(
+            self.read_note(rel)? == original,
+            "文件已从外部修改，请重新打开核对"
+        );
+        anyhow::ensure!(!body.contains('\0'), "正文无效");
+        atomic(&self.root.join(rel), body)
+    }
+    pub fn notices(&self, device: &str) -> Result<Vec<Notice>> {
+        lines(&self.slot(device)?.join("cleanup-ledger.jsonl"))
+    }
+    pub fn last_seen(&self, device: &str) -> Result<String> {
+        let file = self.slot(device)?.join("device.json");
+        if !file.try_exists()? {
+            return Ok(String::new());
+        }
+        Ok(val(&load(&file)?, "last_sync").into())
+    }
     pub fn devices(&self) -> Result<Vec<String>> {
         let mut list = vec![];
         for p in children(&self.root.join("devices"))? {

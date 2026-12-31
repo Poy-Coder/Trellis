@@ -16,7 +16,7 @@ use std::{
 #[path = "artifact_check.rs"]
 mod check;
 #[path = "artifact_compare.rs"]
-mod compare;
+pub(crate) mod compare;
 pub(crate) use compare::similar_documents;
 pub(crate) fn file_pick(f: &Value) -> Value {
     json!({"id":f["id"],"stamp":f["stamp"],"revision":f["document"]["revision"]})

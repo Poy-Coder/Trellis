@@ -38,7 +38,12 @@ fn origin(workspace: &str) -> String {
     }
     String::new()
 }
-pub fn record(data: &Path, native: &Value, files: &Value, usage: &Value) -> Result<(usize, usize)> {
+pub fn record(
+    data: &Path,
+    native: &Value,
+    files: &Value,
+    usage: &Value,
+) -> Result<(usize, trellis_local::radar::Report)> {
     let v = Vault::open(data)?;
     let radar = Radar::local()?;
     let mut rules = Radar::rules(&v)?;
@@ -69,7 +74,7 @@ pub fn record(data: &Path, native: &Value, files: &Value, usage: &Value) -> Resu
         }
     }
     let report = radar.scan(&rules, rows(&usage["events"]));
-    let mut batch = report.batch;
+    let mut batch = report.batch.clone();
     let extra = batch.sessions.len();
     let mut digests = BTreeMap::new();
     for row in rows(&files["digests"]) {
@@ -187,5 +192,5 @@ pub fn record(data: &Path, native: &Value, files: &Value, usage: &Value) -> Resu
     }
     v.record(batch)?;
     v.rebuild()?;
-    Ok((extra, report.warnings.len()))
+    Ok((extra, report))
 }
