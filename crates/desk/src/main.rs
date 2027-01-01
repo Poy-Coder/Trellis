@@ -32,6 +32,7 @@ mod shortcuts;
 mod source_db;
 mod source_time;
 mod sources;
+mod token_usage;
 mod transcripts;
 mod update;
 #[cfg(any(windows, target_os = "macos"))]

@@ -28,6 +28,8 @@ mod knowledge;
 mod notices;
 #[path = "settings.rs"]
 mod settings;
+#[path = "titlebar.rs"]
+mod titlebar;
 
 #[derive(Clone, Default)]
 struct Library {
@@ -228,6 +230,10 @@ impl Work {
                 None
             },
         };
+        if app.demo {
+            w.history.period = "全部".into();
+            w.history.grain = 1;
+        }
         w.start("正在打开资料库", |app, v| {
             let mut change = Change::reload(app, v, "")?;
             if app.demo {
@@ -722,53 +728,8 @@ impl Work {
                     ui.disable();
                 }
                 let rect = ui.max_rect();
-                let header = Rect::from_min_size(rect.min, vec2(rect.width(), 56.));
-                ui.painter().rect_filled(header, 0, c.surface);
-                rule(ui, header.left_bottom(), header.right_bottom());
-                let mut top = pane(ui, header.shrink2(vec2(20., 8.)), "nav");
-                top.horizontal_centered(|ui| {
-                    let mark = ui.allocate_space(vec2(26., 26.)).1;
-                    for i in [-5., 0., 5.] {
-                        for sign in [-1., 1.] {
-                            ui.painter().line_segment(
-                                [
-                                    mark.center() + vec2(-8. + i, -8. * sign),
-                                    mark.center() + vec2(8. + i, 8. * sign),
-                                ],
-                                Stroke::new(1.6, c.primary),
-                            );
-                        }
-                    }
-                    ui.label(strong(ui, "Trellis", 20.));
-                    ui.add_space(12.);
-                    for p in [Page::History, Page::Knowledge, Page::Cleanup] {
-                        nav(ui, page, p);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        nav(ui, page, Page::Settings);
-                        if matches!(page, Page::History | Page::Knowledge) {
-                            ui.add_enabled_ui(self.job.is_none(), |ui| {
-                                if ui
-                                    .button("扫描本机")
-                                    .on_hover_text("汇聚本机记录、工具与缓存")
-                                    .clicked()
-                                {
-                                    self.refresh(true)
-                                }
-                                if ui
-                                    .button("刷新 Vault")
-                                    .on_hover_text("重新读取已保存的资料")
-                                    .clicked()
-                                {
-                                    self.refresh(false)
-                                }
-                            });
-                        }
-                        if self.app.demo && rect.width() > 980. {
-                            ui.weak("演示模式");
-                        }
-                    });
-                });
+                let header = Rect::from_min_size(rect.min, vec2(rect.width(), 42.));
+                self.titlebar(ui, header, page, m);
                 let mut y = header.bottom() + 14.;
                 if let Some(ctl) = &self.control {
                     let s = ctl.state.lock().unwrap();
@@ -808,71 +769,7 @@ impl Work {
                     });
                     y = bar.bottom() + 12.;
                 }
-                let bottom = rect.bottom() - 26.;
-                rule(ui, pos2(0., bottom), pos2(rect.right(), bottom));
-                let pt = pos2(22., bottom + 13.);
-                let sync = if self.app.demo {
-                    "演示库 · 本机保存".to_owned()
-                } else if !self.settings.sync.is_empty() {
-                    self.settings.sync.lines().next().unwrap_or("").to_owned()
-                } else if field(&self.settings.git, "url").is_empty() {
-                    "仅本机".into()
-                } else if let Some(last) = self.settings.git["last"].as_str() {
-                    format!("上次同步 {}", stamp(last))
-                } else {
-                    "已连接 · 尚未同步".into()
-                };
-                ui.painter().circle_filled(
-                    pt,
-                    3.5,
-                    if self.lib.issues.is_empty() {
-                        c.success
-                    } else {
-                        c.warn
-                    },
-                );
-                let status = format!(
-                    "Vault {sync}    ·    已汇聚 {} 台设备    ·    MCP  127.0.0.1:{}",
-                    self.lib.devices.len(),
-                    self.app.port
-                );
-                line(
-                    ui,
-                    pt + vec2(11., 0.),
-                    rect.width() - 240.,
-                    &status,
-                    regular(12.),
-                    c.muted,
-                );
-                if self.job.is_some() && self.control.is_none() {
-                    right(
-                        ui,
-                        pos2(rect.right() - 20., pt.y),
-                        &self.busy,
-                        regular(12.),
-                        c.accent,
-                    );
-                } else if !self.lib.issues.is_empty() {
-                    let r = Rect::from_min_size(pos2(rect.right() - 206., bottom), vec2(188., 26.));
-                    right(
-                        ui,
-                        r.right_center(),
-                        &format!("{} 条读取告警 · 查看设置", self.lib.issues.len()),
-                        regular(12.),
-                        c.warn,
-                    );
-                    if hit(ui, r, "vault-warnings", "查看资料库告警").clicked() {
-                        *page = Page::Settings;
-                    }
-                } else {
-                    right(
-                        ui,
-                        pos2(rect.right() - 20., pt.y),
-                        concat!("v", env!("CARGO_PKG_VERSION"), "   ·   Rust egui"),
-                        regular(12.),
-                        c.muted,
-                    );
-                }
+                let bottom = rect.bottom();
                 if self.page != *page {
                     m.clear_errors();
                     self.problem.clear();
@@ -910,6 +807,9 @@ impl Work {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.add_enabled_ui(self.job.is_none(), |ui| {
+                                            if ui.button("刷新 Vault").clicked() {
+                                                self.refresh(false);
+                                            }
                                             if primary(ui, "扫描本机", Some(Glyph::Refresh)) {
                                                 self.refresh(true)
                                             }
@@ -979,6 +879,8 @@ impl Work {
             "knowledge-scroll",
             "new-draft",
             "year",
+            "tokens-light",
+            "tokens-dark",
         ];
         if *i >= 8 + details.len() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -988,7 +890,7 @@ impl Work {
             8 | 9 | 12 | 19 | 20 => Page::Knowledge,
             10 | 13..=15 => Page::Cleanup,
             11 => Page::Settings,
-            16..=18 | 21 => Page::History,
+            16..=18 | 21..=23 => Page::History,
             _ => pages[*i % 4],
         };
         if *i == 8 {
@@ -1057,6 +959,10 @@ impl Work {
                     self.knowledge.current.clear();
                 }
                 20 => self.knowledge.new_card(),
+                22 | 23 => {
+                    self.history.period = "全部".into();
+                    self.history.view = 1;
+                }
                 21 => {
                     self.knowledge.editing = None;
                     self.history.period = Local::now().format("%Y").to_string();
@@ -1064,7 +970,7 @@ impl Work {
                 _ => {}
             }
         }
-        ctx.set_theme(if *i < 4 || matches!(*i, 13 | 15 | 16 | 18 | 20) {
+        ctx.set_theme(if *i < 4 || matches!(*i, 13 | 15 | 16 | 18 | 20 | 22) {
             egui::Theme::Light
         } else {
             egui::Theme::Dark
@@ -1150,38 +1056,6 @@ fn item(ui: &mut Ui, height: f32, selected: bool) -> (Rect, egui::Response) {
         );
     }
     (r, response.on_hover_cursor(egui::CursorIcon::PointingHand))
-}
-fn nav(ui: &mut Ui, page: &mut Page, p: Page) {
-    let c = colors(ui);
-    let active = *page == p;
-    let (r, response) = ui.allocate_exact_size(
-        egui::vec2(if p == Page::Settings { 86. } else { 121. }, 36.),
-        egui::Sense::click(),
-    );
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.clicked() {
-        *page = p
-    }
-    if active || response.hovered() {
-        ui.painter()
-            .rect_filled(r, 9, if active { c.tint } else { c.hover });
-    }
-    let color = if active { c.accent } else { c.body };
-    let g = match p {
-        Page::History => Glyph::History,
-        Page::Knowledge => Glyph::Book,
-        Page::Cleanup => Glyph::Tray,
-        Page::Settings => Glyph::Settings,
-    };
-    let left = r.center().x - ((p.title().chars().count() as f32) * 15. + 26.) * 0.5;
-    icon(ui, egui::pos2(left + 9., r.center().y), g, 18., color);
-    at(
-        ui,
-        egui::pos2(left + 26., r.center().y),
-        p.title(),
-        if active { weight(15.) } else { regular(15.) },
-        color,
-    );
 }
 fn client(id: &str) -> &str {
     trellis_local::clients::builtin(id).map_or(id, |c| &c.name)

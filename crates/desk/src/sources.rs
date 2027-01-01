@@ -28,6 +28,8 @@ pub struct Session {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionHints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<trellis_local::vault::TokenUsage>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub digest: String,
     // Kept out of generic session serialization and external imports.
@@ -114,6 +116,7 @@ fn decode_feed(id: &str, bytes: &[u8]) -> Result<External> {
         );
         DateTime::parse_from_rfc3339(&s.updated_at)?;
         // Only a native adapter can attest to a shared SDK session.
+        s.hints.tokens = None;
         s.hints.shared_sdk = None;
         s.hints.child = false;
         s.hints.routine = None;
@@ -147,6 +150,21 @@ fn decode_feed(id: &str, bytes: &[u8]) -> Result<External> {
         DateTime::parse_from_rfc3339(&m.updated_at)?;
     }
     Ok(data)
+}
+
+#[test]
+fn only_native_measurements_reach_the_vault() {
+    let mut data = json!({"name":"external","sessions":[{"id":"test","agent":"codex","title":"核对测试记录","state":"done","updated_at":"2026-01-01T08:00:00Z","tokens":{"input":7,"output":3,"cache_read":2,"cache_write":1,"total":10}}]});
+    let feed = decode_feed("outside", &serde_json::to_vec(&data).unwrap()).unwrap();
+    assert!(feed.sessions[0].hints.tokens.is_none());
+    let native: Session = serde_json::from_value(data["sessions"][0].take()).unwrap();
+    let batch = crate::capture::project(
+        &json!({"sessions":[native]}),
+        &Value::Null,
+        &Value::Null,
+        false,
+    );
+    assert_eq!(batch.sessions[0].tokens.unwrap().total, 10);
 }
 
 fn load_feed(path: &Path, id: &str) -> Result<External> {

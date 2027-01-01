@@ -119,7 +119,7 @@ fn scan_roots(roots: &[PathBuf]) -> Result<Vec<Session>> {
         }
         let jsonl = path.extension().is_some_and(|v| v == "jsonl");
         let Some(session) =
-            crate::file_cache::read(&path, "gemini-session", (&workspace, jsonl), || {
+            crate::file_cache::read(&path, "gemini-session-usage", (&workspace, jsonl), || {
                 let bytes = sample(&path, jsonl, &mut budget)?;
                 Some(History::parse(&bytes, jsonl)?.finish(workspace.clone(), mtime.into()))
             })
@@ -188,6 +188,8 @@ struct Record<'a> {
     display_content: Option<&'a RawValue>,
     #[serde(borrow)]
     tool_calls: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tokens: Option<&'a RawValue>,
 }
 
 #[derive(Default)]
@@ -294,6 +296,9 @@ impl<'a> History<'a> {
             let Some(id) = update.id else { continue };
             if let Some(&i) = self.positions.get(id) {
                 let old = &mut self.rows[i];
+                if update.tokens.is_some() {
+                    old.tokens = update.tokens;
+                }
                 if update.content.is_some() {
                     old.content = update.content;
                     old.display_content = None;
@@ -363,6 +368,19 @@ impl<'a> History<'a> {
                 _ => {}
             }
         }
+        hints.tokens = self
+            .rows
+            .iter()
+            .filter(|r| {
+                r.role == Some("gemini")
+                    && r.id.is_some_and(|s| !s.is_empty())
+                    && r.session_id.is_none_or(|id| id == self.id)
+                    && r.subagent_metadata.is_none()
+            })
+            .filter_map(|r| {
+                crate::token_usage::gemini(&serde_json::from_str(r.tokens?.get()).ok()?)
+            })
+            .reduce(trellis_local::vault::TokenUsage::combine);
         let session = Session {
             agent: ID.into(),
             id: self.id.into(),
@@ -451,6 +469,25 @@ mod tests {
         History::parse(raw.as_bytes(), true)
             .unwrap()
             .finish(String::new(), Utc::now())
+    }
+
+    #[test]
+    fn usage_follows_final_message_versions_and_rewinds() {
+        let reply = |id: &str| json!({"id":id,"type":"gemini","tokens":{"input":20,"cached":9,"output":6,"thoughts":2,"tool":1,"total":29}});
+        let s = scan_lines(vec![
+            header(),
+            user("1", "核对交付清单"),
+            reply("2"),
+            reply("2"),
+            reply("3"),
+            json!({"$rewindTo":"3"}),
+        ]);
+        let t = s.hints.tokens.unwrap();
+        assert_eq!((t.input, t.output, t.cache_read, t.total), (21, 8, 9, 29));
+        assert!(scan_lines(vec![header(), user("1", "核对交付清单")])
+            .hints
+            .tokens
+            .is_none());
     }
 
     #[test]

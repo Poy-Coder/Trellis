@@ -32,6 +32,50 @@ pub use switching::SwitchPlan;
 mod transfer;
 pub use transfer::MigrationPlan;
 pub(crate) use transfer::SnapshotCheck;
+
+/// Input includes cache hits and writes. Total is the client's own counter
+/// when available. Never add cached or reasoning tokens to an inclusive count.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total: u64,
+}
+impl TokenUsage {
+    pub fn combine(self, other: Self) -> Self {
+        Self {
+            input: self.input.saturating_add(other.input),
+            output: self.output.saturating_add(other.output),
+            cache_read: self.cache_read.saturating_add(other.cache_read),
+            cache_write: self.cache_write.saturating_add(other.cache_write),
+            total: self.total.saturating_add(other.total),
+        }
+    }
+}
+
+#[test]
+fn sessions_without_usage_stay_unmetered() {
+    let old = r#"{"id":"legacy","agent":"doubao","updated_at":"2026-01-02"}"#;
+    let mut s: Session = serde_json::from_str(old).unwrap();
+    assert_eq!(s.tokens, None);
+    assert!(serde_json::to_value(&s).unwrap().get("tokens").is_none());
+    s.tokens = Some(TokenUsage {
+        input: 5,
+        output: 2,
+        cache_read: 3,
+        cache_write: 1,
+        total: 7,
+    });
+    assert_eq!(
+        serde_json::from_value::<Session>(serde_json::to_value(&s).unwrap())
+            .unwrap()
+            .tokens,
+        s.tokens
+    );
+}
+
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Session {
@@ -49,6 +93,8 @@ pub struct Session {
     pub model_digest: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub child: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<TokenUsage>,
 }
 impl Session {
     pub fn derived(&self) -> bool {
@@ -616,6 +662,7 @@ impl Vault {
             assign(&mut s.agent)?;
             if agent.is_some() {
                 s.model_digest = false;
+                s.tokens = None;
             }
             ensure!(
                 !s.session_id.trim().is_empty()
@@ -681,6 +728,9 @@ impl Vault {
                 };
                 if ordering.is_gt() {
                     continue;
+                }
+                if ordering.is_eq() && s.tokens.is_none() {
+                    s.tokens = old.tokens;
                 }
                 if ordering.is_eq() && old.model_digest {
                     s.model_digest = true;

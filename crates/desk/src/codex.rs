@@ -99,7 +99,7 @@ pub fn scan() -> Result<Vec<Session>> {
                     );
                     if let Some(current) = crate::file_cache::timed(
                         &path,
-                        "codex-status",
+                        "codex-status-usage",
                         version,
                         || {
                             let bytes = tail(
@@ -349,6 +349,8 @@ struct Event<'a> {
 
 #[derive(Deserialize)]
 struct Header<'a> {
+    #[serde(borrow)]
+    info: Option<&'a serde_json::value::RawValue>,
     #[serde(rename = "type")]
     kind: &'a str,
     #[serde(alias = "threadId")]
@@ -419,6 +421,26 @@ fn latest_turn<'a>(id: &str, bytes: &'a [u8], now: DateTime<Utc>) -> Option<Turn
 }
 
 fn apply_events(session: &mut Session, bytes: &[u8], now: DateTime<Utc>) {
+    // The tail contains repeated cumulative snapshots, including on
+    // rate-limit updates. Read only the newest valid total for this thread.
+    session.hints.tokens = bytes.rsplit(|&b| b == b'\n').find_map(|line| {
+        let e = trellis_local::storage::decode_json::<Event>(line).ok()?;
+        if e.kind != "event_msg"
+            || e.payload.kind != "token_count"
+            || e.timestamp > now + chrono::Duration::seconds(30)
+            || e.thread_id.is_some_and(|v| v != session.id)
+            || e.payload.thread_id.is_some_and(|v| v != session.id)
+            || e.payload
+                .item
+                .as_ref()
+                .and_then(|i| i.thread_id)
+                .is_some_and(|v| v != session.id)
+        {
+            return None;
+        }
+        let info: serde_json::Value = serde_json::from_str(e.payload.info?.get()).ok()?;
+        crate::token_usage::codex(&info["total_token_usage"])
+    });
     if let Some(turn) = latest_turn(&session.id, bytes, now) {
         session.state = turn.state.into();
         session.detail = turn.detail.into();
@@ -435,6 +457,21 @@ fn apply_events(session: &mut Session, bytes: &[u8], now: DateTime<Utc>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cumulative_token_snapshots_are_never_added_together() {
+        let mut s = session("a".into(), "", "", Utc::now());
+        let event = |id: &str, n: u64| {
+            serde_json::json!({"timestamp":Utc::now(),"type":"event_msg","payload":{"thread_id":id,"type":"token_count",
+         "info":{"total_token_usage":{"input_tokens":40,"cached_input_tokens":20,"output_tokens":n,"reasoning_output_tokens":1,"total_tokens":40+n},
+            "last_token_usage":{"total_tokens":999}}}}).to_string()
+        };
+        let log = [event("a", 2), event("a", 7), event("a", 7), event("b", 99)].join("\n");
+        apply_events(&mut s, log.as_bytes(), Utc::now());
+        let t = s.hints.tokens.unwrap();
+        assert_eq!((t.input, t.output, t.cache_read, t.total), (40, 7, 20, 47));
+        apply_events(&mut s, b"{}", Utc::now());
+        assert!(s.hints.tokens.is_none());
+    }
     #[test]
     fn child_and_review_threads_never_displace_main_sessions() {
         let db = Connection::open_in_memory().unwrap();

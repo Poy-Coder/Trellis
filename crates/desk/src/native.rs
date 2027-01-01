@@ -52,6 +52,17 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
             },
         )
         .with_min_inner_size([880., 560.]);
+    #[cfg(windows)]
+    {
+        viewport = viewport.with_decorations(false);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport
+            .with_fullsize_content_view(true)
+            .with_title_shown(false)
+            .with_titlebar_shown(false);
+    }
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icon.png")) {
         viewport = viewport.with_icon(icon)
     }
@@ -61,14 +72,12 @@ pub fn open(app: Arc<App>, demo: bool, instance: lifecycle::Instance) -> Result<
         ..Default::default()
     };
     eframe::run_native(
-        if demo {
-            "Trellis · 演示"
-        } else {
-            concat!("Trellis · v", env!("CARGO_PKG_VERSION"))
-        },
+        if demo { "Trellis · 演示" } else { "Trellis" },
         options,
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
+            #[cfg(windows)]
+            lifecycle::install_frame(cc)?;
             #[cfg(windows)]
             let (proxy, events) = mpsc::channel();
             #[cfg(windows)]

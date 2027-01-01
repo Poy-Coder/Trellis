@@ -86,7 +86,7 @@ fn scan_home(
         let policy = index.policy(&id);
         let Some(session) = crate::file_cache::timed(
             &path,
-            "claude-session",
+            "claude-session-usage",
             (limit, policy),
             || {
                 let (data, gap) = sample(&path, limit).ok()?;
@@ -141,6 +141,9 @@ impl Record<'_> {
 
 #[derive(Deserialize)]
 struct Message<'a> {
+    id: Option<&'a str>,
+    #[serde(borrow)]
+    usage: Option<&'a RawValue>,
     role: Option<&'a str>,
     stop_reason: Option<&'a str>,
     #[serde(borrow)]
@@ -272,6 +275,7 @@ fn parse_with_review(
     let mut generic = false;
     let mut workspace = String::new();
     let mut messages = 0;
+    let mut usage = std::collections::BTreeMap::new();
     let mut hints = crate::sources::SessionHints::default();
     let mut state = ("unknown", "本地会话记录");
     let now = Utc::now();
@@ -361,6 +365,18 @@ fn parse_with_review(
                     state = ("unknown", "已读取用户请求");
                 }
                 "assistant" => {
+                    // Multiple blocks of one API response share a message id.
+                    if r.api_error != Some(true) {
+                        if let (Some(key), Some(raw)) = (m.id.filter(|s| !s.is_empty()), m.usage) {
+                            if let Some(t) = serde_json::from_str(raw.get())
+                                .ok()
+                                .as_ref()
+                                .and_then(crate::token_usage::claude)
+                            {
+                                usage.insert(key, t);
+                            }
+                        }
+                    }
                     if r.api_error != Some(true)
                         && matches!(m.stop_reason, Some("end_turn" | "stop_sequence"))
                     {
@@ -421,6 +437,9 @@ fn parse_with_review(
     if review.is_none() && gap.is_none() {
         hints.project_evidence = crate::sdk_evidence::native(id, data, &workspace);
     }
+    hints.tokens = usage
+        .into_values()
+        .reduce(trellis_local::vault::TokenUsage::combine);
     Some(Session {
         agent: AGENT.into(),
         id: id.into(),
@@ -453,6 +472,30 @@ mod tests {
     }
 
     #[test]
+    fn usage_replaces_streamed_blocks_and_excludes_sidechains() {
+        let reply = |id: &str, n: u64, side: bool| {
+            json!({"type":"assistant","isSidechain":side,"message":{"role":"assistant","id":id,
+          "usage":{"input_tokens":5,"output_tokens":n,"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}})
+        };
+        let data = log(&[
+            user("核对季度采购清单"),
+            reply("a", 1, false),
+            reply("a", 4, false),
+            reply("b", 2, false),
+            reply("c", 100, true),
+        ]);
+        let t = parse(ID, &data, None, Utc::now())
+            .unwrap()
+            .hints
+            .tokens
+            .unwrap();
+        assert_eq!(
+            (t.input, t.output, t.cache_read, t.cache_write, t.total),
+            (30, 6, 14, 6, 36)
+        );
+    }
+
+    #[test]
     fn topics_follow_user_order_and_do_not_inherit_turn_completion() {
         let data = log(&[
             user("核对季度采购清单"),
@@ -471,6 +514,7 @@ mod tests {
         assert_eq!(s.workspace, "/demo");
         assert_eq!(s.state, "done");
         assert_eq!(s.messages, Some(4));
+        assert!(s.hints.tokens.is_none());
     }
 
     #[test]

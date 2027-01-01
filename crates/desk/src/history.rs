@@ -1,7 +1,12 @@
 use super::*;
 use chrono::{Datelike, Days};
+#[path = "insights.rs"]
+mod insights;
 #[derive(Default)]
 pub(super) struct History {
+    pub(super) view: usize,
+    pub(super) grain: usize,
+    exported: Option<PathBuf>,
     device: String,
     pub(super) period: String,
     start: String,
@@ -282,23 +287,22 @@ fn heatmap(
             last = col;
         }
         let square = Rect::from_min_size(p, vec2(pitch - 1.6, pitch - 1.6));
-        let mut val = match n {
+        let val = match n {
             0 => 0.,
             1 => 0.28,
             2..=3 => 0.5,
             4..=7 => 0.72,
             _ => 1.,
         };
-        if period.is_some_and(|p| date < p.since || date > p.until) {
-            val *= 0.45;
-        }
         ui.painter()
             .rect_filled(square, 2, c.inset.lerp_to_gamma(c.primary, val));
         if period.is_some_and(|p| date == p.since && date == p.until) {
             ui.painter()
                 .rect_stroke(square, 2., Stroke::new(1.5, c.primary), StrokeKind::Outside);
         }
-        if ui.rect_contains_pointer(square) {
+        if ui.rect_contains_pointer(square)
+            && period.is_some_and(|p| date >= p.since && date <= p.until)
+        {
             let hint = format!("{date} · {n} 个会话");
             if n > 0 {
                 if ui
@@ -318,7 +322,7 @@ fn heatmap(
     at(
         ui,
         pos2(r.left(), r.bottom() - 9.),
-        &format!("{start} 至 {end}   ·   点击有记录的日期查看"),
+        &format!("{start} 至 {end}   ·   点击亮格查看当日"),
         regular(11.),
         c.muted,
     );
@@ -330,7 +334,6 @@ impl Work {
         let c = colors(ui);
         let today = Local::now().date_naive();
         let mut years = BTreeSet::from([today.year(), today.year() - 1]);
-        let mut counts = BTreeMap::new();
         let mut first = today;
         let mut all = vec![];
         for row in &lib.timeline {
@@ -338,19 +341,19 @@ impl Work {
             let s = &b.sessions[row.session];
             let day = row.time.date();
             years.insert(day.year());
-            first = first.min(day);
             if !self.history.device.is_empty() && &self.history.device != id {
                 continue;
             }
             if !s.derived() {
-                *counts.entry(day).or_default() += 1;
+                first = first.min(day);
             }
             all.push((id, s, day, &row.words));
         }
         let range = self.history.range(today, first);
         let mut list = Vec::new();
         let mut children = vec![];
-        let mut days = BTreeSet::new();
+        let mut stats = insights::Stats::default();
+        let mut active_devices = BTreeSet::new();
         let mut projects = BTreeSet::new();
         let mut agents = BTreeMap::new();
         if let Ok(p) = &range {
@@ -360,7 +363,8 @@ impl Work {
                         children.push((id, s, words));
                         continue;
                     }
-                    days.insert(day);
+                    stats.add(day, s);
+                    active_devices.insert(id);
                     if !s.project.is_empty() {
                         projects.insert(&s.project);
                     }
@@ -377,7 +381,7 @@ impl Work {
             .collect::<Vec<_>>();
         card(ui, |ui| {
             let w = ui.available_width();
-            let left = (w * 0.49).min(w - 460.);
+            let left = (w * 0.55).min(w - 370.);
             let mut options = vec![("全部".to_string(), "全部".to_string())];
             options.extend(
                 years
@@ -387,9 +391,100 @@ impl Work {
             );
             options.extend(["本周", "本月", "本季", "自定义"].map(|x| (x.into(), x.into())));
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                let switch = ui.allocate_space(vec2(164., 30.)).1;
+                tabs(
+                    ui,
+                    switch,
+                    "overview",
+                    &["活跃度", "Token 用量"],
+                    &mut self.history.view,
+                );
+                choose(ui, "device", &mut self.history.device, "全部设备", devices);
+                choose(ui, "period", &mut self.history.period, "近 30 天", options);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_enabled_ui(can_generate, |ui| {
+                        if let Ok(p) = &range {
+                            if primary(
+                                ui,
+                                if p.key().ends_with("-annual") {
+                                    "生成年度总结"
+                                } else {
+                                    "生成深度总结"
+                                },
+                                None,
+                            ) {
+                                self.prepare(Input::Annual { period: p.clone() });
+                            }
+                        }
+                    });
+                    if ui
+                        .add_enabled(!list.is_empty(), egui::Button::new("导出战报卡片"))
+                        .on_hover_text("导出战报卡片 (PNG) · 仅含汇总数据")
+                        .clicked()
+                    {
+                        if let Ok(p) = &range {
+                            match insights::export(
+                                &self.app.dir,
+                                p,
+                                &stats,
+                                active_devices.len(),
+                                agents.len(),
+                                ui.visuals().dark_mode,
+                                self.app.demo,
+                            ) {
+                                Ok(path) => {
+                                    self.history.exported = Some(path);
+                                    m.success("战报已保存 · 点击「打开战报」查看");
+                                }
+                                Err(e) => m.error(format!("导出失败 · {e}")),
+                            }
+                        }
+                    }
+                    if let Some(path) = &self.history.exported {
+                        if ui
+                            .small_button("打开战报")
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            match checked_image(path) {
+                                Ok(()) => open_file(path, m),
+                                Err(e) => m.error(e.to_string()),
+                            }
+                        }
+                    }
+                    if w > 940. {
+                        ui.add_enabled_ui(self.job.is_none(), |ui| {
+                            if ui.button("扫描本机").clicked() {
+                                self.refresh(true);
+                            }
+                            if ui.button("刷新 Vault").clicked() {
+                                self.refresh(false);
+                            }
+                        });
+                    }
+                });
+            });
+            if self.history.period == "自定义" {
+                ui.horizontal(|ui| {
+                    text_box(ui, &mut self.history.start, "YYYY-MM-DD", 106.);
+                    ui.weak("至");
+                    text_box(ui, &mut self.history.end, "YYYY-MM-DD", 106.);
+                    if range.is_err() {
+                        ui.colored_label(c.warn, "请输入有效日期");
+                    }
+                });
+            }
+            if self.history.view == 1 {
+                if let Ok(p) = &range {
+                    insights::show(ui, &stats, agents.len(), p, &mut self.history.grain);
+                }
+                return;
+            }
+            ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(left);
-                    if let Some(day) = heatmap(ui, range.as_ref().ok(), today, &counts) {
+                    if let Some(day) = heatmap(ui, range.as_ref().ok(), today, &stats.activity) {
                         self.history.period = "自定义".into();
                         self.history.start = day.to_string();
                         self.history.end = day.to_string();
@@ -404,7 +499,7 @@ impl Work {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         for (num, label) in [
-                            (days.len(), "活跃天数"),
+                            (stats.activity.len(), "活跃天数"),
                             (projects.len(), "参与项目"),
                             (list.len(), "主会话"),
                         ] {
@@ -443,47 +538,36 @@ impl Work {
                             ui.weak("没有主会话，请扫描本机或切换日期范围");
                         }
                         for (i, (a, n)) in sorted.iter().take(8).enumerate() {
-                            ui.label(RichText::new("●").size(11.).color(shades[i]));
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {:.0}%",
-                                    client(a),
-                                    *n as f32 * 100. / list.len() as f32
-                                ))
-                                .size(12.),
+                            let text = format!(
+                                "{} {:.0}%",
+                                client(a),
+                                *n as f32 * 100. / list.len() as f32
                             );
+                            let width = ui
+                                .painter()
+                                .layout_no_wrap(text.clone(), regular(12.), c.body)
+                                .size()
+                                .x;
+                            let (r, res) = ui.allocate_exact_size(
+                                vec2(width.min(142.) + 17., 19.),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().circle_filled(
+                                r.left_center() + vec2(4., 0.),
+                                3.5,
+                                shades[i],
+                            );
+                            line(
+                                ui,
+                                r.left_center() + vec2(13., 0.),
+                                r.width() - 13.,
+                                &text,
+                                regular(12.),
+                                c.body,
+                            );
+                            res.on_hover_text(format!("{} · {} 个主会话", client(a), n));
                         }
                     });
-                    ui.horizontal(|ui| {
-                        choose(ui, "device", &mut self.history.device, "全部设备", devices);
-                        choose(ui, "period", &mut self.history.period, "近 30 天", options);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Ok(period) = &range {
-                                ui.add_enabled_ui(can_generate, |ui| {
-                                    let label = if period.key().ends_with("-annual") {
-                                        "生成年度总结"
-                                    } else {
-                                        "生成深度总结"
-                                    };
-                                    if primary(ui, label, None) {
-                                        self.prepare(Input::Annual {
-                                            period: period.clone(),
-                                        })
-                                    }
-                                });
-                            }
-                        });
-                    });
-                    if self.history.period == "自定义" {
-                        ui.horizontal(|ui| {
-                            text_box(ui, &mut self.history.start, "YYYY-MM-DD", 106.);
-                            ui.weak("至");
-                            text_box(ui, &mut self.history.end, "YYYY-MM-DD", 106.);
-                            if range.is_err() {
-                                ui.colored_label(c.warn, "请输入有效日期");
-                            }
-                        });
-                    }
                 });
             });
         });
@@ -595,6 +679,8 @@ impl Work {
         #[cfg(windows)]
         let area = if self.shots.as_ref().is_some_and(|(_, i, _)| *i == 18) {
             area.vertical_scroll_offset((81. * list.len() as f32 - ui.available_height()).max(0.))
+        } else if self.shots.as_ref().is_some_and(|(_, i, _)| *i >= 21) {
+            area.vertical_scroll_offset(0.)
         } else {
             area
         };

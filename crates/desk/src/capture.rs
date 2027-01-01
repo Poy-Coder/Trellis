@@ -120,6 +120,7 @@ pub fn project(
                 summary.into()
             },
             references: references.into_iter().collect(),
+            tokens: serde_json::from_value(row["tokens"].clone()).ok(),
             child: (agent == "codex").then_some(row["child"] == true),
             ..Default::default()
         });

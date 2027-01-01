@@ -10,11 +10,54 @@ use hub_core::{ExperienceStatus, SourceRef};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
+fn seed_usage(s: &mut Session) {
+    if !matches!(
+        s.agent.as_str(),
+        "claude-code" | "gemini-cli" | "codex" | "opencode"
+    ) {
+        return;
+    }
+    let n = s
+        .session_id
+        .bytes()
+        .fold(7u64, |n, b| (n * 131 + u64::from(b)) % 50021);
+    let input = 9500 + n;
+    let output = 1200 + n % 6923;
+    s.tokens = Some(TokenUsage {
+        input,
+        output,
+        cache_read: input * (22 + n % 53) / 100,
+        cache_write: if s.agent == "claude-code" {
+            input / 9
+        } else {
+            0
+        },
+        total: input + output,
+    });
+}
+
 pub fn open(data: &Path) -> Result<Vault> {
     let slot = data.join("demo-v2");
     let v = Vault::at(&slot, &slot.join("vault"))?;
     let marker = slot.join("seeded");
     if marker.exists() {
+        if text(&marker)? == "2" {
+            for device in [v.device.as_str(), "office"] {
+                let file = v.slot(device)?.join("sessions.jsonl");
+                let mut rows = lines::<Session>(&file)?;
+                if rows.is_empty() {
+                    continue;
+                }
+                let sessions = rows.iter_mut().filter(|s| {
+                    s.tokens.is_none()
+                        && (s.session_id.starts_with("field-")
+                            || s.session_id.starts_with("archive-"))
+                });
+                sessions.for_each(seed_usage);
+                jsonl(&file, &rows)?;
+            }
+            atomic(&marker, "3")?;
+        }
         return Ok(v);
     }
     let home = v.device.clone();
@@ -123,7 +166,7 @@ pub fn open(data: &Path) -> Result<Vault> {
         batches[i % 2].sessions.push(s);
     }
     // Vary density throughout the year so the demo exercises every heatmap level.
-    for days in 31..365i64 {
+    for days in 5..365i64 {
         let count = match (days * 73 + days * days * 17) % 113 {
             0..=47 => 0,
             48..=82 => 1,
@@ -133,9 +176,14 @@ pub fn open(data: &Path) -> Result<Vault> {
         };
         for slot in 0..count {
             let batch = &mut batches[((days + slot) % 2) as usize];
-            let sample = &batch.sessions[((days + slot) % 4) as usize];
+            let sample = &batch.sessions[((days / 2 + slot) % 4) as usize];
             batch.sessions.push(Session {
                 session_id: format!("archive-{days}-{slot}"),
+                agent: if days % 7 == 0 {
+                    "opencode".into()
+                } else {
+                    sample.agent.clone()
+                },
                 date: (start - Duration::days(days) - Duration::minutes(slot * 32)).to_rfc3339(),
                 title: format!("{} · 第 {} 次核对", sample.title, slot + 1),
                 ..sample.clone()
@@ -183,6 +231,9 @@ pub fn open(data: &Path) -> Result<Vault> {
             ..Default::default()
         },
     ];
+    for batch in &mut batches {
+        batch.sessions.iter_mut().for_each(seed_usage);
+    }
     let [a, b] = batches;
     v.record(a)?;
     let mut office = v.clone();
@@ -265,7 +316,7 @@ pub fn open(data: &Path) -> Result<Vault> {
         });
         Ok(())
     })?;
-    atomic(&marker, "2")?;
+    atomic(&marker, "3")?;
     Ok(v)
 }
 pub fn scan(data: &Path) -> Result<(Report, PathBuf)> {

@@ -84,9 +84,8 @@ fn read(db: &Connection) -> Result<Work> {
             "session_message",
             &["id", "session_id", "type", "seq", "time_created", "data"],
         )?;
-    let legacy = !v2
-        && supports("message", &["id", "session_id", "time_created", "data"])?
-        && supports("part", &["id", "session_id", "message_id", "data"])?;
+    let legacy = !v2 && supports("message", &["id", "session_id", "time_created", "data"])?;
+    let has_parts = legacy && supports("part", &["id", "session_id", "message_id", "data"])?;
     let mut q = db.prepare(&sql)?;
     let mut list = q.query([])?;
     let mut sessions = Work::default();
@@ -147,10 +146,8 @@ fn read(db: &Connection) -> Result<Work> {
             let mut reader = Transcript { session: &mut s };
             if modern {
                 reader.modern(db, revert.as_deref())?;
-            } else if !v2 {
-                if legacy {
-                    reader.legacy(db, revert.as_deref())?;
-                }
+            } else if legacy {
+                reader.legacy(db, revert.as_deref(), has_parts)?;
             }
         }
         sessions.push(s);
@@ -175,7 +172,40 @@ impl Transcript<'_> {
         }
     }
 
-    fn legacy(&mut self, db: &Connection, revert: Option<&str>) -> Result<()> {
+    // Only the assistant message projection owns usage. Do not also sum
+    // tool parts, step-finish events or the session rollup.
+    fn usage(&mut self, rows: &mut rusqlite::Rows<'_>) -> Result<()> {
+        let mut messages = std::collections::BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            if let (Ok(id), Ok(raw)) = (row.get::<_, String>(0), row.get::<_, String>(1)) {
+                if id.is_empty() {
+                    continue;
+                }
+                if let Some(t) = serde_json::from_str(&raw)
+                    .ok()
+                    .as_ref()
+                    .and_then(crate::token_usage::opencode)
+                {
+                    messages.entry(id).or_insert(t);
+                }
+            }
+        }
+        self.session.hints.tokens = messages
+            .into_values()
+            .reduce(trellis_local::vault::TokenUsage::combine);
+        Ok(())
+    }
+
+    fn legacy(&mut self, db: &Connection, revert: Option<&str>, has_parts: bool) -> Result<()> {
+        let mut usage = db.prepare_cached(
+            "SELECT id,CASE WHEN length(CAST(data AS BLOB))<=65536 AND json_valid(data)
+              THEN CASE WHEN json_extract(data,'$.role')='assistant' THEN json_extract(data,'$.tokens') END END
+             FROM message WHERE session_id=?1 AND (?2 IS NULL OR id < ?2)
+             ORDER BY time_created DESC,id DESC LIMIT 4096")?;
+        self.usage(&mut usage.query(params![self.session.id, revert])?)?;
+        if !has_parts {
+            return Ok(());
+        }
         // OpenCode v1 stores ascending message IDs and separate text parts.
         // Query only actual, visible user text; never promote a tool or attachment.
         let mut q = db.prepare_cached(
@@ -233,6 +263,13 @@ impl Transcript<'_> {
         } else {
             i64::MAX
         };
+        let mut usage = db.prepare_cached(
+            "SELECT id,CASE WHEN length(CAST(data AS BLOB))<=65536 AND json_valid(data)
+              THEN json_extract(data,'$.tokens') END
+             FROM session_message WHERE session_id=?1 AND type='assistant' AND seq<?2
+             ORDER BY seq DESC LIMIT 4096",
+        )?;
+        self.usage(&mut usage.query(params![self.session.id, end])?)?;
         let mut q = db.prepare_cached(
             "SELECT time_created, CASE WHEN length(CAST(data AS BLOB))<=65536 AND json_valid(data)
               THEN json_extract(data,'$.text') END,seq,
@@ -309,6 +346,29 @@ mod tests {
             ('m9','ses_2','assistant',9,330,'{"content":[{"type":"tool","name":"todowrite","state":{"status":"completed","input":{"todos":[]}}}]}');
     "#;
 
+    #[test]
+    fn assistant_usage_is_deduplicated_in_both_projections() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(V1).unwrap();
+        assert!(read(&db).unwrap()[0].hints.tokens.is_none());
+        let data = r#"{"role":"assistant","tokens":{"input":5,"output":2,"cache":{"read":7,"write":1},"reasoning":1}}"#;
+        for _ in 0..2 {
+            db.execute("INSERT INTO message VALUES('m5','ses_1',500,?1)", [data])
+                .unwrap();
+        }
+        let t = read(&db).unwrap()[0].hints.tokens.unwrap();
+        assert_eq!(
+            (t.input, t.output, t.cache_read, t.cache_write, t.total),
+            (13, 3, 7, 1, 16)
+        );
+        db.execute_batch(V2).unwrap();
+        db.execute(
+            "UPDATE session_message SET data=?1 WHERE id IN ('m1','m2','m9')",
+            [data],
+        )
+        .unwrap();
+        assert_eq!(read(&db).unwrap()[0].hints.tokens, Some(t));
+    }
     #[test]
     fn older_index_retains_valid_sessions_and_ignores_broken_optional_tables() {
         let db = Connection::open_in_memory().unwrap();

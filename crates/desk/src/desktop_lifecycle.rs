@@ -40,6 +40,79 @@ impl Sink {
     }
 }
 
+// Share the actual painted controls with Windows. Native non-client hit
+// testing keeps snap, double-click, resize cursors and the modal sizing loop.
+use eframe::egui::{pos2, Rect};
+thread_local! {
+    static FRAME: std::cell::Cell<(f32, [Rect; 5])> = const {std::cell::Cell::new((1.,[Rect::NOTHING;5]))};
+}
+pub fn set_controls(scale: f32, controls: [Rect; 5]) {
+    FRAME.set((scale, controls));
+}
+pub fn install_frame(win: &impl HasWindowHandle) -> Result<()> {
+    let RawWindowHandle::Win32(handle) = win.window_handle()?.as_raw() else {
+        anyhow::bail!("无法获取窗口")
+    };
+    unsafe {
+        ensure!(
+            SetWindowSubclass(HWND(handle.hwnd.get() as _), Some(frame_proc), 1, 0).as_bool(),
+            "无法启用窗口拖动"
+        );
+    }
+    Ok(())
+}
+unsafe extern "system" fn frame_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(frame_proc), id);
+    }
+    if msg == WM_NCHITTEST {
+        let mut r = Default::default();
+        // A maximized winit window extends beyond its client area.
+        let mut point = POINT {
+            x: l.0 as i16 as i32,
+            y: (l.0 >> 16) as i16 as i32,
+        };
+        if GetClientRect(hwnd, &mut r).is_ok()
+            && windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point).as_bool()
+        {
+            let (scale, controls) = FRAME.get();
+            let x = point.x as f32 / scale;
+            let y = point.y as f32 / scale;
+            let right = (r.right - r.left) as f32 / scale - x;
+            let bottom = (r.bottom - r.top) as f32 / scale - y;
+            if !IsZoomed(hwnd).as_bool() {
+                let edge = match (x < 6., right <= 6., y < 6., bottom <= 6.) {
+                    (true, _, true, _) => HTTOPLEFT,
+                    (_, true, true, _) => HTTOPRIGHT,
+                    (true, _, _, true) => HTBOTTOMLEFT,
+                    (_, true, _, true) => HTBOTTOMRIGHT,
+                    (true, _, _, _) => HTLEFT,
+                    (_, true, _, _) => HTRIGHT,
+                    (_, _, true, _) => HTTOP,
+                    (_, _, _, true) => HTBOTTOM,
+                    _ => HTCLIENT,
+                };
+                if edge != HTCLIENT {
+                    return LRESULT(edge as isize);
+                }
+            }
+            if y < 42. && !controls.iter().any(|r| r.contains(pos2(x, y))) {
+                return LRESULT(HTCAPTION as isize);
+            }
+            return LRESULT(HTCLIENT as isize);
+        }
+    }
+    DefSubclassProc(hwnd, msg, w, l)
+}
+
 pub const CLASS: &str = "Trellis.Workbench.9e9e9d69";
 const EVENT: &str = r"Local\Trellis.Workbench.Restore.9e9e9d69";
 
