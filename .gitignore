@@ -1,5 +1,6 @@
 # Personal data, local configuration and build tools
 /data/
+/data-v2-test/
 .hub-*.session
 .hub-*.tmp
 /.tools/

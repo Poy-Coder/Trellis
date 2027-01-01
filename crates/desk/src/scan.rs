@@ -150,10 +150,13 @@ fn merge(report: &mut Report, part: Report) {
 }
 
 impl App {
-    pub(crate) fn inventory(&self, ctl: &Control) -> Result<(String, Report, Vec<PathBuf>)> {
+    pub(crate) fn inventory(
+        &self,
+        vault: &Vault,
+        ctl: &Control,
+    ) -> Result<(String, Report, Vec<PathBuf>)> {
         ensure!(!self.demo, "演示模式不读取本机数据");
         self.reset_scan();
-        let vault = Vault::open(&self.dir)?;
         let mut report = Report::default();
         let began = Instant::now();
         let mut sessions = vec![];
@@ -293,7 +296,7 @@ impl App {
                 report.warnings.push(format!("重复比对 · {e}"));
                 0
             });
-        let rules = capture::rules(&vault, &usage)?;
+        let rules = capture::rules(vault, &usage)?;
         let radar = Radar::local()?;
         let start = Instant::now();
         for (i, rule) in rules.iter().enumerate() {
@@ -320,7 +323,6 @@ impl App {
             }
         }
         ctl.check()?;
-        report.caches.sort_by_key(|c| std::cmp::Reverse(c.bytes));
         radar::assess(&mut report, rows(&usage["events"]));
         ctl.step(82, "B · 汇总文件指纹与来源");
         let (n, f, u) = (native.clone(), files.clone(), Arc::new(usage));
@@ -377,7 +379,7 @@ impl App {
             ctl.check()?;
             ctl.step(
                 89 + i * 2 / n.max(1),
-                format!("B · 更新本机索引 ({}/{n})", i + 1),
+                format!("B · 更新本机索引 ({}/{n})", (i + 1).min(n)),
             );
             Ok(())
         })?;

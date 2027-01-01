@@ -288,7 +288,11 @@ async fn native_demo_smoke() -> Result<()> {
                     "内置客户端清单不完整"
                 );
                 anyhow::ensure!(
-                    app.inventory(&Default::default()).is_err(),
+                    app.inventory(
+                        &trellis_local::vault::Vault::open(&dir.join("demo-v2"))?,
+                        &Default::default()
+                    )
+                    .is_err(),
                     "演示模式必须隔离"
                 );
                 return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

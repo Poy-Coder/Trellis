@@ -18,7 +18,20 @@ pub struct Vault {
     pub root: PathBuf,
     pub data: PathBuf,
     pub device: String,
+    state: PathBuf,
 }
+#[path = "vault_browse.rs"]
+mod browse;
+#[path = "vault_index.rs"]
+mod index;
+pub use browse::Browse;
+#[path = "vault_switch.rs"]
+mod switching;
+pub use switching::SwitchPlan;
+#[path = "vault_transfer.rs"]
+mod transfer;
+pub use transfer::MigrationPlan;
+pub(crate) use transfer::SnapshotCheck;
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Session {
@@ -126,7 +139,13 @@ pub struct Notice {
     pub restored: bool,
 }
 pub fn normalize_remote(s: &str) -> String {
-    let x = s.trim().trim_end_matches('/').trim_end_matches(".git");
+    let x = s
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
     let x = x.split_once("://").map_or(x, |(_, p)| p);
     x.rsplit('@')
         .next()
@@ -151,16 +170,49 @@ fn val<'a>(v: &'a Value, k: &str) -> &'a str {
 pub fn date_of(s: &str) -> &str {
     s.get(..10).unwrap_or(s)
 }
+/// Group offset timestamps by the calendar shown on this desktop. A bare
+/// YYYY-MM-DD already denotes a day, not an instant at midnight UTC.
+pub fn local_time(s: &str) -> Option<chrono::NaiveDateTime> {
+    if let Ok(time) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(time.with_timezone(&chrono::Local).naive_local());
+    }
+    for pattern in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(time) = chrono::NaiveDateTime::parse_from_str(s, pattern) {
+            return Some(time);
+        }
+    }
+    chrono::NaiveDate::parse_from_str(date_of(s), "%Y-%m-%d")
+        .ok()?
+        .and_hms_opt(0, 0, 0)
+}
+pub fn local_day(s: &str) -> Option<chrono::NaiveDate> {
+    local_time(s).map(|d| d.date())
+}
 pub fn range(date: &str, since: &str, until: &str) -> bool {
-    (since.is_empty() || date_of(date) >= date_of(since))
-        && (until.is_empty() || date_of(date) <= date_of(until))
+    if since.is_empty() && until.is_empty() {
+        return true;
+    }
+    let Some(day) = local_day(date) else {
+        return false;
+    };
+    (since.is_empty() || local_day(since).is_some_and(|first| day >= first))
+        && (until.is_empty() || local_day(until).is_some_and(|last| day <= last))
 }
 impl Vault {
     pub fn open(data: &Path) -> Result<Self> {
         let data = std::path::absolute(data)?;
         let cfg = data.join("vault-path.txt");
         let root = if cfg.try_exists()? {
-            PathBuf::from(text(&cfg)?.trim())
+            let selected = PathBuf::from(text(&cfg)?.trim());
+            ensure!(
+                storage::directory(&selected)? && selected.join("vault.json").try_exists()?,
+                "已选 Vault 不可用。请检查磁盘或同步目录，未创建替代库"
+            );
+            selected
         } else {
             data.join("vault")
         };
@@ -175,13 +227,7 @@ impl Vault {
         Ok(v)
     }
     pub fn at(data: &Path, root: &Path) -> Result<Self> {
-        ensure!(
-            root.is_absolute()
-                && data.is_absolute()
-                && !data.starts_with(root)
-                && !root.starts_with(data.join("quarantine")),
-            "Vault 必须与隔离箱和本机数据分开"
-        );
+        Self::validate_location(data, root)?;
         dir(data)?;
         dir(root)?;
         let _guard = lock(&data.join("vault.lock"))?;
@@ -192,12 +238,17 @@ impl Vault {
         let device = text(&file)?.trim().to_string();
         name(&device)?;
         ensure!(!device.starts_with("remote-"), "设备编号保留");
-        let v = Self {
+        let mut v = Self {
             root: root.to_owned(),
             data: data.to_owned(),
             device,
+            state: data.to_owned(),
         };
         let _lock = v.guard()?;
+        let metadata = root.join("vault.json");
+        if metadata.try_exists()? {
+            Self::read_id(root)?;
+        }
         for sub in ["projects", "reviews", "experiences", "devices"] {
             dir(&root.join(sub))?;
         }
@@ -215,11 +266,8 @@ impl Vault {
                 save(&p, &value)?;
             }
         }
-        let meta: Value = load(&root.join("vault.json"))?;
-        ensure!(
-            meta["schema_version"] == 2 && meta["vault_id"].is_string(),
-            "不支持的 Vault 格式"
-        );
+        let id = Self::read_id(root)?;
+        v.state = Self::state_dir(data, &id)?;
         if !root.join("me.md").try_exists()? {
             atomic(&root.join("me.md"),"# 个人说明\n\n我在家里和另一台电脑上交替工作，也会让不同的 AI 接续同一个项目。请用中文，先给结论，再说明关键依据、风险和下一步。接手前先看项目档案、已验证的经验和相关会话，区分我确认过的决定与尚待核实的推测。两台设备的目录、工具版本和访问权限可能不同，操作前请核对当前设备与实际路径。\n\n涉及删除、覆盖或对外发送时，请先确认授权范围，保留可恢复的原件。凭据只记录存放位置，不展示内容。请勿把本说明写入其他客户端的私有记忆。完成后简述改动、验证结果和未解决的问题。\n")?;
         }
@@ -234,6 +282,9 @@ impl Vault {
             return Ok(String::new());
         }
         let s = text(&p)?;
+        if privacy::credential_in(&s) {
+            return Ok("〔个人说明中检测到疑似凭据，已暂停注入。请在 Trellis 中核对。〕".into());
+        }
         let mut result = clip(&s, 1200);
         if s.len() > result.len() {
             result.push_str("\n[个人说明过长，仅展示前 1200 字符]");
@@ -245,23 +296,50 @@ impl Vault {
             rel == "me.md" || rel.starts_with("reviews/") || rel.starts_with("projects/"),
             "未知文档"
         );
-        Ok(String::from_utf8(portable_bytes(&self.root, rel)?)?)
+        // Local editors must still let the owner repair an unsafe note.
+        if rel.starts_with("projects/") {
+            return Ok(String::from_utf8(portable_bytes(&self.root, rel)?)?);
+        }
+        ensure!(portable(rel), "未知文档");
+        text(&path(&self.root, Path::new(rel))?)
     }
     pub fn save_note(&self, rel: &str, original: &str, body: &str) -> Result<()> {
         let _g = self.guard()?;
-        ensure!(rel == "me.md" || rel.starts_with("reviews/"), "只读文档");
+        ensure!(
+            rel == "me.md" || rel.starts_with("reviews/") || rel.starts_with("projects/"),
+            "只读文档"
+        );
         ensure!(
             self.read_note(rel)? == original,
             "文件已从外部修改，请重新打开核对"
         );
-        anyhow::ensure!(!body.contains('\0'), "正文无效");
+        check_content(rel, body)?;
         atomic(&self.root.join(rel), body)
+    }
+    /// Start from user-edited Markdown and never replace an existing project.
+    pub fn create_project(&self, key: &str, body: &str) -> Result<String> {
+        let rel = format!("projects/{}.md", name(key.trim())?);
+        ensure!(
+            portable(&rel) && !body.trim().is_empty(),
+            "项目名称或正文无效"
+        );
+        check_content(&rel, body)?;
+        let _guard = self.guard()?;
+        let file = path(&self.root, Path::new(&rel))?;
+        ensure!(!file.try_exists()?, "项目档案已存在，请在列表中选择它");
+        stage(&file, body)?.persist_noclobber(&file)?;
+        Ok(rel)
     }
     pub fn notices(&self, device: &str) -> Result<Vec<Notice>> {
         lines(&self.slot(device)?.join("cleanup-ledger.jsonl"))
     }
     pub fn device_label(&self, device: &str) -> String {
         let demo = self.data.ends_with("demo-v2");
+        if !demo && !device.starts_with("remote-") {
+            if let Some(label) = self.custom_label(device) {
+                return label;
+            }
+        }
         if device == self.device {
             return if demo { "家里电脑" } else { "本机" }.into();
         }
@@ -295,6 +373,39 @@ impl Vault {
         }
         device.into()
     }
+    fn custom_label(&self, device: &str) -> Option<String> {
+        let meta: Value = load(&self.slot(device).ok()?.join("device.json")).ok()?;
+        let label = val(&meta, "name").trim();
+        (label != device
+            && !label.is_empty()
+            && label.chars().count() <= 24
+            && !label.chars().any(char::is_control)
+            && !privacy::sensitive(label))
+        .then(|| label.to_owned())
+    }
+    pub fn rename_local(&self, label: &str) -> Result<()> {
+        let label = label.trim();
+        ensure!(
+            !label.is_empty()
+                && label.chars().count() <= 24
+                && !label.chars().any(char::is_control),
+            "设备名称应为 1 至 24 个字符"
+        );
+        plain(label)?;
+        let _guard = self.guard()?;
+        let file = self.slot(&self.device)?.join("device.json");
+        let mut meta: Value = if file.try_exists()? {
+            load(&file)?
+        } else {
+            json!({"device_id":self.device,"os":std::env::consts::OS,"agents":[],"aliases":{}})
+        };
+        ensure!(
+            meta["device_id"] == self.device,
+            "设备编号不匹配，未更改名称"
+        );
+        meta["name"] = json!(label);
+        save(&file, &meta)
+    }
     pub fn last_seen(&self, device: &str) -> Result<String> {
         let file = self.slot(device)?.join("device.json");
         if !file.try_exists()? {
@@ -316,7 +427,8 @@ impl Vault {
     pub fn slot(&self, device: &str) -> Result<PathBuf> {
         path(&self.root, &Path::new("devices").join(name(device)?))
     }
-    pub fn snapshot(&self, device: &str) -> Result<Batch> {
+    /// Summaries and ownership checks need no Markdown bodies or tool snapshots.
+    pub fn activity(&self, device: &str) -> Result<Batch> {
         let root = self.slot(device)?;
         let mut batch = Batch {
             sessions: lines(&root.join("sessions.jsonl"))?,
@@ -328,15 +440,15 @@ impl Vault {
             batch.agents = serde_json::from_value(meta["agents"].clone()).unwrap_or_default();
             batch.aliases = serde_json::from_value(meta["aliases"].clone()).unwrap_or_default();
         }
+        Ok(batch)
+    }
+    pub fn snapshot(&self, device: &str) -> Result<Batch> {
+        let mut batch = self.activity(device)?;
+        let root = self.slot(device)?;
         if root.join("capabilities.json").try_exists()? {
             batch.capabilities = load(&root.join("capabilities.json"))?;
         }
-        for mut m in lines::<Memory>(&root.join("memories/index.jsonl"))? {
-            ensure!(crate::is_sha256(&m.text), "记忆索引损坏");
-            let p = path(&root, &PathBuf::from(format!("memories/{}.md", m.text)))?;
-            m.text = privacy::scrub(&text(&p)?);
-            batch.memories.push(m);
-        }
+        batch.memories = self.memories(device, |_| true)?;
         Ok(batch)
     }
     pub fn record(&self, batch: Batch) -> Result<()> {
@@ -362,7 +474,13 @@ impl Vault {
         let _guard = self.guard()?;
         let device = agent.map_or_else(|| self.device.clone(), |a| format!("remote-{a}"));
         let root = self.slot(&device)?;
-        let mut prev = self.snapshot(&device)?;
+        let mut prev = self.activity(&device)?;
+        if agent.is_some()
+            && batch.capabilities.is_empty()
+            && root.join("capabilities.json").try_exists()?
+        {
+            prev.capabilities = load(&root.join("capabilities.json"))?;
+        }
         let mut agents: BTreeSet<_> = prev.agents.drain(..).collect();
         if let Some(a) = agent {
             agents.insert(a.to_owned());
@@ -405,6 +523,9 @@ impl Vault {
         for a in &mut batch.artifacts {
             assign(&mut a.agent)?;
             a.path = clean(&a.path, 2048);
+            a.project = clean(&a.project, 256);
+            a.kind = clean(&a.kind, 80);
+            a.status = clean(&a.status, 80);
             if a.date.is_empty() {
                 a.date = now()
             }
@@ -412,24 +533,41 @@ impl Vault {
         for c in &mut batch.capabilities {
             assign(&mut c.agent)?;
             c.path = clean(&c.path, 1024);
+            c.name = clean(&c.name, 256);
+            c.issues = c.issues.iter().map(|s| clean(s, 200)).collect();
         }
         for m in &mut batch.memories {
             assign(&mut m.agent)?;
             m.text = privacy::scrub(&m.text);
             m.path = clean(&m.path, 2048);
+            m.project = clean(&m.project, 1024);
             if m.date.is_empty() {
                 m.date = now()
             }
         }
+        // Remote adapters may supply identifiers, metadata or nested aliases
+        // that are not free text. Reject credentials there instead of silently
+        // changing an identifier used for attribution.
+        ensure!(
+            !privacy::credential_in(&serde_json::to_string(&batch)?),
+            "采集元数据疑似含有凭据，请检查来源"
+        );
         let mut sessions = BTreeMap::new();
         for mut s in prev.sessions.into_iter().chain(batch.sessions) {
             let key = (s.agent.clone(), s.session_id.clone());
             if let Some(old) = sessions.get(&key) {
                 let old: &Session = old;
-                if old.date > s.date {
+                let ordering = match (
+                    chrono::DateTime::parse_from_rfc3339(&old.date),
+                    chrono::DateTime::parse_from_rfc3339(&s.date),
+                ) {
+                    (Ok(a), Ok(b)) => a.cmp(&b),
+                    _ => old.date.cmp(&s.date),
+                };
+                if ordering.is_gt() {
                     continue;
                 }
-                if old.date == s.date && old.model_digest {
+                if ordering.is_eq() && old.model_digest {
                     s.model_digest = true;
                     s.digest = old.digest.clone();
                 }
@@ -440,33 +578,46 @@ impl Vault {
         for a in prev.artifacts.into_iter().chain(batch.artifacts) {
             artifacts.insert((a.agent.clone(), a.session_id.clone(), a.path.clone()), a);
         }
+        // Previous immutable objects already have content addresses. Merging
+        // their index must not open, rehash and rewrite every old document.
         let mut memories = BTreeMap::new();
-        for m in prev.memories.drain(..).chain(batch.memories) {
-            memories.insert(
-                (
-                    m.agent.clone(),
-                    m.path.clone(),
-                    m.session_id.clone(),
-                    if m.path.is_empty() {
-                        hash(&m.text)
-                    } else {
-                        String::new()
-                    },
-                ),
-                m,
-            );
+        let key = |m: &Memory| {
+            (
+                m.agent.clone(),
+                m.path.clone(),
+                m.session_id.clone(),
+                if m.path.is_empty() {
+                    m.text.clone()
+                } else {
+                    String::new()
+                },
+            )
+        };
+        for m in lines::<Memory>(&root.join("memories/index.jsonl"))? {
+            ensure!(crate::is_sha256(&m.text), "记忆索引损坏");
+            memories.insert(key(&m), m);
+        }
+        let mut bodies = BTreeMap::new();
+        for mut m in batch.memories {
+            let digest = hash(&m.text);
+            let body = std::mem::replace(&mut m.text, digest.clone());
+            bodies.entry(digest).or_insert(body);
+            memories.insert(key(&m), m);
         }
         // Stage immutable Markdown objects before changing any visible index.
         // Flushing small files individually can otherwise dominate the first scan.
         let mut entries = vec![];
         let mut pending = BTreeMap::new();
-        for mut m in memories.into_values() {
-            let digest = hash(&m.text);
-            let file = path(&root, &PathBuf::from(format!("memories/{digest}.md")))?;
-            if !file.try_exists()? {
-                pending.insert(file, m.text);
+        for m in memories.into_values() {
+            let file = path(&root, &PathBuf::from(format!("memories/{}.md", m.text)))?;
+            if !pending.contains_key(&file) && !storage::regular(&file, false)? {
+                pending.insert(
+                    file,
+                    bodies
+                        .remove(&m.text)
+                        .context("记忆原文缺失，保留原索引，请先完成同步")?,
+                );
             }
-            m.text = digest;
             entries.push(m);
         }
         let pending = pending.into_iter().collect::<Vec<_>>();
@@ -512,46 +663,101 @@ impl Vault {
         if !ledger.try_exists()? {
             atomic(&ledger, "")?;
         }
+        let label = self.custom_label(&device).unwrap_or_else(|| device.clone());
         save(
             &root.join("device.json"),
-            &json!({"device_id":device,"name":device,"os":if agent.is_some(){"remote"}else{std::env::consts::OS},"last_sync":now(),"agents":agents,"aliases":prev.aliases}),
+            &json!({"device_id":device,"name":label,"os":if agent.is_some(){"remote"}else{std::env::consts::OS},"last_sync":now(),"agents":agents,"aliases":prev.aliases}),
         )
     }
     pub fn merged(&self) -> Result<Vec<(String, Batch)>> {
+        self.collect_devices("", |device| self.snapshot(device))
+    }
+    pub(crate) fn report_activity(&self, only: &str) -> Result<Vec<(String, Batch)>> {
+        self.collect_devices(only, |device| self.activity(device))
+    }
+    fn collect_devices(
+        &self,
+        only: &str,
+        read: impl Fn(&str) -> Result<Batch>,
+    ) -> Result<Vec<(String, Batch)>> {
         let map: BTreeMap<String, ProjectMap> = load(&self.root.join("projects.json"))?;
+        self.project_devices(&map, only, read)
+    }
+    fn project_devices(
+        &self,
+        map: &BTreeMap<String, ProjectMap>,
+        only: &str,
+        mut read: impl FnMut(&str) -> Result<Batch>,
+    ) -> Result<Vec<(String, Batch)>> {
         let mut sets = vec![];
         let mut origins = BTreeMap::new();
-        for (k, r) in &map {
+        for (k, r) in map {
             if !r.remote.is_empty() {
                 origins.insert(normalize_remote(&r.remote), k.clone());
             }
         }
-        for device in self.devices()? {
-            let mut b = self.snapshot(&device)?;
-            for s in &mut b.sessions {
-                let base = if s.project.is_empty() {
-                    basename(&s.workspace)
+        for device in self
+            .devices()?
+            .into_iter()
+            .filter(|id| only.is_empty() || id.eq_ignore_ascii_case(only))
+        {
+            let mut b = read(&device)?;
+            let mut projects = BTreeMap::new();
+            let resolve = |workspace: &str, project: &str| {
+                let base = basename(if project.is_empty() {
+                    workspace
                 } else {
-                    basename(&s.project)
-                };
-                let alias = b.aliases.get(&s.workspace).cloned().or_else(|| {
-                    map.iter()
-                        .find(|(_, p)| {
-                            p.aliases.iter().any(|a| {
-                                a == &s.workspace
-                                    || a == &format!("{device}:{}", s.workspace)
-                                    || a.to_lowercase() == base
-                            })
-                        })
-                        .map(|(k, _)| k.clone())
+                    project
                 });
-                s.project = alias.unwrap_or(base);
+                b.aliases
+                    .get(workspace)
+                    .cloned()
+                    .or_else(|| {
+                        map.iter()
+                            .find(|(_, p)| {
+                                p.aliases.iter().any(|a| {
+                                    !a.is_empty()
+                                        && (a == workspace
+                                            || a == &format!("{device}:{workspace}")
+                                            || a.to_lowercase() == base)
+                                })
+                            })
+                            .map(|(key, _)| key.clone())
+                    })
+                    .unwrap_or(base)
+            };
+            for s in &mut b.sessions {
+                s.project = resolve(&s.workspace, &s.project);
                 if !s.remote.is_empty() {
                     let remote = normalize_remote(&s.remote);
                     s.project = origins
                         .entry(remote.clone())
                         .or_insert_with(|| basename(&remote))
                         .clone();
+                }
+                if !s.project.is_empty() {
+                    projects.insert(
+                        (s.agent.as_str(), s.session_id.as_str()),
+                        s.project.as_str(),
+                    );
+                }
+            }
+            // Attach related evidence to the same cross-device project. A
+            // session ID is only meaningful inside its device and client.
+            for (agent, session, project) in b
+                .memories
+                .iter_mut()
+                .map(|m| (&m.agent, &m.session_id, &mut m.project))
+                .chain(
+                    b.artifacts
+                        .iter_mut()
+                        .map(|a| (&a.agent, &a.session_id, &mut a.project)),
+                )
+            {
+                if let Some(resolved) = projects.get(&(agent.as_str(), session.as_str())) {
+                    *project = (*resolved).to_owned();
+                } else if !project.is_empty() {
+                    *project = resolve(project, project);
                 }
             }
             sets.push((device, b));
@@ -576,20 +782,7 @@ impl Vault {
         }
         for loc in &p.credentials {
             let place = loc.location.trim();
-            ensure!(
-                !place.contains(['=', '@', '|', '\n', '\r', '?'])
-                    && !place.contains("://")
-                    && (place.contains(['\\', '/'])
-                        || place.starts_with("钥匙串:")
-                        || place.starts_with("密码管理器:")
-                        || place.starts_with("keychain:")
-                        || place.starts_with("manager:")),
-                "仅允许位置或凭据管理器条目名"
-            );
-            ensure!(
-                !privacy::sensitive(&place.replace("密码管理器:", "")),
-                "位置疑似包含凭据"
-            );
+            check_location(place)?;
             for s in [&loc.name]
                 .into_iter()
                 .chain(&loc.devices)
@@ -651,36 +844,61 @@ impl Vault {
         write_card(&path, &c)?;
         Ok(c)
     }
-    fn entries(&self) -> Result<Vec<(PathBuf, ExperienceCard)>> {
+    fn entries(&self, issues: &mut Vec<String>) -> Result<Vec<(PathBuf, ExperienceCard)>> {
         let mut found = BTreeSet::new();
+        let mut duplicates = BTreeSet::new();
         let mut out = vec![];
         for path in children(&self.root.join("experiences"))? {
             if path.extension().is_some_and(|v| v == "md") {
-                let c = parse_card(&text(&path)?)
-                    .with_context(|| format!("经验格式错误 {}", path.display()))?;
-                ensure!(found.insert(c.id.clone()), "经验 ID 重复");
+                let Ok(c) = text(&path).and_then(|s| parse_card(&s)) else {
+                    issues.push(format!("经验格式错误 · {}", path.display()));
+                    continue;
+                };
+                if !found.insert(c.id.clone()) {
+                    duplicates.insert(c.id.clone());
+                    issues.push(format!("经验 ID 重复 · {}", path.display()));
+                }
                 out.push((path, c));
             }
         }
+        out.retain(|(_, c)| !duplicates.contains(&c.id));
         Ok(out)
     }
+    fn readable_cards(&self, issues: &mut Vec<String>) -> Result<Vec<ExperienceCard>> {
+        Ok(self.entries(issues)?.into_iter().map(|(_, c)| c).collect())
+    }
     pub fn cards(&self) -> Result<Vec<ExperienceCard>> {
-        Ok(self.entries()?.into_iter().map(|(_, c)| c).collect())
+        let mut issues = vec![];
+        let cards = self.readable_cards(&mut issues)?;
+        if let Some(issue) = issues.first() {
+            bail!("{issue}")
+        }
+        Ok(cards)
     }
     // Desktop only. The MCP surface never accepts a status change.
-    pub fn edit_card(&self, mut c: ExperienceCard) -> Result<()> {
+    pub fn edit_card(&self, c: ExperienceCard) -> Result<()> {
+        self.save_card(c, None)
+    }
+    pub fn edit_card_checked(&self, original: &ExperienceCard, c: ExperienceCard) -> Result<()> {
+        self.save_card(c, Some(original))
+    }
+    fn save_card(&self, mut c: ExperienceCard, original: Option<&ExperienceCard>) -> Result<()> {
         let _g = self.guard()?;
         let (path, old) = self
-            .entries()?
+            .entries(&mut vec![])?
             .into_iter()
             .find(|(_, a)| a.id == c.id)
             .context("经验不存在")?;
-        ensure!(old.updated_at == c.updated_at, "经验已更改，请刷新");
+        ensure!(
+            old.updated_at == c.updated_at && original.is_none_or(|seen| *seen == old),
+            "经验已从外部更改，请刷新后重新核对"
+        );
         c.created_at = old.created_at;
         c.updated_at = Utc::now().to_rfc3339();
         write_card(&path, &c)
     }
     pub fn export_cards(&self, ids: &[String], file: &Path) -> Result<()> {
+        let _guard = self.guard()?;
         let format = file
             .file_name()
             .and_then(|s| s.to_str())
@@ -695,16 +913,23 @@ impl Vault {
         if format == "SKILL.md" {
             out.push_str("---\nname: trellis-experience\ndescription: 处理相关项目时查阅已验证的工作经验和边界\n---\n\n");
         }
+        let selected: BTreeSet<_> = ids.iter().collect();
         let mut count = 0;
         for c in self.cards()? {
-            if c.status == ExperienceStatus::Verified && (ids.is_empty() || ids.contains(&c.id)) {
+            if c.status == ExperienceStatus::Verified
+                && (selected.is_empty() || selected.contains(&c.id))
+            {
+                ensure!(shareable(&c), "所选经验疑似包含凭据，请先编辑");
                 count += 1;
                 out += &format!("# {}\n\n{}\n\n", c.title, c.markdown);
             }
         }
         ensure!(count > 0, "没有选中已验证的经验");
-        let mut f = storage::private_file(file)?;
-        f.write_all(out.as_bytes())?;
+        ensure!(
+            selected.is_empty() || count == selected.len(),
+            "选中的经验已变化，请刷新后重新导出"
+        );
+        stage(file, out)?.persist_noclobber(file)?;
         Ok(())
     }
     pub fn search_history(&self, args: &Value) -> Result<Vec<Value>> {
@@ -716,19 +941,35 @@ impl Vault {
                 .all(|(key, v)| val(args, key).is_empty() || val(args, key).eq_ignore_ascii_case(v))
                 && range(date, val(args, "since"), val(args, "until"))
         };
-        for (d, b) in self.merged()? {
+        let batches = self.collect_devices(val(args, "device"), |d| {
+            let mut batch = self.activity(d)?;
+            batch.memories = self.memories(d, |m| {
+                (val(args, "agent").is_empty() || m.agent.eq_ignore_ascii_case(val(args, "agent")))
+                    && range(&m.date, val(args, "since"), val(args, "until"))
+            })?;
+            Ok(batch)
+        })?;
+        for (d, b) in batches {
             for s in b.sessions {
                 if matches(&d, &s.agent, &s.project, &s.date)
-                    && [&s.title, &s.digest, &s.project]
-                        .iter()
-                        .any(|v| filter(v, q))
+                    && q.split_whitespace().all(|term| {
+                        [&s.title, &s.digest, &s.project, &s.agent, &s.session_id]
+                            .iter()
+                            .any(|v| filter(v, term))
+                    })
+                    && !privacy::credential_in(&s.title)
+                    && !privacy::credential_in(&s.digest)
                 {
                     out.push(json!({"kind":"session","device":d,"agent":s.agent,"date":s.date,"session_id":s.session_id,"project":s.project,"title":s.title,"digest":s.digest}));
                 }
             }
             for m in b.memories {
                 if matches(&d, &m.agent, &m.project, &m.date)
-                    && (filter(&m.text, q) || filter(&m.path, q))
+                    && q.split_whitespace().all(|term| {
+                        [&m.text, &m.path, &m.project, &m.agent]
+                            .iter()
+                            .any(|v| filter(v, term))
+                    })
                 {
                     out.push(json!({"kind":"memory","device":d,"agent":m.agent,"date":m.date,"session_id":m.session_id,"project":m.project,"path":m.path,"excerpt":excerpt(&m.text,q)}));
                 }
@@ -747,7 +988,10 @@ impl Vault {
                 out.push(json!({"kind":"project","project":key,"path":format!("projects/{key}.md"),"excerpt":excerpt(&doc,q)}));
             }
         }
-        out.sort_by(|a, b| val(b, "date").cmp(val(a, "date")));
+        // Mirrored files may have been edited outside the app. Check the
+        // complete outgoing record, including paths and session identifiers.
+        out.retain(|item| !privacy::credential_in(&item.to_string()));
+        out.sort_by_cached_key(|item| std::cmp::Reverse(local_time(val(item, "date"))));
         out.truncate(100);
         Ok(out)
     }
@@ -767,17 +1011,33 @@ impl Vault {
         )
     }
     pub fn ack(&self, agent: &str, ids: &[String], memory_updated: bool) -> Result<usize> {
+        self.acknowledge(agent, ids, memory_updated, false)
+    }
+    pub fn mark_informed(&self, agent: &str, id: &str) -> Result<()> {
+        ensure!(!crate::supports_mcp(agent), "MCP 通知需要原端回执");
+        ensure!(
+            self.acknowledge(agent, &[id.to_owned()], false, true)? == 1,
+            "此告知已更新，请刷新"
+        );
+        Ok(())
+    }
+    fn acknowledge(
+        &self,
+        agent: &str,
+        ids: &[String],
+        memory_updated: bool,
+        manual: bool,
+    ) -> Result<usize> {
         ensure!(!ids.is_empty(), "请选择清理通知");
         let mut count = 0;
         self.update_ledger(|rows| {
-            for n in rows
-                .iter_mut()
-                .filter(|n| ids.contains(&n.id) && n.agents.iter().any(|a| a == agent))
-            {
+            for n in rows.iter_mut().filter(|n| {
+                !n.restored && ids.contains(&n.id) && n.agents.iter().any(|a| a == agent)
+            }) {
                 if !n.acknowledgements.contains_key(agent) {
                     n.acknowledgements.insert(
                         agent.into(),
-                        json!({"at":now(),"memory_updated":memory_updated}),
+                        json!({"at":now(),"memory_updated":memory_updated,"manual":manual}),
                     );
                     count += 1;
                 }
@@ -799,8 +1059,9 @@ impl Vault {
                 let brief = tool == "get_briefing";
                 let tags = tags()?;
                 let mut cards = vec![];
-                for c in self.cards()? {
+                for c in self.readable_cards(&mut vec![])? {
                     if c.status != ExperienceStatus::Verified
+                        || !shareable(&c)
                         || (!project.is_empty() && c.project.as_deref() != Some(project))
                         || !tags.iter().all(|s| c.tags.contains(s))
                         || !(filter(&c.title, q)
@@ -829,21 +1090,32 @@ impl Vault {
                         n.sessions.retain(|v| v["agent"] == agent);
                         n.stale_memory_refs
                             .retain(|v| v["agent"] == agent && v["model_stale"] != false);
+                        for r in &mut n.stale_memory_refs {
+                            if let Some(fields) = r.as_object_mut() {
+                                fields.remove("line_revision");
+                            }
+                        }
                         n.agents = vec![agent.into()];
                         n.acknowledgements.clear();
-                        notices.push(n);
+                        if !privacy::credential_in(&serde_json::to_string(&n)?) {
+                            notices.push(n);
+                        }
                     }
+                    let mut checklists = crate::cleanup::Engine::new(self)?.checklists(agent)?;
+                    checklists.retain(|item| !privacy::credential_in(&item.to_string()));
                     Ok(
-                        json!({"me":self.me()?,"experiences":cards,"cleanup_notices":notices,"cleanup_checklists":crate::cleanup::Engine::new(self)?.checklists(agent)?}),
+                        json!({"me":self.me()?,"experiences":cards,"cleanup_notices":notices,"cleanup_checklists":checklists}),
                     )
                 } else {
                     Ok(json!({"experiences":cards}))
                 }
             }
             "read_experience" => Ok(json!(self
-                .cards()?
+                .readable_cards(&mut vec![])?
                 .into_iter()
-                .find(|c| c.id == val(args, "id") && c.status == ExperienceStatus::Verified)
+                .find(|c| c.id == val(args, "id")
+                    && c.status == ExperienceStatus::Verified
+                    && shareable(c))
                 .context("没有可读的已验证经验")?)),
             "ack_cleanup_notice" => {
                 let ids = serde_json::from_value::<Vec<String>>(args["cleanup_ids"].clone())?;
@@ -867,7 +1139,7 @@ impl Vault {
                         device: self.device.clone(),
                         agent: agent.into(),
                         session_id: val(args, "session_id").into(),
-                        date: date_of(&now()).into(),
+                        date: chrono::Local::now().date_naive().to_string(),
                     }],
                 )?;
                 Ok(json!({"id":card.id,"status":"draft"}))
@@ -903,60 +1175,30 @@ impl Vault {
         list.sort();
         Ok(list)
     }
-    pub fn rebuild(&self) -> Result<usize> {
-        self.rebuild_with(|_, _| Ok(()))
-    }
-    pub fn rebuild_with(
-        &self,
-        mut progress: impl FnMut(usize, usize) -> Result<()>,
-    ) -> Result<usize> {
-        let _g = self.guard()?;
-        let dbfile = self.data.join("index.db");
-        check(&dbfile)?;
-        let mut db = rusqlite::Connection::open(dbfile)?;
-        let tx = db.transaction()?;
-        tx.execute_batch("DROP TABLE IF EXISTS documents; CREATE TABLE documents(path TEXT PRIMARY KEY,kind TEXT,body TEXT NOT NULL); CREATE INDEX idx_kind ON documents(kind);")?;
-        let files = self.files()?;
-        for (index, rel) in files.iter().enumerate() {
-            progress(index, files.len())?;
-            let file = path(&self.root, Path::new(rel))?;
-            let body = String::from_utf8(storage::read_limited(&file, 64 * 1024 * 1024)?)?;
-            tx.execute(
-                "INSERT INTO documents VALUES(?1,?2,?3)",
-                rusqlite::params![rel, rel.split('/').next(), body],
-            )?;
-        }
-        tx.commit()?;
-        Ok(files.len())
-    }
     pub fn export_zip(&self, dest: &Path) -> Result<()> {
-        let _g = self.guard()?;
-        check(dest)?;
-        ensure!(!dest.starts_with(&self.root), "请将迁移包放在 Vault 外");
-        let mut tmp = tempfile::NamedTempFile::new_in(dest.parent().unwrap())?;
-        let mut zip = ZipWriter::new(tmp.as_file_mut());
-        for rel in self.files()? {
-            let data = portable_bytes(&self.root, &rel)?;
-            zip.start_file(
-                &rel,
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
-            )?;
-            zip.write_all(&data)?;
-        }
-        zip.finish()?;
-        tmp.persist_noclobber(dest)?;
-        Ok(())
+        self.export_zip_with(dest, None, |_, _| Ok(()))
     }
     pub fn import_zip(src: &Path, root: &Path) -> Result<()> {
+        Self::import_zip_with(src, root, |_, _| Ok(()))
+    }
+    pub fn import_zip_with(
+        src: &Path,
+        root: &Path,
+        mut progress: impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
         check(root)?;
         ensure!(!root.try_exists()?, "请选择新的 Vault 目录");
         let parent = root.parent().unwrap();
         ensure!(storage::directory(parent)?, "目标父目录不存在");
         let staging = tempfile::tempdir_in(parent)?;
         let mut zip = ZipArchive::new(storage::open_regular(src)?)?;
-        ensure!(zip.len() <= 50000, "迁移包文件过多");
-        let mut budget = 512 * 1024 * 1024u64;
+        ensure!(zip.len() <= transfer::MAX_FILES, "迁移包文件过多");
+        let mut budget = transfer::MAX_BYTES;
+        let mut manifest = SnapshotCheck::default();
+        let mut pending = Vec::new();
+        let mut batch_bytes = 0;
         for i in 0..zip.len() {
+            progress(i, zip.len())?;
             let mut item = zip.by_index(i)?;
             let rel = item.name()?.into_owned();
             ensure!(
@@ -973,13 +1215,18 @@ impl Vault {
             ensure!(buf.len() as u64 <= max, "迁移包超过大小限制");
             budget -= buf.len() as u64;
             check_content(&rel, std::str::from_utf8(&buf)?)?;
-            atomic(&p, buf)?;
+            manifest.inspect(&rel, &buf)?;
+            batch_bytes += buf.len();
+            pending.push((p, buf));
+            if pending.len() == 8 || batch_bytes >= 8 * 1024 * 1024 {
+                transfer::stage_files(&mut pending)?;
+                batch_bytes = 0;
+            }
         }
-        let meta: Value = load(&staging.path().join("vault.json"))?;
-        ensure!(
-            meta["schema_version"] == 2 && meta["vault_id"].is_string(),
-            "迁移包版本无效"
-        );
+        manifest.finish()?;
+        transfer::stage_files(&mut pending)?;
+        progress(zip.len(), zip.len())?;
+        ensure!(!root.try_exists()?, "目标目录已存在，未覆盖");
         fs::rename(staging.path(), root)?;
         Ok(())
     }
@@ -1011,38 +1258,87 @@ pub fn portable(rel: &str) -> bool {
 }
 // Shared notes may have been edited outside Trellis. Accept credential labels
 // only inside the location table. Never send a suspect note to a client.
+fn is_location(place: &str) -> bool {
+    place.contains(['\\', '/'])
+        || ["keychain:", "manager:", "钥匙串:", "密码管理器:"]
+            .iter()
+            .any(|prefix| {
+                place
+                    .strip_prefix(prefix)
+                    .is_some_and(|tail| !tail.trim().is_empty())
+            })
+}
+fn check_location(place: &str) -> Result<()> {
+    ensure!(
+        is_location(place)
+            && !place.contains(['=', '@', '|', '\n', '\r', '?'])
+            && !place.contains("://"),
+        "仅允许存放位置或凭据管理器条目名"
+    );
+    ensure!(
+        !privacy::sensitive(&place.replace("密码管理器:", "")),
+        "位置疑似包含凭据"
+    );
+    Ok(())
+}
 fn check_project(doc: &str) -> Result<()> {
-    for line in doc.lines() {
-        if line == "## 环境与密钥位置索引" {
+    let mut locations = false;
+    for line in doc.lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            locations = line.trim_start_matches('#').trim() == "凭据位置";
+        }
+        if line == "## 环境与密钥位置索引" || line == "### 凭据位置" {
             continue;
         }
         if line.len() > 1 && line.starts_with('|') && line.ends_with('|') {
-            let cells: Vec<_> = line[1..line.len() - 1].split('|').collect();
-            if cells.len() == 4
-                && (cells[1].contains(['/', '\\'])
-                    || ["keychain:", "manager:", "钥匙串:", "密码管理器:"]
-                        .iter()
-                        .any(|prefix| cells[1].starts_with(prefix)))
+            let cells: Vec<_> = line[1..line.len() - 1].split('|').map(str::trim).collect();
+            if locations
+                && (cells == ["凭据名称", "位置", "设备", "Agent"]
+                    || (cells.len() == 4
+                        && cells
+                            .iter()
+                            .all(|s| s.trim_matches(':').chars().all(|c| c == '-'))))
             {
+                continue;
+            }
+            if cells.len() == 4 && (locations || is_location(cells[1])) {
                 name(cells[0])?;
-                ensure!(
-                    !cells[1].contains(['@', '=', '?']) && !cells[1].contains("://"),
-                    "请勿在位置中填写明文凭据"
-                );
+                check_location(cells[1])?;
                 for word in cells[0].split_whitespace() {
                     ensure!(!privacy::opaque_token(word), "疑似凭据内容");
+                }
+                for label in cells[2..]
+                    .iter()
+                    .flat_map(|s| s.split(['、', ',', '，']))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    name(label)?;
                 }
                 plain(&cells[1..].join("|").replace("密码管理器:", ""))?;
                 continue;
             }
         }
+        ensure!(
+            !locations,
+            "凭据位置请按名称、位置、设备、Agent 四列填写，不记录明文"
+        );
         plain(line)?;
     }
     Ok(())
 }
 pub(crate) fn check_content(rel: &str, value: &str) -> Result<()> {
+    ensure!(!value.contains('\0'), "文档含无效字符 {rel}");
     if rel.starts_with("projects/") {
         check_project(value)?;
+    } else {
+        ensure!(
+            !privacy::credential_in(value),
+            "疑似包含明文凭据，请检查 {rel}"
+        );
     }
     if rel.contains("/memories/") && rel.ends_with(".md") {
         ensure!(
@@ -1067,20 +1363,57 @@ pub fn parse_card(raw: &str) -> Result<ExperienceCard> {
         .and_then(|s| s.split_once("\n---\n"))
         .context("缺少 YAML 元信息")?;
     let mut fields: Value = serde_yaml_ng::from_str(header)?;
+    ensure!(fields.is_object(), "经验元信息应为字段表");
     fields["markdown"] = json!(body.trim_start_matches('\n'));
     let c: ExperienceCard = serde_json::from_value(fields)?;
     name(&c.id)?;
     Ok(c)
 }
+fn shareable(c: &ExperienceCard) -> bool {
+    [&c.markdown, &c.title, &c.id, &c.created_at, &c.updated_at]
+        .iter()
+        .all(|v| !privacy::credential_in(v))
+        && c.project
+            .iter()
+            .chain(&c.tags)
+            .all(|v| !privacy::credential_in(v))
+        && c.sources.iter().all(|s| {
+            [&s.session_id, &s.device, &s.agent, &s.date]
+                .iter()
+                .all(|v| !privacy::credential_in(v))
+        })
+}
 fn write_card(path: &Path, c: &ExperienceCard) -> Result<()> {
+    ensure!(shareable(c), "经验中疑似含有凭据，请只记录存放位置");
     ensure!(
-        !c.title.trim().is_empty() && !c.markdown.trim().is_empty(),
-        "空白经验"
+        !c.title.trim().is_empty()
+            && !c.markdown.trim().is_empty()
+            && c.title.len() <= 1024
+            && c.markdown.len() <= 65536,
+        "标题或正文为空或过长"
     );
     let mut fields = json!(c);
     fields.as_object_mut().unwrap().remove("markdown");
+    // Obsidian users may have added their own metadata fields.
+    if path.try_exists()? {
+        let raw = text(path)?.replace("\r\n", "\n");
+        let (header, _) = raw
+            .strip_prefix("---\n")
+            .and_then(|s| s.split_once("\n---\n"))
+            .context("经验格式已变更")?;
+        let mut existing: BTreeMap<String, Value> = serde_yaml_ng::from_str(header)?;
+        existing.remove("markdown");
+        for (k, v) in existing {
+            fields.as_object_mut().unwrap().entry(k).or_insert(v);
+        }
+    }
     let header = serde_yaml_ng::to_string(&fields)?;
-    atomic(path, format!("---\n{header}---\n\n{}", c.markdown))
+    let doc = format!("---\n{header}---\n\n{}", c.markdown);
+    ensure!(
+        !privacy::credential_in(&doc),
+        "请先移除经验元数据中的疑似凭据"
+    );
+    atomic(path, doc)
 }
 fn excerpt(s: &str, q: &str) -> String {
     let line = s

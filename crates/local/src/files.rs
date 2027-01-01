@@ -115,12 +115,16 @@ pub fn lines<T: DeserializeOwned>(p: &Path) -> Result<Vec<T>> {
         .collect()
 }
 pub fn jsonl<T: Serialize>(p: &Path, rows: &[T]) -> Result<()> {
+    stage_jsonl(p, rows)?.persist(p)?;
+    Ok(())
+}
+pub fn stage_jsonl<T: Serialize>(p: &Path, rows: &[T]) -> Result<tempfile::NamedTempFile> {
     let mut bytes = Vec::new();
     for row in rows {
         serde_json::to_writer(&mut bytes, row)?;
         bytes.push(b'\n');
     }
-    atomic(p, bytes)
+    stage(p, bytes)
 }
 pub fn children(dir: &Path) -> Result<Vec<PathBuf>> {
     if !storage::directory(dir)? {

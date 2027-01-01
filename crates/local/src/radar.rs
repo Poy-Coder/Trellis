@@ -67,6 +67,12 @@ pub struct Cache {
     pub path: PathBuf,
     pub bytes: u64,
     pub age_days: u64,
+    pub protected: bool,
+}
+impl Cache {
+    pub fn eligible(&self) -> bool {
+        !self.protected && self.bytes > 0 && self.age_days >= 30
+    }
 }
 #[derive(Clone)]
 pub struct Radar {
@@ -138,12 +144,8 @@ impl Radar {
     pub fn rules(v: &Vault) -> Result<Vec<Rule>> {
         let mut rules: Vec<Rule> = serde_json::from_str(include_str!("../agents-registry.json"))?;
         let local: Vec<Rule> = load(&v.root.join("agents-registry.local.json"))?;
+        Self::validate_rules(&local)?;
         for r in local {
-            name(&r.id)?;
-            ensure!(
-                matches!(r.kind.as_str(), "desktop" | "cli" | "ide"),
-                "未知客户端类型"
-            );
             if let Some(entry) = rules.iter_mut().find(|e| e.id == r.id) {
                 *entry = r
             } else {
@@ -151,6 +153,16 @@ impl Radar {
             }
         }
         Ok(rules)
+    }
+    pub(crate) fn validate_rules(local: &[Rule]) -> Result<()> {
+        for r in local {
+            name(&r.id)?;
+            ensure!(
+                matches!(r.kind.as_str(), "desktop" | "cli" | "ide"),
+                "未知客户端类型"
+            );
+        }
+        Ok(())
     }
     pub fn preview_directory(&self, root: &Path) -> Result<Rule> {
         ensure!(
@@ -463,32 +475,15 @@ impl Radar {
         }
         for sub in &r.cache_dirs {
             let p = path(root, Path::new(sub))?;
-            if !p.is_dir() {
+            if !p.is_dir() || out.caches.iter().any(|c| same_location(&c.path, &p)) {
                 continue;
             }
-            let mut bytes = 0;
-            let mut age = u64::MAX;
-            let mut left = 20000;
-            walk(&p, &mut left, 0, &mut |p, d| {
-                if !d {
-                    if let Ok(m) = p.metadata() {
-                        bytes += m.len();
-                        age = age.min(age_days(p));
-                    }
-                }
-                true
-            });
-            if left == 0 {
-                out.warnings
-                    .push(format!("缓存目录过大或不可读，已跳过 {}", p.display()));
-                continue;
+            match cache_inventory(agent, &p) {
+                Ok(entries) => out.caches.extend(entries),
+                Err(_) => out
+                    .warnings
+                    .push(format!("缓存未完整读取，已跳过 {}", p.display())),
             }
-            out.caches.push(Cache {
-                agent: agent.clone(),
-                path: p.clone(),
-                bytes,
-                age_days: if age == u64::MAX { age_days(&p) } else { age },
-            });
         }
         if !deep {
             for hint in &r.session_hints {
@@ -507,6 +502,90 @@ impl Radar {
         }
         Ok(())
     }
+}
+
+fn same_location(a: &Path, b: &Path) -> bool {
+    a == b || cfg!(windows) && a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+}
+
+fn version(p: &Path) -> Option<Vec<u64>> {
+    let name = p
+        .file_name()?
+        .to_str()?
+        .trim_start_matches('v')
+        .trim_end_matches(".exe");
+    let parts = name
+        .split('.')
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    (2..=4).contains(&parts.len()).then_some(parts)
+}
+// Unlike a discovery walk, a cleanup estimate cannot skip nested caches,
+// developer folders, inaccessible entries or the newest installed binary.
+fn cache_inventory(agent: &str, root: &Path) -> Result<Vec<Cache>> {
+    let versions = root
+        .file_name()
+        .is_some_and(|f| f.eq_ignore_ascii_case("versions"));
+    let paths = if versions {
+        children(root)?
+    } else {
+        vec![root.to_owned()]
+    };
+    let highest = paths.iter().filter_map(|p| version(p)).max();
+    let mut remaining = 20_000usize;
+    let mut out = Vec::new();
+    for dir in paths {
+        let mut stack = vec![dir.clone()];
+        let mut bytes = 0u64;
+        let mut age = None;
+        let mut protected = versions && (version(&dir).is_none() || version(&dir) == highest);
+        while let Some(p) = stack.pop() {
+            ensure!(remaining > 0 && !crate::budget::expired(), "缓存读取超限");
+            remaining -= 1;
+            let meta = fs::symlink_metadata(&p)?;
+            ensure!(storage::regular(&p, meta.is_dir())?, "缓存目录已变更");
+            if p.file_name().is_some_and(|f| {
+                matches!(
+                    f.to_string_lossy().to_ascii_lowercase().as_str(),
+                    ".git"
+                        | ".ssh"
+                        | ".gnupg"
+                        | ".aws"
+                        | "skills"
+                        | "memories"
+                        | "sessions"
+                        | "vault.json"
+                        | "agents.md"
+                        | "claude.md"
+                        | "skill.md"
+                )
+            }) {
+                protected = true;
+            }
+            if meta.is_dir() {
+                for entry in fs::read_dir(&p)? {
+                    ensure!(stack.len() < remaining, "缓存目录过大");
+                    stack.push(entry?.path());
+                }
+            } else {
+                bytes = bytes.saturating_add(meta.len());
+                let days = meta
+                    .modified()?
+                    .elapsed()
+                    .map_or(0, |t| t.as_secs() / 86_400);
+                age = Some(age.map_or(days, |prev: u64| prev.min(days)));
+            }
+        }
+        out.push(Cache {
+            agent: agent.into(),
+            path: dir,
+            bytes,
+            age_days: age.unwrap_or(0),
+            protected,
+        });
+    }
+    Ok(out)
 }
 
 pub(crate) fn walk(
@@ -747,6 +826,23 @@ fn read_sessions(agent: &str, p: &Path, out: &mut Report) {
     }
 }
 pub fn assess(out: &mut Report, events: &[Value]) {
+    // Several registries may point to the same directory. Count a physical
+    // cache once and never offer overlapping parents and children together.
+    out.caches.sort_by_key(|c| c.path.components().count());
+    let mut roots = BTreeSet::new();
+    out.caches.retain(|c| {
+        let path = if cfg!(windows) {
+            PathBuf::from(c.path.to_string_lossy().to_lowercase())
+        } else {
+            c.path.clone()
+        };
+        if path.ancestors().any(|p| roots.contains(p)) {
+            return false;
+        }
+        roots.insert(path)
+    });
+    out.caches
+        .sort_by_key(|c| std::cmp::Reverse((c.bytes, c.age_days)));
     let mut usage = BTreeMap::new();
     for e in events {
         let (Some(agent), Some(kind), Some(name)) =
@@ -756,8 +852,8 @@ pub fn assess(out: &mut Report, events: &[Value]) {
         };
         let (loaded, last) = usage.entry((agent, kind, name)).or_insert((false, None));
         match e["action"].as_str() {
-            Some("load" | "read" | "available") => *loaded = true,
-            Some("invoke" | "ok" | "connected") => *last = (*last).max(e["at"].as_str()),
+            Some("load" | "read" | "available" | "visible") => *loaded = true,
+            Some("invoke" | "ok" | "connected" | "fail") => *last = (*last).max(e["at"].as_str()),
             _ => (),
         }
     }
@@ -769,7 +865,10 @@ pub fn assess(out: &mut Report, events: &[Value]) {
             .insert((item.path.clone(), item.name.clone()));
     }
     for item in &mut out.batch.capabilities {
-        if copies[&(item.kind.clone(), item.fingerprint.clone())].len() > 1 {
+        if !item.fingerprint.is_empty()
+            && item.fingerprint != hash("")
+            && copies[&(item.kind.clone(), item.fingerprint.clone())].len() > 1
+        {
             item.issues.push("duplicate".into())
         }
         let (loaded, last) = usage

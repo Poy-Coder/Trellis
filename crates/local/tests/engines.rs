@@ -207,6 +207,442 @@ fn mirrors_scrub_dedup_zip_migration_and_exact_rebuild() -> Result<()> {
     assert!(Vault::import_zip(&z, &dest).is_err());
     Ok(())
 }
+
+#[test]
+fn switching_vaults_is_explicit_and_keeps_local_recovery_state_separate() -> Result<()> {
+    let (dir, a) = setup()?;
+    let b = Vault::open(&dir.path().join("other-machine"))?;
+    let root = dir.path().join("docs");
+    fs::create_dir(&root)?;
+    fs::write(root.join("draft.txt"), "preserved bytes")?;
+    let engine = Engine::new(&a)?;
+    let n = engine.apply(&candidates(&root)?[0], Destination::Quarantine, "", None)?;
+    a.rebuild()?;
+    let db_before = fs::read(a.state().join("index.db"))?;
+    let plan = a.plan_switch(&b.root)?;
+    assert_eq!(plan.devices, 0);
+    b.record(Batch {
+        sessions: vec![session("remote")],
+        ..Default::default()
+    })?;
+    assert!(a.switch(&plan).is_err());
+    assert_eq!(Vault::open(&a.data)?.root, a.root);
+    let plan = a.plan_switch(&b.root)?;
+    assert_eq!((plan.devices, plan.sessions), (1, 1));
+    let current = a.switch(&plan)?;
+    assert_eq!(current.device, a.device);
+    assert_ne!(current.state(), a.state());
+    assert_eq!(Vault::open(&a.data)?.root, b.root);
+    assert!(Engine::new(&current)?.entries()?.is_empty());
+    assert!(Engine::new(&current)?.restore(&n.id).is_err());
+    current.rebuild()?;
+    assert_eq!(db_before, fs::read(a.state().join("index.db"))?);
+    assert_eq!(current.merged()?[0].0, b.device);
+    let back = current.switch(&current.plan_switch(&a.root)?)?;
+    assert_eq!(back.state(), a.state());
+    assert_eq!(Vault::open(&a.data)?.root, a.root);
+    Engine::new(&back)?.restore(&n.id)?;
+    assert_eq!(
+        fs::read_to_string(root.join("draft.txt"))?,
+        "preserved bytes"
+    );
+    Ok(())
+}
+
+#[test]
+fn index_is_disposable_and_cancel_preserves_the_last_complete_database() -> Result<()> {
+    let (_t, v) = setup()?;
+    v.record(Batch {
+        memories: vec![Memory {
+            agent: "codex".into(),
+            path: "memo.md".into(),
+            text: "real note".into(),
+            ..Default::default()
+        }],
+        sessions: vec![session("s")],
+        ..Default::default()
+    })?;
+    v.rebuild()?;
+    let file = v.state().join("index.db");
+    let complete = fs::read(&file)?;
+    assert!(v
+        .rebuild_with(|i, _| {
+            ensure!(i < 2, "cancelled");
+            Ok(())
+        })
+        .is_err());
+    assert_eq!(complete, fs::read(&file)?);
+    let db = rusqlite::Connection::open(&file)?;
+    db.execute(
+        "UPDATE documents SET body='forged note' WHERE path LIKE '%/memories/%.md'",
+        [],
+    )?;
+    drop(db);
+    assert_eq!(v.snapshot(&v.device)?.memories[0].text, "real note");
+    fs::write(&file, b"not a database")?;
+    assert_eq!(v.snapshot(&v.device)?.memories[0].text, "real note");
+    v.rebuild()?;
+    let doc = v
+        .files()?
+        .into_iter()
+        .find(|s| s.contains("/memories/") && s.ends_with(".md"))
+        .unwrap();
+    fs::write(v.root.join(doc), "external edit\npassword=must-not-appear")?;
+    let hits = v.search_history(&json!({"query":"external"}))?;
+    assert_eq!(hits.len(), 1);
+    assert!(!hits[0].to_string().contains("must-not-appear"));
+    Ok(())
+}
+
+#[test]
+fn damaged_items_do_not_hide_healthy_history_or_authorize_partial_writes() -> Result<()> {
+    let (t, v) = setup()?;
+    v.record(Batch {
+        sessions: vec![session("healthy")],
+        memories: ["first", "second"]
+            .map(|s| Memory {
+                path: format!("{s}.md"),
+                agent: "codex".into(),
+                text: s.into(),
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    })?;
+    let root = v.slot(&v.device)?;
+    let rows = root.join("sessions.jsonl");
+    let corrupt = format!("{}\n{{broken\n", fs::read_to_string(&rows)?);
+    fs::write(&rows, &corrupt)?;
+    let memory = v
+        .files()?
+        .into_iter()
+        .find(|s| s.contains("/memories/") && s.ends_with(".md"))
+        .unwrap();
+    fs::remove_file(v.root.join(memory))?;
+    let mut valid = v.propose("保留", "经核实", None, vec![], vec![])?;
+    valid.status = ExperienceStatus::Verified;
+    v.edit_card(valid.clone())?;
+    let mut ambiguous = v.propose("重复", "需核实", None, vec![], vec![])?;
+    ambiguous.status = ExperienceStatus::Verified;
+    v.edit_card(ambiguous.clone())?;
+    let file = v
+        .files()?
+        .into_iter()
+        .find(|s| s.contains(&ambiguous.id))
+        .unwrap();
+    fs::copy(v.root.join(file), v.root.join("experiences/conflict.md"))?;
+    fs::write(
+        v.root.join("experiences/broken.md"),
+        "---\n- item\n---\ntext",
+    )?;
+    fs::write(v.root.join("projects/danger.md"), "password=do-not-log")?;
+    fs::write(v.root.join("projects/visible.md"), "项目结论")?;
+    let view = v.browse()?;
+    let local = &view.devices.iter().find(|d| d.0 == v.device).unwrap().1;
+    assert_eq!(local.sessions.len(), 1);
+    assert_eq!(local.memories.len(), 1);
+    assert_eq!(view.cards.len(), 1);
+    assert_eq!(view.cards[0].id, valid.id);
+    assert_eq!(view.notes.len(), 1);
+    assert_eq!(view.issues.len(), 5, "{:?}", view.issues);
+    assert!(!view.issues.join(" ").contains("do-not-log"));
+    let brief = v.tool("codex", "get_briefing", &json!({}))?;
+    assert_eq!(brief["experiences"].as_array().unwrap().len(), 1);
+    assert_eq!(brief["experiences"][0]["id"], valid.id);
+    assert!(v.cards().is_err());
+    assert!(v.edit_card(ambiguous).is_err());
+    assert!(v.snapshot(&v.device).is_err());
+    assert!(v.record(Batch::default()).is_err());
+    assert_eq!(fs::read_to_string(rows)?, corrupt);
+    let zip = t.path().join("blocked.zip");
+    assert!(v.export_zip(&zip).is_err());
+    assert!(!zip.exists());
+    Ok(())
+}
+
+#[test]
+fn history_filters_before_opening_other_devices_and_uses_the_source_project() -> Result<()> {
+    let (t, home) = setup()?;
+    let other = Vault::at(&t.path().join("office"), &home.root)?;
+    let original_id = home.device.clone();
+    home.rename_local("家里电脑")?;
+    home.record(Batch {
+        sessions: vec![session("a")],
+        memories: vec![Memory {
+            agent: "dsh".into(),
+            path: "memo.md".into(),
+            session_id: "a".into(),
+            text: "恢复证书".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })?;
+    assert_eq!(other.device_label(&home.device), "家里电脑");
+    assert_eq!(home.device, original_id);
+    assert!(home.rename_local("password=abc").is_err());
+    other.record(Batch {
+        sessions: vec![session("b")],
+        ..Default::default()
+    })?;
+    fs::write(
+        other.slot(&other.device)?.join("memories/index.jsonl"),
+        "incomplete",
+    )?;
+    let hits =
+        home.search_history(&json!({"device":home.device,"query":"恢复 dsh","project":"demo"}))?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["project"], "demo");
+    let p = Period::for_date("2026-04-08".parse()?, "year", false)?;
+    assert_eq!(review::stats(&home, &p)?.sessions, 2);
+    Ok(())
+}
+
+#[test]
+fn review_context_is_limited_to_matching_projects_and_excludes_mixed_sources() -> Result<()> {
+    let (_t, v) = setup()?;
+    v.record(Batch {
+        sessions: vec![session("local-session-only")],
+        artifacts: vec![Artifact {
+            agent: "dsh".into(),
+            session_id: "local-session-only".into(),
+            path: r"C:\Users\private-folder\final.md".into(),
+            date: "2026-04-09".into(),
+            status: "final".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })?;
+    v.write_project(
+        "demo",
+        &Project {
+            name: "相关项目".into(),
+            summary: "本期上线".into(),
+            host: "internal-only".into(),
+            ..Default::default()
+        },
+    )?;
+    v.write_project(
+        "other",
+        &Project {
+            name: "无关项目".into(),
+            summary: "不可带出".into(),
+            ..Default::default()
+        },
+    )?;
+    let mut c = v.propose(
+        "跨设备",
+        "另一台设备的细节",
+        None,
+        vec![],
+        vec![
+            SourceRef {
+                device: v.device.clone(),
+                ..ref1()
+            },
+            ref1(),
+        ],
+    )?;
+    c.status = ExperienceStatus::Verified;
+    v.edit_card(c)?;
+    let period = Period::for_date("2026-04-09".parse()?, "month", false)?;
+    let data = review::preview(
+        &v,
+        &Input::Annual {
+            period: period.clone(),
+        },
+    )?
+    .to_string();
+    assert!(
+        data.contains("本期上线") && !data.contains("不可带出") && !data.contains("internal-only")
+    );
+    assert!(data.contains("final.md") && !data.contains("private-folder"));
+    assert!(!data.contains("local-session-only") && !data.contains(&v.device));
+    let local = review::stats(&v, &period)?.markdown(&period);
+    assert!(local.contains("private-folder") && local.contains("local-session-only"));
+    let data = review::preview(
+        &v,
+        &Input::Annual {
+            period: Period {
+                local: true,
+                ..period
+            },
+        },
+    )?
+    .to_string();
+    assert!(!data.contains("另一台设备的细节") && !data.contains("本期上线"));
+    Ok(())
+}
+
+#[test]
+fn vault_selection_refuses_random_nested_missing_or_changed_folders() -> Result<()> {
+    let (dir, v) = setup()?;
+    let ordinary = dir.path().join("ordinary");
+    fs::create_dir(&ordinary)?;
+    fs::write(ordinary.join("mine.txt"), "keep this")?;
+    assert!(v.plan_switch(&ordinary).is_err());
+    assert_eq!(fs::read_dir(&ordinary)?.count(), 1);
+    assert!(v.plan_switch(&v.root).is_err());
+    assert!(v.plan_switch(&v.root.join("projects")).is_err());
+    assert!(v.plan_switch(&v.data).is_err());
+    assert!(v.plan_switch(&v.data.join("quarantine")).is_err());
+    let empty = dir.path().join("new");
+    fs::create_dir(&empty)?;
+    let plan = v.plan_switch(&empty)?;
+    assert_eq!(fs::read_dir(&empty)?.count(), 0);
+    fs::write(empty.join("note.txt"), "intervening edit")?;
+    assert!(v.switch(&plan).is_err());
+    assert_eq!(fs::read_dir(&empty)?.count(), 1);
+    fs::remove_file(empty.join("note.txt"))?;
+    let new = v.switch(&plan)?;
+    assert_eq!(new.device, v.device);
+    assert!(new.root.join("vault.json").is_file());
+    fs::rename(&empty, dir.path().join("unmounted"))?;
+    assert!(Vault::open(&v.data).is_err());
+    assert!(!empty.exists());
+    Ok(())
+}
+
+#[test]
+fn offset_timestamps_follow_the_desktop_calendar_and_instant_order() -> Result<()> {
+    use chrono::{FixedOffset, TimeZone};
+    let (_t, v) = setup()?;
+    let local = chrono::Local
+        .with_ymd_and_hms(2027, 1, 1, 0, 15, 0)
+        .single()
+        .unwrap();
+    let date = local
+        .with_timezone(&FixedOffset::west_opt(10 * 3600).unwrap())
+        .to_rfc3339();
+    let mut item = session("a");
+    item.date = date.clone();
+    item.digest = "最新结论".into();
+    v.record(Batch {
+        sessions: vec![item.clone()],
+        ..Default::default()
+    })?;
+    item.date = (local - chrono::Duration::minutes(10))
+        .with_timezone(&FixedOffset::east_opt(12 * 3600).unwrap())
+        .to_rfc3339();
+    item.digest = "过期回答".into();
+    v.record(Batch {
+        sessions: vec![item],
+        ..Default::default()
+    })?;
+    assert_eq!(local_day(&date), Some(local.date_naive()));
+    let p = Period::for_date(local.date_naive(), "year", true)?;
+    let stats = review::stats(&v, &p)?;
+    assert_eq!(stats.sessions, 1);
+    assert!(
+        stats.timeline[0].contains("2027-01-01 00:15") && stats.timeline[0].contains("最新结论")
+    );
+    assert_eq!(
+        v.search_history(&json!({"since":"2027-01-01","until":"2027-01-01"}))?
+            .len(),
+        1
+    );
+    assert!(v.search_history(&json!({"until":"2026-12-31"}))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn markdown_edits_preserve_unknown_metadata_and_require_fresh_content() -> Result<()> {
+    let (t, v) = setup()?;
+    let draft = v.propose("手动记录", "已实测", None, vec![], vec![])?;
+    let path = fs::read_dir(v.root.join("experiences"))?
+        .next()
+        .unwrap()?
+        .path();
+    let raw = fs::read_to_string(&path)?.replacen("---\n", "---\ncssclasses: [work]\n", 1);
+    fs::write(&path, format!("{raw}\n补充验证范围"))?;
+    let mut updated = draft.clone();
+    updated.status = ExperienceStatus::Verified;
+    assert!(v.edit_card_checked(&draft, updated.clone()).is_err());
+    let current = v.cards()?.remove(0);
+    updated.markdown = current.markdown.clone();
+    v.edit_card_checked(&current, updated)?;
+    assert!(fs::read_to_string(path)?.contains("cssclasses:"));
+    let file = t.path().join("AGENTS.md");
+    assert!(v
+        .export_cards(&[draft.id.clone(), "missing".into()], &file)
+        .is_err());
+    assert!(!file.exists());
+    v.export_cards(&[draft.id], &file)?;
+    assert!(fs::read_to_string(&file)?.contains("补充验证范围"));
+    assert!(parse_card("---\n- array\n---\nbody").is_err());
+    Ok(())
+}
+
+#[test]
+fn project_markdown_allows_locations_only_and_preserves_external_edits() -> Result<()> {
+    let (_dir, v) = setup()?;
+    let raw="# 山野地图\n\n## 关键决定\n离线优先\n### 凭据位置\n|凭据名称|位置|设备|Agent|\n|---|---|---|---|\n|API Key|钥匙串:地图部署|家里电脑|Codex|";
+    let key = v.create_project("山野地图", raw)?;
+    assert!(v.create_project("山野地图", "overwrite").is_err());
+    assert!(v.create_project("../outside", raw).is_err());
+    for invalid in [
+        "unstructured-value",
+        "https://example.invalid",
+        "keychain:",
+        "密码管理器:部署=example",
+    ] {
+        assert!(v
+            .save_note(&key, raw, &raw.replace("钥匙串:地图部署", invalid))
+            .is_err());
+    }
+    fs::write(v.root.join(&key), "外部改动")?;
+    assert!(v.save_note(&key, raw, "覆盖").is_err());
+    assert_eq!(v.read_note(&key)?, "外部改动");
+    Ok(())
+}
+
+#[test]
+fn cache_totals_cover_nested_content_once_and_keep_current_versions() -> Result<()> {
+    let (dir, _) = setup()?;
+    let root = dir.path().join("client");
+    let stale = std::time::SystemTime::now() - Duration::from_secs(120 * 86_400);
+    for part in [
+        "cache/log",
+        "cache/node_modules/active",
+        "versions/1.9.0/a",
+        "versions/1.10.0/a",
+        "versions/current/a",
+    ] {
+        let p = root.join(part);
+        fs::create_dir_all(p.parent().unwrap())?;
+        fs::write(&p, b"12345")?;
+        if !part.contains("active") {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&p)?
+                .set_times(fs::FileTimes::new().set_modified(stale))?;
+        }
+    }
+    let rule = Rule {
+        id: "tester".into(),
+        name: "Tester".into(),
+        kind: "cli".into(),
+        data_roots: vec![root.display().to_string()],
+        cache_dirs: vec![
+            "cache".into(),
+            "Cache".into(),
+            "cache/node_modules".into(),
+            "versions".into(),
+        ],
+        ..Default::default()
+    };
+    let report = radar(dir.path()).scan(&[rule.clone(), rule], &[]);
+    assert_eq!(report.caches.iter().map(|c| c.bytes).sum::<u64>(), 25);
+    let list = scan_tools(&report)?;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].target(), root.join("versions/1.9.0"));
+    assert!(!report
+        .caches
+        .iter()
+        .find(|c| c.path.ends_with("cache"))
+        .unwrap()
+        .eligible());
+    Ok(())
+}
 #[test]
 fn zip_rejects_traversal_and_does_not_leave_partial_files() -> Result<()> {
     use std::io::Write;
@@ -219,6 +655,196 @@ fn zip_rejects_traversal_and_does_not_leave_partial_files() -> Result<()> {
     let dest = t.path().join("new");
     assert!(Vault::import_zip(&z, &dest).is_err());
     assert!(!dest.exists() && !t.path().join("escaped.md").exists());
+    Ok(())
+}
+
+#[test]
+fn cancelled_migration_does_not_publish_a_partial_archive_or_folder() -> Result<()> {
+    let (t, v) = setup()?;
+    for i in 0..14 {
+        v.propose(&format!("笔记 {i}"), "可回看", None, vec![], vec![])?;
+    }
+    let export = t.path().join("out.zip");
+    let target = t.path().join("imported");
+    let before = fs::read_dir(t.path())?.count();
+    assert!(v
+        .plan_redacted_zip_with(|i, _| {
+            ensure!(i < 4, "cancel");
+            Ok(())
+        })
+        .is_err());
+    assert!(v
+        .export_zip_with(&export, None, |i, _| {
+            ensure!(i < 4, "cancel");
+            Ok(())
+        })
+        .is_err());
+    assert!(!export.exists());
+    assert_eq!(fs::read_dir(t.path())?.count(), before);
+    v.export_zip(&export)?;
+    for stop in [0, 9, v.files()?.len()] {
+        assert!(Vault::import_zip_with(&export, &target, |i, n| {
+            ensure!(i <= n && i < stop, "cancel");
+            Ok(())
+        })
+        .is_err());
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(t.path())?.count(), before + 1);
+    }
+    assert!(v.check_target(&v.root.join("nested")).is_err());
+    assert!(v
+        .check_target(&v.state().join("quarantine").join("bad"))
+        .is_err());
+    v.check_target(&target)?;
+    Vault::import_zip(&export, &target)?;
+    assert_eq!(v.plan_switch(&target)?.cards, 14);
+    Ok(())
+}
+
+#[test]
+fn redacted_migration_is_reviewed_rekeyed_deduplicated_and_keeps_originals() -> Result<()> {
+    let (t, v) = setup()?;
+    v.record(Batch {
+        memories: ["one", "two"]
+            .map(|s| Memory {
+                path: format!("{s}.md"),
+                agent: "codex".into(),
+                text: s.into(),
+                session_id: s.into(),
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    })?;
+    let originals = v
+        .files()?
+        .into_iter()
+        .filter(|p| p.contains("/memories/") && p.ends_with(".md"))
+        .collect::<Vec<_>>();
+    for (i, rel) in originals.iter().enumerate() {
+        fs::write(
+            v.root.join(rel),
+            format!("共同结论\npassword=hidden-{i}\n保留尾句"),
+        )?;
+    }
+    let zip = t.path().join("redacted.zip");
+    assert!(v.export_zip(&zip).is_err());
+    let plan = v.plan_redacted_zip()?;
+    assert_eq!(plan.redacted, originals);
+    assert!(!format!("{plan:?}").contains("hidden-"));
+    fs::write(v.root.join("me.md"), "新的说明")?;
+    assert!(v.export_redacted_zip(&zip, &plan).is_err() && !zip.exists());
+    let plan = v.plan_redacted_zip()?;
+    let snapshot = || -> Result<Vec<_>> {
+        Ok(v.files()?
+            .into_iter()
+            .map(|s| fs::read(v.root.join(s)))
+            .collect::<std::io::Result<Vec<_>>>()?)
+    };
+    let before = snapshot()?;
+    v.export_redacted_zip(&zip, &plan)?;
+    assert_eq!(before, snapshot()?);
+    let dest = t.path().join("transfer");
+    Vault::import_zip(&zip, &dest)?;
+    let peer = Vault::configure(&t.path().join("peer"), &dest)?;
+    let memories = peer.snapshot(&v.device)?.memories;
+    assert_eq!(memories.len(), 2);
+    assert_ne!(memories[0].session_id, memories[1].session_id);
+    for m in memories {
+        assert!(m.text.contains("共同结论") && m.text.contains("保留尾句"));
+    }
+    assert_eq!(
+        fs::read_dir(peer.slot(&v.device)?.join("memories"))?.count(),
+        2
+    );
+    for f in peer.files()? {
+        assert!(!fs::read_to_string(dest.join(f))?.contains("hidden-"));
+    }
+    peer.export_zip(&t.path().join("strict.zip"))?;
+    fs::write(v.root.join("me.md"), "password=do-not-silently-edit")?;
+    assert!(v.plan_redacted_zip().is_err());
+    Ok(())
+}
+
+#[test]
+fn incomplete_memory_mirrors_cannot_be_exported_or_published_by_import() -> Result<()> {
+    use std::io::Write;
+    let (t, v) = setup()?;
+    v.record(Batch {
+        memories: vec![Memory {
+            agent: "codex".into(),
+            path: "memory.md".into(),
+            text: "完整记录".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })?;
+    let file = v
+        .files()?
+        .into_iter()
+        .find(|s| s.contains("/memories/") && s.ends_with(".md"))
+        .unwrap();
+    fs::remove_file(v.root.join(&file))?;
+    let export = t.path().join("export.zip");
+    assert!(v
+        .export_zip(&export)
+        .unwrap_err()
+        .to_string()
+        .contains(&file));
+    assert!(!export.exists());
+    let bad = t.path().join("incomplete.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&bad)?);
+    for rel in v.files()? {
+        zip.start_file(&rel, zip::write::SimpleFileOptions::default())?;
+        zip.write_all(&fs::read(v.root.join(rel))?)?;
+    }
+    zip.finish()?;
+    let target = t.path().join("new");
+    let before = fs::read_dir(t.path())?.count();
+    assert!(Vault::import_zip(&bad, &target)
+        .unwrap_err()
+        .to_string()
+        .contains(&file));
+    assert!(!target.exists());
+    assert_eq!(before, fs::read_dir(t.path())?.count());
+    Ok(())
+}
+
+#[test]
+fn remote_deletion_of_a_required_memory_is_rejected_before_rebase() -> Result<()> {
+    let (t, v) = setup()?;
+    v.record(Batch {
+        memories: vec![Memory {
+            agent: "dsh".into(),
+            path: "memo.md".into(),
+            text: "healthy".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })?;
+    let file = v
+        .files()?
+        .into_iter()
+        .find(|s| s.contains("/memories/") && s.ends_with(".md"))
+        .unwrap();
+    let repo = t.path().join("remote.git");
+    let url = repo.to_str().unwrap();
+    git(t.path(), &["init", "--bare", "-b", "main", url])?;
+    let sync = Sync::new(&v);
+    sync.init()?;
+    identity(&v.root)?;
+    sync.connect(url)?;
+    assert_eq!(sync.sync()?, Outcome::Published);
+    let before = git(&v.root, &["rev-parse", "HEAD"])?;
+    git(t.path(), &["clone", url, "other"])?;
+    let other = t.path().join("other");
+    identity(&other)?;
+    git(&other, &["rm", &file])?;
+    git(&other, &["commit", "-m", "incomplete transfer"])?;
+    git(&other, &["push", "origin", "main"])?;
+    assert!(sync.sync().unwrap_err().to_string().contains(&file));
+    assert_eq!(git(&v.root, &["rev-parse", "HEAD"])?, before);
+    assert_eq!(fs::read_to_string(v.root.join(file))?, "healthy");
     Ok(())
 }
 fn git(root: &Path, args: &[&str]) -> Result<String> {
@@ -362,6 +988,78 @@ fn candidates(root: &Path) -> Result<Vec<Candidate>> {
     scan_project(root, &BTreeSet::new(), &BTreeSet::new())
 }
 #[test]
+fn pins_block_old_reviews_and_dispatch_but_never_follow_another_device() -> Result<()> {
+    let (t, v) = setup()?;
+    let root = t.path().join("workspace");
+    fs::create_dir(&root)?;
+    let file = root.join("draft.md");
+    fs::write(&file, "original")?;
+    v.record(Batch {
+        artifacts: vec![Artifact {
+            agent: "dsh".into(),
+            path: file.display().to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })?;
+    let engine = Engine::new(&v)?;
+    let c = candidates(&root)?.remove(0);
+    let old = engine.plan(&c, "", None)?;
+    assert!(!old.protected);
+    let pin = engine.pin(&c)?.remove(0);
+    assert_eq!(engine.pin(&c)?.len(), 1);
+    assert!(engine.plan(&c, "", None)?.protected);
+    assert!(engine.inspect(vec![c.clone()])?.remove(0)?.1.protected);
+    assert!(engine
+        .apply_confirmed(&c, Destination::Quarantine, &old)
+        .is_err());
+    assert!(engine.send_back(&c, "旧稿", None).is_err());
+    let peer = Vault::configure(&t.path().join("peer"), &v.root)?;
+    assert!(Engine::new(&peer)?.pins()?.is_empty());
+    assert!(!v.files()?.iter().any(|p| p.contains("pinned")));
+    assert!(engine.unpin(&pin)?.is_empty());
+    assert_eq!(engine.plan(&c, "", None)?, old);
+    engine.send_back(&c, "旧稿", None)?;
+    assert!(engine.pin(&c).is_err());
+    assert_eq!(fs::read(file)?, b"original");
+    Ok(())
+}
+
+#[test]
+fn skill_duplicate_protection_checks_whole_directories_and_kept_assets() -> Result<()> {
+    let (t, v) = setup()?;
+    let r = radar(t.path());
+    let root = t.path().join("tools");
+    for (folder, asset) in [("tide", "x"), ("tide-copy", "x"), ("tide-other", "y")] {
+        let dir = root.join("skills").join(folder);
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: tide\ndescription: demo\n---\nhello",
+        )?;
+        fs::write(dir.join("asset.txt"), asset)?;
+    }
+    let mut rule = r.preview_directory(&root)?;
+    rule.id = "shared".into();
+    let e = Engine::new(&v)?;
+    let items = e
+        .inspect(scan_tools(&r.scan(&[rule], &[]))?)?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let get = |key: &str| items.iter().find(|(_, p)| p.name == key).unwrap();
+    assert!(get("tide").1.protected);
+    assert!(get("tide-other").0.retained().is_empty());
+    let (copy, p) = get("tide-copy");
+    assert_eq!(copy.retained().len(), 1);
+    assert!(!p.protected && p.reasons.iter().any(|s| s == "identical_skill"));
+    fs::write(root.join("skills/tide/asset.txt"), "updated")?;
+    assert!(e.apply_confirmed(copy, Destination::Quarantine, p).is_err());
+    assert!(copy.target().exists());
+    assert!(e.entries()?.is_empty() && v.ledger()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn duplicate_versions_protect_tracked_starred_and_delivered() -> Result<()> {
     let (t, v) = setup()?;
     let root = t.path().join("project");
@@ -399,6 +1097,162 @@ fn duplicate_versions_protect_tracked_starred_and_delivered() -> Result<()> {
     assert!(v.ledger()?.is_empty());
     Ok(())
 }
+
+#[test]
+fn grouped_cleanup_keeps_a_real_copy_and_rechecks_it_before_moving() -> Result<()> {
+    let (dir, v) = setup()?;
+    let root = dir.path().join("docs");
+    fs::create_dir(&root)?;
+    let a = root.join("report-v1.md");
+    let b = root.join("report-v2.md");
+    let c = root.join("reference.md");
+    fs::write(&a, "same")?;
+    fs::write(&b, "updated")?;
+    fs::write(&c, "same")?;
+    fs::write(root.join("server.py"), "application code")?;
+    fs::write(root.join("20250101.md"), "unrelated")?;
+    fs::write(root.join("20250102.md"), "another day")?;
+    let all = scan_project(&root, &BTreeSet::from([c.clone()]), &BTreeSet::new())?;
+    assert_eq!(all.len(), 3);
+    let draft = all.iter().find(|item| item.target() == a).unwrap();
+    assert!(!draft.protected());
+    assert!(all
+        .iter()
+        .filter(|i| i.target() != a)
+        .all(Candidate::protected));
+    assert_eq!(draft.retained().len(), 2);
+    let engine = Engine::new(&v)?;
+    let plan = engine.plan(draft, "", None)?;
+    fs::write(&b, "changed since scan")?;
+    assert!(engine
+        .apply_confirmed(draft, Destination::Quarantine, &plan)
+        .is_err());
+    assert!(a.exists() && v.ledger()?.is_empty() && engine.entries()?.is_empty());
+    fs::write(&b, "updated")?;
+    fs::remove_file(&c)?;
+    assert!(engine
+        .apply_confirmed(draft, Destination::Quarantine, &plan)
+        .is_err());
+    assert_eq!(fs::read_to_string(&a)?, "same");
+    Ok(())
+}
+
+#[test]
+fn a_git_tree_is_checked_in_bulk_and_again_on_cleanup() -> Result<()> {
+    let (dir, v) = setup()?;
+    let repo = dir.path().join("repo");
+    let root = repo.join("sub");
+    fs::create_dir_all(root.join("target"))?;
+    git(&repo, &["init", "-b", "main"])?;
+    fs::write(root.join("target/tracked.txt"), "keep")?;
+    git(&repo, &["add", "sub/target/tracked.txt"])?;
+    let draft = root.join("draft.md");
+    fs::write(&draft, "review")?;
+    let engine = Engine::new(&v)?;
+    let list = engine
+        .inspect(candidates(&root)?)?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    assert!(list
+        .iter()
+        .any(|(c, p)| c.target().ends_with("target") && c.protected() && p.git_tracked));
+    let (c, p) = list.iter().find(|(c, _)| c.target() == draft).unwrap();
+    assert!(!p.protected);
+    git(&repo, &["add", "sub/draft.md"])?;
+    assert!(engine
+        .apply_confirmed(c, Destination::Quarantine, p)
+        .is_err());
+    assert!(draft.is_file());
+    Ok(())
+}
+#[test]
+fn cleanup_references_respect_names_extensions_paths_and_service_context() -> Result<()> {
+    let (t, v) = setup()?;
+    let root = t.path().join("demo");
+    fs::create_dir_all(root.join("docs"))?;
+    let file = root.join("docs/draft.md");
+    fs::write(&file, "content")?;
+    let raw = [
+        "redraft.md",
+        "draft.md.bak",
+        "other/draft.md",
+        "old-docs/draft.md",
+        "请使用 docs/draft.md。",
+        "使用 draft.md.",
+        "see ./docs/draft.md",
+    ]
+    .join("\n");
+    v.record(Batch {
+        sessions: vec![Session {
+            digest: "other/draft.md 和 redraft.md".into(),
+            ..session("similar")
+        }],
+        memories: vec![Memory {
+            agent: "codex".into(),
+            text: raw,
+            path: "guide.md".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })?;
+    let e = Engine::new(&v)?;
+    let n = e.apply(
+        &candidates(&root)?.remove(0),
+        Destination::Quarantine,
+        "草稿",
+        None,
+    )?;
+    assert_eq!(n.agents, ["codex"]);
+    let lines = n
+        .stale_memory_refs
+        .iter()
+        .map(|r| r["line"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(lines, [5, 6, 7]);
+    assert!(refers_to("use MCP a", "a", "mcp"));
+    assert!(!refers_to("a normal word", "a", "mcp"));
+    assert!(!refers_to("my-calendar", "calendar", "mcp"));
+    assert!(refers_to(
+        r"查看 C:\Workspace\tools\old\guide.txt",
+        r"c:/workspace/tools/old",
+        "skill"
+    ));
+    assert!(!refers_to("old.md.backup", "old.md", "file"));
+    Ok(())
+}
+
+#[test]
+fn mcp_filters_externally_edited_identifiers_and_notices_individually() -> Result<()> {
+    let (_t, v) = setup()?;
+    v.record(Batch {
+        sessions: vec![session("good"), session("replace-this-id")],
+        ..Default::default()
+    })?;
+    let root = v.slot(&v.device)?;
+    let sessions = root.join("sessions.jsonl");
+    let fake = format!("th_{}", "b2".repeat(32));
+    let raw = fs::read_to_string(&sessions)?.replace("replace-this-id", &fake);
+    fs::write(sessions, &raw)?;
+    let ledger = ["old.md", &fake]
+        .into_iter()
+        .enumerate()
+        .map(|(i, target)| {
+            json!({"id":format!("n{i}"),"target":target,"agents":["codex"]}).to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(root.join("cleanup-ledger.jsonl"), ledger)?;
+    fs::write(v.root.join("me.md"), format!("接入配置 {fake}"))?;
+    let info = v.tool("codex", "get_briefing", &json!({}))?;
+    assert!(!info.to_string().contains(&fake));
+    assert_eq!(info["cleanup_notices"].as_array().unwrap().len(), 1);
+    let result = v.tool("codex", "search_work_history", &json!({}))?;
+    assert_eq!(result["results"].as_array().unwrap().len(), 1);
+    assert_eq!(result["results"][0]["session_id"], "good");
+    assert!(!result.to_string().contains(&fake));
+    Ok(())
+}
+
 #[test]
 fn isolated_restore_reverse_references_and_per_agent_ack() -> Result<()> {
     let (t, v) = setup()?;
@@ -487,6 +1341,57 @@ fn anchor_opt_in_rolling_retention_and_exact_clear() -> Result<()> {
     assert_eq!(fs::read_to_string(file)?, "untouched\r\n");
     Ok(())
 }
+#[test]
+fn rule_consent_stays_local_tracks_only_reviewed_files_and_obeys_restores() -> Result<()> {
+    let (t, v) = setup()?;
+    let engine = Engine::new(&v)?;
+    let project = t.path().join("project");
+    fs::create_dir(&project)?;
+    let file = project.join("AGENTS.md");
+    let second = project.join("CLAUDE.md");
+    assert!(engine.preview_rules(&project).is_err() && !file.exists());
+    fs::write(&file, "规则\r\n")?;
+    fs::write(project.join("draft-v1.md"), "older")?;
+    fs::write(project.join("draft-v2.md"), "newer")?;
+    let item = candidates(&project)?
+        .into_iter()
+        .find(|c| !c.protected())
+        .unwrap();
+    let notice = engine.apply(&item, Destination::Quarantine, "旧稿", None)?;
+    engine.maintain_rules()?;
+    assert_eq!(fs::read_to_string(&file)?, "规则\r\n");
+    let old = engine.preview_rules(&project)?;
+    let raw = "\u{feff}新规则\r\n";
+    fs::write(&file, raw)?;
+    assert!(engine.enable_rules(&old).is_err());
+    assert!(engine.rule_scopes()?.is_empty());
+    let plan = engine.preview_rules(&project)?;
+    assert_eq!(plan.lines.len(), 1);
+    assert!(!plan.lines[0].contains(project.to_str().unwrap()));
+    assert_eq!(engine.enable_rules(&plan)?, 1);
+    let updated = fs::read_to_string(&file)?;
+    assert!(updated.starts_with(raw) && updated.contains(&plan.lines[0]));
+    fs::write(&second, "后加入的规则")?;
+    assert!(engine.maintain_rules()?.is_empty());
+    assert_eq!(fs::read_to_string(&second)?, "后加入的规则");
+    let other = Vault::configure(&t.path().join("other"), &v.root)?;
+    assert!(Engine::new(&other)?.rule_scopes()?.is_empty());
+    assert!(v.files()?.iter().all(|s| !s.ends_with("notice-rules.json")));
+    engine.restore(&notice.id)?;
+    assert!(engine.maintain_rules()?.is_empty());
+    assert_eq!(fs::read_to_string(&file)?, raw);
+    let edited = updated.replace(
+        "<!-- trellis:cleanup:end -->",
+        "我的补充\r\n<!-- trellis:cleanup:end -->",
+    );
+    fs::write(&file, &edited)?;
+    assert_eq!(engine.maintain_rules()?.len(), 1);
+    assert!(engine.stop_rules(&plan.scope, true).is_err());
+    assert!(engine.rule_scopes()?.is_empty());
+    assert_eq!(fs::read_to_string(file)?, edited);
+    Ok(())
+}
+
 #[test]
 fn skill_duplicate_stale_loaded_only_and_full_directory_restore() -> Result<()> {
     let (t, v) = setup()?;
@@ -982,6 +1887,106 @@ fn manual_notes_and_intermediate_commits_cannot_bypass_filters() -> Result<()> {
 }
 
 #[test]
+fn unsafe_manual_edits_stay_out_of_briefings_exports_and_intermediate_commits() -> Result<()> {
+    let (t, v) = setup()?;
+    let note = v.root.join("me.md");
+    let default = v.read_note("me.md")?;
+    assert!(v
+        .save_note("me.md", &default, "password=hidden-value")
+        .is_err());
+    fs::write(&note, "password=hidden-value")?;
+    assert!(!v
+        .tool("codex", "get_briefing", &json!({}))?
+        .to_string()
+        .contains("hidden-value"));
+    assert!(v.export_zip(&t.path().join("private.zip")).is_err());
+    assert!(!t.path().join("private.zip").exists());
+    v.save_note("me.md", "password=hidden-value", "只记录密码位置")?;
+    let mut card = v.propose("经验", "已核对", None, vec![], vec![])?;
+    card.status = ExperienceStatus::Verified;
+    v.edit_card(card.clone())?;
+    let file = fs::read_dir(v.root.join("experiences"))?
+        .next()
+        .unwrap()?
+        .path();
+    let raw = fs::read_to_string(&file)?;
+    fs::write(&file, format!("{raw}\napi_key=private-value"))?;
+    assert!(v
+        .tool("codex", "read_experience", &json!({"id":card.id}))
+        .is_err());
+    assert!(v.export_cards(&[], &t.path().join("AGENTS.md")).is_err());
+    fs::write(file, raw)?;
+    let sync = Sync::new(&v);
+    sync.init()?;
+    identity(&v.root)?;
+    let bare = t.path().join("origin.git");
+    git(
+        t.path(),
+        &["init", "--bare", "-b", "main", bare.to_str().unwrap()],
+    )?;
+    sync.connect(bare.to_str().unwrap())?;
+    fs::write(v.root.join("reviews/daily.md"), "Bearer do-not-publish")?;
+    git(&v.root, &["add", "reviews/daily.md"])?;
+    git(&v.root, &["commit", "-m", "intermediate edit"])?;
+    fs::write(v.root.join("reviews/daily.md"), "修正后的总结")?;
+    let error = sync.sync().unwrap_err().to_string();
+    assert!(error.contains("reviews/daily.md") && !error.contains("do-not-publish"));
+    assert!(git(&bare, &["branch", "--list"])?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn real_git_rejects_multiple_push_destinations_and_inspects_before_checkout() -> Result<()> {
+    let (t, v) = setup()?;
+    let sync = Sync::new(&v);
+    sync.init()?;
+    identity(&v.root)?;
+    let remote = t.path().join("remote.git");
+    let other = t.path().join("other.git");
+    let url = remote.to_str().unwrap();
+    for p in [&remote, &other] {
+        git(
+            t.path(),
+            &["init", "--bare", "-b", "main", p.to_str().unwrap()],
+        )?;
+    }
+    sync.connect(url)?;
+    git(
+        &v.root,
+        &["remote", "set-url", "--add", "--push", "origin", url],
+    )?;
+    git(
+        &v.root,
+        &[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            other.to_str().unwrap(),
+        ],
+    )?;
+    assert!(sync.sync().is_err());
+    for p in [&remote, &other] {
+        assert!(git(p, &["branch", "--list"])?.is_empty());
+    }
+    git(&v.root, &["config", "--unset-all", "remote.origin.pushurl"])?;
+    assert_eq!(sync.sync()?, Outcome::Published);
+    git(t.path(), &["clone", url, "second"])?;
+    let second = t.path().join("second");
+    identity(&second)?;
+    fs::write(second.join("me.md"), "password=remote-example")?;
+    git(&second, &["commit", "-am", "invalid remote note"])?;
+    git(&second, &["push", "origin", "main"])?;
+    let before = git(&v.root, &["rev-parse", "HEAD"])?;
+    let err = sync.sync().unwrap_err().to_string();
+    assert!(err.contains("me.md") && !err.contains("remote-example"));
+    assert_eq!(git(&v.root, &["rev-parse", "HEAD"])?, before);
+    assert!(!v.read_note("me.md")?.contains("remote-example"));
+    Ok(())
+}
+
+#[test]
 fn nested_project_scan_detects_parent_repository() -> Result<()> {
     let (t, _) = setup()?;
     git(t.path(), &["init", "-b", "main"])?;
@@ -1121,6 +2126,170 @@ fn model_input_is_compact_and_includes_early_questions_and_late_outcomes() -> Re
             && content.contains("2026-12-10")
     );
     assert!(content.chars().count() < 9000);
+    Ok(())
+}
+
+#[test]
+fn confirmed_review_never_overwrites_a_newer_digest_even_on_the_same_day() -> Result<()> {
+    let (_dir, v) = setup()?;
+    let mut s = session("one");
+    s.date = "2026-04-08T11:40:00+08:00".into();
+    let record = |s: Session| {
+        v.record(Batch {
+            sessions: vec![s],
+            ..Default::default()
+        })
+    };
+    record(s.clone())?;
+    let input = Input::Digest {
+        source: SourceRef {
+            device: v.device.clone(),
+            date: s.date.clone(),
+            ..ref1()
+        },
+        turns: vec![],
+    };
+    let pending = review::Prepared::new(&v, input.clone())?;
+    let later = review::Prepared::new(&v, input.clone())?;
+    let reply = r#"{"problem":"握手失败","conclusion":"更新根证书"}"#;
+    later.finish(&v, reply)?;
+    assert!(pending
+        .finish(&v, r#"{"problem":"旧问题","conclusion":"过期回答"}"#)
+        .is_err());
+    let pending = review::Prepared::new(&v, input.clone())?;
+    s.date = "2026-04-08T12:40:00+08:00".into();
+    s.digest = "用户已更正".into();
+    record(s)?;
+    assert!(pending.finish(&v, reply).is_err());
+    assert!(review::Prepared::new(&v, input).is_err());
+    assert_eq!(v.snapshot(&v.device)?.sessions[0].digest, "用户已更正");
+    Ok(())
+}
+
+#[test]
+fn stale_review_is_bound_to_the_original_memory_line() -> Result<()> {
+    let (dir, v) = setup()?;
+    let root = dir.path().join("drafts");
+    fs::create_dir(&root)?;
+    fs::write(root.join("draft.md"), "original")?;
+    let record = |body: &str| {
+        v.record(Batch {
+            memories: vec![
+                Memory {
+                    agent: "codex".into(),
+                    path: "guide.md".into(),
+                    session_id: "a".into(),
+                    text: body.into(),
+                    ..Default::default()
+                },
+                Memory {
+                    agent: "codex".into(),
+                    path: "guide.md".into(),
+                    session_id: "b".into(),
+                    text: "另一个会话的内容".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })
+    };
+    record("使用 draft.md")?;
+    let engine = Engine::new(&v)?;
+    let n = engine.apply(&candidates(&root)?[0], Destination::Quarantine, "", None)?;
+    let input = Input::Stale { cleanup_id: n.id };
+    let request = review::Prepared::new(&v, input.clone())?;
+    let data = request.messages().to_string();
+    assert!(data.contains("使用 draft.md"));
+    assert!(
+        !data.contains("另一个会话") && !data.contains("line_revision") && !data.contains("drafts")
+    );
+    record("改用 final.md")?;
+    assert!(request
+        .finish(&v, r#"[{"index":0,"stale":false,"reason":"已更新"}]"#)
+        .is_err());
+    assert!(v.ledger()?[0].stale_memory_refs[0]
+        .get("model_stale")
+        .is_none());
+    assert!(review::Prepared::new(&v, input).is_err());
+    Ok(())
+}
+
+#[test]
+fn document_advice_is_read_only_bounded_and_limited_to_a_scanned_pair() -> Result<()> {
+    let (dir, v) = setup()?;
+    let root = dir.path().join("drafts");
+    fs::create_dir(&root)?;
+    let draft = root.join("draft-v1.md");
+    let final_copy = root.join("draft-v2.md");
+    fs::write(&draft, "draft\npassword=never-send\nversion 1")?;
+    fs::write(&final_copy, "version 2")?;
+    let before = fs::read(&draft)?;
+    let list = candidates(&root)?;
+    let item = list.iter().find(|c| c.target() == draft).unwrap();
+    assert!(item.documents(Some(&v.root.join("me.md"))).is_err());
+    let input = Input::Documents {
+        files: item.documents(Some(&final_copy))?,
+    };
+    let request = review::Prepared::new(&v, input)?;
+    let data = request.messages().to_string();
+    assert!(data.contains("version 2") && !data.contains("never-send") && !data.contains("drafts"));
+    let v1 = request.finish(&v, r#"[{"index":0,"kind":"draft","replacement":1}]"#)?;
+    assert_eq!(v1["suggestions"][0]["replacement"], "draft-v2.md");
+    assert_eq!(fs::read(&draft)?, before);
+    assert!(v.ledger()?.is_empty());
+    fs::write(&draft, "version 3")?;
+    assert!(item.documents(None).is_err());
+    Ok(())
+}
+
+#[test]
+fn copying_is_not_a_receipt_and_changed_backups_cannot_be_acknowledged() -> Result<()> {
+    let (dir, v) = setup()?;
+    let root = dir.path().join("demo");
+    fs::create_dir(&root)?;
+    let file = root.join("draft.md");
+    fs::write(&file, "version")?;
+    v.record(Batch {
+        artifacts: vec![Artifact {
+            agent: "doubao".into(),
+            session_id: "a".into(),
+            path: file.to_string_lossy().into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })?;
+    let engine = Engine::new(&v)?;
+    let c = candidates(&root)?.remove(0);
+    let pending = engine.send_back(&c, "", None)?;
+    let id = pending["id"].as_str().unwrap();
+    engine.copy_and_jump(id)?;
+    assert_eq!(engine.assigned()?.len(), 1);
+    assert!(!engine.verify_manual("doubao", id)?);
+    assert!(engine.verify_manual("codex", id).is_err());
+    let backup = pending["quarantine"].as_str().unwrap();
+    fs::rename(&file, backup)?;
+    fs::write(backup, "not the original")?;
+    assert!(engine.verify_manual("doubao", id).is_err());
+    assert!(v.ledger()?.is_empty());
+    fs::write(backup, "version")?;
+    assert!(engine.verify_manual("doubao", id)?);
+    assert_eq!(v.ledger()?[0].acknowledgements["doubao"]["manual"], true);
+    assert!(engine.assigned()?.is_empty());
+    engine.restore(id)?;
+    let notice =
+        engine.apply_confirmed(&c, Destination::Quarantine, &engine.plan(&c, "", None)?)?;
+    assert!(v.mark_informed("codex", &notice.id).is_err());
+    v.mark_informed("doubao", &notice.id)?;
+    let ack = v
+        .ledger()?
+        .pop()
+        .unwrap()
+        .acknowledgements
+        .remove("doubao")
+        .unwrap();
+    assert_eq!(ack["manual"], true);
+    assert!(ack["locally_verified"].is_null());
+    assert_eq!(ack["memory_updated"], false);
     Ok(())
 }
 
@@ -1275,6 +2444,11 @@ fn batch_removes_only_selected_servers_and_restores_in_reverse_order() -> Result
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
     let mut selection = Selection::default();
+    let (kept, old) = items.iter().find(|(_, p)| p.name == "keep").unwrap();
+    e.pin(kept)?;
+    assert!(selection
+        .apply(&e, kept, Destination::Quarantine, old)
+        .is_err());
     let mut ids = vec![];
     for (c, p) in &items {
         if p.name != "keep" {

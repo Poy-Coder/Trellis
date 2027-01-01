@@ -15,7 +15,7 @@ pub enum ExperienceStatus {
     Archived,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SourceRef {
     pub device: String,
     pub agent: String,
@@ -23,7 +23,7 @@ pub struct SourceRef {
     pub date: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExperienceCard {
     pub id: String,
     pub title: String,

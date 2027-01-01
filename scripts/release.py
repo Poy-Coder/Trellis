@@ -33,6 +33,33 @@ def version_key(version):
     return tuple(map(int, version.split(".")))
 
 
+def downloads(text, name, old, version):
+    """Source-only branches start with an empty, explicitly bounded section."""
+    start = "<!-- trellis:downloads:start -->"
+    end = "<!-- trellis:downloads:end -->"
+    check(text.count(start) == text.count(end) == 1 and text.index(start) < text.index(end),
+          f"{name} 的下载区标记缺失、重复或顺序有误")
+    before, section = text.split(start)
+    current, after = section.split(end)
+    check(not current.strip() or current.strip().startswith(f"[Trellis v{old}]("),
+          f"{name} 的下载区版本与桌面不匹配")
+    zh = name == "README.md"
+    change = "更新记录" if zh else "What's new"
+    base = f"{github.URL}/releases"
+    title = (f"[Trellis v{version}]({base}/tag/v{version}) · [{change}](CHANGELOG.md) · "
+             f"[{github.SUMS}]({base}/download/v{version}/{github.SUMS})")
+    rows = [title, "", "| 系统 | 下载 |" if zh else "| Platform | Download |", "| --- | --- |"]
+    assets = github.filenames(version)[:-1]
+    labels = ["Windows x64 便携版" if zh else "Windows x64 portable",
+              "macOS 14+ · Apple 芯片" if zh else "macOS 14+ · Apple silicon", "macOS 14+ · Intel"]
+    if has_setup(version):
+        assets[0], assets[1] = assets[1], assets[0]
+        labels.insert(0, "Windows x64 安装与升级（推荐）" if zh else "Windows x64 installer (recommended)")
+    for label, asset in zip(labels, assets, strict=True):
+        rows.append(f"| {label} | [{asset}]({base}/download/v{version}/{asset}) |")
+    return before + start + "\n" + "\n".join(rows) + "\n" + end + after
+
+
 def prepare(root, old, version, messages):
     """Compute every edit in memory first. Only touch the desktop's own versions."""
     check(version_key(version) > version_key(old), f"新版本应高于 {old}")
@@ -45,25 +72,7 @@ def prepare(root, old, version, messages):
         texts[name], count = re.subn(pattern, lambda m: m[1] + version + '"', texts[name])
         check(count == 1, f"无法定位 {name} 中的 trellis 版本")
     for name in FILES[2:4]:
-        text = texts[name]
-        start = text.index(f"[Trellis v{old}]")
-        end = text.index("\n\n", text.index("\n\n", start) + 2)
-        block = text[start:end].replace(f"v{old}", f"v{version}")
-        headline = (f"[Trellis v{version}]({github.URL}/releases/tag/v{version}) " +
-                    ("的改动见[更新记录](CHANGELOG.md)。请按系统和处理器选择下载文件，可用 "
-                     if name == "README.md" else
-                     "· [What's new](CHANGELOG.md). Verify your download against "))
-        block = headline + block[block.index("[SHA256SUMS.txt]"):]
-        if has_setup(version) and setup_name(version) not in block:
-            recommended, portable = (("安装与升级，推荐", "便携版") if name == "README.md"
-                                     else ("installer, recommended", "portable"))
-            setup = setup_name(version)
-            link = f"[{setup}]({github.URL}/releases/download/v{version}/{setup})"
-            block = block.replace("| Windows x64 |", f"| Windows x64 {recommended} | {link} |\n"
-                                                  f"| Windows x64 {portable} |", 1)
-        for filename in github.filenames(version):
-            check(f"/download/v{version}/{filename}" in block, f"{name} 缺少 {filename} 下载链接")
-        texts[name] = text[:start] + block + text[end:]
+        texts[name] = downloads(texts[name], name, old, version)
     history = texts["CHANGELOG.md"]
     start = history.index("## [")
     check(history.startswith(f"## [{old}]", start), "CHANGELOG.md 的最近版本与桌面不匹配")
@@ -103,7 +112,7 @@ def notes(version, history):
 - Mac 请将 `Trellis.app` 拖入「应用程序」。升级时先退出工作台和对应的 Hub，再选择「替换」。应用使用本地签名，未经过 Apple 公证。
 - 请勿分享个人数据或访问令牌。
 
-[使用手册]({base}/blob/v{version}/docs/DESKTOP.md) · [更新记录]({base}/blob/v{version}/CHANGELOG.md) · [数据与隐私]({base}/blob/v{version}/SECURITY.md)
+[使用手册]({base}/blob/v{version}/docs/V2.md) · [更新记录]({base}/blob/v{version}/CHANGELOG.md) · [数据与隐私]({base}/blob/v{version}/SECURITY.md)
 """
 
 

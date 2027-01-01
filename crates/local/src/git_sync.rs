@@ -1,11 +1,13 @@
 //! Explicit Git operations. Authentication stays with the installed CLI.
 use crate::{
     files::*,
-    vault::{portable, portable_bytes, Vault},
+    vault::{portable, portable_bytes, SnapshotCheck, Vault},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
@@ -61,7 +63,7 @@ pub(crate) fn excluded(file: &str) -> bool {
         || f.contains("token")
         || f.starts_with('.')
 }
-fn exec(root: &Path, args: &[&str]) -> Result<Output> {
+fn command(root: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -81,13 +83,16 @@ fn exec(root: &Path, args: &[&str]) -> Result<Output> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    Ok(cmd
-        .args([
-            "-c",
-            "core.quotepath=false",
-            "-c",
-            "protocol.ext.allow=never",
-        ])
+    cmd.args([
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "protocol.ext.allow=never",
+    ]);
+    cmd
+}
+fn exec(root: &Path, args: &[&str]) -> Result<Output> {
+    Ok(command(root)
         .args(args)
         .output()
         .context("无法运行本机 Git")?)
@@ -231,7 +236,15 @@ impl<'a> Sync<'a> {
         {
             return Ok(String::new());
         }
-        let url = git(self.root(), &["remote", "get-url", "origin"])?;
+        let url = git(self.root(), &["remote", "get-url", "--all", "origin"])?;
+        let push = git(
+            self.root(),
+            &["remote", "get-url", "--push", "--all", "origin"],
+        )?;
+        ensure!(
+            url.lines().count() == 1 && url == push,
+            "远端有多个地址或拉取与推送地址不同，已停止，请核对 origin"
+        );
         valid_remote(&url)?;
         Ok(url)
     }
@@ -283,6 +296,7 @@ impl<'a> Sync<'a> {
         let root = self.root();
         self.ignores()?;
         let files = self.vault.files()?;
+        let mut manifest = SnapshotCheck::default();
         for f in &files {
             let p = root.join(f);
             ensure!(
@@ -290,8 +304,9 @@ impl<'a> Sync<'a> {
                 "超过同步上限 {} 字节：{f}",
                 self.max_file
             );
-            portable_bytes(root, f)?;
+            manifest.inspect(f, &portable_bytes(root, f)?)?;
         }
+        manifest.finish()?;
         let tracked = git(root, &["ls-files", "-z"])?;
         for rel in tracked.split('\0').filter(|s| !s.is_empty()) {
             ensure!(
@@ -303,12 +318,18 @@ impl<'a> Sync<'a> {
             root.join(".gitignore").metadata()?.len() <= self.max_file,
             "忽略文件过大"
         );
+        crate::vault::check_content(".gitignore", &text(&root.join(".gitignore"))?)?;
         Ok(files)
     }
-    fn preflight(&self, range: &str) -> Result<()> {
+    fn preflight(&self, range: &str, incoming: Option<&str>) -> Result<()> {
         // Check intermediate offline commits too, even if a later commit deleted the file.
-        let mut checked = std::collections::BTreeSet::new();
-        for rev in git(self.root(), &["rev-list", range])?.lines() {
+        let mut objects = BTreeMap::new();
+        let mut paths = BTreeMap::<String, Vec<String>>::new();
+        let commits = git(self.root(), &["rev-list", range])?;
+        for rev in incoming
+            .into_iter()
+            .chain(commits.lines().filter(|s| Some(*s) != incoming))
+        {
             let entries = git(self.root(), &["ls-tree", "-rlz", rev])?;
             for entry in entries.split('\0').filter(|s| !s.is_empty()) {
                 let (meta, file) = entry.split_once('\t').context("Git 文件信息无效")?;
@@ -322,19 +343,76 @@ impl<'a> Sync<'a> {
                             .is_some_and(|n| n <= self.max_file),
                     "提交含禁止同步的文件或超限内容 {file}"
                 );
-                if file.starts_with("projects/") || file.contains("/memories/") {
-                    let oid = meta
-                        .split_whitespace()
-                        .nth(2)
-                        .context("缺少 Git 对象编号")?;
-                    if checked.insert((file.contains("/memories/"), oid.to_owned())) {
-                        let bytes = exec(self.root(), &["cat-file", "blob", oid])?;
-                        ensure!(bytes.status.success(), "无法核对待推送文件");
-                        crate::vault::check_content(file, std::str::from_utf8(&bytes.stdout)?)?;
+                let oid = meta
+                    .split_whitespace()
+                    .nth(2)
+                    .context("缺少 Git 对象编号")?;
+                if Some(rev) == incoming && file != ".gitignore" {
+                    paths.entry(oid.into()).or_default().push(file.into());
+                }
+                let class = (
+                    file.starts_with("projects/"),
+                    file.contains("/memories/") && file.ends_with(".md"),
+                );
+                objects
+                    .entry((oid.to_owned(), class))
+                    .or_insert_with(|| file.to_owned());
+            }
+        }
+        if objects.is_empty() {
+            ensure!(incoming.is_none(), "远端缺少资料库文件");
+            return Ok(());
+        }
+        // One streaming Git process, even for a first sync with thousands of
+        // Markdown objects. Read and validate one bounded blob at a time.
+        let mut child = command(self.root())
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let result = (|| -> Result<()> {
+            let mut input = child.stdin.take().context("无法核对 Git 内容")?;
+            let mut output = BufReader::new(child.stdout.take().context("无法读取 Git 内容")?);
+            let mut header = String::new();
+            let mut data = Vec::new();
+            let mut manifest = SnapshotCheck::default();
+            for ((oid, _), file) in objects {
+                writeln!(input, "{oid}")?;
+                header.clear();
+                output.read_line(&mut header)?;
+                let mut fields = header.split_whitespace();
+                ensure!(
+                    fields.next() == Some(oid.as_str()) && fields.next() == Some("blob"),
+                    "无法核对提交内容 {file}"
+                );
+                let length: usize = fields.next().context("缺少文件大小")?.parse()?;
+                ensure!(length as u64 <= self.max_file, "提交内容超限 {file}");
+                data.resize(length + 1, 0);
+                output.read_exact(&mut data)?;
+                ensure!(data[length] == b'\n', "Git 数据不完整");
+                crate::vault::check_content(&file, std::str::from_utf8(&data[..length])?)?;
+                if let Some(files) = paths.remove(&oid) {
+                    for rel in files {
+                        manifest.inspect(&rel, &data[..length])?;
                     }
                 }
             }
+            if incoming.is_some() {
+                ensure!(paths.is_empty(), "远端文件核对未完成");
+                ensure!(
+                    manifest.finish()? == Vault::read_id(self.root())?,
+                    "远端属于另一资料库，未合并或推送。请将目标仓库克隆到新目录，再在设置中切换资料库"
+                );
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = child.kill();
         }
+        let status = child.wait()?;
+        result?;
+        ensure!(status.success(), "未能完整核对 Git 提交");
         Ok(())
     }
     pub fn sync(&self) -> Result<Outcome> {
@@ -373,15 +451,10 @@ impl<'a> Sync<'a> {
         {
             git(root, &["commit", "-m", "Trellis Vault snapshot"])?;
         }
-        if !git(root, &["remote"])?.lines().any(|r| r == "origin") {
+        let url = self.remote()?;
+        if url.is_empty() {
             return Ok(Outcome::Local);
         }
-        let url = git(root, &["remote", "get-url", "origin"])?;
-        valid_remote(&url)?;
-        ensure!(
-            git(root, &["remote", "get-url", "--push", "origin"])? == url,
-            "拉取与推送地址不同，已停止"
-        );
         step(45, "核对远端分支")?;
         let heads = exec(root, &["ls-remote", "--heads", "origin"])?;
         if !heads.status.success() {
@@ -396,8 +469,21 @@ impl<'a> Sync<'a> {
                     .any(|l| l.ends_with(&format!("\t{reference}"))),
                 "远端分支不同，请确认目标分支，未推送"
             );
-            step(60, "拉取并检查冲突")?;
-            if !exec(root, &["pull", "--rebase", "origin", &branch])?
+            step(60, "下载并核对远端内容")?;
+            git(
+                root,
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "origin",
+                    &reference,
+                ],
+            )?;
+            let tip = git(root, &["rev-parse", "FETCH_HEAD"])?;
+            self.preflight("HEAD..FETCH_HEAD", Some(&tip))?;
+            step(70, "合并并检查冲突")?;
+            if !exec(root, &["rebase", "--no-autostash", "FETCH_HEAD"])?
                 .status
                 .success()
             {
@@ -419,19 +505,29 @@ impl<'a> Sync<'a> {
                 bail!("拉取失败，已保留本地提交，未推送");
             }
             self.validate()?;
-            self.preflight("FETCH_HEAD..HEAD")?;
+            self.preflight("FETCH_HEAD..HEAD", None)?;
         } else {
-            self.preflight("HEAD")?;
+            self.preflight("HEAD", None)?;
         }
         step(85, "推送本机提交")?;
-        let push = exec(root, &["push", "origin", &format!("HEAD:{reference}")])?;
+        ensure!(self.remote()? == url, "远端配置已变化，已停止推送");
+        let push = exec(
+            root,
+            &[
+                "push",
+                "--no-follow-tags",
+                "--no-recurse-submodules",
+                "origin",
+                &format!("HEAD:{reference}"),
+            ],
+        )?;
         if !push.status.success() {
             if !self.probe(&url)? {
                 return Ok(Outcome::Offline);
             }
             bail!("推送被拒绝，已保留本地提交，请核对远端权限和分支状态");
         }
-        atomic(&self.vault.data.join("last-sync.txt"), now())?;
+        atomic(&self.vault.state().join("last-sync.txt"), now())?;
         Ok(Outcome::Published)
     }
 }

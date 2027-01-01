@@ -48,6 +48,14 @@ pub fn open(data: &Path) -> Result<Vault> {
         )?,
     )?;
     atomic(&tools.join("cache/data.bin"), vec![1; 1024 * 1024])?;
+    atomic(
+        &data.join("demo-files/gemini-cli/cache/index.bin"),
+        vec![2; 416 * 1024],
+    )?;
+    atomic(
+        &data.join("demo-files/cursor/cache/preview.bin"),
+        vec![3; 144 * 1024],
+    )?;
     let start = Local::now() - Duration::minutes(15);
     let mut batches = [Batch::default(), Batch::default()];
     for (i, (name, agent, title, answer)) in [
@@ -155,6 +163,26 @@ pub fn open(data: &Path) -> Result<Vault> {
         path: "CLAUDE.md".into(),
         ..Default::default()
     });
+    batches[1].capabilities = vec![
+        Capability {
+            kind: "skill".into(),
+            name: "tide-table".into(),
+            agent: "claude-code".into(),
+            path: "~/.claude/skills/tide-table".into(),
+            fingerprint: hash("office edition"),
+            last_used: (start - Duration::days(4)).to_rfc3339(),
+            ..Default::default()
+        },
+        Capability {
+            kind: "mcp".into(),
+            name: "station-archive".into(),
+            agent: "codex".into(),
+            path: "~/.codex/config.toml".into(),
+            fingerprint: hash("station-archive"),
+            last_used: (start - Duration::days(6)).to_rfc3339(),
+            ..Default::default()
+        },
+    ];
     let [a, b] = batches;
     v.record(a)?;
     let mut office = v.clone();

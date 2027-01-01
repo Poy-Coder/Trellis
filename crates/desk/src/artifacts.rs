@@ -2,8 +2,6 @@
 //! verified local documents by reference. No file contents leave this module.
 use crate::records::{field, rows};
 use crate::{discovery::private, public_text};
-#[cfg(target_os = "macos")]
-use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -793,7 +791,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn mac_metadata_only_accepts_regular_local_files() -> Result<()> {
+    fn mac_metadata_only_accepts_regular_local_files() -> anyhow::Result<()> {
         use std::os::unix::fs::symlink;
         let dir = std::env::temp_dir()
             .canonicalize()?

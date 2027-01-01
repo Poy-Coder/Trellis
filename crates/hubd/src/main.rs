@@ -10,17 +10,25 @@ use trellis_local::model_endpoint;
 use anyhow::{bail, Context, Result};
 use hub_core::ServerInfo;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 use trellis_diagnostics as diagnostics;
+use trellis_local::vault::Vault;
 
 use db::Store;
 
 #[derive(Clone)]
 pub struct AppCtx {
     previews: Arc<review::Previews>,
-    pub vault: trellis_local::vault::Vault,
+    vault: Arc<RwLock<Vault>>,
     pub store: Arc<Store>,
     pub server: ServerInfo,
+}
+impl AppCtx {
+    fn active(&self) -> Result<RwLockReadGuard<'_, Vault>> {
+        self.vault
+            .read()
+            .map_err(|_| anyhow::anyhow!("无法读取当前资料库，请重启 Hub"))
+    }
 }
 
 struct Options {
@@ -147,7 +155,7 @@ async fn run() -> Result<()> {
     let vault = trellis_local::vault::Vault::open(&vault_data)?;
     let ctx = AppCtx {
         previews: Default::default(),
-        vault,
+        vault: Arc::new(RwLock::new(vault)),
         store,
         server: server.clone(),
     };

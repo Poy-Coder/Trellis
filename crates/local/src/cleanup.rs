@@ -29,10 +29,17 @@ pub struct Candidate {
     bytes: u64,
     protected: bool,
     related: Vec<PathBuf>,
+    retained: Vec<Retained>,
     revision: String,
     config: Option<radar::Server>,
     repo: Option<PathBuf>,
     agent: String,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct Retained {
+    pub path: PathBuf,
+    pub reason: &'static str,
+    revision: String,
 }
 impl Candidate {
     pub fn target(&self) -> &Path {
@@ -47,8 +54,70 @@ impl Candidate {
     pub fn issues(&self) -> &[String] {
         &self.issues
     }
+    pub fn retained(&self) -> &[Retained] {
+        &self.retained
+    }
+    fn check_retained(&self) -> Result<()> {
+        for kept in &self.retained {
+            validate(&self.root, &kept.path)?;
+            ensure!(
+                kept.path != self.target
+                    && fingerprint(&kept.path).is_ok_and(|(revision, _)| revision == kept.revision),
+                "保留版本缺失或已修改，未处理当前文件，请重新扫描"
+            );
+        }
+        Ok(())
+    }
+    /// Read only the selected text draft and, if requested, one related file
+    /// from the same scan. The model sees basenames and scrubbed excerpts.
+    pub fn documents(&self, other: Option<&Path>) -> Result<Vec<crate::review::Document>> {
+        ensure!(
+            self.kind == "file" && other.is_none_or(|p| self.related.iter().any(|r| r == p)),
+            "请选择扫描清单内的文稿"
+        );
+        std::iter::once(self.target.as_path())
+            .chain(other)
+            .map(|p| {
+                validate(&self.root, p)?;
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .context("文件名无效")?;
+                let ext = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                ensure!(
+                    !crate::git_sync::excluded(name)
+                        && matches!(ext.as_str(), "txt" | "md" | "csv" | "tmp" | "bak"),
+                    "仅支持不含凭据的 Markdown、纯文本、CSV 和文本草稿"
+                );
+                let raw = storage::read_limited(p, 1024 * 1024)?;
+                if p == self.target {
+                    ensure!(hash(&raw) == self.revision, "稿件已变化，请重新扫描");
+                }
+                let body =
+                    std::str::from_utf8(storage::without_bom(&raw)).context("仅支持 UTF-8 文稿")?;
+                ensure!(!body.contains('\0'), "不支持二进制稿件");
+                let excerpt = crate::review::compact(body, 500);
+                ensure!(
+                    !excerpt.is_empty()
+                        && excerpt != crate::privacy::HIDDEN
+                        && excerpt != crate::privacy::CODE,
+                    "文稿没有可用的脱敏摘录"
+                );
+                Ok(crate::review::Document {
+                    name: clean(name, 120),
+                    bytes: raw.len() as u64,
+                    modified: DateTime::<Utc>::from(fs::metadata(p)?.modified()?).to_rfc3339(),
+                    excerpt,
+                })
+            })
+            .collect()
+    }
 }
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub id: String,
     pub original: PathBuf,
@@ -61,6 +130,11 @@ pub struct Entry {
     repo: Option<PathBuf>,
     pub purged: bool,
 }
+#[path = "cleanup_pins.rs"]
+mod pins;
+#[path = "cleanup_retention.rs"]
+mod retention;
+pub use pins::Pin;
 #[derive(Clone, Copy, PartialEq)]
 pub enum Destination {
     Quarantine,
@@ -76,6 +150,10 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
     let out = cmd
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
         .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"])
         .args(args)
         .stdin(Stdio::null())
@@ -106,6 +184,40 @@ fn tracked(root: &Path, p: &Path) -> Result<bool> {
         ],
     )?
     .is_empty())
+}
+
+// One Git process per scanned root. Decisions that move files always repeat
+// the live, literal-path check after the user has selected the target.
+#[derive(Default)]
+struct Tracked(BTreeSet<PathBuf>);
+impl Tracked {
+    fn read(root: &Path) -> Result<Self> {
+        for base in root.ancestors() {
+            if base.join(".git").try_exists()? {
+                let files = git(root, &["--literal-pathspecs", "ls-files", "-z", "--", "."])?;
+                let mut set = BTreeSet::new();
+                for rel in files.split('\0').filter(|s| !s.is_empty()) {
+                    let mut p = Path::new(rel);
+                    while !p.as_os_str().is_empty() && set.insert(Self::key(p)) {
+                        let Some(parent) = p.parent() else { break };
+                        p = parent;
+                    }
+                }
+                return Ok(Self(set));
+            }
+        }
+        Ok(Self::default())
+    }
+    fn key(p: &Path) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(p.to_string_lossy().to_lowercase())
+        } else {
+            p.to_path_buf()
+        }
+    }
+    fn contains(&self, root: &Path, path: &Path) -> Result<bool> {
+        Ok(self.0.contains(&Self::key(path.strip_prefix(root)?)))
+    }
 }
 fn validate(root: &Path, p: &Path) -> Result<()> {
     ensure!(
@@ -175,6 +287,7 @@ fn make(
         issues,
         protected,
         related: vec![],
+        retained: vec![],
         bytes,
         revision,
         agent: String::new(),
@@ -195,11 +308,50 @@ fn stem(p: &Path) -> String {
     if s.ends_with('v') && s != base {
         s = s.trim_end_matches('v');
     }
-    s.trim_end_matches(['_', '-', ' '])
+    let key = s
+        .trim_end_matches(['_', '-', ' '])
         .trim_end_matches("copy")
         .trim_end_matches("副本")
-        .trim_end_matches(['_', '-', ' '])
-        .to_owned()
+        .trim_end_matches(['_', '-', ' ']);
+    if key.is_empty() {
+        base
+    } else {
+        key.to_owned()
+    }
+}
+
+fn retain_one(out: &mut [Candidate], group: &[usize], modified: &[std::time::SystemTime]) {
+    let Some(&best) = group.iter().max_by_key(|&&i| {
+        let c = &out[i];
+        let stem = c.target.file_stem().unwrap_or_default().to_string_lossy();
+        let version = stem
+            .trim_end_matches([')', '）'])
+            .rsplit(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        (c.protected, modified[i], version, &c.target)
+    }) else {
+        return;
+    };
+    let keep = Retained {
+        path: out[best].target.clone(),
+        revision: out[best].revision.clone(),
+        reason: if out[best].issues.iter().any(|s| s == "keep") {
+            "已跟踪或标记保留"
+        } else {
+            "优先保留较新版本"
+        },
+    };
+    out[best].protected = true;
+    for &i in group {
+        if i != best && !out[i].retained.iter().any(|k| k.path == keep.path) {
+            out[i].retained.push(keep.clone());
+            if !out[i].related.contains(&keep.path) {
+                out[i].related.push(keep.path.clone());
+            }
+        }
+    }
 }
 pub fn scan_project(
     root: &Path,
@@ -211,6 +363,7 @@ pub fn scan_project(
         "无效工作区"
     );
     let mut out = vec![];
+    let tracked = Tracked::read(root)?;
     let mut dirs = vec![root.to_owned()];
     let mut budget = 30000;
     let mut deps = BTreeMap::<String, Vec<usize>>::new();
@@ -245,6 +398,9 @@ pub fn scan_project(
                 continue;
             }
             if p.is_dir() {
+                if p.join(".git").try_exists()? {
+                    continue;
+                }
                 if matches!(file.as_str(), "node_modules" | "target" | ".venv")
                     || p.ends_with(".next/cache")
                 {
@@ -252,13 +408,12 @@ pub fn scan_project(
                     if radar::age_days(&p) >= 90 {
                         issues.push("sleeping".into())
                     }
-                    if let Ok(c) = make(root, &p, "dependency", issues, tracked(root, &p)?) {
+                    if let Ok(c) = make(root, &p, "dependency", issues, tracked.contains(root, &p)?)
+                    {
                         deps.entry(file).or_default().push(out.len());
                         out.push(c);
                     }
-                } else if !p.join(".git").exists()
-                    && p.strip_prefix(root)?.components().count() < 10
-                {
+                } else if p.strip_prefix(root)?.components().count() < 10 {
                     dirs.push(p)
                 }
                 continue;
@@ -296,7 +451,8 @@ pub fn scan_project(
             {
                 continue;
             }
-            let protected = starred.contains(&p) || delivered.contains(&p) || tracked(root, &p)?;
+            let protected =
+                starred.contains(&p) || delivered.contains(&p) || tracked.contains(root, &p)?;
             let Ok(mut c) = make(root, &p, "file", vec![], protected) else {
                 continue;
             };
@@ -311,7 +467,13 @@ pub fn scan_project(
             {
                 c.issues.push("draft".into())
             }
-            if matches!(ext.as_str(), "py" | "ps1" | "sh" | "js") && !protected {
+            if matches!(ext.as_str(), "py" | "ps1" | "sh" | "js")
+                && !protected
+                && (c.issues.iter().any(|s| s == "draft")
+                    || ["scratch", "tmp-", "tmp_", "临时", "一次性"]
+                        .iter()
+                        .any(|s| file.starts_with(s)))
+            {
                 c.issues.push("untracked_script".into())
             }
             if c.bytes >= 32 * 1024 * 1024 {
@@ -328,6 +490,10 @@ pub fn scan_project(
             out.push(c);
         }
     }
+    let modified = out
+        .iter()
+        .map(|c| fs::metadata(&c.target)?.modified())
+        .collect::<std::io::Result<Vec<_>>>()?;
     for (map, tag) in [(&deps, "duplicate_dependency"), (&hashes, "duplicate")] {
         for indices in map.values().filter(|v| v.len() > 1) {
             for &i in indices {
@@ -351,6 +517,10 @@ pub fn scan_project(
                 }
             }
         }
+        retain_one(&mut out, group, &modified);
+    }
+    for group in hashes.values().filter(|v| v.len() > 1) {
+        retain_one(&mut out, group, &modified);
     }
     out.retain(|c| !c.issues.is_empty() || c.kind == "dependency");
     out.sort_by_key(|c| std::cmp::Reverse(c.bytes));
@@ -473,7 +643,7 @@ pub fn scan_tool(report: &Report, index: usize) -> Result<Option<Candidate>> {
         return Ok(Some(c));
     }
     if let Some(cache) = report.caches.get(index - report.configs.len()) {
-        if cache.age_days >= 30 {
+        if cache.eligible() {
             if let Ok(mut c) = make(
                 cache.path.parent().context("缓存路径无效")?,
                 &cache.path,
@@ -594,7 +764,7 @@ pub struct Engine<'a> {
 }
 impl<'a> Engine<'a> {
     pub fn new(v: &'a Vault) -> Result<Self> {
-        let box_dir = v.data.join("quarantine");
+        let box_dir = v.state().join("quarantine");
         dir(&box_dir)?;
         Ok(Self { v, box_dir })
     }
@@ -628,11 +798,22 @@ impl<'a> Engine<'a> {
             agents.insert(c.agent.clone());
         }
         let full = utf(&c.target)?.replace('\\', "/").to_lowercase();
+        let relative = utf(c.target.strip_prefix(&c.root)?)?
+            .replace('\\', "/")
+            .to_lowercase();
+        let label = c.label.to_lowercase();
+        let directory = c.kind != "file";
         let hit = |s: &str| {
+            // Removing one server does not invalidate the entire config file.
+            if c.kind == "mcp" {
+                return refers_to(s, &label, &c.kind);
+            }
             let line = s.replace('\\', "/").to_lowercase();
-            line.contains(&full) || line.contains(&c.label.to_lowercase())
+            mentions(&line, &full, directory)
+                || mentions(&line, &relative, directory)
+                || (label != relative && mentions(&line, &label, directory))
         };
-        for a in &batch.artifacts {
+        for a in batch.artifacts.iter().filter(|_| c.kind != "mcp") {
             if equivalent(&a.path, utf(&c.target)?)
                 || a.path
                     .replace('\\', "/")
@@ -659,7 +840,8 @@ impl<'a> Engine<'a> {
                     if !m.session_id.is_empty() {
                         pairs.insert((m.agent.clone(), m.session_id.clone()));
                     }
-                    refs.push(json!({"agent":m.agent,"path":m.path,"line":i+1}));
+                    refs.push(json!({"agent":m.agent,"path":m.path,"line":i+1,
+                        "session_id":m.session_id,"line_revision":hash(line)}));
                 }
             }
         }
@@ -820,6 +1002,7 @@ impl<'a> Engine<'a> {
         // Serialize against acknowledgements. Prepare the record and verify the
         // source again after possibly expensive reverse lookup.
         let result = self.v.update_ledger(|rows| {
+            c.check_retained()?;
             ensure!(
                 fingerprint(&c.target)?.0 == c.revision,
                 "源文件已改变，请刷新"
@@ -873,55 +1056,6 @@ impl<'a> Engine<'a> {
         }
         Ok(())
     }
-    pub fn restore(&self, id: &str) -> Result<()> {
-        let _g = lock(&self.box_dir.join("cleanup.lock"))?;
-        let mut entries = self.entries()?;
-        let entry = entries
-            .iter_mut()
-            .find(|e| e.id == id && !e.restored && !e.purged)
-            .context("没有可还原的隔离记录")?;
-        self.put_back(entry, &self.backup(entry)?)?;
-        entry.restored = true;
-        save(&self.box_dir.join("manifest.json"), &entries)?;
-        self.v.update_ledger(|rows| {
-            for n in rows.iter_mut().filter(|n| n.id == id) {
-                n.restored = true;
-                n.restorable = false;
-            }
-            Ok(())
-        })
-    }
-    pub fn expire(&self) -> Result<usize> {
-        let _g = lock(&self.box_dir.join("cleanup.lock"))?;
-        let mut entries = self.entries()?;
-        let mut ids = vec![];
-        for e in &mut entries {
-            if e.purged
-                || e.repo.is_some()
-                || Utc::now()
-                    .signed_duration_since(DateTime::parse_from_rfc3339(&e.at)?)
-                    .num_days()
-                    <= 30
-            {
-                continue;
-            }
-            let p = self.backup(e)?;
-            if p.try_exists()? {
-                ensure!(fingerprint(&p)?.0 == e.revision, "隔离内容已改变");
-                recycle(&p)?;
-            }
-            ids.push(e.id.clone());
-            e.purged = true;
-        }
-        save(&self.box_dir.join("manifest.json"), &entries)?;
-        self.v.update_ledger(|rows| {
-            for n in rows.iter_mut().filter(|n| ids.contains(&n.id)) {
-                n.restorable = false;
-            }
-            Ok(())
-        })?;
-        Ok(ids.len())
-    }
 }
 pub fn message(n: &Notice) -> String {
     let alt = n
@@ -941,86 +1075,9 @@ pub fn jump(n: &Notice, agent: &str) -> Option<Value> {
         .find(|v| v["agent"] == agent)
         .map(|s| json!({"agent":agent,"session":s["session_id"]}))
 }
-#[derive(Default)]
-pub struct Anchor {
-    pub enabled: bool,
-}
-const START: &str = "<!-- trellis:cleanup:start -->";
-const END: &str = "<!-- trellis:cleanup:end -->";
-impl Anchor {
-    pub fn maintain(&self, project: &Path, rows: &[Notice]) -> Result<usize> {
-        if !self.enabled {
-            return Ok(0);
-        }
-        let mut lines = vec![];
-        for n in rows
-            .iter()
-            .rev()
-            .filter(|n| !n.restored && Path::new(&n.project) == project)
-        {
-            let dt = DateTime::parse_from_rfc3339(&n.at)?;
-            if !(0..=14 * 86400).contains(&Utc::now().signed_duration_since(dt).num_seconds()) {
-                continue;
-            }
-            lines.push(format!(
-                "- {} {}",
-                &n.at[..10],
-                message(n).replace(['<', '>', '\n', '\r'], " ")
-            ));
-            if lines.len() == 10 {
-                break;
-            }
-        }
-        anchor(project, &lines)
-    }
-    pub fn clear(project: &Path) -> Result<usize> {
-        anchor(project, &[])
-    }
-}
-fn anchor(project: &Path, lines: &[String]) -> Result<usize> {
-    let mut count = 0;
-    for filename in ["AGENTS.md", "CLAUDE.md"] {
-        let p = path(project, Path::new(filename))?;
-        if !p.try_exists()? {
-            continue;
-        }
-        let raw = storage::read_limited(&p, 2 * 1024 * 1024)?;
-        let s = std::str::from_utf8(&raw)?;
-        let nl = if s.contains("\r\n") { "\r\n" } else { "\n" };
-        let mut block = if lines.is_empty() {
-            String::new()
-        } else {
-            format!("{START}{nl}{}{nl}{END}", lines.join(nl))
-        };
-        let next = match (s.find(START), s.find(END)) {
-            (None, None) if block.is_empty() => continue,
-            (None, None) => format!("{s}{nl}{block}{nl}"),
-            (Some(a), Some(b))
-                if a < b && s.matches(START).count() == 1 && s.matches(END).count() == 1 =>
-            {
-                let mut start = a;
-                let mut finish = b + END.len();
-                if block.is_empty() && s[..a].ends_with(nl) && s[finish..].starts_with(nl) {
-                    start -= nl.len();
-                    finish += nl.len();
-                }
-                block.insert_str(0, &s[..start]);
-                block.push_str(&s[finish..]);
-                block
-            }
-            _ => bail!("已有不完整或重复的 Trellis 锚点，未覆盖"),
-        };
-        if next != s {
-            ensure!(
-                storage::read_limited(&p, 2 * 1024 * 1024)? == raw,
-                "规则已改变"
-            );
-            atomic(&p, next)?;
-            count += 1;
-        }
-    }
-    Ok(count)
-}
+#[path = "cleanup_anchor.rs"]
+mod rules;
+pub use rules::{Anchor, RulePlan, RuleScope};
 #[cfg(windows)]
 fn recycle(p: &Path) -> Result<()> {
     use windows::{
@@ -1101,6 +1158,14 @@ struct Pending {
     backup: PathBuf,
     config: Option<radar::Server>,
 }
+/// Local desktop projection. Never include backup paths or configuration
+/// details in the cross-device ledger.
+#[derive(Clone)]
+pub struct Assigned {
+    pub id: String,
+    pub item: Checklist,
+    pub at: String,
+}
 impl Pending {
     fn public(&self) -> Value {
         json!({"id":self.entry.id,"item":self.item,"quarantine":self.backup,
@@ -1115,21 +1180,37 @@ impl Engine<'_> {
         reason: &str,
         replacement: Option<String>,
     ) -> Result<Checklist> {
-        let batch = self.v.snapshot(&self.v.device)?;
-        self.plan_from(&batch, c, reason, replacement)
+        let batch = self.v.activity(&self.v.device)?;
+        let mut item =
+            self.plan_from(&batch, c, reason, replacement, tracked(&c.root, &c.target)?)?;
+        item.protected |= self.pins()?.iter().any(|p| p.protects(c));
+        Ok(item)
     }
 
     /// Use one device snapshot to display the list. apply_confirmed and
     /// send_back still re-read current ownership before every action.
     pub fn inspect(
         &self,
-        candidates: Vec<Candidate>,
+        mut candidates: Vec<Candidate>,
     ) -> Result<Vec<Result<(Candidate, Checklist)>>> {
-        let batch = self.v.snapshot(&self.v.device)?;
+        let batch = self.v.activity(&self.v.device)?;
+        let pins = self.pins()?;
+        for c in &mut candidates {
+            c.protected |= pins.iter().any(|p| p.protects(c));
+        }
+        pins::preserve_skills(&mut candidates);
+        let mut tracking = BTreeMap::new();
         Ok(candidates
             .into_iter()
             .map(|c| {
-                let plan = self.plan_from(&batch, &c, "", None)?;
+                let paths = tracking
+                    .entry(c.root.clone())
+                    .or_insert_with(|| Tracked::read(&c.root));
+                let tracked = paths
+                    .as_ref()
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .contains(&c.root, &c.target)?;
+                let plan = self.plan_from(&batch, &c, "", None, tracked)?;
                 Ok((c, plan))
             })
             .collect())
@@ -1141,6 +1222,7 @@ impl Engine<'_> {
         c: &Candidate,
         reason: &str,
         replacement: Option<String>,
+        git_tracked: bool,
     ) -> Result<Checklist> {
         validate(&c.root, &c.target)?;
         let mut owners = BTreeMap::<String, BTreeSet<String>>::new();
@@ -1150,7 +1232,7 @@ impl Engine<'_> {
                 if equivalent(&a.path, utf(&c.target)?) {
                     if matches!(
                         a.status.as_str(),
-                        "delivered" | "final" | "kept" | "verified"
+                        "delivered" | "final" | "kept" | "keep" | "verified" | "交付"
                     ) {
                         protected = true;
                     }
@@ -1210,7 +1292,6 @@ impl Engine<'_> {
         if !reason.is_empty() {
             reasons.push(clean(reason, 400));
         }
-        let git_tracked = tracked(&c.root, &c.target)?;
         Ok(Checklist {
             source_revision: c.revision.clone(),
             target: c.target.clone(),
@@ -1242,6 +1323,17 @@ impl Engine<'_> {
             .into_iter()
             .filter(|p| p.item.owner.as_deref() == Some(agent))
             .map(|p| p.public())
+            .collect())
+    }
+    pub fn assigned(&self) -> Result<Vec<Assigned>> {
+        Ok(self
+            .pending()?
+            .into_iter()
+            .map(|p| Assigned {
+                id: p.entry.id,
+                item: p.item,
+                at: p.entry.at,
+            })
             .collect())
     }
     pub fn copy_and_jump(&self, id: &str) -> Result<Value> {
@@ -1289,17 +1381,23 @@ impl Engine<'_> {
             "不处理 Trellis 自身数据"
         );
         ensure!(fingerprint(&c.target)?.0 == c.revision, "目标已变化");
+        c.check_retained()?;
         let mut pending = self.pending()?;
         if let Some(existing) = pending
             .iter()
             .find(|e| e.item.target == item.target && e.item.name == item.name)
         {
             ensure!(
-                existing.entry.revision == c.revision,
-                "清单版本已更改，请重新核对"
+                existing.entry.revision == c.revision
+                    && existing.item.replacement == item.replacement,
+                "已派回清单的版本或替代稿不同，请先核对原清单"
             );
             return Ok(existing.public());
         }
+        ensure!(
+            !pending.iter().any(|p| p.item.target == item.target),
+            "同一配置已有待核对服务，请先完成该项再重新扫描"
+        );
         let id = format!("{}-{}", Utc::now().format("%Y%m%d%H%M%S"), id());
         let notice = self.notice(c, &id, reason, replacement, true)?;
         let mut entry = Entry {
@@ -1342,6 +1440,21 @@ impl Engine<'_> {
         ids: &[String],
         memory_updated: bool,
     ) -> Result<(usize, Vec<String>)> {
+        self.verify_with(agent, ids, memory_updated, false)
+    }
+    /// The desktop user can check a closed client's work. Never fabricate an
+    /// MCP receipt, and never let a manual check change another device's slot.
+    pub fn verify_manual(&self, agent: &str, id: &str) -> Result<bool> {
+        ensure!(!crate::supports_mcp(agent), "请由已接入的原端回执");
+        Ok(self.verify_with(agent, &[id.to_owned()], false, true)?.0 > 0)
+    }
+    fn verify_with(
+        &self,
+        agent: &str,
+        ids: &[String],
+        memory_updated: bool,
+        manual: bool,
+    ) -> Result<(usize, Vec<String>)> {
         let _guard = lock(&self.box_dir.join("cleanup.lock"))?;
         let mut entries = self.entries()?;
         let mut remaining = vec![];
@@ -1355,7 +1468,13 @@ impl Engine<'_> {
             validate(&p.entry.root, &p.entry.original)?;
             let backup = self.backup(&p.entry)?;
             ensure!(backup == p.backup, "隔离路径不一致");
-            let saved = backup.try_exists()? && fingerprint(&backup)?.0 == p.entry.revision;
+            let saved = backup.try_exists()?;
+            if saved {
+                ensure!(
+                    fingerprint(&backup)?.0 == p.entry.revision,
+                    "隔离原件与清单不符，不能确认完成"
+                );
+            }
             let matches = if p.item.kind == "mcp" {
                 if !saved || !p.entry.original.try_exists()? {
                     false
@@ -1393,7 +1512,7 @@ impl Engine<'_> {
             p.notice.restorable = saved;
             p.notice.acknowledgements.insert(
                 agent.into(),
-                json!({"at":now(),"memory_updated":memory_updated,"locally_verified":true}),
+                json!({"at":now(),"memory_updated":memory_updated,"locally_verified":true,"manual":manual}),
             );
             if saved && !entries.iter().any(|e| e.id == p.entry.id) {
                 entries.push(p.entry);
@@ -1424,6 +1543,47 @@ fn equivalent(left: &str, right: &str) -> bool {
     } else {
         a == b
     }
+}
+
+// A name inside a different filename, path, or service identifier is not
+// evidence. Keep punctuation at the end of a sentence outside the token.
+fn mentions(line: &str, name: &str, directory: bool) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    line.match_indices(name).any(|(i, _)| {
+        let left = &line[..i];
+        let left = left.strip_suffix("./").unwrap_or(left);
+        if left
+            .chars()
+            .next_back()
+            .is_some_and(|c| word(c) || matches!(c, '/' | '.'))
+        {
+            return false;
+        }
+        let mut right = line[i + name.len()..].chars();
+        match right.next() {
+            Some('/') => directory,
+            Some('.') => right.next().is_none_or(|c| !word(c) && c != '/'),
+            Some(c) => !word(c),
+            None => true,
+        }
+    })
+}
+
+pub fn refers_to(text: &str, target: &str, kind: &str) -> bool {
+    let line = text.replace('\\', "/").to_lowercase();
+    let name = target.replace('\\', "/").to_lowercase();
+    if kind == "mcp"
+        && name.chars().count() < 3
+        && !["mcp", "server", "服务"]
+            .iter()
+            .any(|prefix| line.contains(prefix))
+    {
+        return line.trim() == name;
+    }
+    mentions(&line, &name, !matches!(kind, "file" | "mcp"))
 }
 
 // Use serde_json to parse every key and value. Splice one member out of the

@@ -24,48 +24,80 @@ mod history;
 mod housekeeping;
 #[path = "knowledge.rs"]
 mod knowledge;
+#[path = "notices.rs"]
+mod notices;
 #[path = "settings.rs"]
 mod settings;
 
 #[derive(Clone, Default)]
 struct Library {
     devices: Vec<(String, Batch)>,
+    timeline: Vec<history::Row>,
     labels: BTreeMap<String, String>,
     seen: BTreeMap<String, String>,
     cards: Vec<ExperienceCard>,
     notes: BTreeMap<String, String>,
     notices: Vec<(String, Notice)>,
+    assigned: Vec<cleanup::Assigned>,
     entries: Vec<cleanup::Entry>,
+    scopes: Vec<cleanup::RuleScope>,
+    pins: Vec<cleanup::Pin>,
     agents: Value,
     models: Value,
     me: String,
+    issues: Vec<String>,
 }
 impl Library {
     fn read(app: &App, v: &Vault) -> Result<Self> {
+        let engine = Engine::new(v)?;
+        let view = v.browse()?;
         let mut lib = Self {
-            devices: v.merged()?,
-            cards: v.cards()?,
+            devices: view.devices,
+            cards: view.cards,
+            notes: view.notes,
+            issues: view.issues,
             me: v.read_note("me.md")?,
-            entries: Engine::new(v)?.entries()?,
             agents: app.hub_request("agents", None)?,
             ..Default::default()
         };
+        lib.entries = engine.entries().unwrap_or_else(|_| {
+            lib.issues
+                .push("隔离箱清单不可用，请检查 manifest.json".into());
+            vec![]
+        });
+        lib.assigned = engine.assigned().unwrap_or_else(|_| {
+            lib.issues
+                .push("待核对清单不可用，请检查 pending.json".into());
+            vec![]
+        });
+        lib.scopes = engine.rule_scopes().unwrap_or_else(|_| {
+            lib.issues
+                .push("本机项目规则同步范围不可用，请检查 notice-rules.json".into());
+            vec![]
+        });
+        lib.pins = engine.pins().unwrap_or_else(|_| {
+            lib.issues
+                .push("本机保留清单不可用，请检查 pinned.json。清理已暂停。".into());
+            vec![]
+        });
         if !app.demo {
             lib.models = app.hub_request("manager/profiles", None)?;
         }
         for (id, _) in &lib.devices {
             lib.labels.insert(id.clone(), v.device_label(id));
-            lib.seen.insert(id.clone(), v.last_seen(id)?);
-            lib.notices
-                .extend(v.notices(id)?.into_iter().map(|n| (id.clone(), n)));
+            lib.seen
+                .insert(id.clone(), v.last_seen(id).unwrap_or_default());
+            lib.notices.extend(
+                v.notices(id)
+                    .unwrap_or_else(|_| {
+                        lib.issues.push(format!("{id} · 无法读取清理账本"));
+                        vec![]
+                    })
+                    .into_iter()
+                    .map(|n| (id.clone(), n)),
+            );
         }
-        for file in v
-            .files()?
-            .into_iter()
-            .filter(|f| f.starts_with("reviews/") || f.starts_with("projects/"))
-        {
-            lib.notes.insert(file.clone(), v.read_note(&file)?);
-        }
+        lib.index_sessions();
         lib.cards.sort_by_key(|c| {
             (
                 c.status != Status::Draft,
@@ -86,12 +118,18 @@ type Job = std::thread::JoinHandle<Result<Change>>;
 #[derive(Default)]
 struct Change {
     library: Option<Library>,
+    selection: Option<vault::SwitchPlan>,
+    migration: Option<vault::MigrationPlan>,
+    pins: Option<Vec<cleanup::Pin>>,
+    switched: Option<Vault>,
     rule: Option<trellis_local::radar::Rule>,
+    rules_preview: Option<cleanup::RulePlan>,
     saved_card: Option<String>,
     inventory: Option<Inventory>,
     message: String,
     copy: String,
     preview: Option<Value>,
+    advice: Option<Value>,
     review: Option<String>,
     git: Option<Value>,
     sync: Option<String>,
@@ -123,8 +161,11 @@ pub(super) struct Work {
     history: history::History,
     knowledge: knowledge::Knowledge,
     clean: housekeeping::Clean,
+    tracker: notices::Tracker,
     settings: settings::Settings,
+    switching: bool,
     preview: Option<Value>,
+    advice: Option<Value>,
     model: String,
     problem: String,
     #[cfg(windows)]
@@ -148,8 +189,11 @@ impl Work {
             history: Default::default(),
             knowledge: Default::default(),
             clean: Default::default(),
+            tracker: Default::default(),
             settings: Default::default(),
+            switching: false,
             preview: None,
+            advice: None,
             model: String::new(),
             problem: String::new(),
             #[cfg(windows)]
@@ -189,6 +233,7 @@ impl Work {
         if let Some(ctl) = &self.control {
             ctx.request_repaint_after(Duration::from_millis(60));
             let parts = std::mem::take(&mut ctl.state.lock().unwrap().ready);
+            let mut changed = false;
             for mut part in parts {
                 if part.sessions.is_empty() && part.memories.is_empty() {
                     continue;
@@ -202,6 +247,7 @@ impl Work {
                         devices.len() - 1
                     });
                 let b = &mut devices[pos].1;
+                changed |= !part.sessions.is_empty();
                 let keys = part
                     .sessions
                     .iter()
@@ -227,10 +273,14 @@ impl Work {
                     .retain(|s| !keys.contains(&(&s.agent, &s.path, &s.session_id)));
                 b.memories.extend(part.memories);
             }
+            if changed {
+                Arc::make_mut(&mut self.lib).index_sessions();
+            }
         }
         if self.job.as_ref().is_none_or(|j| !j.is_finished()) {
             return;
         }
+        self.switching = false;
         let cancelled = self
             .control
             .take()
@@ -244,7 +294,7 @@ impl Work {
         let change = match result {
             Ok(c) => c,
             Err(_) if cancelled => {
-                m.info("已停止后续扫描或同步，保留已完成的结果");
+                m.info("已停止后续处理，保留已完成的结果");
                 return;
             }
             Err(e) => {
@@ -255,30 +305,60 @@ impl Work {
         };
         self.problem.clear();
         m.sync("");
+        if let Some(plan) = change.selection {
+            self.settings.selection = Some(plan);
+        }
+        if let Some(plan) = change.migration {
+            self.settings.migration = Some(plan);
+        }
+        if let Some(v) = change.switched {
+            self.vault = v;
+            self.history = Default::default();
+            self.knowledge = Default::default();
+            self.clean = Default::default();
+            self.tracker = Default::default();
+            self.settings = Default::default();
+            self.inventory = Default::default();
+            self.lib = Default::default();
+            self.preview = None;
+            self.advice = None;
+            self.model.clear();
+        }
         if let Some(lib) = change.library {
             if !self.knowledge.modified {
                 self.knowledge.original = lib.me.clone();
                 self.knowledge.me = lib.me.clone();
             }
-            if self
-                .knowledge
-                .editing
-                .as_ref()
-                .is_some_and(|c| Some(&c.id) == change.saved_card.as_ref())
-            {
-                self.knowledge.editing = None;
+            if let Some(id) = change.saved_card {
+                self.knowledge.saved(id);
             }
             self.lib = Arc::new(lib);
         }
         if let Some(rule) = change.rule {
             self.settings.rule = Some(rule);
         }
+        if let Some(plan) = change.rules_preview {
+            self.clean.rules_preview = Some(plan);
+        }
         if let Some(inv) = change.inventory {
             self.inventory = Arc::new(inv);
             self.clean.reset();
         }
+        if let Some(pins) = change.pins {
+            if let Some(inv) = Arc::get_mut(&mut self.inventory) {
+                inv.items
+                    .retain(|(c, _)| !pins.iter().any(|p| p.protects(c)));
+            } else {
+                self.inventory = Default::default();
+            }
+            Arc::make_mut(&mut self.lib).pins = pins;
+            self.clean.reset();
+        }
         if let Some(p) = change.preview {
             self.preview = Some(p)
+        }
+        if let Some(a) = change.advice {
+            self.advice = Some(a);
         }
         if let Some(key) = change.review {
             self.history.open(&self.lib, &key);
@@ -341,14 +421,13 @@ impl Work {
         });
     }
     fn label(&self, id: &str) -> String {
-        if id == self.vault.device || self.app.demo || id.starts_with("remote-") {
-            return self.vault.device_label(id);
-        }
-        self.lib
-            .labels
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| id.into())
+        self.lib.labels.get(id).cloned().unwrap_or_else(|| {
+            if id == self.vault.device {
+                "本机".into()
+            } else {
+                id.into()
+            }
+        })
     }
     fn jump(&mut self, ui: &mut Ui, m: &mut Messages, s: &SourceRef) {
         if self.app.demo || s.device != self.vault.device {
@@ -404,12 +483,24 @@ impl Work {
                 }
             });
     }
-    fn prepare(&mut self, mut input: Input) {
+    fn prepare(&mut self, input: Input) {
+        self.prepare_with(move || Ok(input));
+    }
+    fn prepare_with(&mut self, input: impl FnOnce() -> Result<Input> + Send + 'static) {
         let profile = rows(&self.lib.models["profiles"])
             .iter()
             .find(|p| p["id"] == self.model && p["trusted"] == true)
             .cloned();
         self.start("本地筛选与压缩", move |app, v| {
+            let mut input = input()?;
+            if let Input::Digest { source, turns } = &mut input {
+                if !app.demo && source.device == v.device {
+                    *turns = review::digest_turns(&crate::public_text::review_turns(
+                        &source.agent,
+                        &source.session_id,
+                    ));
+                }
+            }
             if let Input::Experience {
                 source,
                 turns,
@@ -449,6 +540,16 @@ impl Work {
                 });
                 app.hub_request("reviews/preview", Some(&req))?
             };
+            let mut preview = preview;
+            preview["purpose"] = json!(match &input {
+                Input::Digest { source, .. } if source.device != v.device =>
+                    "生成异地会话摘要 · 仅供阅读，不写入来源设备",
+                Input::Digest { .. } => "更新本机会话的摘要 · 仅写入 Vault",
+                Input::Experience { .. } => "提炼经验草稿 · 确认收录后才生效",
+                Input::Annual { .. } => "生成所选期间的总结 · 保存为新文档",
+                Input::Documents { .. } => "判断稿件版本 · 只给建议，不执行清理",
+                Input::Stale { .. } => "核查过时引用 · 仅更新清理账本",
+            });
             Ok(Change {
                 preview: Some(preview),
                 ..Default::default()
@@ -464,6 +565,7 @@ impl Work {
             ui.set_width(650.);
             let dest = &p["destination"];
             ui.heading("核对发送范围");
+            ui.strong(field(p, "purpose"));
             if self.app.demo {
                 ui.label("演示模式 · 只展示本地压缩结果，不发送资料");
             } else {
@@ -497,17 +599,91 @@ impl Work {
                 }
             });
         });
-        if confirm {
-            let body = json!({"preview_id":p["preview_id"],"confirmed":true});
+        if confirm || r.should_close() {
+            let body = json!({"preview_id":p["preview_id"],"confirmed":confirm});
             self.preview = None;
-            self.start("等待模型返回结果", move |app, v| {
-                let response = app.hub_request("reviews/generate", Some(&body))?;
-                let mut c = Change::reload(app, v, "生成完成，已写入 Vault")?;
-                c.review = response["review"].as_str().map(str::to_owned);
-                Ok(c)
+            if self.app.demo {
+                return;
+            }
+            self.start(
+                if confirm {
+                    "等待模型返回结果"
+                } else {
+                    "关闭预览"
+                },
+                move |app, v| {
+                    let response = app.hub_request("reviews/generate", Some(&body))?;
+                    if !confirm {
+                        return Ok(Change::default());
+                    }
+                    if response["suggestions"].is_array() || response["saved"] == false {
+                        return Ok(Change {
+                            advice: Some(response),
+                            ..Default::default()
+                        });
+                    }
+                    let msg = if let Some(n) = response["checked"].as_u64() {
+                        format!("已核查 {n} 处引用，结果保存在清理账本")
+                    } else if response["saved"] == true {
+                        "已更新本机会话摘要".into()
+                    } else if let Some(drafts) = response["drafts"].as_array() {
+                        format!("已生成 {} 张草稿，请到「经验与记忆」核对", drafts.len())
+                    } else {
+                        "总结已保存".into()
+                    };
+                    let mut c = Change::reload(app, v, msg)?;
+                    c.review = response["review"].as_str().map(str::to_owned);
+                    Ok(c)
+                },
+            );
+        }
+    }
+    fn show_advice(&mut self, ctx: &egui::Context, m: &mut Messages) {
+        let Some(reply) = self.advice.as_ref() else {
+            return;
+        };
+        let r = modal(ctx, "model_advice").show(ctx, |ui| {
+            ui.set_width(570.);
+            let digest = field(reply, "digest");
+            ui.heading(if digest.is_empty() {
+                "稿件判断"
+            } else {
+                "异地会话摘要"
             });
-        } else if r.should_close() {
-            self.preview = None;
+            ui.weak(if digest.is_empty() {
+                "依据预览中的摘录生成，未改变勾选或文件。"
+            } else {
+                "只读结果，来源设备的记录保持原样。"
+            });
+            egui::ScrollArea::vertical()
+                .max_height(ui.ctx().content_rect().height() * 0.55)
+                .show(ui, |ui| {
+                    if !digest.is_empty() {
+                        markdown(ui, &digest.replace("结论 · ", "\n\n结论 · "));
+                        if ui.button("复制摘要").clicked() {
+                            m.copy(ui, digest.to_owned());
+                        }
+                    }
+                    for row in rows(&reply["suggestions"]) {
+                        let kind = match field(row, "kind") {
+                            "draft" => "疑似过程稿",
+                            "final" => "疑似终稿",
+                            _ => "无法判断",
+                        };
+                        ui.separator();
+                        ui.strong(format!("{}  ·  {kind}", field(row, "name")));
+                        ui.label(field(row, "reason"));
+                        if let Some(replacement) = row["replacement"].as_str() {
+                            ui.label(format!("建议对照  {replacement}"));
+                        }
+                    }
+                });
+            if ui.button("关闭").clicked() {
+                ui.close();
+            }
+        });
+        if r.should_close() {
+            self.advice = None;
         }
     }
 
@@ -521,10 +697,17 @@ impl Work {
         let ctx = ui.ctx().clone();
         #[cfg(windows)]
         self.capture(&ctx, page);
+        if *page == Page::Cleanup || !self.lib.scopes.is_empty() {
+            self.watch_notices(m);
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
         let c = colors(ui);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(c.canvas))
             .show(ui, |ui| {
+                if self.switching {
+                    ui.disable();
+                }
                 let rect = ui.max_rect();
                 let header = Rect::from_min_size(rect.min, vec2(rect.width(), 56.));
                 ui.painter().rect_filled(header, 0, c.surface);
@@ -626,7 +809,15 @@ impl Work {
                 } else {
                     "已连接 · 尚未同步".into()
                 };
-                ui.painter().circle_filled(pt, 3.5, c.success);
+                ui.painter().circle_filled(
+                    pt,
+                    3.5,
+                    if self.lib.issues.is_empty() {
+                        c.success
+                    } else {
+                        c.warn
+                    },
+                );
                 let status = format!(
                     "Vault {sync}    ·    已汇聚 {} 台设备    ·    MCP  127.0.0.1:{}",
                     self.lib.devices.len(),
@@ -648,6 +839,18 @@ impl Work {
                         regular(12.),
                         c.accent,
                     );
+                } else if !self.lib.issues.is_empty() {
+                    let r = Rect::from_min_size(pos2(rect.right() - 206., bottom), vec2(188., 26.));
+                    right(
+                        ui,
+                        r.right_center(),
+                        &format!("{} 条读取告警 · 查看设置", self.lib.issues.len()),
+                        regular(12.),
+                        c.warn,
+                    );
+                    if hit(ui, r, "vault-warnings", "查看资料库告警").clicked() {
+                        *page = Page::Settings;
+                    }
                 } else {
                     right(
                         ui,
@@ -727,6 +930,7 @@ impl Work {
                 }
             });
         self.preview(&ctx);
+        self.show_advice(&ctx, m);
     }
     // Opt-in native framebuffer captures for repeatable Windows demo checks.
     #[cfg(windows)]
@@ -744,14 +948,31 @@ impl Work {
             Page::Cleanup,
             Page::Settings,
         ];
-        if *i >= 13 {
+        let details = [
+            "me",
+            "memory",
+            "cleanup",
+            "settings",
+            "project",
+            "assets",
+            "notices",
+            "comparison",
+            "search",
+            "preview",
+            "history-scroll",
+            "knowledge-scroll",
+            "new-draft",
+            "year",
+        ];
+        if *i >= 8 + details.len() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
         *page = match *i {
-            8 | 9 | 12 => Page::Knowledge,
-            10 => Page::Cleanup,
+            8 | 9 | 12 | 19 | 20 => Page::Knowledge,
+            10 | 13..=15 => Page::Cleanup,
             11 => Page::Settings,
+            16..=18 | 21 => Page::History,
             _ => pages[*i % 4],
         };
         if *i == 8 {
@@ -762,9 +983,72 @@ impl Work {
         }
         if *i == 9 {
             self.knowledge.tab = 2;
-            self.knowledge.current = format!("{}/0", self.vault.device);
+            self.knowledge.memory_device.clone_from(&self.vault.device);
         }
-        ctx.set_theme(if *i < 4 {
+        if *i == 13 {
+            self.clean.view = 3;
+        }
+        if *i == 14 {
+            self.clean.view = 2;
+        }
+        if *i == 15 {
+            self.clean.view = 0;
+            self.clean.detail = self
+                .inventory
+                .items
+                .iter()
+                .position(|(_, p)| p.kind == "file" && !p.related.is_empty());
+            if *frames == 0 {
+                if let Some((_, p)) = self.clean.detail.and_then(|i| self.inventory.items.get(i)) {
+                    let other = &p.related[0];
+                    self.clean.diff = housekeeping::difference(p, other)
+                        .ok()
+                        .map(|body| (other.clone(), body));
+                }
+            }
+        }
+        if *i == 16 {
+            self.history.query = "时区".into();
+        }
+        if *i == 17 && *frames == 0 {
+            self.history.query.clear();
+            if let Some((d, s)) = self
+                .lib
+                .devices
+                .iter()
+                .filter(|(d, _)| *d == self.vault.device)
+                .find_map(|(d, b)| b.sessions.iter().max_by_key(|s| &s.date).map(|s| (d, s)))
+            {
+                let input = Input::Digest {
+                    source: history::source(d, s),
+                    turns: vec![],
+                };
+                if let Ok(messages) = review::preview(&self.vault, &input) {
+                    self.preview = Some(
+                        json!({"messages":messages,"purpose":"更新本机会话的摘要 · 仅写入 Vault"}),
+                    );
+                }
+            }
+        }
+        if *frames == 0 {
+            match *i {
+                18 => {
+                    self.preview = None;
+                    self.history.period = "全部".into();
+                }
+                19 => {
+                    self.knowledge.tab = 0;
+                    self.knowledge.current.clear();
+                }
+                20 => self.knowledge.new_card(),
+                21 => {
+                    self.knowledge.editing = None;
+                    self.history.period = Local::now().format("%Y").to_string();
+                }
+                _ => {}
+            }
+        }
+        ctx.set_theme(if *i < 4 || matches!(*i, 13 | 15 | 16 | 18 | 20) {
             egui::Theme::Light
         } else {
             egui::Theme::Dark
@@ -778,10 +1062,7 @@ impl Work {
                     ["history", "knowledge", "cleanup", "settings"][*i % 4]
                 )
             } else {
-                format!(
-                    "detail-{}.png",
-                    ["me", "memory", "cleanup", "settings", "project"][*i - 8]
-                )
+                format!("detail-{}.png", details[*i - 8])
             });
             ctx.request_screenshot(move |img| {
                 let rgba: Vec<u8> = img.pixels().iter().flat_map(|px| px.to_array()).collect();
@@ -1015,7 +1296,8 @@ fn open_file(p: &Path, m: &mut Messages) {
 }
 fn git_status(v: &Vault) -> Value {
     let mut g = git_sync::availability();
-    g["last"] = json!(trellis_local::storage::read_text(&v.data.join("last-sync.txt"), 128).ok());
+    g["last"] =
+        json!(trellis_local::storage::read_text(&v.state().join("last-sync.txt"), 128).ok());
     if g["git"] == true {
         match Sync::new(v).remote() {
             Ok(url) => g["url"] = json!(url),

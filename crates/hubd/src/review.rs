@@ -1,5 +1,4 @@
-//! Signed desktop requests call the configured model directly. Optional previews
-//! reuse the same preparation and only retain the compact, sanitized messages.
+//! Only an explicitly confirmed, single-use preview can leave the machine.
 use crate::{
     api::{api_error, ApiResult},
     AppCtx,
@@ -18,45 +17,28 @@ use trellis_local::review::{self, Input};
 #[derive(Default)]
 pub(crate) struct Previews(Mutex<HashMap<String, Pending>>);
 struct Pending {
-    messages: Value,
-    input: Input,
+    review: review::Prepared,
     profile: String,
     revision: String,
     created: Instant,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     profile: String,
     revision: String,
     input: Input,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Approval {
     preview_id: String,
-    confirmed: Option<bool>,
-}
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub(crate) enum Generate {
-    Preview(Approval),
-    Direct(Request),
+    confirmed: bool,
 }
 impl Request {
-    fn prepare(mut self, vault: &trellis_local::vault::Vault) -> Result<Pending> {
-        let messages = review::preview(vault, &self.input)?;
-        // Only identifiers and document names are needed to apply results.
-        match &mut self.input {
-            Input::Digest { turns, .. } | Input::Experience { turns, .. } => turns.clear(),
-            Input::Documents { files } => {
-                for file in files {
-                    file.excerpt = String::new();
-                }
-            }
-            _ => {}
-        }
+    fn prepare(self, vault: &trellis_local::vault::Vault) -> Result<Pending> {
         Ok(Pending {
-            messages,
-            input: self.input,
+            review: review::Prepared::new(vault, self.input)?,
             profile: self.profile,
             revision: self.revision,
             created: Instant::now(),
@@ -64,6 +46,9 @@ impl Request {
     }
 }
 impl Previews {
+    pub fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
     fn put(&self, data: Pending) -> Result<String> {
         let mut entries = self.0.lock().unwrap();
         entries.retain(|_, p| p.created.elapsed() < Duration::from_secs(900));
@@ -72,7 +57,7 @@ impl Previews {
         entries.insert(id.clone(), data);
         Ok(id)
     }
-    fn consume(&self, a: Approval) -> Result<Pending> {
+    fn consume(&self, a: Approval) -> Result<Option<Pending>> {
         let data = self
             .0
             .lock()
@@ -80,10 +65,10 @@ impl Previews {
             .remove(&a.preview_id)
             .context("预览不存在或已使用")?;
         ensure!(
-            a.confirmed != Some(false) && data.created.elapsed() < Duration::from_secs(900),
-            "预览已取消或过期"
+            data.created.elapsed() < Duration::from_secs(900),
+            "预览已过期，请重新核对"
         );
-        Ok(data)
+        Ok(a.confirmed.then_some(data))
     }
 }
 pub(crate) async fn preview(
@@ -103,8 +88,9 @@ pub(crate) async fn preview(
                 p["id"] == req.profile && p["revision"] == req.revision && p["trusted"] == true
             })
             .context("请选择授权模型")?;
-        let pending = req.prepare(&ctx.vault)?;
-        let messages = pending.messages.clone();
+        let active = ctx.active()?;
+        let pending = req.prepare(&active)?;
+        let messages = pending.review.messages().clone();
         let id = ctx.previews.put(pending)?;
         Ok(json!({"preview_id":id,"messages":messages,"destination":profile}))
     })
@@ -115,19 +101,19 @@ pub(crate) async fn preview(
 }
 pub(crate) async fn generate(
     State(ctx): State<AppCtx>,
-    Json(request): Json<Generate>,
+    Json(request): Json<Approval>,
 ) -> ApiResult<Value> {
     if ctx.server.demo {
         return Err(api_error("演示模式不发送资料"));
     }
     tokio::task::spawn_blocking(move || -> Result<Value> {
-        let data = match request {
-            Generate::Preview(a) => ctx.previews.consume(a)?,
-            Generate::Direct(req) => req.prepare(&ctx.vault)?,
+        let active = ctx.active()?;
+        let Some(data) = ctx.previews.consume(request)? else {
+            return Ok(json!({"cancelled":true}));
         };
         let config = ctx.store.review_config(&data.profile, &data.revision)?;
-        let response = send(&config, &data.messages)?;
-        review::accept(&ctx.vault, &data.input, &response)
+        let response = send(&config, data.review.messages())?;
+        data.review.finish(&active, &response)
     })
     .await
     .map_err(api_error)?
@@ -197,7 +183,7 @@ mod tests {
         net::TcpListener,
     };
     #[test]
-    fn direct_model_request_matches_optional_single_use_preview() -> Result<()> {
+    fn only_explicit_single_use_approval_sends_the_exact_preview() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let vault = trellis_local::vault::Vault::open(tmp.path())?;
         let input = Input::Experience {
@@ -230,22 +216,33 @@ mod tests {
             };
             queue.put(req.prepare(&vault)?)
         };
+        for invalid in [
+            json!({"profile":"p","revision":"r","input":input}),
+            json!({"preview_id":"p"}),
+            json!({"preview_id":"p","confirmed":null}),
+            json!({"preview_id":"p","confirmed":true,"input":input}),
+        ] {
+            assert!(serde_json::from_value::<Approval>(invalid).is_err());
+        }
         let cancelled = prepare()?;
         assert!(queue
             .consume(Approval {
                 preview_id: cancelled.clone(),
-                confirmed: Some(false)
-            })
-            .is_err());
+                confirmed: false
+            })?
+            .is_none());
         assert!(queue
             .consume(Approval {
                 preview_id: cancelled,
-                confirmed: Some(true)
+                confirmed: true
             })
             .is_err());
         let id = prepare()?;
-        let approval = || serde_json::from_value::<Approval>(json!({"preview_id":id})).unwrap();
-        let pending = queue.consume(approval())?;
+        let approval = || Approval {
+            preview_id: id.clone(),
+            confirmed: true,
+        };
+        let pending = queue.consume(approval())?.unwrap();
         assert!(queue.consume(approval()).is_err());
         assert!(vault.cards()?.is_empty());
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -285,17 +282,9 @@ mod tests {
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len())?;
             Ok(())
         });
-        let request: Generate =
-            serde_json::from_value(json!({"profile":"p","revision":"r","input":input}))?;
-        let Generate::Direct(req) = request else {
-            panic!("expected direct request")
-        };
-        let direct = req.prepare(&vault)?;
-        assert_eq!(direct.messages, pending.messages);
-        assert!(!serde_json::to_string(&pending.input)?.contains("never-send"));
-        let answer = send(&config, &direct.messages)?;
+        let answer = send(&config, pending.review.messages())?;
         server.join().unwrap()?;
-        review::accept(&vault, &direct.input, &answer)?;
+        pending.review.finish(&vault, &answer)?;
         assert_eq!(vault.cards()?[0].status, hub_core::ExperienceStatus::Draft);
         Ok(())
     }

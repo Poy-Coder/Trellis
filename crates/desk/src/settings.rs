@@ -9,6 +9,9 @@ pub(super) struct Settings {
     new_client: String,
     confirm: Option<(String, String)>,
     pub(super) rule: Option<trellis_local::radar::Rule>,
+    pub(super) selection: Option<vault::SwitchPlan>,
+    pub(super) migration: Option<vault::MigrationPlan>,
+    device_name: String,
     zip: String,
     dest: String,
     name: String,
@@ -19,6 +22,30 @@ pub(super) struct Settings {
 }
 impl Work {
     pub(super) fn settings(&mut self, ui: &mut Ui, m: &mut Messages) {
+        if !self.lib.issues.is_empty() {
+            card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(colors(ui).warn, "部分资料未载入，已保留原件");
+                    if ui.button("打开 Vault").clicked() {
+                        open_file(&self.vault.root, m);
+                    }
+                    if ui
+                        .add_enabled(self.job.is_none(), egui::Button::new("重新读取"))
+                        .clicked()
+                    {
+                        self.refresh(false);
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("unreadable")
+                    .max_height(135.)
+                    .show(ui, |ui| {
+                        for issue in &self.lib.issues {
+                            ui.label(issue);
+                        }
+                    });
+            });
+        }
         self.radar(ui, m);
         self.git(ui, m);
         self.profiles(ui);
@@ -183,23 +210,73 @@ impl Work {
                 "跨设备 Vault 与 Git 同步",
                 None,
                 |ui| {
+                    if !self.app.demo
+                        && ui
+                            .add_enabled(self.job.is_none(), egui::Button::new("切换资料库"))
+                            .clicked()
+                    {
+                        if let Some(root) = pick(m) {
+                            self.check_vault(root);
+                        }
+                    }
                     if ui.button("打开 Vault").clicked() {
                         open_file(&self.vault.root, m);
                     }
                 },
             );
             ui.label(self.vault.root.display().to_string());
+            self.vault_selection(ui);
             ui.weak("GitHub 请使用私有仓库。NAS 可填写已挂载的裸仓库路径，云服务器可填写私有 SSH 地址。");
             ui.horizontal_wrapped(|ui| {
                 for (id, date) in &self.lib.seen {
                     ui.colored_label(colors(ui).success, format!("•  {}", self.label(id)));
-                    ui.weak(stamp(date));
+                    if *id == self.vault.device {
+                        ui.weak("本机");
+                    }
+                    if !date.is_empty() {
+                        ui.weak(stamp(date));
+                    }
                 }
             });
             if self.app.demo {
                 ui.weak("演示 Vault 独立保存，不连接远程仓库。");
             } else {
                 let g = self.settings.git.clone();
+                ui.collapsing("本机名称与索引", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak("本机名称");
+                        let current = self.label(&self.vault.device);
+                        text_box(ui, &mut self.settings.device_name, &current, 180.);
+                        let name = self.settings.device_name.trim().to_owned();
+                        if ui
+                            .add_enabled(
+                                self.job.is_none() && !name.is_empty(),
+                                egui::Button::new("保存名称"),
+                            )
+                            .on_hover_text("仅修改显示名称，设备编号保持不变")
+                            .clicked()
+                        {
+                            self.start("修改本机名称", move |app, v| {
+                                v.rename_local(&name)?;
+                                Change::reload(app, v, "设备名称已保存")
+                            });
+                        }
+                        if ui
+                            .add_enabled(self.job.is_none(), egui::Button::new("重建本机索引"))
+                            .on_hover_text("重新读取 Vault，不改写 Markdown、设备记录或外部客户端")
+                            .clicked()
+                        {
+                            self.controlled("重建本机索引", move |app, v, ctl| {
+                                let count = v.rebuild_with(|i, n| {
+                                    ctl.check()?;
+                                    ctl.step(i * 99 / n.max(1), format!("重建索引 · {i}/{n}"));
+                                    Ok(())
+                                })?;
+                                Change::reload(app, v, format!("本机索引已更新 · {count} 份文件"))
+                            });
+                        }
+                    });
+                });
                 ui.horizontal_wrapped(|ui| {
                     ui.label(if g["git"] == true {
                         "Git 可用"
@@ -264,9 +341,14 @@ impl Work {
                         if self.settings.url.trim() != field(&g, "url") {
                             m.error("地址已改变，请先保存远程地址");
                         } else {
-                            self.controlled("同步 Vault", |app, v, ctl| {
+                            let expected = self.settings.url.trim().to_string();
+                            self.controlled("同步 Vault", move |app, v, ctl| {
                                 let git = Sync::new(v);
                                 git.init()?;
+                                ensure!(
+                                    git.remote()? == expected,
+                                    "远端地址已从外部更改，请重新检测并核对"
+                                );
                                 let status = match git.sync_with(|n, label| {
                                     ctl.check()?;
                                     ctl.step(n, format!("同步 · {label}"));
@@ -309,42 +391,157 @@ impl Work {
                 }
             }
             ui.collapsing("ZIP 迁移包   ·   导入与导出", |ui| {
-                ui.weak("迁移包未加密。仅导入至全新目录，不覆盖现用 Vault。");
-                text_box(
-                    ui,
-                    &mut self.settings.zip,
-                    "ZIP 文件绝对路径",
-                    ui.available_width(),
-                );
-                text_box(
-                    ui,
-                    &mut self.settings.dest,
-                    "导入目标目录（尚不存在）",
-                    ui.available_width(),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    let file = PathBuf::from(&self.settings.zip);
-                    let dest = PathBuf::from(&self.settings.dest);
-                    if ui.button("导出 ZIP").clicked() {
-                        let file = file.clone();
-                        self.start("导出迁移包", move |_, v| {
-                            v.export_zip(&file)?;
-                            Ok(Change::say("已导出迁移包"))
-                        });
-                    }
-                    if !self.app.demo && ui.button("导入新目录").clicked() {
-                        self.start("导入迁移包", move |_, v| {
-                            ensure!(
-                                file.is_absolute()
-                                    && dest.is_absolute()
-                                    && !dest.starts_with(&v.root),
-                                "请指定 Vault 外的绝对路径"
-                            );
-                            Vault::import_zip(&file, &dest)?;
-                            Ok(Change::say("已解包到新目录，当前 Vault 保持不变"))
-                        });
-                    }
+                self.migrate(ui)
+            });
+        });
+    }
+
+    fn migrate(&mut self, ui: &mut Ui) {
+        ui.weak("迁移包未加密。仅导入至全新目录，不覆盖现用 Vault。");
+        ui.add_enabled_ui(self.job.is_none(), |ui| {
+            text_box(ui, &mut self.settings.zip, "ZIP 文件绝对路径", ui.available_width());
+            if !self.app.demo {
+                text_box(ui, &mut self.settings.dest, "导入目标目录（尚不存在）", ui.available_width());
+            }
+            let file = PathBuf::from(self.settings.zip.trim());
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("导出 ZIP").clicked() {
+                    self.export_migration(file.clone(), None);
+                }
+                if ui.button("预检脱敏副本").on_hover_text("检查旧版记忆是否需要重新脱敏，不写文件").clicked() {
+                    self.settings.migration = None;
+                    self.controlled("检查迁移内容", |_,v,ctl| {
+                        let plan = v.plan_redacted_zip_with(migration_progress(ctl,"检查文件"))?;
+                        Ok(Change { migration:Some(plan), ..Default::default() })
+                    });
+                }
+                if !self.app.demo && ui.button("导入新目录").clicked() {
+                    let archive = file.clone();
+                    let dest = PathBuf::from(self.settings.dest.trim());
+                    self.settings.migration = None;
+                    self.settings.selection = None;
+                    self.controlled("导入迁移包", move |_, v, ctl| {
+                        ensure!(archive.is_absolute() && dest.is_absolute(), "请输入 ZIP 与目标目录的绝对路径");
+                        v.check_target(&dest)?;
+                        Vault::import_zip_with(&archive, &dest, migration_progress(ctl,"核对并导入"))?;
+                        ctl.step(99,"已导入，核对新库");
+                        let plan = v.plan_switch(&dest)
+                            .with_context(||format!("已导入 {}，请核对新库后再切换",dest.display()))?;
+                        Ok(Change {
+                            selection: Some(plan),
+                            ..Change::say("已导入新目录，核对后可切换资料库")
+                        })
+                    });
+                }
+            });
+            let Some(plan) = self.settings.migration.as_ref() else { return; };
+            ui.label(format!("预检通过 · {} 个文件 · 解压后 {:.1} MiB", plan.files, plan.bytes as f64 / 1048576.));
+            if plan.redacted.is_empty() {
+                ui.weak("未发现需再次脱敏的记忆。可直接导出 ZIP。");
+                return;
+            }
+            ui.colored_label(colors(ui).warn,format!("{} 份旧记忆需要再次脱敏。仅在新包中隐藏疑似敏感行或代码块，更新对应索引。原库和 Git 历史不变。",plan.redacted.len()));
+            ui.collapsing("核对受影响的记忆文件", |ui|{
+                egui::ScrollArea::vertical().max_height(145.).show(ui, |ui| {
+                    for rel in &plan.redacted { ui.label(rel); }
                 });
+            });
+            if file.is_absolute(){
+                ui.label(format!("导出到 {}",file.display()));
+            } else {
+                ui.weak("请先填写新 ZIP 文件的绝对路径");
+            }
+            ui.horizontal_wrapped(|ui|{
+                if ui.add_enabled(file.is_absolute(),egui::Button::new("确认导出脱敏副本")).clicked(){
+                    let plan = self.settings.migration.take();
+                    self.export_migration(file,plan);
+                }
+                if ui.button("取消").clicked() { self.settings.migration=None; }
+            });
+        });
+    }
+
+    fn export_migration(&mut self, file: PathBuf, reviewed: Option<vault::MigrationPlan>) {
+        self.settings.migration = None;
+        self.controlled("导出迁移包", move |_, v, ctl| {
+            ensure!(file.is_absolute(), "请输入新 ZIP 文件的绝对路径");
+            v.export_zip_with(
+                &file,
+                reviewed.as_ref(),
+                migration_progress(ctl, "核对并导出"),
+            )?;
+            Ok(Change::say(if reviewed.is_some() {
+                "已导出脱敏副本，原库未改动"
+            } else {
+                "已导出迁移包"
+            }))
+        });
+    }
+
+    fn check_vault(&mut self, root: PathBuf) {
+        self.settings.selection = None;
+        self.start("核对资料库", move |_, v| {
+            Ok(Change {
+                selection: Some(v.plan_switch(&root)?),
+                ..Change::default()
+            })
+        });
+    }
+    fn vault_selection(&mut self, ui: &mut Ui) {
+        let Some(plan) = self.settings.selection.clone() else {
+            return;
+        };
+        let dirty = self.knowledge.has_edits() || self.history.modified();
+        inset(ui, |ui| {
+            ui.strong(plan.target.display().to_string());
+            if plan.vault_id.is_none() {
+                ui.label("空文件夹 · 确认后在此新建资料库。");
+            } else {
+                ui.label(format!(
+                    "已有资料库 · {} 台设备 · {} 个会话 · {} 张经验卡",
+                    plan.devices, plan.sessions, plan.cards
+                ));
+            }
+            ui.weak("保留原库和本机设备编号。已授权的 MCP 客户端将使用新库。");
+            if dirty {
+                ui.colored_label(
+                    colors(ui).warn,
+                    "请先保存或放弃正在编辑的说明、经验卡和总结。",
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(self.job.is_none() && !dirty, egui::Button::new("确认切换"))
+                    .clicked()
+                {
+                    self.switching = true;
+                    self.start("切换资料库", move |app, _| {
+                        let reply = app.hub_request("vault/switch", Some(&json!(plan)))?;
+                        ensure!(
+                            reply["switched"] == true && reply["root"] == json!(plan.target),
+                            "Hub 未确认切换"
+                        );
+                        let selected = Vault::open(&app.dir)?;
+                        ensure!(
+                            selected.root == plan.target,
+                            "当前路径已变化，请重新打开 Trellis"
+                        );
+                        let (library, message) = match Library::read(app, &selected) {
+                            Ok(lib) => (Some(lib), "已切换资料库，原库保留在原位置".to_string()),
+                            Err(e) => (None, format!("已切换，读取新库失败，请刷新 Vault · {e}")),
+                        };
+                        Ok(Change {
+                            library,
+                            git: Some(git_status(&selected)),
+                            switched: Some(selected),
+                            message,
+                            ..Default::default()
+                        })
+                    });
+                }
+                if ui.button("保留当前库").clicked() {
+                    self.settings.selection = None;
+                }
             });
         });
     }
@@ -377,7 +574,7 @@ impl Work {
         let lib = self.lib.clone();
         card(ui, |ui| {
             section(ui, Glyph::Spark, "模型与语义分析", None, |_| {});
-            ui.weak("仅在生成深度总结或提炼经验时按需调用自选模型，发送前可核对目标和完整摘录。");
+            ui.weak("摘要、总结、经验提炼、稿件判断与引用核查按需使用模型。核对目标和摘录并确认后才发送。");
             if self.app.demo {
                 ui.label("演示模式不加载真实模型或凭据。");
                 return;
@@ -560,5 +757,19 @@ impl Work {
                 }
             });
         });
+    }
+}
+
+fn migration_progress<'a>(
+    ctl: &'a Control,
+    label: &'static str,
+) -> impl FnMut(usize, usize) -> Result<()> + 'a {
+    move |done, total| {
+        ctl.check()?;
+        ctl.step(
+            done * 98 / total.max(1),
+            format!("{label} ({done}/{total})"),
+        );
+        Ok(())
     }
 }

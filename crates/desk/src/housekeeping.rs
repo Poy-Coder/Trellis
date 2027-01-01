@@ -1,12 +1,18 @@
 use super::*;
+#[path = "asset_inventory.rs"]
+mod asset_inventory;
 #[derive(Default)]
 pub(super) struct Clean {
     pub(super) root: Option<PathBuf>,
-    view: usize,
+    pub(super) view: usize,
+    pub(super) rules_preview: Option<cleanup::RulePlan>,
+    assets: asset_inventory::Filters,
     filter: Option<usize>,
     selected: BTreeSet<usize>,
+    replacements: BTreeMap<PathBuf, PathBuf>,
     by_time: bool,
-    detail: Option<usize>,
+    expiry: Option<Vec<cleanup::Entry>>,
+    pub(super) detail: Option<usize>,
     pub(super) diff: Option<(PathBuf, String)>,
 }
 fn size(bytes: u64) -> String {
@@ -18,11 +24,16 @@ fn size(bytes: u64) -> String {
     format!("{bytes} B")
 }
 fn reasons(p: &Checklist) -> String {
-    p.reasons
+    describe_for(&p.kind, &p.reasons)
+}
+pub(super) fn describe_for(kind: &str, issues: &[String]) -> String {
+    issues
         .iter()
         .map(|s| match s.as_str() {
             "draft" => "过程稿",
             "version" => "同名版本",
+            "duplicate" if kind == "skill" => "说明文件相同",
+            "identical_skill" => "完整目录重复",
             "duplicate" => "内容重复",
             "large" => "大文件",
             "untracked_script" => "未跟踪脚本",
@@ -31,7 +42,7 @@ fn reasons(p: &Checklist) -> String {
             "old_cache" => "旧缓存",
             "merged" => "已合并工作树",
             "inactive" => "闲置工作树",
-            "unused_90d" => "90 天未用",
+            "unused_90d" => "90 天未见调用",
             "broken" => "说明异常",
             "high_chars" => "高字符",
             "loaded_only" => "仅加载未调用",
@@ -59,7 +70,7 @@ impl Inventory {
                 Some(root),
             )
         } else {
-            let (summary, report, roots) = app.inventory(ctl)?;
+            let (summary, report, roots) = app.inventory(v, ctl)?;
             (summary, report, roots, selected)
         };
         ctl.check()?;
@@ -79,7 +90,12 @@ impl Inventory {
             .filter(|c| !c.issues.is_empty())
             .cloned()
             .collect();
-        tools.caches = report.caches.clone();
+        tools.caches = report
+            .caches
+            .iter()
+            .filter(|c| c.eligible())
+            .cloned()
+            .collect();
         let start = Instant::now();
         let tools = Arc::new(tools);
         let n = tools.batch.capabilities.len() + tools.configs.len() + tools.caches.len();
@@ -114,22 +130,25 @@ impl Inventory {
         }
         if let Some(root) = root {
             ctl.step(94, "B · 工作区废稿与开发残留");
+            let starred = Engine::new(v)?
+                .pins()?
+                .into_iter()
+                .map(|p| p.path)
+                .collect();
             let keep = v
-                .snapshot(&v.device)?
+                .activity(&v.device)?
                 .artifacts
                 .into_iter()
                 .filter(|a| {
                     matches!(
                         a.status.as_str(),
-                        "kept" | "verified" | "delivered" | "final" | "交付"
+                        "kept" | "keep" | "verified" | "delivered" | "final" | "交付"
                     )
                 })
                 .map(|a| PathBuf::from(a.path))
                 .collect();
             let path = root.clone();
-            match ctl.read(6000, move || {
-                cleanup::scan_project(&path, &keep, &Default::default())
-            }) {
+            match ctl.read(6000, move || cleanup::scan_project(&path, &starred, &keep)) {
                 Ok(list) => candidates.extend(list),
                 Err(e) => report.warnings.push(format!("工作区 · {e}")),
             }
@@ -181,7 +200,7 @@ impl Inventory {
         })
     }
 }
-fn difference(p: &Checklist, other: &Path) -> Result<String> {
+pub(super) fn difference(p: &Checklist, other: &Path) -> Result<String> {
     use crate::artifacts::compare::diff;
     use trellis_local::storage::read_limited;
     ensure!(
@@ -270,10 +289,26 @@ impl Totals {
     }
 }
 impl Clean {
+    // Selecting a reference never selects a target for cleanup. Only a
+    // retained file from this scan can be offered to the original client.
+    fn reviewed(&self, candidate: &Candidate, item: &Checklist) -> Checklist {
+        let mut result = item.clone();
+        result.replacement = self
+            .replacements
+            .get(candidate.target())
+            .filter(|path| {
+                candidate.kind() == "file" && candidate.retained().iter().any(|k| &k.path == *path)
+            })
+            .and_then(|path| path.to_str().map(str::to_owned));
+        result
+    }
+
     pub(super) fn reset(&mut self) {
         self.selected.clear();
+        self.replacements.clear();
         self.diff = None;
         self.detail = None;
+        self.expiry = None;
     }
 }
 fn short_path(ui: &Ui, path: &str, width: f32) -> String {
@@ -306,7 +341,7 @@ impl Work {
             .iter()
             .filter_map(|i| self.inventory.items.get(*i))
             .filter(|(_, p)| dest.is_some() || p.owner.is_some())
-            .cloned()
+            .map(|(c, p)| (c.clone(), self.clean.reviewed(c, p)))
             .collect::<Vec<_>>();
         let root = self.clean.root.clone();
         self.controlled("复核目标与归属", move |app, v, ctl| {
@@ -327,8 +362,11 @@ impl Work {
                     if let Some(dest) = dest {
                         selection.apply(&engine, c, dest, p)?;
                     } else {
-                        ensure!(engine.plan(c, "", None)? == *p, "目标已变化，请刷新");
-                        let pending = engine.send_back(c, &reasons(p), None)?;
+                        ensure!(
+                            engine.plan(c, "", p.replacement.clone())? == *p,
+                            "目标已变化，请刷新"
+                        );
+                        let pending = engine.send_back(c, &reasons(p), p.replacement.clone())?;
                         let info = engine.copy_and_jump(field(&pending, "id"))?;
                         copies.push(field(&info, "text").to_owned());
                     }
@@ -367,10 +405,65 @@ impl Work {
         let root = self.clean.root.clone();
         self.controlled("还原原件", move |app, v, ctl| {
             Engine::new(v)?.restore(&id)?;
-            let mut change = Change::reload(app, v, "已还原")?;
-            change.inventory = Some(Inventory::scan(app, v, root, ctl)?);
+            let mut change = Change::reload(app, v, "已还原原件")
+                .context("原件已经还原，界面刷新失败，请重新读取资料库")?;
+            change.inventory = Some(Inventory::scan(app, v, root, ctl).unwrap_or_else(|e| {
+                change.message = "原件已经还原，请稍后重新扫描".into();
+                let mut inv = Inventory::default();
+                inv.report
+                    .warnings
+                    .push(format!("还原后未能刷新清理列表 · {e}"));
+                inv
+            }));
             Ok(change)
         })
+    }
+
+    fn expiry_review(&mut self, ui: &mut Ui, active: &[&cleanup::Entry]) {
+        let eligible: Vec<_> = active
+            .iter()
+            .copied()
+            .filter(|e| e.eligible_for_expiry())
+            .collect();
+        ui.weak("隔离超过 30 天的普通项目可移入系统回收站。保留 Git 工作树和 MCP 配置备份。");
+        if let Some(list) = &self.clean.expiry {
+            ui.separator();
+            ui.strong(format!("即将移出隔离箱的 {} 项", list.len()));
+            ui.weak("移出后无法在 Trellis 内还原。请核对以下原路径和隔离时间。");
+            egui::ScrollArea::vertical()
+                .id_salt("expiry-list")
+                .max_height(180.)
+                .show(ui, |ui| {
+                    for e in list {
+                        ui.label(format!("{}  ·  {}", stamp(&e.at), e.original.display()));
+                    }
+                });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(self.job.is_none(), egui::Button::new("确认移至系统回收站"))
+                    .clicked()
+                {
+                    let reviewed = self.clean.expiry.take().unwrap();
+                    self.start("核对隔离原件", move |app, v| {
+                        let n = Engine::new(v)?.expire_selected(&reviewed)?;
+                        Change::reload(app, v, format!("已将 {n} 项移至系统回收站"))
+                            .context("隔离项已移到系统回收站，请重新读取资料库")
+                    });
+                }
+                if ui.button("取消").clicked() {
+                    self.clean.expiry = None;
+                }
+            });
+        } else if !eligible.is_empty()
+            && ui
+                .add_enabled(
+                    self.job.is_none(),
+                    egui::Button::new(format!("复核超期项目 ({})", eligible.len())),
+                )
+                .clicked()
+        {
+            self.clean.expiry = Some(eligible.into_iter().cloned().collect());
+        }
     }
     pub(super) fn cleanup(&mut self, ui: &mut Ui, m: &mut Messages) {
         let inv = self.inventory.clone();
@@ -401,7 +494,15 @@ impl Work {
                         self.refresh(true)
                     }
                 });
-                if ui.button(format!("告知追踪 ({pending} 待送达)")).clicked() {
+                let tracking = if lib.assigned.is_empty() {
+                    format!("告知追踪 ({pending} 待送达)")
+                } else {
+                    format!(
+                        "告知追踪 ({} 待核对 · {pending} 待送达)",
+                        lib.assigned.len()
+                    )
+                };
+                if ui.button(tracking).clicked() {
                     self.clean.view = 2;
                 }
                 if ui
@@ -410,121 +511,240 @@ impl Work {
                 {
                     self.clean.view = 1;
                 }
+                if ui
+                    .button("工具与占用")
+                    .on_hover_text("查看客户端缓存体积，跨设备对照 Skill 与 MCP")
+                    .clicked()
+                {
+                    self.clean.view = 3;
+                }
             });
         });
         if self.clean.view > 0 || self.clean.detail.is_some() {
             if ui.button("返回清理列表").clicked() {
                 self.clean.view = 0;
+                self.clean.expiry = None;
                 self.clean.detail = None;
                 self.clean.diff = None;
             }
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                if self.clean.view == 1 {
-                    card(ui, |ui| {
-                        section(
-                            ui,
-                            Glyph::Tray,
-                            "本机隔离箱",
-                            Some(active.len()),
-                            |ui| {
-                                if ui.button("打开目录").clicked() {
-                                    open_file(&self.vault.data.join("quarantine"), m)
-                                }
-                            },
-                        );
-                        if active.is_empty() {
-                            ui.weak("暂无可还原的文件或配置");
-                        }
-                        for e in active {
+            egui::ScrollArea::vertical()
+                .id_salt(("cleanup-view", self.clean.view, self.clean.detail))
+                .show(ui, |ui| {
+                    if self.clean.view == 1 {
+                        card(ui, |ui| {
+                            section(
+                                ui,
+                                Glyph::Tray,
+                                "本机隔离箱",
+                                Some(active.len()),
+                                |ui| {
+                                    if ui.button("打开目录").clicked() {
+                                        open_file(&self.vault.state().join("quarantine"), m)
+                                    }
+                                },
+                            );
+                            if active.is_empty() {
+                                ui.weak("暂无可还原的文件或配置");
+                            } else {
+                                self.expiry_review(ui, &active);
+                                ui.separator();
+                            }
+                            for e in active {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            self.job.is_none() && self.clean.expiry.is_none(),
+                                            egui::Button::new(if e.kind == "mcp" {
+                                                "回滚原配置"
+                                            } else {
+                                                "还原"
+                                            }),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.restore(e.id.clone())
+                                    }
+                                    ui.weak(stamp(&e.at));
+                                    ui.label(e.original.display().to_string());
+                                });
+                            }
+                        });
+                    } else if self.clean.view == 2 {
+                        self.track_notices(ui, m);
+                    } else if self.clean.view == 3 {
+                        self.asset_inventory(ui);
+                    } else if let Some((candidate, p)) =
+                        self.clean.detail.and_then(|i| inv.items.get(i))
+                    {
+                        card(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
+                                ui.heading(&p.name);
                                 if ui
-                                    .add_enabled(
-                                        self.job.is_none(),
-                                        egui::Button::new(if e.kind == "mcp" {
-                                            "回滚原配置"
-                                        } else {
-                                            "还原"
-                                        }),
-                                    )
+                                    .add_enabled(self.job.is_none(), egui::Button::new("加星保留"))
+                                    .on_hover_text("本机以后跳过此目标。可随时在清理列表解除保留。")
                                     .clicked()
                                 {
-                                    self.restore(e.id.clone())
+                                    let target = candidate.clone();
+                                    self.start("加星保留", move |_, v| {
+                                        Ok(Change {
+                                            pins: Some(Engine::new(v)?.pin(&target)?),
+                                            ..Change::say("已加入本机保留清单")
+                                        })
+                                    });
                                 }
-                                ui.weak(stamp(&e.at));
-                                ui.label(e.original.display().to_string());
                             });
-                        }
-                    });
-                } else if self.clean.view == 2 {
-                    card(ui, |ui| {
-                        ui.heading("清理告知追踪");
-                        if lib.notices.is_empty() {
-                            ui.weak("暂无清理告知");
-                        }
-                        for (d, n) in lib.notices.iter().rev().filter(|(_, n)| !n.restored) {
-                            ui.separator();
-                            ui.strong(format!("{} · {}", self.label(d), n.target));
-                            for a in &n.agents {
+                            ui.label(p.target.display().to_string());
+                            ui.weak(format!(
+                                "{} · {} · {} · {}",
+                                stamp(&p.modified),
+                                size(p.bytes),
+                                reasons(p),
+                                p.owner
+                                    .as_deref()
+                                    .map(client)
+                                    .or(p.unowned_reason.as_deref())
+                                    .unwrap_or("无主")
+                            ));
+                            if !p.sessions.is_empty() {
+                                ui.label(format!("关联会话   {}", p.sessions.join("、")));
+                            }
+                            if p.related.is_empty() {
+                                ui.weak("没有可比对的关联版本");
+                            }
+                            let readable = |p: &Path| {
+                                p.extension().and_then(|ext| ext.to_str()).is_some_and(|s| {
+                                    matches!(
+                                        s.to_ascii_lowercase().as_str(),
+                                        "md" | "txt" | "tmp" | "csv" | "bak"
+                                    )
+                                })
+                            };
+                            let reviewable = p.kind == "file" && readable(&p.target);
+                            if reviewable {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(client(a));
-                                    if n.acknowledgements.contains_key(a) {
-                                        ui.colored_label(c.success, "已获知");
-                                    } else if trellis_local::supports_mcp(a) {
-                                        ui.colored_label(c.warn, "待下次会话送达");
-                                    } else {
-                                        ui.weak("需手动转达");
-                                    }
-                                    if ui.button("复制告知").clicked() {
-                                        m.copy(ui, cleanup::message(n));
+                                    self.model_picker(ui);
+                                    if ui
+                                        .add_enabled(
+                                            self.job.is_none(),
+                                            egui::Button::new("预览稿件判断"),
+                                        )
+                                        .on_hover_text("仅提取当前文件的脱敏文本，确认后给出建议")
+                                        .clicked()
+                                    {
+                                        let file = candidate.clone();
+                                        self.prepare_with(move || {
+                                            Ok(Input::Documents {
+                                                files: file.documents(None)?,
+                                            })
+                                        });
                                     }
                                 });
                             }
-                        }
-                    });
-                } else if let Some((_, p)) = self.clean.detail.and_then(|i| inv.items.get(i)) {
-                    card(ui, |ui| {
-                        ui.heading(&p.name);
-                        ui.label(p.target.display().to_string());
-                        ui.weak(format!(
-                            "{} · {} · {} · {}",
-                            stamp(&p.modified),
-                            size(p.bytes),
-                            reasons(p),
-                            p.owner
-                                .as_deref()
-                                .map(client)
-                                .or(p.unowned_reason.as_deref())
-                                .unwrap_or("无主")
-                        ));
-                        if !p.sessions.is_empty() {
-                            ui.label(format!("关联会话   {}", p.sessions.join("、")));
-                        }
-                        if p.related.is_empty() {
-                            ui.weak("没有可比对的关联版本");
-                        }
-                        for other in &p.related {
-                            ui.label(format!("关联版本   {}", other.display()));
-                            if p.kind == "file" && ui.button("比对差异").clicked() {
-                                match difference(p, other) {
-                                    Ok(body) => self.clean.diff = Some((p.target.clone(), body)),
-                                    Err(e) => m.error(e.to_string()),
+                            for other in &p.related {
+                                if let Some(kept) =
+                                    candidate.retained().iter().find(|k| &k.path == other)
+                                {
+                                    ui.colored_label(
+                                        c.success,
+                                        format!("本次保留 · {}   {}", kept.reason, other.display()),
+                                    );
+                                    if p.kind=="file" {
+                                        let chosen = self.clean.replacements.get(&p.target)==Some(other);
+                                        let label=if chosen { "已指定为替代稿 · 取消" } else {"在告知中指定为替代稿"};
+                                        if ui.add_enabled(self.job.is_none(), egui::Button::new(label).selected(chosen))
+                                            .on_hover_text("仅在清理或派回此文件时附上该路径，不会自动勾选或移动文件")
+                                            .clicked() {
+                                            if chosen {
+                                                self.clean.replacements.remove(&p.target);
+                                            } else {
+                                                self.clean.replacements.insert(p.target.clone(),other.clone());
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    ui.label(format!("关联版本   {}", other.display()));
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    if p.kind == "file" && ui.button("比对差异").clicked() {
+                                        match difference(p, other) {
+                                            Ok(body) => {
+                                                self.clean.diff = Some((other.clone(), body))
+                                            }
+                                            Err(e) => m.error(e.to_string()),
+                                        }
+                                    }
+                                    if reviewable
+                                        && readable(other)
+                                        && ui
+                                            .add_enabled(
+                                                self.job.is_none(),
+                                                egui::Button::new("预览两稿判断"),
+                                            )
+                                            .on_hover_text(
+                                                "仅比较当前稿件和本行关联版本，确认后发送脱敏摘录",
+                                            )
+                                            .clicked()
+                                    {
+                                        let file = candidate.clone();
+                                        let related = other.clone();
+                                        self.prepare_with(move || {
+                                            Ok(Input::Documents {
+                                                files: file.documents(Some(&related))?,
+                                            })
+                                        });
+                                    }
+                                });
+                                if let Some((_, body)) =
+                                    self.clean.diff.as_ref().filter(|(path, _)| path == other)
+                                {
+                                    ui.label(body);
                                 }
                             }
-                        }
-                        if let Some((_, body)) = &self.clean.diff {
-                            ui.label(body);
-                        }
-                    });
-                }
-            });
+                        });
+                    }
+                });
             return;
         }
+        let before_filter = self.clean.filter;
         let totals = Totals::sum(inv.items.iter().map(|(_, p)| p));
         let shades = [c.primary, rgb(0x22ae9d), rgb(0xeca52d), rgb(0xe85571)];
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(strong(ui, &format!("{} 可清理", size(totals.total())), 23.));
                 ui.weak(format!("共 {} 项", totals.count));
+                if !lib.pins.is_empty() {
+                    ui.menu_button(format!("已保留 ({})", lib.pins.len()), |ui| {
+                        ui.set_max_width(540.);
+                        egui::ScrollArea::vertical()
+                            .max_height(255.)
+                            .show(ui, |ui| {
+                                for item in &lib.pins {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                self.job.is_none(),
+                                                egui::Button::new("解除保留"),
+                                            )
+                                            .clicked()
+                                        {
+                                            let pin = item.clone();
+                                            self.start("解除保留", move |_, v| {
+                                                Ok(Change {
+                                                    pins: Some(Engine::new(v)?.unpin(&pin)?),
+                                                    ..Change::say("已解除保留，下次扫描重新评估")
+                                                })
+                                            });
+                                            ui.close();
+                                        }
+                                        if let Some(name) = &item.service {
+                                            ui.strong(name);
+                                        }
+                                        ui.label(item.path.display().to_string());
+                                    });
+                                }
+                            });
+                    });
+                }
                 if !inv.report.warnings.is_empty() {
                     ui.menu_button(format!("{} 条告警", inv.report.warnings.len()), |ui| {
                         egui::ScrollArea::vertical()
@@ -608,6 +828,9 @@ impl Work {
                 }
             });
         });
+        if before_filter != self.clean.filter {
+            self.clean.selected.clear();
+        }
         let mut list = inv
             .items
             .iter()
@@ -818,12 +1041,20 @@ impl Work {
         let enabled = self.job.is_none() && t.count > 0;
         let c = colors(ui);
         let status = format!(
-            "已选 {} 项 · 预计释放 {}（含 {} 项有主、{} 项无主）",
+            "已选 {} 项 · 合计 {}（{} 项有主、{} 项无主）",
             t.count,
             size(t.total()),
             t.owned,
             t.count - t.owned
         );
+        let replacements = plans()
+            .filter(|p| self.clean.replacements.contains_key(&p.target))
+            .count();
+        let status = if replacements > 0 {
+            format!("{status} · {replacements} 项将告知替代稿")
+        } else {
+            status
+        };
         let mut commands = |ui: &mut Ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -879,6 +1110,44 @@ impl Work {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replacement_is_an_explicit_choice_from_retained_documents() -> Result<()> {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let v = Vault::open(&root.join("data"))?;
+        let project = root.join("docs");
+        std::fs::create_dir(&project)?;
+        let original = project.join("notes-v1.md");
+        let kept = project.join("notes-v2.md");
+        std::fs::write(&original, "first")?;
+        std::fs::write(&kept, "final")?;
+        let mut cleaner = Clean::default();
+        let engine = Engine::new(&v)?;
+        let c = cleanup::scan_project(
+            &project,
+            &BTreeSet::from([kept.clone()]),
+            &Default::default(),
+        )?
+        .into_iter()
+        .find(|c| c.target() == original)
+        .unwrap();
+        let plan = engine.plan(&c, "", None)?;
+        assert!(cleaner.reviewed(&c, &plan).replacement.is_none());
+        cleaner
+            .replacements
+            .insert(original.clone(), root.join("outside.md"));
+        assert!(cleaner.reviewed(&c, &plan).replacement.is_none());
+        cleaner.replacements.insert(original.clone(), kept.clone());
+        let reviewed = cleaner.reviewed(&c, &plan);
+        assert_eq!(reviewed.replacement.as_deref(), kept.to_str());
+        assert!(cleaner.selected.is_empty());
+        let n = engine.apply_confirmed(&c, Destination::Quarantine, &reviewed)?;
+        assert!(cleanup::message(&n).contains("notes-v2.md"));
+        engine.restore(&n.id)?;
+        cleaner.reset();
+        assert!(cleaner.replacements.is_empty());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
     #[test]
     fn total_includes_fresh_dependency_and_matches_select_all() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

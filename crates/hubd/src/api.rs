@@ -25,12 +25,37 @@ pub fn router(ctx: AppCtx) -> Router {
         .route("/api/agents/{id}/setup", post(agent_setup))
         .route("/api/manager/profiles", get(profiles).post(configure))
         .route("/api/models/local", get(local_models))
+        .route("/api/vault/switch", post(switch_vault))
         .route("/api/reviews/preview", post(crate::review::preview))
         .route("/api/reviews/generate", post(crate::review::generate))
         .route(REMOTE_SYNC, post(remote_sync))
         .route(mcp::PATH, mcp::endpoint())
         .route(mcp::PATH_SLASH, mcp::endpoint())
         .with_state(ctx)
+}
+async fn switch_vault(
+    State(ctx): State<AppCtx>,
+    Json(plan): Json<trellis_local::vault::SwitchPlan>,
+) -> ApiResult<Value> {
+    if ctx.server.demo {
+        return Err(api_error("演示模式不能切换资料库"));
+    }
+    tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        // Requests already using a library finish on that library. A new
+        // library must never receive an in-flight reply or an old preview.
+        let mut active = ctx
+            .vault
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("资料库正在使用，请稍后重试"))?;
+        let next = active.switch(&plan)?;
+        ctx.previews.clear();
+        *active = next;
+        Ok(json!({"switched":true,"root":active.root}))
+    })
+    .await
+    .map_err(api_error)?
+    .map(Json)
+    .map_err(api_error)
 }
 async fn remote_sync(
     State(ctx): State<AppCtx>,
@@ -46,7 +71,7 @@ async fn remote_sync(
         return api_error("上报字段不符合会话、记忆、产物和能力清单格式").into_response();
     };
     let device = format!("remote-{}", agent.id);
-    match tokio::task::spawn_blocking(move || ctx.vault.remote(&agent.id, batch)).await {
+    match tokio::task::spawn_blocking(move || ctx.active()?.remote(&agent.id, batch)).await {
         Ok(Ok(())) => Json(json!({"device":device,"ok":true})).into_response(),
         Ok(Err(_)) => api_error("上报内容或设备目录无效，未确认写入").into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -136,12 +161,68 @@ mod tests {
     use std::{path::Path, sync::Arc};
 
     #[tokio::test]
+    async fn switching_uses_one_library_for_every_hub_request() -> anyhow::Result<()> {
+        use trellis_local::vault::{Batch, Session, Vault};
+        let tmp = tempfile::tempdir()?;
+        let first = Vault::open(&tmp.path().join("first"))?;
+        let second = Vault::open(&tmp.path().join("second"))?;
+        let original = first.read_note("me.md")?;
+        second.save_note("me.md", &second.read_note("me.md")?, "另一套工作偏好")?;
+        first.record(Batch {
+            sessions: vec![Session {
+                agent: "codex".into(),
+                session_id: "s".into(),
+                title: "first".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })?;
+        let mut ctx = AppCtx {
+            previews: Default::default(),
+            vault: Arc::new(std::sync::RwLock::new(first.clone())),
+            store: Arc::new(Store::open(Path::new(":memory:"), false)?),
+            server: hub_core::ServerInfo {
+                name: "Trellis Hub".into(),
+                version: "test".into(),
+                port: 1,
+                endpoint: "http://127.0.0.1:1/mcp".into(),
+                demo: true,
+            },
+        };
+        let plan = first.plan_switch(&second.root)?;
+        assert!(switch_vault(State(ctx.clone()), Json(plan.clone()))
+            .await
+            .is_err());
+        ctx.server.demo = false;
+        let held = ctx.active()?;
+        assert!(switch_vault(State(ctx.clone()), Json(plan.clone()))
+            .await
+            .is_err());
+        drop(held);
+        let other_client = ctx.clone();
+        let reply = switch_vault(State(ctx), Json(plan)).await.unwrap();
+        assert_eq!(reply.0["switched"], true);
+        let current = other_client.active()?;
+        assert_eq!(
+            current.tool("codex", "get_briefing", &json!({}))?["me"],
+            "另一套工作偏好"
+        );
+        assert!(current.search_history(&json!({}))?.is_empty());
+        assert_eq!(current.device, first.device);
+        assert_eq!(first.read_note("me.md")?, original);
+        assert_eq!(Vault::open(&first.data)?.root, second.root);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn sync_requires_current_per_client_token_and_isolates_device_slots() -> anyhow::Result<()>
     {
         let tmp = tempfile::tempdir()?;
         let ctx = AppCtx {
             previews: Default::default(),
-            vault: trellis_local::vault::Vault::open(tmp.path())?,
+            vault: Arc::new(std::sync::RwLock::new(trellis_local::vault::Vault::open(
+                tmp.path(),
+            )?)),
             store: Arc::new(Store::open(Path::new(":memory:"), false)?),
             server: hub_core::ServerInfo {
                 name: "Trellis Hub".into(),

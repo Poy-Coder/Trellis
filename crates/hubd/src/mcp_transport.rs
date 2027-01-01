@@ -50,9 +50,12 @@ async fn mcp_post(
         return unauthorized();
     };
 
-    tokio::task::spawn_blocking(move || dispatch(&ctx.vault, &agent.id, headers, request))
-        .await
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    tokio::task::spawn_blocking(move || match ctx.active() {
+        Ok(vault) => dispatch(&vault, &agent.id, headers, request),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 fn dispatch(
     vault: &trellis_local::vault::Vault,
@@ -261,9 +264,10 @@ fn handle_request(
             if args.as_object().unwrap().iter().any(|(key, value)| {
                 match schema["properties"][key]["type"].as_str() {
                     Some("string") => !value.is_string(),
-                    Some("array") => !value
-                        .as_array()
-                        .is_some_and(|a| a.iter().all(Value::is_string)),
+                    Some("array") => !value.as_array().is_some_and(|a| {
+                        let min = schema["properties"][key]["minItems"].as_u64().unwrap_or(0);
+                        a.len() >= min as usize && a.iter().all(Value::is_string)
+                    }),
                     Some("boolean") => !value.is_boolean(),
                     _ => true,
                 }
@@ -442,5 +446,12 @@ mod tests {
             );
         }
         assert!(v.cards().unwrap().is_empty());
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ack_cleanup_notice","arguments":{"cleanup_ids":[]}}});
+        assert_eq!(
+            handle_request(&v, "codex", &HeaderMap::new(), &req)
+                .unwrap()
+                .1["error"]["code"],
+            -32602
+        );
     }
 }

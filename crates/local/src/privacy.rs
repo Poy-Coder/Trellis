@@ -112,6 +112,90 @@ pub fn safe_text(text: &str) -> bool {
     !sensitive(text) && !text.contains("\x60\x60\x60") && !text.contains("~~~")
 }
 
+/// Markdown notes may legitimately talk about passwords, and device records
+/// contain long IDs and content hashes. Check for credential *values* here,
+/// without treating every label, digest or URL as one.
+pub(crate) fn credential_in(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("-----begin ") && lower.contains("private key-----") {
+        return true;
+    }
+    if lower.split("://").skip(1).any(|tail| {
+        let authority = tail
+            .split(['/', '?', '#', ' ', '\r', '\n', '"', '\''])
+            .next()
+            .unwrap_or("");
+        authority
+            .split_once('@')
+            .is_some_and(|(auth, _)| auth.contains(':'))
+    }) {
+        return true;
+    }
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+        .any(|s| {
+            s.strip_prefix("th_").is_some_and(|value| {
+                value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+            }) || s.len() >= 12
+                && (github_token_prefix(s)
+                    || ["sk-", "glpat-", "xoxb-", "xoxp-", "akia", "hf_"]
+                        .iter()
+                        .any(|p| s.starts_with(p)))
+        })
+    {
+        return true;
+    }
+    if lower.split("bearer ").skip(1).any(|s| {
+        s.trim_start()
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(b))
+            .count()
+            >= 5
+    }) {
+        return true;
+    }
+    for key in [
+        "password",
+        "passwd",
+        "api_key",
+        "api-key",
+        "api key",
+        "apikey",
+        "secret",
+        "token",
+        "access_key",
+        "private_key",
+        "authorization",
+        "cookie",
+        "密码",
+        "口令",
+        "密钥",
+        "私钥",
+    ] {
+        for (pos, _) in lower.match_indices(key) {
+            if pos > 0
+                && lower.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                && !matches!(key, "token" | "secret" | "password")
+            {
+                continue;
+            }
+            let suffix = lower[pos + key.len()..].trim_start_matches(['"', '\'', ' ', '\t']);
+            if let Some(value) = suffix.strip_prefix(['=', ':', '：']) {
+                let value = value.trim_start();
+                let first = value
+                    .split([',', '}', ']', '\n', '\r'])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !matches!(first, "" | "\"\"" | "''" | "null" | "true" | "false") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Single-line fields copied from a client or supplied for an order. This
 /// decision must be identical where a file is selected and where it is queued.
 pub fn order_field(s: &str, limit: usize) -> bool {
@@ -186,7 +270,7 @@ pub fn scrub(text: &str) -> String {
         } else if line.to_ascii_lowercase().contains("-----begin ") {
             block = !line.to_ascii_lowercase().contains("-----end ");
             HIDDEN
-        } else if following || !safe_text(line) {
+        } else if following || !safe_text(line) || credential_in(line) {
             following = (!line.is_empty() && line.ends_with([':', '：', '=']))
                 || (following && line.is_empty());
             HIDDEN
@@ -205,6 +289,34 @@ pub fn scrub(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn portable_notes_distinguish_labels_from_values() {
+        assert!(credential_in(&format!(
+            "独立接入配置 th_{}",
+            "a1".repeat(32)
+        )));
+        assert!(!credential_in("th_ordinary_business_field"));
+        for text in [
+            "说明密码存放位置",
+            "GitHub 私有仓库 · 已授权 Bearer 配置",
+            "keychain:deploy",
+            "ssh://git@local/repo",
+            &"a".repeat(64),
+        ] {
+            assert!(!credential_in(text), "{text}");
+        }
+        for text in [
+            "authorization: Basic example",
+            r#"{"apiKey":"not-for-export"}"#,
+            "export DB_PASSWORD=example",
+            "https://user:example@local/repo",
+            "密钥：\n示例值",
+            "Bearer demo-value",
+            "?access_token=do-not-copy",
+        ] {
+            assert!(credential_in(text));
+        }
+    }
     #[test]
     fn order_names_treat_prefixes_as_tokens_and_reject_control_fields() {
         for name in ["disk-usage.log", "task-1.tmp", "成果「草案」.md"] {
