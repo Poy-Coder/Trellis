@@ -18,6 +18,8 @@ use trellis_local::{
     review::{self, Input, Period},
     vault::{self, Batch, Notice, Vault},
 };
+#[path = "client_ui.rs"]
+mod client_ui;
 #[path = "history.rs"]
 mod history;
 #[path = "housekeeping.rs"]
@@ -28,6 +30,7 @@ mod knowledge;
 mod notices;
 #[path = "settings.rs"]
 mod settings;
+use crate::client_discovery::{Choice, Client};
 #[path = "titlebar.rs"]
 mod titlebar;
 
@@ -48,7 +51,6 @@ struct Library {
     models: Value,
     me: String,
     issues: Vec<String>,
-    linked_codex: bool,
 }
 impl Library {
     fn totals(&self) -> String {
@@ -73,8 +75,7 @@ impl Library {
         let view = v.browse()?;
         let mut lib = Self {
             devices: view.devices,
-            linked_codex: !app.demo
-                && crate::codex::codex_home().is_ok_and(|p| crate::client_dirs::linked_root(&p)),
+
             cards: view.cards,
             notes: view.notes,
             issues: view.issues,
@@ -139,6 +140,8 @@ struct Inventory {
 type Job = std::thread::JoinHandle<Result<Change>>;
 #[derive(Default)]
 struct Change {
+    discovery: Option<Vec<Client>>,
+    dropped: Option<Vec<Choice>>,
     library: Option<Library>,
     selection: Option<vault::SwitchPlan>,
     migration: Option<vault::MigrationPlan>,
@@ -160,11 +163,15 @@ struct Change {
 }
 impl Change {
     fn reload(app: &App, v: &Vault, msg: impl Into<String>) -> Result<Self> {
-        Ok(Self {
+        let mut change = Self {
             library: Some(Library::read(app, v)?),
             message: msg.into(),
             ..Default::default()
-        })
+        };
+        if !app.demo {
+            change.discover(v);
+        }
+        Ok(change)
     }
     fn say(msg: impl Into<String>) -> Self {
         Self {
@@ -186,6 +193,7 @@ pub(super) struct Work {
     clean: housekeeping::Clean,
     tracker: notices::Tracker,
     settings: settings::Settings,
+    clients: client_ui::Discovery,
     switching: bool,
     preview: Option<Value>,
     advice: Option<Value>,
@@ -216,6 +224,7 @@ impl Work {
             clean: Default::default(),
             tracker: Default::default(),
             settings: Default::default(),
+            clients: client_ui::Discovery::new(&app)?,
             switching: false,
             preview: None,
             advice: None,
@@ -331,6 +340,8 @@ impl Work {
         }
         if let Some(v) = change.switched {
             self.vault = v;
+            self.clients.rows = Default::default();
+
             self.history = Default::default();
             self.knowledge = Default::default();
             self.clean = Default::default();
@@ -342,7 +353,16 @@ impl Work {
             self.advice = None;
             self.model.clear();
         }
+        if let Some(choices) = change.dropped {
+            self.clients.choices = choices
+        }
+        if let Some(clients) = change.discovery {
+            self.clients.rows = Arc::new(clients);
+        }
         if let Some(lib) = change.library {
+            if !self.app.demo {
+                self.clients.opened(&lib);
+            }
             self.history.clear_preview();
             if !self.knowledge.modified {
                 self.knowledge.original = lib.me.clone();
@@ -420,6 +440,7 @@ impl Work {
             self.start("读取 Vault", |a, v| Change::reload(a, v, "已刷新"));
             return;
         }
+        self.clients.pending = false;
         let root = self.clean.root.clone();
         self.controlled("扫描本机记录", move |app, v, ctl| {
             let began = Instant::now();
@@ -775,13 +796,11 @@ impl Work {
                     self.problem.clear();
                     self.page = *page;
                 }
-                if *page != Page::Settings
-                    && self.lib.linked_codex
-                    && !self.inventory.summary.is_empty()
+                if *page != Page::Settings && self.clients.first().is_some() && !self.clients.guide
                 {
                     let area = Rect::from_min_size(pos2(18., y), vec2(rect.width() - 36., 40.));
                     let mut reminder = pane(ui, area, "codex-reminder");
-                    self.codex_reminder(&mut reminder, m);
+                    self.client_reminder(&mut reminder, m);
                     y += 44.;
                 }
                 let content =
@@ -847,6 +866,9 @@ impl Work {
             });
         self.preview(&ctx);
         self.show_advice(&ctx, m);
+        if !self.app.demo {
+            self.client_dialogs(ui, m);
+        }
     }
     // Opt-in native framebuffer captures for repeatable Windows demo checks.
     #[cfg(windows)]

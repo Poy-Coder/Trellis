@@ -6,6 +6,8 @@ mod capture;
 mod claude;
 mod cli;
 mod client_dirs;
+mod client_discovery;
+mod client_icons;
 mod codex;
 mod discovery;
 mod doubao;

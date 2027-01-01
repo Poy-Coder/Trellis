@@ -6,14 +6,7 @@ use toml_edit::Document;
 
 const KIB: u64 = 1024;
 fn exists(path: &Path) -> Result<bool> {
-    match path.symlink_metadata() {
-        Ok(_) => {
-            ensure!(directory(path), "目录不可用");
-            Ok(true)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+    trellis_local::storage::directory(path)
 }
 pub(super) fn json_file(path: &Path) -> Result<Value> {
     match optional(path, 2 * 1024 * KIB)? {

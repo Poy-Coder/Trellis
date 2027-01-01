@@ -74,7 +74,7 @@ pub(crate) fn read_index(path: PathBuf) -> Result<String> {
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    trellis_local::client_paths::myagents().ok()
+    crate::client_dirs::myagents().ok()
 }
 
 pub fn scan() -> Result<Vec<Session>> {

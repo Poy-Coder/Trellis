@@ -57,27 +57,6 @@ impl Work {
             }
         }
     }
-    pub(super) fn codex_reminder(&mut self, ui: &mut Ui, m: &mut Messages) {
-        ui.horizontal_wrapped(|ui| {
-            ui.colored_label(
-                colors(ui).warn,
-                "Codex 目录是联接或符号链接，已跳过该目录的会话、记忆和工具。",
-            );
-            ui.add_enabled_ui(self.job.is_none(), |ui| {
-                if primary(ui, "选择真实目录", Some(Glyph::Folder)) {
-                    if let Some(path) = pick(m) {
-                        match self
-                            .app
-                            .command("client-root", json!({"id":"codex","path":path}))
-                        {
-                            Ok(_) => self.refresh(true),
-                            Err(e) => m.error(e.to_string()),
-                        }
-                    }
-                }
-            });
-        });
-    }
     fn radar(&mut self, ui: &mut Ui, m: &mut Messages) {
         let inv = self.inventory.clone();
         let c = colors(ui);
@@ -85,7 +64,7 @@ impl Work {
             section(
                 ui,
                 Glyph::Search,
-                "本机 Agent 与 CLI",
+                "本机客户端",
                 Some(inv.report.found.len()),
                 |ui| {
                     if !self.app.demo
@@ -106,8 +85,8 @@ impl Work {
                     }
                 },
             );
-            if self.lib.linked_codex {
-                self.codex_reminder(ui, m);
+            if !self.app.demo {
+                self.client_preferences(ui, m);
             }
             if inv.summary.is_empty() {
                 ui.weak("扫描 8 个深度适配客户端及声明式注册表，读取会话、原生记忆和工具配置。");
@@ -151,72 +130,42 @@ impl Work {
                     });
                 });
             }
-            for f in &inv.report.found {
-                ui.horizontal(|ui| {
-                    let r = ui.allocate_space(egui::vec2(32., 32.)).1;
-                    if f.deep {
-                        logo(ui, r.center(), 26., &f.id)
-                    } else {
-                        icon(ui, r.center(), Glyph::Blocks, 21., c.accent)
-                    }
-                    column(ui, &f.name, 132., weight(15.), c.ink);
-                    column(
-                        ui,
+            if self.app.demo {
+                for f in &inv.report.found {
+                    ui.horizontal(|ui| {
+                        let r = ui.allocate_space(egui::vec2(32., 32.)).1;
                         if f.deep {
-                            "深度适配"
+                            logo(ui, r.center(), 26., &f.id)
                         } else {
-                            "声明式接入"
-                        },
-                        90.,
-                        regular(14.),
-                        if f.deep { c.success } else { c.accent },
-                    );
-                    let path = f
-                        .roots
-                        .iter()
-                        .chain(&f.binaries)
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>();
-                    ui.add(
-                        egui::Label::new(RichText::new(path.join("    ")).color(c.muted))
-                            .truncate(),
-                    )
-                    .on_hover_text(path.join("\n"));
-                });
-            }
-            if !self.app.demo {
-                ui.collapsing("手选数据目录", |ui| {
-                    for id in ["codex", "claude-code", "doubao"] {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(client(id));
-                            if let Some(p) = crate::client_dirs::selected(id) {
-                                ui.weak(p.display().to_string());
-                            }
-                            let mut body = None;
-                            if ui
-                                .add_enabled(self.job.is_none(), egui::Button::new("选择目录"))
-                                .clicked()
-                            {
-                                if let Some(path) = pick(m) {
-                                    body = Some(json!({"id":id,"path":path}));
-                                }
-                            }
-                            if ui
-                                .add_enabled(self.job.is_none(), egui::Button::new("恢复默认"))
-                                .clicked()
-                            {
-                                body = Some(json!({"id":id,"reset":true}));
-                            }
-                            if let Some(body) = body {
-                                match self.app.command("client-root", body) {
-                                    Ok(_) => self.refresh(true),
-                                    Err(e) => m.error(e.to_string()),
-                                }
-                            }
-                        });
-                    }
-                    ui.weak("其他客户端可用「接入通用目录」检查并添加数据源。");
-                });
+                            icon(ui, r.center(), Glyph::Blocks, 21., c.accent)
+                        }
+                        column(ui, &f.name, 132., weight(15.), c.ink);
+                        column(
+                            ui,
+                            if f.deep {
+                                "深度适配"
+                            } else {
+                                "声明式接入"
+                            },
+                            90.,
+                            regular(14.),
+                            if f.deep { c.success } else { c.accent },
+                        );
+                        let path = f
+                            .roots
+                            .iter()
+                            .chain(&f.binaries)
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>();
+                        ui.add(
+                            egui::Label::new(RichText::new(path.join("    ")).color(c.muted))
+                                .truncate(),
+                        )
+                        .on_hover_text(path.join("\n"));
+                    });
+                }
+            } else {
+                self.client_rows(ui, m);
                 if !inv.report.warnings.is_empty() {
                     ui.collapsing("查看扫描异常", |ui| {
                         for s in &inv.report.warnings {
@@ -562,6 +511,7 @@ impl Work {
                         Ok(Change {
                             library,
                             git: Some(git_status(&selected)),
+                            discovery: crate::client_discovery::discover(&selected).ok(),
                             switched: Some(selected),
                             message,
                             ..Default::default()

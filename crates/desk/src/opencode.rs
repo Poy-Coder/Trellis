@@ -5,19 +5,15 @@ use crate::Session;
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{params, Connection};
-use std::{env, path::Path};
+use std::path::Path;
 
 type Work = Vec<Session>;
 
 pub fn scan() -> Result<Work> {
-    let filename = env::var_os("OPENCODE_DB")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "opencode.db".into());
-    if filename == ":memory:" {
+    let Some(db) = crate::client_dirs::opencode_db()? else {
         return Ok(Work::default());
-    }
-    let base = trellis_local::client_paths::opencode_data()?;
-    read_at(&base.join(filename)).map_err(|_| {
+    };
+    read_at(&db).map_err(|_| {
         anyhow::anyhow!("无法只读打开 OpenCode 会话库，请检查路径、访问权限或数据库版本")
     })
 }

@@ -57,11 +57,14 @@ pub fn check(p: &Path) -> Result<()> {
         "需要绝对路径且不能回退"
     );
     let parent = p.parent().context("不接受磁盘根目录")?;
-    if storage::directory(parent)? && p.try_exists()? {
-        let meta = fs::symlink_metadata(p)?;
-        storage::regular(p, meta.is_dir())?;
-    } else if fs::symlink_metadata(p).is_ok() {
-        anyhow::bail!("不允许失效链接")
+    if storage::directory(parent)? {
+        match fs::symlink_metadata(p) {
+            Ok(meta) => {
+                storage::regular(p, meta.is_dir())?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }

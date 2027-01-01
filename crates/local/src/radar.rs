@@ -21,6 +21,9 @@ pub struct Rule {
     pub kind: String,
     pub binaries: Vec<String>,
     pub data_roots: Vec<String>,
+    /// Probe for fingerprints only. Never include these in a scan without consent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidate_roots: Vec<String>,
     pub memory_globs: Vec<String>,
     pub skills_dirs: Vec<String>,
     pub mcp_configs: Vec<Config>,
@@ -34,8 +37,17 @@ pub struct Config {
     #[serde(alias = "key_path")]
     pub key: String,
 }
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadCounts {
+    pub sessions: usize,
+    pub memories: usize,
+    pub tools: usize,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
+    #[serde(skip)]
+    pub counts: BTreeMap<String, ReadCounts>,
     pub found: Vec<Found>,
     pub batch: Batch,
     pub warnings: Vec<String>,
@@ -80,6 +92,11 @@ pub struct Radar {
     pub search: Vec<PathBuf>,
     pub vars: BTreeMap<String, PathBuf>,
 }
+fn local_file(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|p| storage::directory(p).unwrap_or(false))
+        && storage::regular(path, false).unwrap_or(false)
+}
 impl Radar {
     pub fn local() -> Result<Self> {
         let home = std::env::home_dir().context("无法定位主目录")?;
@@ -99,7 +116,7 @@ impl Radar {
         }
         Ok(Self { home, search, vars })
     }
-    fn expand(&self, p: &str) -> Option<PathBuf> {
+    pub fn expand(&self, p: &str) -> Option<PathBuf> {
         if let Some(t) = p.strip_prefix("~/") {
             return Some(self.home.join(t));
         }
@@ -114,9 +131,12 @@ impl Radar {
         }
         let mut paths = vec![];
         for dir in &self.search {
+            if !storage::directory(dir).unwrap_or(false) {
+                continue;
+            }
             for ext in ["", ".exe", ".cmd", ".ps1", ".bat"] {
                 let p = dir.join(format!("{bin}{ext}"));
-                if p.is_file() {
+                if storage::regular(&p, false).unwrap_or(false) {
                     paths.push(p);
                     break;
                 }
@@ -129,14 +149,14 @@ impl Radar {
                     format!("{bin}/{bin}.exe"),
                 ] {
                     let p = dir.join(rel);
-                    if p.is_file() {
+                    if local_file(&p) {
                         paths.push(p);
                     }
                 }
             }
         }
         let mac = PathBuf::from(format!("/Applications/{bin}.app/Contents/MacOS/{bin}"));
-        if mac.is_file() {
+        if local_file(&mac) {
             paths.push(mac);
         }
         paths
@@ -166,7 +186,10 @@ impl Radar {
     }
     pub fn preview_directory(&self, root: &Path) -> Result<Rule> {
         ensure!(
-            root != self.home && root.parent().is_some() && storage::directory(root)?,
+            crate::client_paths::data_path(root).is_ok()
+                && root != self.home
+                && root.parent().is_some()
+                && storage::directory(root)?,
             "请选择单个工具目录"
         );
         let mut rule = Self::base_rule()?;
@@ -174,6 +197,7 @@ impl Radar {
         rule.name = root.file_name().unwrap().to_string_lossy().to_string();
         rule.data_roots = vec![root.to_string_lossy().to_string()];
         rule.binaries.clear();
+        rule.candidate_roots.clear();
         rule.memory_globs = vec!["**/*.md".into()];
         rule.session_hints.clear();
         rule.mcp_configs.clear();
@@ -229,7 +253,8 @@ impl Radar {
     }
     pub fn register_preview(&self, v: &Vault, root: &Path, rule: &Rule) -> Result<()> {
         ensure!(
-            root != self.home
+            crate::client_paths::data_path(root).is_ok()
+                && root != self.home
                 && root.parent().is_some()
                 && storage::directory(root)?
                 && rule.id == format!("local-{}", &hash(root.to_string_lossy().as_bytes())[..12])
@@ -265,7 +290,7 @@ impl Radar {
                 .iter()
                 .filter_map(|s| self.expand(s))
                 .filter(|p| {
-                    p.parent().is_some()
+                    crate::client_paths::data_path(p).is_ok()
                         && p != &self.home
                         && storage::directory(p).unwrap_or_else(|e| {
                             report.warnings.push(format!("{} · {e}", rule.id));
@@ -405,7 +430,7 @@ impl Radar {
             } else {
                 path(root, Path::new(&cfg.path))?
             };
-            if !file.is_file() {
+            if !local_file(&file) {
                 continue;
             }
             let entries = match config_entries(&file, &cfg.format, &cfg.key) {
@@ -463,12 +488,12 @@ impl Radar {
                     }
                     let p = self.expand(arg).unwrap_or_else(|| PathBuf::from(arg));
                     if p.is_absolute() {
-                        !p.is_file()
+                        !local_file(&p)
                     } else if arg.contains(['\\', '/'])
                         || arg.ends_with(".js")
                         || arg.ends_with(".py")
                     {
-                        !file.parent().unwrap().join(p).is_file()
+                        !local_file(&file.parent().unwrap().join(p))
                     } else {
                         arg == program && self.binaries(arg).is_empty()
                     }
@@ -540,7 +565,7 @@ impl Radar {
                         }
                         true
                     });
-                } else if p.is_file() {
+                } else if local_file(&p) {
                     read_sessions(agent, &p, out);
                 }
             }

@@ -21,10 +21,10 @@ const ID: &str = "gemini-cli";
 const MIB: u64 = 1024 * 1024;
 
 pub fn scan() -> Result<Vec<Session>> {
-    let dir = trellis_local::client_paths::gemini()?;
+    let dir = crate::client_dirs::gemini()?;
     let mut roots = vec![dir.clone()];
     // macOS Seatbelt can keep a separate persistent runtime root.
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") && crate::client_dirs::selected(ID).is_none() {
         if let Some(home) = dir.parent() {
             roots.push(home.join(".cache/.gemini"));
         }

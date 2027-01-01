@@ -12,18 +12,22 @@ use std::{
 };
 
 const LIMIT: usize = 300;
+// Vault inventory imports index metadata beyond the live overview quota,
+// without increasing the number of transcripts opened.
+const INVENTORY_LIMIT: usize = 10_000;
 
 pub(crate) fn coverage(sessions: &[Session]) -> String {
     let main = sessions.iter().filter(|s| !s.hints.child).count();
     let children = sessions.len() - main;
+    let limit = INVENTORY_LIMIT;
     let status = |n| {
-        if n >= LIMIT {
+        if n >= limit {
             "已达上限"
         } else {
             "未达上限"
         }
     };
-    format!("\n本轮 Codex · 主会话 {main}/{LIMIT}（{}） · 派生与审核 {children}/{LIMIT}（{}） · 总结仅计主会话",status(main),status(children))
+    format!("\n本轮 Codex · 主会话 {main}/{limit}（{}） · 派生与审核 {children}/{limit}（{}） · 总结仅计主会话",status(main),status(children))
 }
 const EVENT_LIMIT: usize = 50;
 const EVENT_BYTES: u64 = 64 * 1024;
@@ -57,6 +61,12 @@ pub(crate) fn database(home: &Path, prefix: &str) -> Result<Option<Connection>> 
 }
 
 pub fn scan() -> Result<Vec<Session>> {
+    scan_limit(LIMIT)
+}
+pub fn inventory() -> Result<Vec<Session>> {
+    scan_limit(INVENTORY_LIMIT)
+}
+fn scan_limit(limit: usize) -> Result<Vec<Session>> {
     let home = codex_home()?;
     ensure!(
         !crate::client_dirs::linked_root(&home),
@@ -71,13 +81,17 @@ pub fn scan() -> Result<Vec<Session>> {
         {
             return Ok(Vec::new());
         }
-        return crate::file_cache::read(&path, "codex-index", "split-quota", || {
+        return crate::file_cache::read(&path, "codex-index", ("split-quota", limit), || {
             let mut index = trellis_local::storage::open_regular(&path).ok()?;
-            Some(from_index(&tail(&mut index, 1024 * 1024).ok()?))
+            Some(index_rows(&tail(&mut index, 1024 * 1024).ok()?, limit))
         })
         .context("未找到 Codex 会话索引");
     };
-    let records = from_db(&conn)?;
+    let records = if limit == LIMIT {
+        from_db(&conn)?
+    } else {
+        indexed_sessions(&conn, limit as i64)?
+    };
     drop(conn);
     let root = home.join("sessions");
     let now = Utc::now();
@@ -229,7 +243,11 @@ fn session(id: String, title: &str, cwd: &str, updated: DateTime<Utc>) -> Sessio
     }
 }
 
+#[cfg(test)]
 fn from_index(bytes: &[u8]) -> Vec<Session> {
+    index_rows(bytes, LIMIT)
+}
+fn index_rows(bytes: &[u8], limit: usize) -> Vec<Session> {
     #[derive(Deserialize)]
     struct Name {
         id: String,
@@ -249,14 +267,14 @@ fn from_index(bytes: &[u8]) -> Vec<Session> {
                 let child = matches!(row.thread_source.as_str(), "subagent" | "guardian_review")
                     || matches!(row.source.as_str(), Some("subagent" | "guardian_review"))
                     || !row.source["subagent"].is_null();
-                if counts[child as usize] < LIMIT {
+                if counts[child as usize] < limit {
                     counts[child as usize] += 1;
                     let mut record = session(row.id.clone(), &row.thread_name, "", row.updated_at);
                     record.hints.child = child;
                     latest.insert(row.id, record);
                 }
             }
-            if counts == [LIMIT, LIMIT] {
+            if counts == [limit, limit] {
                 break;
             }
         }
@@ -481,9 +499,13 @@ mod tests {
         let rows = from_db(&db).unwrap();
         let sessions: Vec<_> = rows.into_iter().map(|(s, _)| s).collect();
         assert_eq!(sessions.len(), 600);
+        assert_eq!(
+            indexed_sessions(&db, INVENTORY_LIMIT as i64).unwrap().len(),
+            640
+        );
         assert_eq!(sessions.iter().filter(|s| !s.hints.child).count(), 300);
         assert_eq!(sessions.last().unwrap().id, "0011");
-        assert!(coverage(&sessions).contains("300/300（已达上限）"));
+        assert!(coverage(&sessions).contains("300/10000（未达上限）"));
         assert!(coverage(&sessions[..1]).contains("未达上限"));
     }
     #[test]

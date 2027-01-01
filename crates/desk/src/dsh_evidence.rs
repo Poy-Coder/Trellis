@@ -52,7 +52,7 @@ impl Budget {
             return output;
         }
         self.slots -= requested.len();
-        let Ok(home) = trellis_local::client_paths::dsh() else {
+        let Ok(home) = crate::client_dirs::dsh() else {
             return output;
         };
         let ids = requested.keys().cloned().collect();
@@ -107,7 +107,7 @@ impl Budget {
             return output;
         }
         self.slots -= ids.len();
-        let Ok(home) = trellis_local::client_paths::dsh() else {
+        let Ok(home) = crate::client_dirs::dsh() else {
             return output;
         };
         let Some(dirs) = selected(&home.join("sessions"), ids) else {

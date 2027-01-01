@@ -1,7 +1,7 @@
 //! A choice made in the desktop belongs to this workspace only. Never read
 //! shell startup files, change the environment or follow client symlinks.
 use crate::{doubao, App};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{
@@ -15,9 +15,7 @@ static SELECTED: RwLock<BTreeMap<String, PathBuf>> = RwLock::new(BTreeMap::new()
 static CODEX_PRIOR: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
 
 fn load(c: &Connection) -> Result<BTreeMap<String, PathBuf>> {
-    let mut q = c.prepare(
-        "SELECT client,root FROM client_roots_v1 WHERE client IN ('claude-code','doubao','codex')",
-    )?;
+    let mut q = c.prepare("SELECT client,root FROM client_roots_v1")?;
     let rows = q.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -63,8 +61,60 @@ pub(crate) fn linked_root(path: &Path) -> bool {
     meta.is_symlink()
 }
 
+fn resolve(id: &str, default: fn() -> Result<PathBuf>) -> Result<PathBuf> {
+    let path = selected(id).map_or_else(default, Ok)?;
+    client_paths::data_path(&path)?;
+    Ok(path)
+}
+
 pub fn codex_home() -> Result<PathBuf> {
-    selected("codex").map_or_else(client_paths::codex, Ok)
+    resolve("codex", client_paths::codex)
+}
+pub fn myagents() -> Result<PathBuf> {
+    resolve("myagents", client_paths::myagents)
+}
+pub fn dsh() -> Result<PathBuf> {
+    resolve("dsh", client_paths::dsh)
+}
+pub fn gemini() -> Result<PathBuf> {
+    resolve("gemini-cli", client_paths::gemini)
+}
+pub fn workbuddy() -> Result<PathBuf> {
+    resolve("workbuddy", client_paths::workbuddy)
+}
+pub fn opencode_data() -> Result<PathBuf> {
+    resolve("opencode", client_paths::opencode_data)
+}
+pub fn opencode_config() -> Result<PathBuf> {
+    if let Some(p) = selected("opencode").filter(|p| {
+        crate::cli::directory(p)
+            && ["opencode.json", "opencode.jsonc", "AGENTS.md"]
+                .iter()
+                .any(|name| storage::regular(&p.join(name), false).unwrap_or(false))
+    }) {
+        client_paths::data_path(&p)?;
+        return Ok(p);
+    }
+    let p = client_paths::opencode_config()?;
+    client_paths::data_path(&p)?;
+    Ok(p)
+}
+pub fn opencode_db() -> Result<Option<PathBuf>> {
+    let base = opencode_data()?;
+    let file = client_paths::variable("OPENCODE_DB").map(PathBuf::from);
+    if selected("opencode").is_none() && file.as_deref() == Some(Path::new(":memory:")) {
+        return Ok(None);
+    }
+    let db = file
+        .filter(|p| {
+            selected("opencode").is_none()
+                || p.parent() == Some(&base)
+                || p.components().count() == 1 && p != Path::new(":memory:")
+        })
+        .map_or_else(|| base.join("opencode.db"), |p| base.join(p));
+    client_paths::data_path(db.parent().context("无效 OpenCode 数据库路径")?)?;
+    client_paths::data_path(&db)?;
+    Ok(Some(db))
 }
 
 // Old roots are lexical prefixes ONLY. Never open or canonicalize them.
@@ -115,9 +165,9 @@ pub struct ClaudeRoots {
 // location. Do not mix an explicit account with a different default one.
 pub fn claude_roots() -> Result<ClaudeRoots> {
     let selected = selected("claude-code");
-    let automatic =
-        selected.is_none() && std::env::var_os("CLAUDE_CONFIG_DIR").is_none_or(|s| s.is_empty());
-    let path = selected.map_or_else(client_paths::claude, Ok)?;
+    let automatic = selected.is_none()
+        && client_paths::variable("CLAUDE_CONFIG_DIR").is_none_or(|s| s.is_empty());
+    let path = resolve("claude-code", client_paths::claude)?;
     if path.ends_with(DESKTOP_INDEX) {
         return Ok(ClaudeRoots {
             projects_home: None,
@@ -153,8 +203,10 @@ pub fn claude_config(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn checked(id: &str, path: &Path) -> Result<PathBuf> {
+pub(crate) fn checked(id: &str, path: &Path) -> Result<PathBuf> {
+    client_paths::data_path(path)?;
     ensure!(storage::directory(path)?, "目录不可用，请选择本机实际目录");
+    std::fs::read_dir(path).context("目录不可读")?;
     let root = match id {
         "codex" => {
             ensure!(
@@ -205,12 +257,20 @@ fn checked(id: &str, path: &Path) -> Result<PathBuf> {
             }
             path.into()
         }
-        _ => bail!("未知客户端"),
+        "myagents" | "workbuddy" | "gemini-cli" | "dsh" | "opencode" => {
+            ensure!(
+                crate::client_discovery::marker(id, path).is_some(),
+                "未识别该客户端的会话或配置指纹"
+            );
+            path.into()
+        }
+        _ => path.into(),
     };
     ensure!(
         root.parent().is_some() && std::env::home_dir().as_ref() != Some(&root),
         "请选择客户端专用目录"
     );
+    client_paths::data_path(&root)?;
     Ok(root)
 }
 pub fn status(sessions: &[crate::Session], demo: bool) -> Value {
@@ -222,8 +282,16 @@ pub fn status(sessions: &[crate::Session], demo: bool) -> Value {
     if demo {
         return result;
     }
-    for id in ["claude-code", "doubao", "codex"] {
-        let chosen = selected(id);
+    let configured = SELECTED.read().unwrap().clone();
+    let builtin = trellis_local::clients::BUILTINS
+        .iter()
+        .map(|c| c.id.as_str());
+    let additional = configured
+        .keys()
+        .map(String::as_str)
+        .filter(|id| trellis_local::clients::builtin(id).is_none());
+    for id in builtin.chain(additional) {
+        let chosen = configured.get(id);
         let mut entry = json!({"custom":chosen.is_some()});
         if let Some(root) = chosen {
             entry["path"] = json!(root);
@@ -236,7 +304,10 @@ pub fn status(sessions: &[crate::Session], demo: bool) -> Value {
                         || r.index.is_some_and(|p| crate::cli::directory(&p))
                 }),
                 "codex" => codex_home().is_ok_and(|p| codex_marker(&p).unwrap_or(false)),
-                _ => !doubao::roots().is_empty(),
+                "doubao" => !doubao::roots().is_empty(),
+                _ => crate::client_discovery::active(id)
+                    .iter()
+                    .any(|p| checked(id, p).is_ok()),
             };
             entry["missing"] = json!(!found);
         }
@@ -246,7 +317,13 @@ pub fn status(sessions: &[crate::Session], demo: bool) -> Value {
 }
 pub fn update(app: &App, id: &str, p: &Value) -> Result<Value> {
     ensure!(
-        !app.demo && matches!(id, "claude-code" | "doubao" | "codex"),
+        !app.demo
+            && (trellis_local::clients::builtin(id).is_some()
+                || trellis_local::radar::Radar::rules(&trellis_local::vault::Vault::open(
+                    &app.dir
+                )?)?
+                .iter()
+                .any(|r| r.id == id)),
         "请在本机工作区设置来源"
     );
     let path = if p["reset"] == true {

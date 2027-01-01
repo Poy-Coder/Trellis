@@ -22,13 +22,13 @@ const MIB: usize = 1024 * 1024;
 type Work = Vec<Session>;
 
 fn home() -> Option<PathBuf> {
-    trellis_local::client_paths::workbuddy()
+    crate::client_dirs::workbuddy()
         .ok()
         .filter(|p| directory(p))
 }
 
 pub fn scan() -> Result<Work> {
-    let root = trellis_local::client_paths::workbuddy()?;
+    let root = crate::client_dirs::workbuddy()?;
     if !trellis_local::storage::directory(&root)? {
         return Ok(Work::default());
     }

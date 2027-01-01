@@ -44,13 +44,20 @@ pub fn rules(v: &Vault, usage: &Value) -> Result<Vec<trellis_local::radar::Rule>
         let configured = match rule.id.as_str() {
             "codex" => crate::codex::codex_home().ok(),
             "claude-code" => crate::client_dirs::claude_roots()?.projects_home,
-            "myagents" => trellis_local::client_paths::myagents().ok(),
-            "dsh" => trellis_local::client_paths::dsh().ok(),
-            "workbuddy" => trellis_local::client_paths::workbuddy().ok(),
-            "gemini-cli" => trellis_local::client_paths::gemini().ok(),
+            "myagents" => crate::client_dirs::myagents().ok(),
+            "dsh" => crate::client_dirs::dsh().ok(),
+            "workbuddy" => crate::client_dirs::workbuddy().ok(),
+            "gemini-cli" => crate::client_dirs::gemini().ok(),
+            "doubao" => trellis_local::client_paths::variable("TRELLIS_DOUBAO_HOME")
+                .and_then(|p| trellis_local::client_paths::expand_home(Path::new(&p)).ok()),
             _ => None,
         };
-        if let Some(p) = configured {
+        if rule.id == "opencode" {
+            rule.data_roots = crate::client_discovery::active("opencode")
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+        } else if let Some(p) = crate::client_dirs::selected(&rule.id).or(configured) {
             rule.data_roots = vec![p.display().to_string()];
         }
         if let Some(roots) = usage["roots"].as_object() {

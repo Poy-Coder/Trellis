@@ -99,7 +99,7 @@ impl Control {
 fn client_snapshot(id: &str) -> Result<cli::Snapshot> {
     let mut snap = cli::Snapshot::default();
     let records = match id {
-        "codex" => crate::codex::scan(),
+        "codex" => crate::codex::inventory(),
         "myagents" => crate::myagents::scan(),
         "dsh" => crate::dsh::scan(),
         "claude-code" => crate::claude::scan(),
@@ -110,7 +110,7 @@ fn client_snapshot(id: &str) -> Result<cli::Snapshot> {
         Err(e) if sources::not_installed(&e) => (),
         Err(e) => snap.errors.push(json!({"id":id,"error":e.to_string()})),
     }
-    use trellis_local::client_paths;
+    use crate::client_dirs as client_paths;
     let docs = &mut snap.docs;
     match id {
         "claude-code" => docs.extend(cli::memory(
@@ -356,6 +356,15 @@ impl App {
             ))
         }
         ctl.check()?;
+        for row in &batch.sessions {
+            report.counts.entry(row.agent.clone()).or_default().sessions += 1
+        }
+        for row in &batch.memories {
+            report.counts.entry(row.agent.clone()).or_default().memories += 1
+        }
+        for row in &batch.capabilities {
+            report.counts.entry(row.agent.clone()).or_default().tools += 1
+        }
         ctl.step(86, "B · 写入本机 Vault");
         vault.record_with(batch, |written, total| {
             ctl.check()?;

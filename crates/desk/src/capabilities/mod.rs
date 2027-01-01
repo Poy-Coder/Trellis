@@ -148,12 +148,14 @@ fn registered(c: &Connection) -> Result<BTreeMap<String, PathBuf>> {
 }
 fn profiles(roots: &BTreeMap<String, PathBuf>) -> Result<Vec<Profile>> {
     let home = env::home_dir().context("主目录不可用")?;
-    use trellis_local::client_paths;
+    use crate::client_dirs as client_paths;
     let mut all = vec![
         Profile {
             agent: "codex".into(),
             home: crate::codex::codex_home()?,
-            shared: Some(home.join(".agents")),
+            shared: Some(
+                crate::client_dirs::selected("shared").unwrap_or_else(|| home.join(".agents")),
+            ),
             scope: String::new(),
         },
         Profile {
