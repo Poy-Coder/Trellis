@@ -518,7 +518,9 @@ impl Radar {
         }
         for sub in &r.cache_dirs {
             let p = path(root, Path::new(sub))?;
-            if !p.is_dir() || out.caches.iter().any(|c| same_location(&c.path, &p)) {
+            if !fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir())
+                || out.caches.iter().any(|c| same_location(&c.path, &p))
+            {
                 continue;
             }
             match cache_inventory(agent, &p) {
@@ -547,8 +549,34 @@ impl Radar {
     }
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum CacheLocation {
+    #[cfg(unix)]
+    Directory(u64, u64),
+    Path(PathBuf),
+}
+
+fn cache_location(path: &Path) -> CacheLocation {
+    // Case sensitivity belongs to the volume. Never resolve a link to its target.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.is_dir() {
+                return CacheLocation::Directory(meta.dev(), meta.ino());
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(name) = path.to_str() {
+        return CacheLocation::Path(PathBuf::from(name.to_lowercase()));
+    }
+    // Keep distinct paths distinct if metadata is unavailable.
+    CacheLocation::Path(path.to_owned())
+}
+
 fn same_location(a: &Path, b: &Path) -> bool {
-    a == b || cfg!(windows) && a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+    a == b || cache_location(a) == cache_location(b)
 }
 
 fn version(p: &Path) -> Option<Vec<u64>> {
@@ -905,15 +933,14 @@ pub fn assess(out: &mut Report, events: &[Value]) {
     out.caches.sort_by_key(|c| c.path.components().count());
     let mut roots = BTreeSet::new();
     out.caches.retain(|c| {
-        let path = if cfg!(windows) {
-            PathBuf::from(c.path.to_string_lossy().to_lowercase())
-        } else {
-            c.path.clone()
-        };
-        if path.ancestors().any(|p| roots.contains(p)) {
+        if c.path
+            .ancestors()
+            .skip(1)
+            .any(|p| roots.contains(&cache_location(p)))
+        {
             return false;
         }
-        roots.insert(path)
+        roots.insert(cache_location(&c.path))
     });
     out.caches
         .sort_by_key(|c| std::cmp::Reverse((c.bytes, c.age_days)));
@@ -980,5 +1007,48 @@ pub fn assess(out: &mut Report, events: &[Value]) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_aliases_and_nested_roots_follow_volume_case_sensitivity() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let lower = temp.path().join("cache");
+        let upper = temp.path().join("Cache");
+        fs::create_dir(&lower)?;
+        let distinct = match fs::create_dir(&upper) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(e.into()),
+        };
+        assert_eq!(same_location(&lower, &upper), !distinct);
+        let child = upper.join("node_modules");
+        fs::create_dir(&child)?;
+        let mut report = Report::default();
+        for path in [&child, &lower] {
+            report.caches.extend(cache_inventory("test", path)?);
+        }
+        assess(&mut report, &[]);
+        assert_eq!(report.caches.len(), if distinct { 2 } else { 1 });
+        assert_eq!(report.caches[0].path, lower);
+        report.caches.extend(cache_inventory("test", &upper)?);
+        assess(&mut report, &[]);
+        assert_eq!(report.caches.len(), if distinct { 2 } else { 1 });
+        assert!(report.caches.iter().all(|c| c.path != child));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_identity_does_not_follow_a_symlink() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let link = temp.path().join("alias");
+        std::os::unix::fs::symlink(temp.path(), &link)?;
+        assert!(!same_location(temp.path(), &link));
+        Ok(())
     }
 }
