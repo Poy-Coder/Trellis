@@ -148,7 +148,13 @@ fn collect_stats(v: &Vault, p: &Period, for_model: bool) -> Result<Stats> {
                 format!("{label} / {agent} / {session}")
             }
         };
-        for s in batch.sessions {
+        let children = batch
+            .sessions
+            .iter()
+            .filter(|s| s.derived())
+            .map(|s| (s.agent.clone(), s.session_id.clone()))
+            .collect::<BTreeSet<_>>();
+        for s in batch.sessions.into_iter().filter(|s| !s.derived()) {
             let Some(time) = included(&s.date) else {
                 continue;
             };
@@ -177,6 +183,9 @@ fn collect_stats(v: &Vault, p: &Period, for_model: bool) -> Result<Stats> {
             ));
         }
         for a in batch.artifacts {
+            if children.contains(&(a.agent.clone(), a.session_id.clone())) {
+                continue;
+            }
             let Some(time) = included(&a.date) else {
                 continue;
             };
@@ -224,11 +233,24 @@ pub fn save(v: &Vault, p: &Period, deep: bool, body: &str) -> Result<String> {
         let base = key.trim_end_matches(".md");
         key = format!("{base}-{}.md", &id()[..8]);
     }
-    atomic(&dir.join(&key), body)?;
+    if deep {
+        let scope = p
+            .device
+            .as_deref()
+            .unwrap_or(if p.local { &v.device } else { "全部设备" });
+        atomic(
+            &dir.join(&key),
+            format!("{} 至 {} · {scope}\n\n{body}", p.since, p.until),
+        )?;
+    } else {
+        atomic(&dir.join(&key), body)?;
+    }
     Ok(key)
 }
 pub fn basic(v: &Vault, p: &Period) -> Result<String> {
-    save(v, p, false, &stats(v, p)?.markdown(p))
+    let data = stats(v, p)?;
+    ensure!(data.sessions > 0, "没有主会话，请扫描本机或切换日期范围");
+    save(v, p, false, &data.markdown(p))
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Turn {
@@ -497,6 +519,7 @@ fn device_title(v: &Vault, id: &str) -> String {
 
 fn annual_context(v: &Vault, period: &Period) -> Result<String> {
     let mut data = collect_stats(v, period, true)?;
+    ensure!(data.sessions > 0, "没有主会话，请扫描本机或切换日期范围");
     // Count every session locally, then distribute excerpts throughout the
     // period. Keep a separate allowance for deliveries and verified cards.
     data.timeline = sample(&data.timeline, 24, 225);

@@ -35,7 +35,7 @@ fn identity(device: &str, m: &vault::Memory) -> String {
     } else {
         String::new()
     };
-    json!([device, m.agent, m.session_id, m.path, body]).to_string()
+    json!([device, m.agent, m.session_id, m.project, m.path, body]).to_string()
 }
 
 impl Hit {
@@ -170,6 +170,9 @@ impl List {
             client(&m.agent),
             m.path
         ));
+        if m.sources.len() > 1 {
+            ui.weak(format!("同一原件 · 来源 {}", m.sources.join(" + ")));
+        }
         let marks = hit.marks(lib, &self.filter[0]);
         let mut page = hit
             .page
@@ -249,6 +252,7 @@ mod tests {
             0,
             vault::Memory {
                 path: "earlier.md".into(),
+                project: "山野".into(),
                 text: "another".into(),
                 ..memo
             },
@@ -263,6 +267,10 @@ mod tests {
         let marks = hit.marks(&lib, &list.filter[0]);
         assert_eq!(marks.matches.first(), Some(&PAGE));
         assert_eq!(&hit.data(&lib).1.text[marks.pages[1]..], "验证通过\n");
+        list.prepare(&lib, ["", "home", "codex", "海岸"], &mut current);
+        assert_eq!(list.hits.len(), 1);
+        list.prepare(&lib, [""; 4], &mut current);
+        assert_eq!(list.hits.len(), 2);
         list.prepare(&lib, ["", "other", "", ""], &mut current);
         assert!(current.is_empty() && list.hits.is_empty());
     }

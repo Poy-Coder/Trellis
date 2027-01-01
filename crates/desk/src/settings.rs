@@ -57,6 +57,27 @@ impl Work {
             }
         }
     }
+    pub(super) fn codex_reminder(&mut self, ui: &mut Ui, m: &mut Messages) {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                colors(ui).warn,
+                "Codex 目录是联接或符号链接，已跳过该目录的会话、记忆和工具。",
+            );
+            ui.add_enabled_ui(self.job.is_none(), |ui| {
+                if primary(ui, "选择真实目录", Some(Glyph::Folder)) {
+                    if let Some(path) = pick(m) {
+                        match self
+                            .app
+                            .command("client-root", json!({"id":"codex","path":path}))
+                        {
+                            Ok(_) => self.refresh(true),
+                            Err(e) => m.error(e.to_string()),
+                        }
+                    }
+                }
+            });
+        });
+    }
     fn radar(&mut self, ui: &mut Ui, m: &mut Messages) {
         let inv = self.inventory.clone();
         let c = colors(ui);
@@ -85,9 +106,13 @@ impl Work {
                     }
                 },
             );
+            if self.lib.linked_codex {
+                self.codex_reminder(ui, m);
+            }
             if inv.summary.is_empty() {
                 ui.weak("扫描 8 个深度适配客户端及声明式注册表，读取会话、原生记忆和工具配置。");
             } else if !self.app.demo {
+                ui.label(self.lib.totals());
                 ui.weak(&inv.summary);
             }
             if let Some(rule) = self.settings.rule.clone() {
@@ -242,6 +267,9 @@ impl Work {
                 ui.weak("演示 Vault 独立保存，不连接远程仓库。");
             } else {
                 let g = self.settings.git.clone();
+                if let Some(issue) = g["identity_error"].as_str() {
+                    ui.colored_label(colors(ui).warn, issue);
+                }
                 ui.collapsing("本机名称与索引", |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.weak("本机名称");
@@ -391,12 +419,13 @@ impl Work {
                 }
             }
             ui.collapsing("ZIP 迁移包   ·   导入与导出", |ui| {
-                self.migrate(ui)
+                self.migrate(ui, m)
             });
         });
     }
 
-    fn migrate(&mut self, ui: &mut Ui) {
+    fn migrate(&mut self, ui: &mut Ui, m: &mut Messages) {
+        m.show_migration_error(ui);
         ui.weak("迁移包未加密。仅导入至全新目录，不覆盖现用 Vault。");
         ui.add_enabled_ui(self.job.is_none(), |ui| {
             text_box(ui, &mut self.settings.zip, "ZIP 文件绝对路径", ui.available_width());

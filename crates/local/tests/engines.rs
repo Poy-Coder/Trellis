@@ -2464,3 +2464,190 @@ fn batch_removes_only_selected_servers_and_restores_in_reverse_order() -> Result
     assert_eq!(fs::read_to_string(&file)?, raw);
     Ok(())
 }
+
+#[test]
+fn same_device_cli_aliases_merge_without_crossing_projects_or_devices() -> Result<()> {
+    use std::hash::{Hash, Hasher};
+    let (tmp, v) = setup()?;
+    let other = Vault::configure(&tmp.path().join("second"), &v.root)?;
+    let path = r"E:\Codex\AGENTS.md";
+    let mut h = siphasher::sip::SipHasher13::new();
+    path.hash(&mut h);
+    let file = Memory {
+        path: path.into(),
+        agent: "codex".into(),
+        text: "same".into(),
+        ..Default::default()
+    };
+    let alias = Memory {
+        path: format!("cli:codex:{:016x}/AGENTS.md", h.finish()),
+        project: "全局指令".into(),
+        ..file.clone()
+    };
+    v.record(Batch {
+        memories: vec![alias],
+        ..Default::default()
+    })?;
+    v.record(Batch {
+        memories: vec![
+            file.clone(),
+            Memory {
+                path: "e:/codex/AGENTS.md".into(),
+                ..file.clone()
+            },
+            Memory {
+                project: "另一项目".into(),
+                ..file.clone()
+            },
+        ],
+        ..Default::default()
+    })?;
+    other.record(Batch {
+        memories: vec![file],
+        ..Default::default()
+    })?;
+    let b = v.snapshot(&v.device)?;
+    assert_eq!(b.memories.len(), 2);
+    assert!(b.memories.iter().any(|m| m.sources == ["CLI", "文件"]));
+    assert_eq!(
+        v.browse()?
+            .devices
+            .iter()
+            .map(|(_, b)| b.memories.len())
+            .sum::<usize>(),
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn summaries_ignore_derived_threads_and_refuse_empty_ranges() -> Result<()> {
+    let (_tmp, v) = setup()?;
+    let p = Period::for_date("2026-04-08".parse()?, "month", false)?;
+    let sub = Session {
+        agent: "codex".into(),
+        title: "子 Agent · Guardian review".into(),
+        ..session("legacy")
+    };
+    let child = Session {
+        session_id: "new".into(),
+        child: Some(true),
+        ..sub.clone()
+    };
+    v.record(Batch {
+        sessions: vec![sub, child],
+        ..Default::default()
+    })?;
+    for _ in 0..2 {
+        assert!(review::basic(&v, &p).is_err());
+        assert!(review::preview(&v, &Input::Annual { period: p.clone() }).is_err());
+    }
+    assert!(v.browse()?.notes.keys().all(|s| !s.starts_with("reviews/")));
+    v.record(Batch {
+        sessions: vec![session("main")],
+        ..Default::default()
+    })?;
+    let stats = review::stats(&v, &p)?;
+    assert_eq!(stats.sessions, 1);
+    assert!(!stats.themes.contains_key("Guardian"));
+    assert!(!stats.markdown(&p).contains("review"));
+    Ok(())
+}
+
+#[test]
+fn old_files_and_loaded_skills_are_not_idle_without_invocation_evidence() -> Result<()> {
+    let (tmp, _v) = setup()?;
+    let dir = tmp.path().join(".agents/skills/writer");
+    fs::create_dir_all(&dir)?;
+    let file = dir.join("SKILL.md");
+    fs::write(&file, "---\nname: writer\ndescription: ok\n---")?;
+    fs::File::options()
+        .write(true)
+        .open(&file)?
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(100 * 86400))?;
+    let rule = Rule {
+        id: "shared".into(),
+        data_roots: vec![tmp.path().join(".agents").display().to_string()],
+        skills_dirs: vec!["skills".into()],
+        ..Default::default()
+    };
+    let events = [
+        json!({"agent":"shared","kind":"skill","name":"writer","action":"load","at":"2020-01-01T00:00:00Z"}),
+    ];
+    let report = radar(tmp.path()).scan(&[rule], &events);
+    let cap = &report.batch.capabilities[0];
+    assert!(cap.shared_skill() && cap.last_used.is_empty());
+    assert_eq!(cap.issues, ["old_file"]);
+    assert!(scan_tools(&report)?.is_empty());
+    Ok(())
+}
+#[test]
+fn group_parents_are_not_broken_and_myagents_arrays_stay_read_only() -> Result<()> {
+    let (tmp, _v) = setup()?;
+    let root = tmp.path().join("myagents");
+    for sub in [".system", "category/nested", "broken"] {
+        fs::create_dir_all(root.join("skills").join(sub))?;
+    }
+    fs::write(root.join("skills/.system/.codex-system-skills.marker"), "1")?;
+    fs::write(
+        root.join("skills/category/nested/SKILL.md"),
+        "---\nname: nested\ndescription: ok\n---",
+    )?;
+    let body =
+        r#"{"mcpServers":[{"name":"one","command":"absent"},{"id":"two","enabled":false},{}]}"#;
+    fs::write(root.join("config.json"), body)?;
+    let rule = Rule {
+        id: "myagents".into(),
+        data_roots: vec![root.display().to_string()],
+        skills_dirs: vec!["skills".into()],
+        mcp_configs: vec![Config {
+            path: "config.json".into(),
+            format: "json".into(),
+            key: "mcpServers".into(),
+        }],
+        ..Default::default()
+    };
+    let report = radar(tmp.path()).scan(&[rule], &[]);
+    assert!(report.warnings.is_empty() && report.configs.is_empty());
+    let tools = &report.batch.capabilities;
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|t| t.issues == ["array_readonly"])
+            .count(),
+        3
+    );
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|t| t.issues == ["broken"])
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        ["broken"]
+    );
+    assert_eq!(fs::read_to_string(root.join("config.json"))?, body);
+    Ok(())
+}
+
+#[test]
+fn missing_git_identity_reports_only_missing_keys_before_snapshot() -> Result<()> {
+    let (_tmp, v) = setup()?;
+    let sync = Sync::new(&v);
+    sync.init()?;
+    for key in ["user.name", "user.email"] {
+        git(&v.root, &["config", "--local", key, " "])?;
+    }
+    let message = sync.sync().unwrap_err().to_string();
+    assert!(
+        message.contains("user.name")
+            && message.contains("user.email")
+            && !message.contains("凭据"),
+        "{message}"
+    );
+    git(&v.root, &["config", "--local", "user.name", "Tester"])?;
+    let message = sync.sync().unwrap_err().to_string();
+    assert!(!message.contains("user.name") && message.contains("user.email"));
+    identity(&v.root)?;
+    assert!(matches!(sync.sync()?, Outcome::Local));
+    Ok(())
+}

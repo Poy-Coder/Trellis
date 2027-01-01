@@ -577,7 +577,7 @@ pub fn scan_tools(report: &Report) -> Result<Vec<Candidate>> {
 }
 pub fn scan_tool(report: &Report, index: usize) -> Result<Option<Candidate>> {
     if let Some(cap) = report.batch.capabilities.get(index) {
-        if cap.kind != "skill" {
+        if cap.kind != "skill" || !cap.cleanup_issue() {
             return Ok(None);
         }
         let p = Path::new(&cap.path);

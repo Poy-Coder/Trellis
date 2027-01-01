@@ -14,12 +14,14 @@ pub(super) struct Filters {
 #[derive(Default)]
 struct Copies<'a> {
     devices: BTreeSet<&'a str>,
+    agents: BTreeSet<&'a str>,
     fingerprints: BTreeSet<&'a str>,
     unknown: bool,
 }
 impl<'a> Copies<'a> {
     fn add(&mut self, device: &'a str, item: &'a Capability) {
         self.devices.insert(device);
+        self.agents.insert(&item.agent);
         if item.fingerprint.is_empty() || item.issues.iter().any(|s| s == "broken") {
             self.unknown = true;
         } else {
@@ -198,9 +200,27 @@ impl Work {
                 let status = copies[&key(t)].comparison();
                 let width = r.width();
                 let kind = if t.kind == "mcp" { "MCP" } else { "Skill" };
-                let source = format!("{} · {}", lib.labels.get(d).unwrap_or(d), client(&t.agent));
+                let mut source = format!(
+                    "{} · {}",
+                    lib.labels.get(d).unwrap_or(d),
+                    if t.shared_skill() {
+                        "共享目录 · 多客户端"
+                    } else {
+                        client(&t.agent)
+                    }
+                );
+                if t.kind == "skill"
+                    && !t.shared_skill()
+                    && (copies[&key(t)].agents.len() > 1 || copies[&key(t)].devices.len() > 1)
+                {
+                    source.push_str(" · 多端同名（悬停查看范围）");
+                }
+                let mut issues = t.issues.clone();
+                if t.last_used.is_empty() {
+                    issues.retain(|s| s != "unused_90d");
+                }
                 let usage = if t.last_used.is_empty() {
-                    "未见调用记录".into()
+                    "未采到调用事件".into()
                 } else {
                     format!("最近调用 {}", stamp(&t.last_used))
                 };
@@ -224,7 +244,7 @@ impl Work {
                     ui,
                     p + vec2(width * 0.43, -9.),
                     width * 0.39,
-                    &describe_for(&t.kind, &t.issues),
+                    &describe_for(&t.kind, &issues),
                     regular(13.),
                     c.body,
                 );
@@ -257,7 +277,15 @@ impl Work {
                     "{}\n{}\n{}",
                     t.name,
                     t.path,
-                    describe_for(&t.kind, &t.issues)
+                    if t.kind == "skill" {
+                        format!(
+                            "{}\n{}",
+                            describe_for(&t.kind, &issues),
+                            skill_scope(&lib, &t.name)
+                        )
+                    } else {
+                        describe_for(&t.kind, &issues)
+                    }
                 ));
             }
         });

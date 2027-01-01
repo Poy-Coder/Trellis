@@ -63,6 +63,16 @@ impl Knowledge {
     }
 }
 const EXPORT_FORMATS: [&str; 3] = ["AGENTS.md", "CLAUDE.md", "SKILL.md"];
+fn card_label(narrow: bool, drafts: usize) -> String {
+    if drafts == 0 {
+        "经验卡".into()
+    } else if narrow {
+        format!("经验卡 · 待审 {drafts}")
+    } else {
+        format!("经验卡 ({drafts} 待确认)")
+    }
+}
+
 fn matches_card(a: &ExperienceCard, matches: &impl Fn(&str) -> bool) -> bool {
     matches(&a.title)
         || matches(&a.markdown)
@@ -231,11 +241,7 @@ impl Work {
         ui.horizontal(|ui| {
             ui.spacing_mut().button_padding.x = 4.;
             ui.spacing_mut().item_spacing.x = 3.;
-            let title = if narrow {
-                format!("经验卡 ({drafts})")
-            } else {
-                format!("经验卡 ({drafts} 待确认)")
-            };
+            let title = card_label(narrow, drafts);
             for (i, label) in [(0, title.as_str()), (2, "原生记忆"), (3, "项目配置")] {
                 if ui
                     .selectable_label(k.tab == i || (k.tab == 1 && i == 0), label)
@@ -255,49 +261,40 @@ impl Work {
             ui.available_width() - 8.,
         );
         if k.tab == 2 {
-            ui.horizontal_wrapped(|ui| {
-                let filtered = !k.memory_device.is_empty()
-                    || !k.memory_agent.is_empty()
-                    || !k.memory_project.is_empty();
-                ui.menu_button(
-                    if filtered {
-                        "已筛选 ▼"
-                    } else {
-                        "筛选记忆 ▼"
-                    },
-                    |ui| {
-                        choose(
-                            ui,
-                            "mem-device",
-                            &mut k.memory_device,
-                            "全部设备",
-                            lib.labels
-                                .iter()
-                                .map(|(id, label)| (id.clone(), label.clone())),
-                        );
-                        let memories = || lib.devices.iter().flat_map(|(_, b)| &b.memories);
-                        choose(
-                            ui,
-                            "mem-agent",
-                            &mut k.memory_agent,
-                            "全部客户端",
-                            options(memories().map(|s| s.agent.as_str()))
-                                .into_iter()
-                                .map(|(id, _)| (id.clone(), client(&id).into())),
-                        );
-                        choose(
-                            ui,
-                            "mem-project",
-                            &mut k.memory_project,
-                            "全部项目",
-                            options(memories().map(|s| s.project.as_str())),
-                        );
-                        if ui.button("完成").clicked() {
-                            ui.close();
-                        }
-                    },
+            let filtered = !k.memory_device.is_empty()
+                || !k.memory_agent.is_empty()
+                || !k.memory_project.is_empty();
+            ui.vertical(|ui| {
+                choose(
+                    ui,
+                    "mem-device",
+                    &mut k.memory_device,
+                    "全部设备",
+                    lib.labels
+                        .iter()
+                        .map(|(id, label)| (id.clone(), label.clone())),
                 );
-                if filtered && ui.small_button("清除筛选").clicked() {
+                let memories = || lib.devices.iter().flat_map(|(_, b)| &b.memories);
+                choose(
+                    ui,
+                    "mem-agent",
+                    &mut k.memory_agent,
+                    "全部客户端",
+                    options(memories().map(|s| s.agent.as_str()))
+                        .into_iter()
+                        .map(|(id, _)| (id.clone(), client(&id).into())),
+                );
+                choose(
+                    ui,
+                    "mem-project",
+                    &mut k.memory_project,
+                    "全部项目",
+                    options(memories().map(|s| s.project.as_str())),
+                );
+                if ui
+                    .add_enabled(filtered, egui::Button::new("清除筛选"))
+                    .clicked()
+                {
                     k.memory_device.clear();
                     k.memory_agent.clear();
                     k.memory_project.clear();
@@ -881,4 +878,10 @@ impl Work {
             }
         });
     }
+}
+
+#[test]
+fn compact_count_only_labels_pending_cards() {
+    assert_eq!(card_label(true, 0), "经验卡");
+    assert_eq!(card_label(true, 2), "经验卡 · 待审 2");
 }

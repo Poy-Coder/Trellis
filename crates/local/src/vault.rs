@@ -47,6 +47,18 @@ pub struct Session {
     pub digest: String,
     pub references: Vec<String>,
     pub model_digest: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child: Option<bool>,
+}
+impl Session {
+    pub fn derived(&self) -> bool {
+        // Older Codex imports used this reserved display prefix before
+        // the index flag was persisted. Explicit flags always take priority.
+        self.agent == "codex"
+            && self
+                .child
+                .unwrap_or_else(|| self.title.starts_with("子 Agent · "))
+    }
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -56,8 +68,94 @@ pub struct Memory {
     pub project: String,
     pub session_id: String,
     pub date: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
     #[serde(alias = "content")]
     pub text: String,
+}
+// Resolve CLI aliases against paths from this device only, without opening
+// client files or equating documents just because their bodies are identical.
+fn merge_memories(rows: Vec<Memory>) -> Vec<Memory> {
+    use std::hash::{Hash, Hasher};
+    let mut aliases = BTreeMap::new();
+    for m in &rows {
+        if m.path.starts_with("cli:") {
+            continue;
+        }
+        let Some(file) = m.path.rsplit(['/', '\\']).next().filter(|x| !x.is_empty()) else {
+            continue;
+        };
+        for path in [
+            m.path.clone(),
+            m.path.replace('\\', "/"),
+            m.path.replace('/', "\\"),
+        ] {
+            let mut h = siphasher::sip::SipHasher13::new();
+            path.hash(&mut h);
+            aliases.insert(
+                format!("cli:{}:{:016x}/{file}", m.agent, h.finish()),
+                m.path.clone(),
+            );
+        }
+    }
+    let mut merged = BTreeMap::new();
+    for mut m in rows {
+        let cli = m.path.starts_with("cli:");
+        if let Some(path) = aliases.get(&m.path) {
+            m.path.clone_from(path);
+        } else if let Some(file) = m.path.strip_prefix(&format!("cli:{}:", m.agent)) {
+            if file.starts_with('/') || file.as_bytes().get(1) == Some(&b':') {
+                m.path = file.to_owned();
+            }
+        }
+        if m.sources.is_empty() && !m.path.is_empty() {
+            m.sources.push(if cli { "CLI" } else { "文件" }.into());
+        }
+        let mut path = m.path.clone();
+        if path.as_bytes().get(1) == Some(&b':') || path.starts_with(r"\\?\") {
+            path = path
+                .trim_start_matches(r"\\?\")
+                .replace('\\', "/")
+                .to_lowercase();
+        }
+        let project = match m.project.as_str() {
+            "全局指令" | "长期记忆" if !m.path.starts_with("cli:") => "",
+            other => other,
+        };
+        let key = (
+            m.agent.clone(),
+            path,
+            m.session_id.clone(),
+            project.to_owned(),
+            if m.path.is_empty() {
+                m.text.clone()
+            } else {
+                String::new()
+            },
+        );
+        if let Some(mut old) = merged.remove(&key) {
+            let old: &mut Memory = &mut old;
+            if old.date > m.date {
+                std::mem::swap(old, &mut m);
+            }
+            if m.project.is_empty() {
+                m.project.clone_from(&old.project);
+            }
+            m.sources.append(&mut old.sources);
+            m.sources.sort();
+            m.sources.dedup();
+        }
+        merged.insert(key, m);
+    }
+    merged
+        .into_values()
+        .map(|mut m| {
+            if m.sources.len() == 1 {
+                m.sources.clear();
+            }
+            m
+        })
+        .collect()
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -83,6 +181,23 @@ pub struct Capability {
     pub bytes: u64,
     pub last_used: String,
     pub issues: Vec<String>,
+}
+impl Capability {
+    pub fn cleanup_issue(&self) -> bool {
+        self.issues.iter().any(|s| {
+            matches!(s.as_str(), "broken" | "duplicate" | "high_chars")
+                || (s == "unused_90d" && !self.last_used.is_empty())
+        })
+    }
+    pub fn shared_skill(&self) -> bool {
+        self.kind == "skill"
+            && (self.agent == "shared"
+                || self
+                    .path
+                    .replace('\\', "/")
+                    .to_lowercase()
+                    .contains(".agents/skills/"))
+    }
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -580,35 +695,23 @@ impl Vault {
         }
         // Previous immutable objects already have content addresses. Merging
         // their index must not open, rehash and rewrite every old document.
-        let mut memories = BTreeMap::new();
-        let key = |m: &Memory| {
-            (
-                m.agent.clone(),
-                m.path.clone(),
-                m.session_id.clone(),
-                if m.path.is_empty() {
-                    m.text.clone()
-                } else {
-                    String::new()
-                },
-            )
-        };
+        let mut memories = Vec::new();
         for m in lines::<Memory>(&root.join("memories/index.jsonl"))? {
             ensure!(crate::is_sha256(&m.text), "记忆索引损坏");
-            memories.insert(key(&m), m);
+            memories.push(m);
         }
         let mut bodies = BTreeMap::new();
         for mut m in batch.memories {
             let digest = hash(&m.text);
             let body = std::mem::replace(&mut m.text, digest.clone());
             bodies.entry(digest).or_insert(body);
-            memories.insert(key(&m), m);
+            memories.push(m);
         }
         // Stage immutable Markdown objects before changing any visible index.
         // Flushing small files individually can otherwise dominate the first scan.
         let mut entries = vec![];
         let mut pending = BTreeMap::new();
-        for m in memories.into_values() {
+        for m in merge_memories(memories) {
             let file = path(&root, &PathBuf::from(format!("memories/{}.md", m.text)))?;
             if !pending.contains_key(&file) && !storage::regular(&file, false)? {
                 pending.insert(

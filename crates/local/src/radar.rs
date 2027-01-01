@@ -350,7 +350,29 @@ impl Radar {
         }
         for sub in &r.skills_dirs {
             let base = path(root, Path::new(sub))?;
+            let mut installs = Vec::new();
             for p in children(&base)?.into_iter().filter(|p| p.is_dir()) {
+                if !storage::regular(&p.join("SKILL.md"), false).unwrap_or(false) {
+                    let nested = storage::entries(&p, 512, &mut 0)
+                        .into_iter()
+                        .map(|e| e.path())
+                        .filter(|dir| {
+                            storage::regular(dir, true).unwrap_or(false)
+                                && storage::regular(&dir.join("SKILL.md"), false).unwrap_or(false)
+                        })
+                        .collect::<Vec<_>>();
+                    if !nested.is_empty()
+                        || p.file_name().is_some_and(|s| s == ".system")
+                        || storage::regular(&p.join(".codex-system-skills.marker"), false)
+                            .unwrap_or(false)
+                    {
+                        installs.extend(nested);
+                        continue;
+                    }
+                }
+                installs.push(p);
+            }
+            for p in installs {
                 let file = p.join("SKILL.md");
                 let mut issues = vec![];
                 let s = storage::read_text(&file, 2 * 1024 * 1024).unwrap_or_default();
@@ -388,9 +410,30 @@ impl Radar {
             }
             let entries = match config_entries(&file, &cfg.format, &cfg.key) {
                 Ok(e) => e,
-                Err(_) => {
-                    out.warnings
-                        .push(format!("MCP 配置语法错误 {}", file.display()));
+                Err(e) => {
+                    let reason = if e.is::<serde_json::Error>() || e.is::<toml_edit::TomlError>() {
+                        "MCP 配置语法错误"
+                    } else {
+                        "MCP 配置不可读或暂不支持此结构，仅只读跳过"
+                    };
+                    out.warnings.push(format!("{reason} {}", file.display()));
+                    continue;
+                }
+            };
+            let entries = match entries {
+                Servers::Map(map) => map,
+                Servers::Array(names) => {
+                    // Arrays are inventory only. Never hand them to object-key cleanup.
+                    for name in names {
+                        out.batch.capabilities.push(Capability {
+                            agent: agent.clone(),
+                            kind: "mcp".into(),
+                            name,
+                            path: file.display().to_string(),
+                            issues: vec!["array_readonly".into()],
+                            ..Default::default()
+                        });
+                    }
                     continue;
                 }
             };
@@ -643,7 +686,19 @@ fn modified(p: &Path) -> String {
         .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
         .unwrap_or_else(|_| now())
 }
-pub(crate) fn config_entries(p: &Path, format: &str, key: &str) -> Result<BTreeMap<String, Value>> {
+enum Servers {
+    Map(BTreeMap<String, Value>),
+    Array(Vec<String>),
+}
+impl Servers {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Map(m) => m.is_empty(),
+            Self::Array(a) => a.is_empty(),
+        }
+    }
+}
+fn config_entries(p: &Path, format: &str, key: &str) -> Result<Servers> {
     let raw = storage::read_text(p, 2 * 1024 * 1024)?;
     let mut out = BTreeMap::new();
     match format {
@@ -651,8 +706,25 @@ pub(crate) fn config_entries(p: &Path, format: &str, key: &str) -> Result<BTreeM
             let v: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
             let mut item = &v;
             for k in key.split('.') {
-                let Some(n) = item.get(k) else { return Ok(out) };
+                let Some(n) = item.get(k) else {
+                    return Ok(Servers::Map(out));
+                };
                 item = n;
+            }
+            if let Some(array) = item.as_array() {
+                let names = array
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        ["name", "id"]
+                            .into_iter()
+                            .filter_map(|k| s[k].as_str())
+                            .find(|n| !n.trim().is_empty() && !crate::privacy::sensitive(n))
+                            .map(|n| clean(n, 128))
+                            .unwrap_or_else(|| format!("MCP #{}", i + 1))
+                    })
+                    .collect();
+                return Ok(Servers::Array(names));
             }
             for (name, server) in item.as_object().context("服务器列表应为对象")? {
                 out.insert(name.clone(), server.clone());
@@ -662,7 +734,9 @@ pub(crate) fn config_entries(p: &Path, format: &str, key: &str) -> Result<BTreeM
             let doc = raw.parse::<toml_edit::DocumentMut>()?;
             let mut item = doc.as_item();
             for k in key.split('.') {
-                let Some(n) = item.get(k) else { return Ok(out) };
+                let Some(n) = item.get(k) else {
+                    return Ok(Servers::Map(out));
+                };
                 item = n;
             }
             for (name, server) in item.as_table_like().context("服务器列表应为表")?.iter() {
@@ -682,7 +756,7 @@ pub(crate) fn config_entries(p: &Path, format: &str, key: &str) -> Result<BTreeM
         }
         _ => anyhow::bail!("MCP 仅支持 JSON/TOML"),
     }
-    Ok(out)
+    Ok(Servers::Map(out))
 }
 pub fn digest(problem: &str, conclusion: &str) -> String {
     let p = clean(problem, 240);
@@ -853,7 +927,12 @@ pub fn assess(out: &mut Report, events: &[Value]) {
         let (loaded, last) = usage.entry((agent, kind, name)).or_insert((false, None));
         match e["action"].as_str() {
             Some("load" | "read" | "available" | "visible") => *loaded = true,
-            Some("invoke" | "ok" | "connected" | "fail") => *last = (*last).max(e["at"].as_str()),
+            Some("invoke" | "ok" | "fail") => {
+                let time = e["at"]
+                    .as_str()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+                *last = (*last).max(time);
+            }
             _ => (),
         }
     }
@@ -875,15 +954,21 @@ pub fn assess(out: &mut Report, events: &[Value]) {
             .get(&(item.agent.as_str(), item.kind.as_str(), item.name.as_str()))
             .copied()
             .unwrap_or_default();
-        item.last_used = last.unwrap_or("").into();
-        let old = last
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map_or_else(
-                || age_days(Path::new(&item.path)) >= 90,
-                |t| Utc::now().signed_duration_since(t).num_days() >= 90,
-            );
-        if old {
+        item.last_used = last.map(|t| t.to_rfc3339()).unwrap_or_default();
+        if last.is_some_and(|t| Utc::now().signed_duration_since(t) > chrono::Duration::days(90)) {
             item.issues.push("unused_90d".into());
+        }
+        if item.kind == "skill" && Path::new(&item.path).is_absolute() {
+            let file = Path::new(&item.path).join("SKILL.md");
+            if storage::open_regular(&file)
+                .ok()
+                .and_then(|f| f.metadata().ok())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > 90 * 86400)
+            {
+                item.issues.push("old_file".into());
+            }
         }
         if loaded && last.is_none() && item.issues.iter().any(|s| s == "high_chars") {
             item.issues.push("loaded_only".into())

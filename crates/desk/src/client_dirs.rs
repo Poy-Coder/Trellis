@@ -42,6 +42,27 @@ pub fn restore(c: &Connection) -> Result<()> {
 pub fn selected(id: &str) -> Option<PathBuf> {
     SELECTED.read().unwrap().get(id).cloned()
 }
+pub(crate) fn linked_root(path: &Path) -> bool {
+    // Inspect the entry itself only after verifying the parent chain.
+    if !path
+        .parent()
+        .is_some_and(|p| storage::directory(p).unwrap_or(false))
+    {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.is_symlink()
+}
+
 pub fn codex_home() -> Result<PathBuf> {
     selected("codex").map_or_else(client_paths::codex, Ok)
 }
@@ -372,6 +393,8 @@ mod tests {
         {
             let linked = base.join("linked-codex");
             std::os::unix::fs::symlink(&new, &linked)?;
+            assert!(linked_root(&linked));
+            assert!(!linked_root(&new));
             assert!(checked("codex", &linked).is_err());
         }
         #[cfg(windows)]
@@ -385,6 +408,8 @@ mod tests {
                 .arg(&new)
                 .status()?;
             ensure!(status.success(), "未能创建合成联接");
+            assert!(linked_root(&linked));
+            assert!(!linked_root(&new));
             assert!(checked("codex", &linked).is_err());
             let nested = new.join("sessions").join("2027");
             let out = new.join("sessions").join("2026");

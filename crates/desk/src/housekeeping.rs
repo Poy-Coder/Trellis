@@ -23,6 +23,37 @@ fn size(bytes: u64) -> String {
     }
     format!("{bytes} B")
 }
+fn skill_scope(lib: &Library, name: &str) -> String {
+    let mut peers = BTreeSet::new();
+    let mut shared = false;
+    for (id, b) in &lib.devices {
+        for t in b
+            .capabilities
+            .iter()
+            .filter(|t| t.kind == "skill" && t.name == name)
+        {
+            shared |= t.shared_skill();
+            peers.insert(format!(
+                "{} / {}",
+                lib.labels.get(id).unwrap_or(id),
+                if t.shared_skill() {
+                    "共享目录"
+                } else {
+                    client(&t.agent)
+                }
+            ));
+        }
+    }
+    let impact = if shared {
+        "共享目录变更可能影响所有引用它的客户端"
+    } else {
+        "操作仅针对所选安装目录"
+    };
+    format!(
+        "{impact} · 同名来源：{}",
+        peers.into_iter().collect::<Vec<_>>().join("、")
+    )
+}
 fn reasons(p: &Checklist) -> String {
     describe_for(&p.kind, &p.reasons)
 }
@@ -42,7 +73,9 @@ pub(super) fn describe_for(kind: &str, issues: &[String]) -> String {
             "old_cache" => "旧缓存",
             "merged" => "已合并工作树",
             "inactive" => "闲置工作树",
-            "unused_90d" => "90 天未见调用",
+            "unused_90d" => "最近一次实际调用超过 90 天",
+            "old_file" => "文件超过 90 天未修改",
+            "array_readonly" => "数组配置 · 仅供查看",
             "broken" => "说明异常",
             "high_chars" => "高字符",
             "loaded_only" => "仅加载未调用",
@@ -81,7 +114,7 @@ impl Inventory {
             .batch
             .capabilities
             .iter()
-            .filter(|c| c.kind == "skill" && !c.issues.is_empty())
+            .filter(|c| c.kind == "skill" && c.cleanup_issue())
             .cloned()
             .collect();
         tools.configs = report
@@ -605,6 +638,10 @@ impl Work {
                                     .or(p.unowned_reason.as_deref())
                                     .unwrap_or("无主")
                             ));
+                            if p.kind == "skill" {
+                                let scope = skill_scope(&self.lib,&p.name);
+                                ui.colored_label(colors(ui).warn,scope);
+                            }
                             if !p.sessions.is_empty() {
                                 ui.label(format!("关联会话   {}", p.sessions.join("、")));
                             }
@@ -969,7 +1006,14 @@ impl Work {
                     (
                         agent,
                         tags - agent - 10.,
-                        p.owner.as_deref().map(client).unwrap_or("无主"),
+                        p.owner
+                            .as_deref()
+                            .map(client)
+                            .unwrap_or(if p.kind == "skill" {
+                                "共享"
+                            } else {
+                                "无主"
+                            }),
                         if p.owner.is_some() { c.accent } else { c.muted },
                         if p.owner.is_some() { c.tint } else { c.inset },
                     ),

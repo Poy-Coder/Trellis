@@ -7,12 +7,15 @@ pub(super) struct History {
     start: String,
     end: String,
     group: bool,
+    show_children: bool,
     pub(super) query: String,
     selected: Option<(String, String, String)>,
     file: String,
     original: String,
     body: String,
     edit: bool,
+    #[cfg(windows)]
+    image: Option<(PathBuf, egui::TextureHandle)>,
 }
 #[derive(Clone)]
 pub(super) struct Row {
@@ -40,13 +43,22 @@ impl Library {
     pub(super) fn index_sessions(&mut self) {
         let mut rows = vec![];
         for (device, (_, batch)) in self.devices.iter().enumerate() {
+            let mut files = BTreeMap::<_, String>::new();
+            for a in &batch.artifacts {
+                let text = files.entry((&a.agent, &a.session_id)).or_default();
+                text.push('\n');
+                text.push_str(&a.path.to_lowercase());
+            }
             for (session, item) in batch.sessions.iter().enumerate() {
                 if let Some(time) = vault::local_time(&item.date) {
                     rows.push(Row {
                         device,
                         session,
                         time,
-                        words: search_text(item),
+                        words: search_text(item)
+                            + files
+                                .get(&(&item.agent, &item.session_id))
+                                .map_or("", String::as_str),
                     });
                 }
             }
@@ -55,7 +67,138 @@ impl Library {
         self.timeline = rows;
     }
 }
+fn image_reference(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp"
+    )
+}
+#[cfg(windows)]
+fn preview_png(ctx: &egui::Context, path: &Path) -> Result<egui::TextureHandle> {
+    let bytes = trellis_local::storage::read_limited(path, 8 * 1024 * 1024)?;
+    let mut input =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(48 * 1024 * 1024);
+    input.limits(limits);
+    let pixels = input.decode()?.thumbnail(900, 600).to_rgba8();
+    let size = [pixels.width() as usize, pixels.height() as usize];
+    Ok(ctx.load_texture(
+        "本机图片",
+        egui::ColorImage::from_rgba_unmultiplied(size, &pixels),
+        Default::default(),
+    ))
+}
+fn checked_image(path: &Path) -> Result<()> {
+    use std::io::Read;
+    ensure!(image_reference(path), "不支持的图片类型");
+    #[cfg(windows)]
+    ensure!(
+        matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
+            && !path.components().any(
+                |p| matches!(p,std::path::Component::Normal(n) if n.to_string_lossy().contains(':'))
+            ),
+        "仅支持本机图片"
+    );
+    let mut bytes = [0; 12];
+    trellis_local::storage::open_regular(path)?.read_exact(&mut bytes)?;
+    let valid = match path
+        .extension()
+        .unwrap()
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpeg" | "jpg" => bytes.starts_with(&[255, 216, 255]),
+        "webp" => bytes.starts_with(b"RIFF") && &bytes[8..] == b"WEBP",
+        "bmp" => bytes.starts_with(b"BM"),
+        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        _ => false,
+    };
+    ensure!(valid, "图片格式不匹配");
+    Ok(())
+}
+
+// Filenames are generated from Period::key, including for old, edited
+// reports where the first paragraph may no longer contain the date.
+fn review_scope(key: &str, labels: &BTreeMap<String, String>) -> String {
+    let parse = || -> Option<_> {
+        let year = key.get(..4)?.parse().ok()?;
+        let rest = key.get(5..)?;
+        if rest.starts_with("annual") {
+            let p = Period::for_date(NaiveDate::from_ymd_opt(year, 1, 1)?, "year", false).ok()?;
+            Some((p.since, p.until, 11))
+        } else if let Some(q) = rest.strip_prefix('Q') {
+            let q: u32 = q.get(..1)?.parse().ok()?;
+            if !(1..=4).contains(&q) {
+                return None;
+            }
+            let p = Period::for_date(
+                NaiveDate::from_ymd_opt(year, 3 * q - 2, 1)?,
+                "quarter",
+                false,
+            )
+            .ok()?;
+            Some((p.since, p.until, 7))
+        } else if let (Some(start), Some(end)) = (
+            key.get(..10).and_then(|s| s.parse::<NaiveDate>().ok()),
+            key.get(11..21).and_then(|s| s.parse::<NaiveDate>().ok()),
+        ) {
+            Some((start, end, 21))
+        } else {
+            let p = Period::for_date(
+                NaiveDate::from_ymd_opt(year, rest.get(..2)?.parse().ok()?, 1)?,
+                "month",
+                false,
+            )
+            .ok()?;
+            Some((p.since, p.until, 7))
+        }
+    };
+    let Some((start, end, n)) = parse() else {
+        return "范围未记录".into();
+    };
+    let suffix = key[n..].trim_end_matches(".md").trim_start_matches('-');
+    let known = labels
+        .iter()
+        .filter(|(id, _)| {
+            suffix == id.as_str()
+                || suffix
+                    .strip_prefix(id.as_str())
+                    .is_some_and(|s| s.starts_with('-'))
+        })
+        .max_by_key(|(id, _)| id.len());
+    let suffix = suffix.rsplit_once('-').map_or(suffix, |(prefix, hash)| {
+        if hash.len() == 8 && hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+            prefix
+        } else {
+            suffix
+        }
+    });
+    let device = known.map_or_else(
+        || match suffix.trim_end_matches("-deep") {
+            "" | "deep" => "全部设备",
+            s if s.len() == 8 && s.bytes().all(|c| c.is_ascii_hexdigit()) => "全部设备",
+            s => s,
+        },
+        |(_, label)| label.as_str(),
+    );
+    format!("{start} 至 {end} · {device}")
+}
 impl History {
+    pub(super) fn clear_preview(&mut self) {
+        #[cfg(windows)]
+        {
+            self.image = None;
+        }
+    }
     pub(super) fn modified(&self) -> bool {
         self.body != self.original
     }
@@ -199,17 +342,24 @@ impl Work {
             if !self.history.device.is_empty() && &self.history.device != id {
                 continue;
             }
-            *counts.entry(day).or_default() += 1;
+            if !s.derived() {
+                *counts.entry(day).or_default() += 1;
+            }
             all.push((id, s, day, &row.words));
         }
         let range = self.history.range(today, first);
         let mut list = Vec::new();
+        let mut children = vec![];
         let mut days = BTreeSet::new();
         let mut projects = BTreeSet::new();
         let mut agents = BTreeMap::new();
         if let Ok(p) = &range {
             for (id, s, day, words) in all {
                 if day >= p.since && day <= p.until {
+                    if s.derived() {
+                        children.push((id, s, words));
+                        continue;
+                    }
                     days.insert(day);
                     if !s.project.is_empty() {
                         projects.insert(&s.project);
@@ -219,9 +369,7 @@ impl Work {
                 }
             }
         }
-        if self.history.group {
-            list.sort_by_key(|(_, a, _)| &a.project);
-        }
+        let can_generate = !list.is_empty() && self.job.is_none() && !self.history.modified();
         let devices = lib
             .devices
             .iter()
@@ -258,7 +406,7 @@ impl Work {
                         for (num, label) in [
                             (days.len(), "活跃天数"),
                             (projects.len(), "参与项目"),
-                            (list.len(), "会话总数"),
+                            (list.len(), "主会话"),
                         ] {
                             ui.weak(label);
                             ui.label(strong(ui, &num.to_string(), 20.));
@@ -292,7 +440,7 @@ impl Work {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.;
                         if sorted.is_empty() {
-                            ui.weak("当前范围内没有会话");
+                            ui.weak("没有主会话，请扫描本机或切换日期范围");
                         }
                         for (i, (a, n)) in sorted.iter().take(8).enumerate() {
                             ui.label(RichText::new("●").size(11.).color(shades[i]));
@@ -311,22 +459,18 @@ impl Work {
                         choose(ui, "period", &mut self.history.period, "近 30 天", options);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Ok(period) = &range {
-                                ui.add_enabled_ui(
-                                    self.job.is_none()
-                                        && self.history.original == self.history.body,
-                                    |ui| {
-                                        let label = if period.key().ends_with("-annual") {
-                                            "生成年度总结"
-                                        } else {
-                                            "生成深度总结"
-                                        };
-                                        if primary(ui, label, None) {
-                                            self.prepare(Input::Annual {
-                                                period: period.clone(),
-                                            })
-                                        }
-                                    },
-                                );
+                                ui.add_enabled_ui(can_generate, |ui| {
+                                    let label = if period.key().ends_with("-annual") {
+                                        "生成年度总结"
+                                    } else {
+                                        "生成深度总结"
+                                    };
+                                    if primary(ui, label, None) {
+                                        self.prepare(Input::Annual {
+                                            period: period.clone(),
+                                        })
+                                    }
+                                });
                             }
                         });
                     });
@@ -364,7 +508,10 @@ impl Work {
                         if ui
                             .add_enabled(
                                 self.history.original == self.history.body,
-                                egui::Button::new(*key),
+                                egui::Button::new(format!(
+                                    "{}\n{key}",
+                                    review_scope(key, &lib.labels)
+                                )),
                             )
                             .clicked()
                         {
@@ -388,13 +535,26 @@ impl Work {
             text_box(
                 ui,
                 &mut self.history.query,
-                "搜索问题、结论、项目或客户端",
+                "搜索问题、结论、项目或文件名",
                 width,
             );
             if !self.history.query.is_empty() && ui.small_button("清空").clicked() {
                 self.history.query.clear();
             }
         });
+        if !children.is_empty() {
+            ui.checkbox(
+                &mut self.history.show_children,
+                format!("显示 {} 条派生与审核线程（不计入总结）", children.len()),
+            );
+            if self.history.show_children {
+                list.extend(children);
+                list.sort_by(|a, b| b.1.date.cmp(&a.1.date));
+            }
+        }
+        if self.history.group {
+            list.sort_by_key(|(_, a, _)| &a.project);
+        }
         let q = self.history.query.trim().to_lowercase();
         if !q.is_empty() {
             list.retain(|(_, _, words)| matches_session(words, &q));
@@ -492,26 +652,36 @@ impl Work {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if let Ok(period) = &range {
+                    let device = period
+                        .device
+                        .as_deref()
+                        .map(|id| self.label(id))
+                        .unwrap_or_else(|| "全部设备".into());
+                    let scope =
+                        format!("新建范围 · {} 至 {} · {device}", period.since, period.until);
+                    let narrow = ui.available_width() < 600.;
+                    if narrow {
+                        ui.weak(&scope);
+                    }
                     ui.horizontal_wrapped(|ui| {
-                        ui.weak(format!("{} 至 {}", period.since, period.until));
-                        ui.add_enabled_ui(
-                            self.job.is_none() && self.history.original == self.history.body,
-                            |ui| {
-                                if ui
-                                    .button("生成本地总结")
-                                    .on_hover_text("按上方筛选范围生成并保存 Markdown")
-                                    .clicked()
-                                {
-                                    let period = period.clone();
-                                    self.start("生成本地总结", move |app, v| {
-                                        let key = review::basic(v, &period)?;
-                                        let mut change = Change::reload(app, v, "总结已保存")?;
-                                        change.review = Some(key);
-                                        Ok(change)
-                                    });
-                                }
-                            },
-                        );
+                        if !narrow {
+                            ui.weak(&scope);
+                        }
+                        ui.add_enabled_ui(can_generate, |ui| {
+                            if ui
+                                .button("生成本地总结")
+                                .on_hover_text("按上方筛选范围生成并保存 Markdown")
+                                .clicked()
+                            {
+                                let period = period.clone();
+                                self.start("生成本地总结", move |app, v| {
+                                    let key = review::basic(v, &period)?;
+                                    let mut change = Change::reload(app, v, "总结已保存")?;
+                                    change.review = Some(key);
+                                    Ok(change)
+                                });
+                            }
+                        });
                         self.model_picker(ui);
                     });
                     ui.separator();
@@ -554,6 +724,11 @@ impl Work {
                                     h.file.clear();
                                 }
                             });
+                            let key = h.file.trim_start_matches("reviews/");
+                            ui.colored_label(
+                                c.accent,
+                                format!("正在阅读 · {}", review_scope(key, &lib.labels)),
+                            );
                             if h.edit {
                                 editor(ui, &mut h.body, 12);
                             } else {
@@ -650,6 +825,47 @@ impl Work {
                     .filter(|a| a.agent == s.agent && a.session_id == s.session_id)
                 {
                     ui.label(&a.path);
+                    let path = Path::new(&a.path);
+                    if id != &self.vault.device {
+                        ui.weak(format!("来源设备 · {}", self.label(id)));
+                    } else if !self.app.demo && image_reference(path) {
+                        if checked_image(path).is_err() {
+                            ui.colored_label(c.warn, "图片已失效或无法安全打开");
+                        } else {
+                            #[cfg(windows)]
+                            if path
+                                .extension()
+                                .is_some_and(|s| s.eq_ignore_ascii_case("png"))
+                            {
+                                if let Some((_, texture)) =
+                                    self.history.image.as_ref().filter(|(p, _)| p == path)
+                                {
+                                    ui.add(
+                                        egui::Image::new(texture)
+                                            .max_width(ui.available_width())
+                                            .max_height(340.),
+                                    );
+                                    if ui.button("收起图片").clicked() {
+                                        self.history.image = None;
+                                    }
+                                } else if ui.button("预览本机图片").clicked() {
+                                    match preview_png(ui.ctx(), path) {
+                                        Ok(texture) => {
+                                            self.history.image = Some((path.into(), texture))
+                                        }
+                                        Err(_) => m.error("无法预览，图片过大或格式无效"),
+                                    }
+                                }
+                            }
+                            if ui.button("打开图片原件").clicked() {
+                                if checked_image(path).is_ok() {
+                                    open_file(path, m)
+                                } else {
+                                    m.error("图片已失效");
+                                }
+                            }
+                        }
+                    }
                     found = true;
                 }
                 if !found {
@@ -676,6 +892,66 @@ pub(super) fn source(id: &str, s: &vault::Session) -> SourceRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn review_scope_uses_saved_interval_and_device() {
+        let labels = BTreeMap::from([("office".into(), "单位工作机".into())]);
+        assert_eq!(
+            review_scope("2026-annual-office-deep-1234abcd.md", &labels),
+            "2026-01-01 至 2026-12-31 · 单位工作机"
+        );
+        assert_eq!(
+            review_scope("2026-12-03-2027-01-01-12345678.md", &labels),
+            "2026-12-03 至 2027-01-01 · 全部设备"
+        );
+        assert!(review_scope("2026-Q2.md", &labels).contains("06-30"));
+        assert!(review_scope("2024-02.md", &labels).contains("02-29"));
+    }
+    #[test]
+    #[cfg(windows)]
+    fn png_preview_only_accepts_real_local_images() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("{}.png", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"plain text, not an image")?;
+        assert!(checked_image(&path).is_err());
+        std::fs::write(&path, include_bytes!("../icon.png"))?;
+        checked_image(&path)?;
+        let texture = preview_png(&egui::Context::default(), &path)?;
+        assert!(texture.resolution()[0] <= 900);
+        std::fs::remove_file(&path)?;
+        assert!(checked_image(&path).is_err());
+        assert!(checked_image(Path::new(r"\\server\share\remote.png")).is_err());
+        Ok(())
+    }
+    #[test]
+    fn filenames_are_scoped_by_device_client_and_session() {
+        let mut lib = Library::default();
+        let mut b = Batch::default();
+        for agent in ["codex", "dsh"] {
+            b.sessions.push(vault::Session {
+                agent: agent.into(),
+                session_id: "same".into(),
+                date: "2026-01-01".into(),
+                ..Default::default()
+            });
+        }
+        lib.devices.push(("other".into(), b.clone()));
+        b.artifacts.push(vault::Artifact {
+            agent: "dsh".into(),
+            session_id: "same".into(),
+            path: r"C:\Temp\Mug_preview.png".into(),
+            ..Default::default()
+        });
+        lib.devices.push(("local".into(), b));
+        lib.index_sessions();
+        let hits: Vec<_> = lib
+            .timeline
+            .iter()
+            .filter(|r| matches_session(&r.words, "mug_preview.png"))
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].device, hits[0].session), (1, 1));
+        assert!(checked_image(Path::new("missing.png")).is_err());
+        assert!(!image_reference(Path::new("image.png.exe")));
+    }
     #[test]
     fn january_window_and_previous_year() {
         let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();

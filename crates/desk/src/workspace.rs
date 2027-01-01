@@ -46,13 +46,33 @@ struct Library {
     models: Value,
     me: String,
     issues: Vec<String>,
+    linked_codex: bool,
 }
 impl Library {
+    fn totals(&self) -> String {
+        let mut counts = [0usize; 5];
+        for (_, b) in &self.devices {
+            counts[0] += b.sessions.iter().filter(|s| !s.derived()).count();
+            counts[1] += b.sessions.len();
+            counts[2] += b.memories.len();
+            counts[3] += b.artifacts.len();
+            counts[4] += b
+                .capabilities
+                .iter()
+                .filter(|t| matches!(t.kind.as_str(), "mcp" | "skill"))
+                .count();
+        }
+        let [main, all, memories, files, tools] = counts;
+        format!("全部设备 · {all} 个会话（主会话 {main}） · {memories} 条原生记忆 · {files} 个产物引用 · {tools} 项 Skill / MCP")
+    }
+
     fn read(app: &App, v: &Vault) -> Result<Self> {
         let engine = Engine::new(v)?;
         let view = v.browse()?;
         let mut lib = Self {
             devices: view.devices,
+            linked_codex: !app.demo
+                && crate::codex::codex_home().is_ok_and(|p| crate::client_dirs::linked_root(&p)),
             cards: view.cards,
             notes: view.notes,
             issues: view.issues,
@@ -127,6 +147,7 @@ struct Change {
     saved_card: Option<String>,
     inventory: Option<Inventory>,
     message: String,
+    warning: String,
     copy: String,
     preview: Option<Value>,
     advice: Option<Value>,
@@ -167,6 +188,8 @@ pub(super) struct Work {
     preview: Option<Value>,
     advice: Option<Value>,
     model: String,
+    page: Page,
+    job_page: Page,
     problem: String,
     #[cfg(windows)]
     shots: Option<(PathBuf, usize, u8)>,
@@ -195,6 +218,8 @@ impl Work {
             preview: None,
             advice: None,
             model: String::new(),
+            page: Page::History,
+            job_page: Page::History,
             problem: String::new(),
             #[cfg(windows)]
             shots: if app.demo {
@@ -226,71 +251,48 @@ impl Work {
         let a = self.app.clone();
         let v = self.vault.clone();
         self.problem.clear();
+        self.job_page = self.page;
         self.busy = label.into();
         self.job = Some(std::thread::spawn(move || f(&a, &v)));
     }
     pub(super) fn poll(&mut self, ctx: &egui::Context, m: &mut Messages) {
-        if let Some(ctl) = &self.control {
+        if self.control.is_some() {
             ctx.request_repaint_after(Duration::from_millis(60));
-            let parts = std::mem::take(&mut ctl.state.lock().unwrap().ready);
-            let mut changed = false;
-            for mut part in parts {
-                if part.sessions.is_empty() && part.memories.is_empty() {
-                    continue;
-                }
-                let devices = &mut Arc::make_mut(&mut self.lib).devices;
-                let pos = devices
-                    .iter()
-                    .position(|(id, _)| id == &self.vault.device)
-                    .unwrap_or_else(|| {
-                        devices.push((self.vault.device.clone(), Batch::default()));
-                        devices.len() - 1
-                    });
-                let b = &mut devices[pos].1;
-                changed |= !part.sessions.is_empty();
-                let keys = part
-                    .sessions
-                    .iter()
-                    .map(|s| (&s.agent, &s.session_id))
-                    .collect::<BTreeSet<_>>();
-                b.sessions
-                    .retain(|s| !keys.contains(&(&s.agent, &s.session_id)) || s.model_digest);
-                let old = b
-                    .sessions
-                    .iter()
-                    .filter(|s| s.model_digest)
-                    .map(|s| (&s.agent, &s.session_id))
-                    .collect::<BTreeSet<_>>();
-                part.sessions
-                    .retain(|s| !old.contains(&(&s.agent, &s.session_id)));
-                b.sessions.extend(part.sessions);
-                let keys = part
-                    .memories
-                    .iter()
-                    .map(|s| (&s.agent, &s.path, &s.session_id))
-                    .collect::<BTreeSet<_>>();
-                b.memories
-                    .retain(|s| !keys.contains(&(&s.agent, &s.path, &s.session_id)));
-                b.memories.extend(part.memories);
-            }
-            if changed {
-                Arc::make_mut(&mut self.lib).index_sessions();
-            }
         }
         if self.job.as_ref().is_none_or(|j| !j.is_finished()) {
             return;
         }
         self.switching = false;
-        let cancelled = self
-            .control
-            .take()
+        let control = self.control.take();
+        let cancelled = control
+            .as_ref()
             .is_some_and(|ctl| ctl.cancel.load(Ordering::Relaxed));
+        let scanning = control
+            .as_ref()
+            .is_some_and(|ctl| ctl.state.lock().unwrap().scanning);
         let result = self
             .job
             .take()
             .unwrap()
             .join()
             .unwrap_or_else(|_| Err(anyhow::anyhow!("后台操作意外停止")));
+        // Progress never mutates Library. A cancellation can race with a completed
+        // record_with, so re-read the committed Vault even after a late stop.
+        if scanning && (cancelled || result.is_err()) {
+            self.inventory = Default::default();
+            self.clean.reset();
+            let failure = result.err();
+            self.start("重新载入已提交的 Vault", move |app, v| {
+                let mut c = Change::reload(app, v, "")?;
+                if cancelled {
+                    c.message = "扫描已取消，已重新载入 Vault 已提交的记录".into();
+                } else if let Some(e) = failure {
+                    c.warning = format!("扫描未完成 · {e}");
+                }
+                Ok(c)
+            });
+            return;
+        }
         let change = match result {
             Ok(c) => c,
             Err(_) if cancelled => {
@@ -299,11 +301,21 @@ impl Work {
             }
             Err(e) => {
                 self.problem = format!("{e:#}");
-                m.error(&self.problem);
+                if self.page == self.job_page {
+                    if matches!(
+                        self.busy.as_str(),
+                        "导出迁移包" | "导入迁移包" | "检查迁移内容"
+                    ) {
+                        m.migration_error(self.problem.clone());
+                    } else {
+                        m.error(&self.problem);
+                    }
+                }
                 return;
             }
         };
         self.problem.clear();
+        m.clear_errors();
         m.sync("");
         if let Some(plan) = change.selection {
             self.settings.selection = Some(plan);
@@ -325,6 +337,7 @@ impl Work {
             self.model.clear();
         }
         if let Some(lib) = change.library {
+            self.history.clear_preview();
             if !self.knowledge.modified {
                 self.knowledge.original = lib.me.clone();
                 self.knowledge.me = lib.me.clone();
@@ -376,6 +389,9 @@ impl Work {
         if !change.copy.is_empty() {
             ctx.copy_text(change.copy);
         }
+        if !change.warning.is_empty() {
+            m.error(change.warning);
+        }
         if !change.message.is_empty() {
             m.success(change.message)
         }
@@ -408,12 +424,9 @@ impl Work {
             let mut c = Change::reload(
                 app,
                 v,
-                format!(
-                    "扫描完成 · {} · {} 条告警",
-                    inventory.summary,
-                    inventory.report.warnings.len()
-                ),
+                format!("扫描完成 · {} 条告警", inventory.report.warnings.len()),
             )?;
+            c.message = format!("{} · {}", c.message, c.library.as_ref().unwrap().totals());
             c.inventory = Some(inventory);
             crate::diagnostics::code("scan_complete_ms", Some(began.elapsed().as_millis() as i32));
             ctl.step(100, "扫描完成");
@@ -860,16 +873,19 @@ impl Work {
                         c.muted,
                     );
                 }
-                if !self.problem.is_empty() {
-                    line(
-                        ui,
-                        pos2(20., y + 9.),
-                        rect.width() - 45.,
-                        &self.problem,
-                        regular(13.),
-                        c.danger,
-                    );
-                    y += 26.;
+                if self.page != *page {
+                    m.clear_errors();
+                    self.problem.clear();
+                    self.page = *page;
+                }
+                if *page != Page::Settings
+                    && self.lib.linked_codex
+                    && !self.inventory.summary.is_empty()
+                {
+                    let area = Rect::from_min_size(pos2(18., y), vec2(rect.width() - 36., 40.));
+                    let mut reminder = pane(ui, area, "codex-reminder");
+                    self.codex_reminder(&mut reminder, m);
+                    y += 44.;
                 }
                 let content =
                     Rect::from_min_max(pos2(18., y), pos2(rect.right() - 18., bottom - 10.));
@@ -1196,6 +1212,7 @@ fn choose(
         .map_or(all, |p| p.1.as_str());
     egui::ComboBox::from_id_salt(key)
         .width(140.)
+        .truncate()
         .selected_text(name)
         .show_ui(ui, |ui| {
             ui.selectable_value(value, String::new(), all);
@@ -1300,7 +1317,14 @@ fn git_status(v: &Vault) -> Value {
         json!(trellis_local::storage::read_text(&v.state().join("last-sync.txt"), 128).ok());
     if g["git"] == true {
         match Sync::new(v).remote() {
-            Ok(url) => g["url"] = json!(url),
+            Ok(url) => {
+                g["url"] = json!(url);
+                if v.root.join(".git").is_dir() {
+                    if let Err(e) = git_sync::check_identity(&v.root) {
+                        g["identity_error"] = json!(e.to_string());
+                    }
+                }
+            }
             Err(e) => g["error"] = json!(e.to_string()),
         }
     }
@@ -1360,5 +1384,43 @@ pub(crate) fn verify_demo(app: Arc<App>) -> Result<()> {
             ensure!(!output.shapes.is_empty(), "空白页面");
         }
     }
+    // Cancellation must reload disk even when the job loses a race with
+    // publication. A deliberately stale view must not survive the stop.
+    let totals = work.lib.totals();
+    work.lib = Default::default();
+    work.controlled("扫描本机记录", |_, _, ctl| {
+        ctl.state.lock().unwrap().scanning = true;
+        ctl.cancel.store(true, Ordering::Relaxed);
+        ctl.check()?;
+        unreachable!()
+    });
+    while work.job.is_some() {
+        ensure!(Instant::now() < end, "取消后未完成回滚");
+        std::thread::sleep(Duration::from_millis(20));
+        work.poll(&ctx, &mut m);
+    }
+    ensure!(work.lib.totals() == totals, "取消后统计未恢复");
     Ok(())
+}
+#[test]
+fn combined_counts_use_all_vault_rows() {
+    let mut lib = Library::default();
+    let b = Batch {
+        sessions: vec![Default::default()],
+        artifacts: vec![Default::default(); 2],
+        memories: vec![Default::default(); 3],
+        capabilities: vec![
+            vault::Capability {
+                kind: "skill".into(),
+                ..Default::default()
+            };
+            4
+        ],
+        ..Default::default()
+    };
+    lib.devices = vec![("a".into(), b.clone()), ("b".into(), b)];
+    let totals = lib.totals();
+    for expected in ["2 个会话", "4 个产物引用", "6 条原生记忆", "8 项 Skill"] {
+        assert!(totals.contains(expected));
+    }
 }

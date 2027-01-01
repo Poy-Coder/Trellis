@@ -17,7 +17,7 @@ use std::{
 };
 use trellis_local::{
     radar::{self, Radar, Report},
-    vault::{Batch, Vault},
+    vault::Vault,
 };
 
 #[derive(Clone, Default)]
@@ -29,7 +29,7 @@ pub(crate) struct Control {
 pub(crate) struct Progress {
     pub percent: usize,
     pub label: String,
-    pub ready: Vec<Batch>,
+    pub scanning: bool,
 }
 impl Control {
     pub fn check(&self) -> Result<()> {
@@ -90,11 +90,10 @@ impl Control {
             }
         }
     }
-    fn publish(&self, index: usize, name: &str, total: usize, batch: Batch) {
+    fn publish(&self, index: usize, name: &str, total: usize) {
         let mut s = self.state.lock().unwrap();
         s.percent = index * 5;
         s.label = format!("A · 扫描本机客户端 ({index}/8) · {name} · 已读取 {total} 个会话");
-        s.ready.push(batch);
     }
 }
 fn client_snapshot(id: &str) -> Result<cli::Snapshot> {
@@ -156,7 +155,9 @@ impl App {
         ctl: &Control,
     ) -> Result<(String, Report, Vec<PathBuf>)> {
         ensure!(!self.demo, "演示模式不读取本机数据");
+        ctl.state.lock().unwrap().scanning = true;
         self.reset_scan();
+        let mut codex = String::new();
         let mut report = Report::default();
         let began = Instant::now();
         let mut sessions = vec![];
@@ -196,23 +197,8 @@ impl App {
                     .warnings
                     .push(format!("{name} · {}", field(&e, "error")))
             }
-            let mut part = capture::project(
-                &json!({"sessions":snap.sessions,"memories":snap.docs}),
-                &Value::Null,
-                &Value::Null,
-                false,
-            );
-            for s in &mut part.sessions {
-                s.project = Path::new(&s.workspace)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                s.digest = trellis_local::privacy::scrub(&s.digest);
-                s.title = trellis_local::privacy::scrub(&s.title);
-            }
-            for m in &mut part.memories {
-                m.text = trellis_local::privacy::scrub(&m.text)
+            if id == "codex" && snap.sessions.iter().any(|s| s.agent == "codex") {
+                codex = crate::codex::coverage(&snap.sessions);
             }
             if sessions.is_empty() && !snap.sessions.is_empty() {
                 crate::diagnostics::code(
@@ -222,7 +208,7 @@ impl App {
             }
             sessions.extend(snap.sessions);
             memories.extend(snap.docs);
-            ctl.publish(i + 1, name, sessions.len(), part);
+            ctl.publish(i + 1, name, sessions.len());
         }
         crate::diagnostics::code("scan_clients_ms", Some(began.elapsed().as_millis() as i32));
         let path = self.dir.join("feeds");
@@ -323,7 +309,7 @@ impl App {
             }
         }
         ctl.check()?;
-        radar::assess(&mut report, rows(&usage["events"]));
+
         ctl.step(82, "B · 汇总文件指纹与来源");
         let (n, f, u) = (native.clone(), files.clone(), Arc::new(usage));
         let events = u.clone();
@@ -333,7 +319,7 @@ impl App {
                 report.warnings.push(format!("文件指纹 · {e}"));
                 capture::project(&native, &files, &u, false)
             });
-        let extra = report.batch.sessions.len();
+
         batch.agents.extend(report.batch.agents.clone());
         batch.sessions.extend(report.batch.sessions.clone());
         batch.memories.extend(report.batch.memories.clone());
@@ -344,7 +330,13 @@ impl App {
                 .iter()
                 .any(|a| (&a.agent, &a.kind, &a.name) == (&c.agent, &c.kind, &c.name))
         });
-        batch.capabilities.extend(report.batch.capabilities.clone());
+        // Inventory-only rows also need invocation evidence, but they must
+        // never supply cleanup targets. Only the radar verifies local roots.
+        let verified = report.batch.capabilities.len();
+        report.batch.capabilities.append(&mut batch.capabilities);
+        radar::assess(&mut report, rows(&u["events"]));
+        batch.capabilities.clone_from(&report.batch.capabilities);
+        report.batch.capabilities.truncate(verified);
         let before = batch.sessions.len();
         batch.sessions.retain(|s| {
             !s.title.trim().is_empty()
@@ -383,10 +375,7 @@ impl App {
             );
             Ok(())
         })?;
-        let summary=format!(
-            "{} 个会话 · {} 条原生记忆 · {} 个产物引用 · {duplicates} 组重复文档 · {} 项 Skill / MCP",
-            sessions.len()+extra, memories.len(), rows(&files["items"]).len(), report.batch.capabilities.len()
-        );
+        let summary = format!("本轮比对 {duplicates} 组重复文档{codex}");
         Ok((summary, report, roots.into_iter().collect()))
     }
 }
@@ -394,13 +383,13 @@ impl App {
 mod tests {
     use super::*;
     #[test]
-    fn progressive_results_arrive_before_completion() {
+    fn progress_does_not_publish_uncommitted_batches() {
         let ctl = Control::default();
-        ctl.publish(1, "Codex", 2, Batch::default());
+        ctl.publish(1, "Codex", 2);
         let s = ctl.state.lock().unwrap();
         assert_eq!(s.percent, 5);
         assert!(s.label.contains("2 个会话"));
-        assert_eq!(s.ready.len(), 1);
+        assert!(!s.scanning);
     }
     #[test]
     fn cancel_interrupts_reader() {

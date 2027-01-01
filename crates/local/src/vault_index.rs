@@ -99,7 +99,7 @@ impl Vault {
             }
             out.push(m);
         }
-        Ok(out)
+        Ok(super::merge_memories(out))
     }
 
     pub fn rebuild(&self) -> Result<usize> {

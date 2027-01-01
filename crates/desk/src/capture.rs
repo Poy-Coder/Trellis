@@ -120,6 +120,7 @@ pub fn project(
                 summary.into()
             },
             references: references.into_iter().collect(),
+            child: (agent == "codex").then_some(row["child"] == true),
             ..Default::default()
         });
     }
@@ -137,6 +138,7 @@ pub fn project(
             date: field(doc, "captured_at").into(),
             project: field(doc, "workspace").into(),
             text: field(doc, "content").into(),
+            ..Default::default()
         });
     }
     let mut remaining = 128 * 1024 * 1024u64;

@@ -112,6 +112,25 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
     );
     Ok(String::from_utf8(o.stdout)?.trim_end().to_string())
 }
+pub fn check_identity(root: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    for key in ["user.name", "user.email"] {
+        let value = exec(root, &["config", "--get", key])?;
+        ensure!(
+            value.status.success() || value.status.code() == Some(1),
+            "无法读取 Git 提交身份配置"
+        );
+        if String::from_utf8_lossy(&value.stdout).trim().is_empty() {
+            missing.push(key);
+        }
+    }
+    ensure!(
+        missing.is_empty(),
+        "缺少 Git 提交身份，请在 Vault 仓库中配置 {} 后重试",
+        missing.join(" 和 ")
+    );
+    Ok(())
+}
 fn valid_remote(s: &str) -> Result<()> {
     ensure!(
         !s.is_empty()
@@ -449,6 +468,7 @@ impl<'a> Sync<'a> {
             .status
             .success()
         {
+            check_identity(root)?;
             git(root, &["commit", "-m", "Trellis Vault snapshot"])?;
         }
         let url = self.remote()?;
