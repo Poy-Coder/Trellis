@@ -21,13 +21,81 @@ fn cargo(action: &str) -> Command {
         .args([action, "--locked", "--release"]);
     cmd
 }
-fn build(name: &str) -> Result<PathBuf> {
+// Cargo embeds source paths in panic locations, including dependency paths
+// under the user's home directory. Scope remapping to distributable binaries.
+fn remap_flags(mut flags: Vec<String>, roots: &[(PathBuf, &str)]) -> String {
+    for (path, label) in roots {
+        if !path.is_absolute() || path.parent().is_none() {
+            continue;
+        }
+        let prefix = format!("--remap-path-prefix={}=", path.display());
+        if !flags.iter().any(|arg| arg.starts_with(&prefix)) {
+            flags.push(format!("{prefix}{label}"));
+        }
+    }
+    flags.join("\x1f")
+}
+
+fn distribution_flags() -> String {
+    let flags = if let Ok(encoded) = env::var("CARGO_ENCODED_RUSTFLAGS") {
+        encoded
+            .split('\x1f')
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        env::var("RUSTFLAGS")
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut paths = Vec::new();
+    if let Some(home) = env::home_dir() {
+        paths.push((home, "/build/home"));
+    }
+    paths.push((root().to_owned(), "/build/trellis"));
+    for (variable, label) in [
+        ("CARGO_TARGET_DIR", "/build/target"),
+        ("CARGO_HOME", "/build/cargo"),
+        ("RUSTUP_HOME", "/build/rustup"),
+    ] {
+        if let Some(path) = env::var_os(variable).map(PathBuf::from) {
+            if !paths.iter().any(|(parent, _)| path.starts_with(parent)) {
+                paths.push((path, label));
+            }
+        }
+    }
+    remap_flags(flags, &paths)
+}
+
+#[test]
+fn packaging_preserves_existing_flags_and_paths_with_spaces() {
+    let home = env::temp_dir().join("user home");
+    let checkout = env::temp_dir().join("项目 源码");
+    let old = format!("--remap-path-prefix={}=/custom/home", home.display());
+    let output = remap_flags(
+        vec!["-Copt-level=3".into(), old.clone()],
+        &[(home, "/build/home"), (checkout.clone(), "/build/trellis")],
+    );
+    let new = format!("--remap-path-prefix={}=/build/trellis", checkout.display());
+    assert_eq!(
+        output.split('\x1f').collect::<Vec<_>>(),
+        ["-Copt-level=3", &old, &new]
+    );
+}
+
+fn build(name: &str, dist: bool) -> Result<PathBuf> {
     let package = if name == "trellis-setup" {
         "xtask"
     } else {
         name
     };
-    let output = cargo("build")
+    let mut build = cargo("build");
+    if dist {
+        build.env("CARGO_ENCODED_RUSTFLAGS", distribution_flags());
+    }
+    let output = build
         .args([
             "-p",
             package,
@@ -51,7 +119,7 @@ fn build(name: &str) -> Result<PathBuf> {
 }
 fn test() -> Result<()> {
     ensure!(cargo("test").status()?.success(), "回归测试失败");
-    let hub = build("hubd")?;
+    let hub = build("hubd", false)?;
     ensure!(
         cargo("test")
             .env("TRELLIS_TEST_HUBD", hub)
@@ -87,8 +155,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("build"|"dist")=>{
-            let desk=build("trellis")?;
-            let hub=build("hubd")?;
+            let desk=build("trellis",op=="dist")?;
+            let hub=build("hubd",op=="dist")?;
             if op=="build" {
                 if let Some(folder)=dest {
                     fs::create_dir_all(&folder)?;
@@ -108,7 +176,7 @@ fn main() -> Result<()> {
             {
                 ensure!(TARGET.starts_with("x86_64-pc-windows-"), "发行包要求 Windows x64");
                 let intro=include_str!("../../scripts/windows/START-HERE.txt").replace("@VERSION@",VERSION).replace("\r\n","\n");
-                let stub=fs::read(build("trellis-setup")?)?;
+                let stub=fs::read(build("trellis-setup",true)?)?;
                 let zip=xtask::portable([&fs::read(desk)?,&fs::read(hub)?,license.as_bytes(),third_party.as_bytes(),intro.as_bytes()])?;
                 let installer=xtask::bundle(stub,&zip);
                 ensure!(xtask::payload(&installer)?==zip,"安装内容不一致");

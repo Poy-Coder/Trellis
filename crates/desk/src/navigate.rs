@@ -56,34 +56,9 @@ fn workbuddy_url(id: &str) -> Result<String> {
     Ok(format!("workbuddy://chat/{id}"))
 }
 
-/// Only the fixed template returned for an existing maintenance ticket can
-/// reach this composer. Never accept a URL, a command, or a prompt from JS.
-fn draft_url(prompt: &str) -> Result<String> {
-    use std::fmt::Write;
-    let mut url = String::from("codex://threads/new?prompt=");
-    ensure!(
-        prompt.starts_with("Trellis 工单 cap-")
-            && prompt.len() <= 2048
-            && !prompt.chars().any(char::is_control),
-        "请手动复制工单"
-    );
-    for &byte in prompt.as_bytes() {
-        if byte.is_ascii_alphanumeric() || b"._~-".contains(&byte) {
-            url.push(byte as char)
-        } else {
-            write!(&mut url, "%{byte:02X}")?
-        }
-    }
-    Ok(url)
-}
-
-pub(crate) fn open_codex_draft(prompt: &str) -> Result<()> {
-    shell_open(&draft_url(prompt)?)
-}
-
 #[cfg(target_os = "macos")]
 pub(crate) fn shell_open(url: &str) -> Result<()> {
-    // Only codex_url() and the encoded maintenance draft can supply a URL.
+    // Only codex_url() supplies this URL.
     let status = std::process::Command::new("/usr/bin/open")
         .args(["-a", "Codex", url])
         .status()?;
@@ -648,11 +623,11 @@ pub fn jump(p: &Value) -> Result<Value> {
         "codex" => crate::codex::scan()?,
         "dsh" => crate::dsh::scan()?,
         "myagents" => crate::myagents::scan()?,
-        "workbuddy" => crate::workbuddy::scan()?.0,
-        "doubao" => crate::doubao::scan()?.0,
-        "claude-code" => crate::claude::scan()?.0,
-        "gemini-cli" => crate::gemini::scan()?.0,
-        "opencode" => crate::opencode::scan()?.0,
+        "workbuddy" => crate::workbuddy::scan()?,
+        "doubao" => crate::doubao::scan()?,
+        "claude-code" => crate::claude::scan()?,
+        "gemini-cli" => crate::gemini::scan()?,
+        "opencode" => crate::opencode::scan()?,
         _ => return Err(anyhow!("该来源未提供桌面跳转")),
     };
     let source = sessions
@@ -731,14 +706,6 @@ mod tests {
         assert!(resume_command("opencode", "ses_ab12").is_some());
         assert!(resume_command("opencode", "ses_x && exit").is_none());
         assert!(open_claude("local_untrusted").is_err());
-    }
-    #[test]
-    fn order_draft_is_a_single_encoded_query_parameter() {
-        let url = draft_url("Trellis 工单 cap-000 · 字段 &path=C:/outside #?%").unwrap();
-        assert!(url.starts_with("codex://threads/new?prompt=Trellis%20"));
-        assert!(!url.contains('&') && !url.contains('#') && !url.contains("path="));
-        assert!(draft_url("arbitrary prompt").is_err());
-        assert!(draft_url("Trellis 工单 cap-000\nline").is_err());
     }
     #[test]
     fn allow_only_thread_ids() {

@@ -155,11 +155,17 @@ pub(in super::super) fn icon(ui: &Ui, center: Pos2, g: Glyph, size: f32, color: 
             ]);
         }
         Settings => {
-            for (y, x) in [(6, 9), (12, 16), (18, 7)] {
-                path(&[(3, y), (x - 2, y)]);
-                circle(x, y, 2.2);
-                path(&[(x + 2, y), (21, y)]);
-            }
+            let teeth = (0..32)
+                .map(|i| {
+                    let radius = if i % 4 == 0 || i % 4 == 3 { 7.7 } else { 10. };
+                    center
+                        + egui::Vec2::angled((i as f32 - 1.5) * std::f32::consts::TAU / 32.)
+                            * scale
+                            * radius
+                })
+                .collect();
+            p.add(egui::Shape::closed_line(teeth, st));
+            circle(12, 12, 3.1);
         }
         Files => {
             box_at(7, 7, 13, 14, 2.2);

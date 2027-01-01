@@ -2,7 +2,7 @@
 //! know the author, branch and order. Captions, tool data and feed rows never
 //! participate. A skipped message is not evidence that work has resumed.
 use serde::{Deserialize, Serialize};
-use trellis_local::project::{safe, Topic};
+use trellis_local::project::safe;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -232,98 +232,6 @@ pub(crate) fn stop(s: &str) -> bool {
         })
 }
 
-// Only use an explicit, self-contained object. Pronouns and compound
-// instructions are deliberately not matched to a task by word overlap.
-pub(crate) fn stopped_object(s: &str) -> Option<&str> {
-    let clause = s.split(['。', '，', ',', '！', '\n']).next()?.trim();
-    let (before, after) = [
-        "暂停",
-        "暂缓",
-        "搁置",
-        "先停",
-        "先不做",
-        "暂不推进",
-        "别做了",
-        "只算研究",
-    ]
-    .iter()
-    .find_map(|mark| clause.split_once(mark))?;
-    let before = before
-        .trim()
-        .trim_start_matches("请")
-        .trim_start_matches("先")
-        .trim_start_matches("把")
-        .trim();
-    let after = after
-        .trim()
-        .trim_start_matches(['：', ':'])
-        .trim()
-        .trim_end_matches("一下")
-        .trim();
-    let object = match (before.is_empty(), after.is_empty()) {
-        (true, false) => after,
-        (false, true) => before,
-        _ => return None,
-    }
-    .trim_matches(['「', '」', '“', '”']);
-    ((2..=24).contains(&object.chars().count())
-        && !has(
-            object,
-            &[
-                "暂时", "这件", "那个", "这个", "这条", "一下", "项目", "全部", "所有", "现在",
-                "任务", "继续", "讨论", "修改", "不要", "执行", "之前", "应该", "先别", "别做",
-                "不做", "和", "或者",
-            ],
-        )
-        && object
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')))
-    .then_some(object)
-}
-
-pub(crate) fn resumed(stop: &str, later: &str) -> bool {
-    if !resume(later) {
-        return false;
-    }
-    if let Some(object) = stopped_object(stop) {
-        return ["继续执行", "恢复执行", "继续实施", "解除暂停", "开始实施"]
-            .iter()
-            .any(|action| {
-                later.split_once(action).is_some_and(|(before, after)| {
-                    let after = after.trim().trim_end_matches(['。', '！', '!']);
-                    let before = before
-                        .trim()
-                        .trim_start_matches("请")
-                        .trim_start_matches("把");
-                    (before.is_empty() && after == object) || (after.is_empty() && before == object)
-                })
-            });
-    }
-    has(
-        stop,
-        &[
-            "先别改代码",
-            "只讨论",
-            "别急着改代码",
-            "先讨论",
-            "别写代码",
-            "只谈方案",
-            "先别动手",
-        ],
-    ) && !has(
-        stop,
-        &[
-            "不进主线",
-            "不发布",
-            "不要发布",
-            "禁止",
-            "不许",
-            "暂停",
-            "不再推进",
-            "先不做",
-        ],
-    )
-}
 pub(crate) fn decision(s: &str) -> bool {
     (stop(s)
         || has(
@@ -389,53 +297,15 @@ pub(crate) fn next(s: &str) -> bool {
             ],
         )
 }
-pub(crate) fn topic(s: &str) -> Topic {
-    if stop(s) || has(s, &["讨论", "方向", "解释", "为什么", "可行吗"]) {
-        Topic::Discuss
-    } else if has(s, &["卡住", "故障", "排查", "报错", "失败", "修复", "闪退"]) {
-        Topic::Diagnose
-    } else if has(s, &["方案", "规划", "计划", "优先级", "路线图"]) {
-        Topic::Plan
-    } else if has(s, &["核对", "测试", "验收", "检查", "验证", "对照"]) {
-        Topic::Check
-    } else if has(s, &["交付", "发布", "部署", "上线", "导出"]) {
-        Topic::Deliver
-    } else if has(
-        s,
-        &[
-            "实现",
-            "制作",
-            "改造",
-            "编写",
-            "修改",
-            "加上",
-            "做一个",
-            "完善",
-            "调整",
-        ],
-    ) {
-        Topic::Implement
-    } else {
-        Topic::Unknown
-    }
-}
 impl Outline {
-    pub(crate) fn hidden(&self) -> bool {
-        self.hidden
-    }
-    pub fn empty(&self) -> bool {
-        self.story.is_empty()
-            && self.lines.is_empty()
-            && !self.hold
-            && !self.restricted
-            && !self.clipped
-    }
+    #[cfg(test)]
     pub fn see(&mut self, raw: &str) {
         self.see_at(raw, 0)
     }
     pub fn see_at(&mut self, raw: &str, at: i64) {
         self.observe(raw, false, at)
     }
+    #[cfg(test)]
     pub fn earlier_at(&mut self, raw: &str, at: i64) {
         self.observe(raw, true, at)
     }

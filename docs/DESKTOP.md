@@ -1,5 +1,7 @@
 # Trellis 桌面使用手册
 
+> 本文保留旧版设计与操作记录。当前分支的桌面、接入工具和数据范围请看 [Trellis v2 使用与接入](V2.md) 和[数据与安全](../SECURITY.md)。
+
 [下载](https://github.com/Poy-Coder/Trellis/releases/latest) · [客户端接入](INTEGRATION.md) · [数据与隐私](../SECURITY.md)
 
 ## 安装与升级

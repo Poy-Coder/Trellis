@@ -31,27 +31,10 @@ fn native(h: &HeaderMap, host: &str) -> bool {
         .iter()
         .any(|name| h.contains_key(*name))
 }
-/// Issued only for a management request verified on this connection.
-#[derive(Clone, Copy)]
-pub(crate) struct DesktopRequest(i64);
-
-impl DesktopRequest {
-    fn verified() -> Self {
-        Self(chrono::Utc::now().timestamp() + 30)
-    }
-    pub(crate) fn valid_until(self) -> i64 {
-        self.0
-    }
-    #[cfg(test)]
-    pub(crate) fn fixture() -> Self {
-        Self::verified()
-    }
-}
-
 pub async fn guard(
     State(gate): State<Arc<Gate>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    mut req: Request,
+    req: Request,
     next: Next,
 ) -> Response {
     let headers = req.headers();
@@ -71,8 +54,8 @@ pub async fn guard(
                 );
             }
         }
-        // The MCP endpoint verifies a single per-agent bearer credential.
-        crate::mcp::PATH | crate::mcp::PATH_SLASH => {}
+        // Each ingestion endpoint verifies a single per-agent bearer credential.
+        crate::mcp::PATH | crate::mcp::PATH_SLASH | crate::api::REMOTE_SYNC => {}
         _ => {
             let signed = nonce
                 .zip(header_once(headers, bridge::AUTH))
@@ -91,7 +74,6 @@ pub async fn guard(
             if !signed {
                 return StatusCode::UNAUTHORIZED.into_response();
             }
-            req.extensions_mut().insert(DesktopRequest::verified());
         }
     }
     let mut response = next.run(req).await;

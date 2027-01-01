@@ -1,12 +1,11 @@
 //! Local policies shared by the desktop and Hub. Wire types stay in hub-core.
 pub mod association;
 pub mod bridge;
+pub mod budget;
 pub mod client_paths;
 pub mod clients;
-pub mod continuation;
 pub mod documents;
 pub mod evidence;
-pub mod experience;
 pub mod model_endpoint;
 pub mod privacy;
 pub mod project;
@@ -50,3 +49,10 @@ pub fn supports_handoff(id: &str) -> bool {
 pub fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
+pub mod cleanup;
+pub mod demo;
+mod files;
+pub mod git_sync;
+pub mod radar;
+pub mod review;
+pub mod vault;

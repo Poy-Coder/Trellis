@@ -1,4 +1,4 @@
-//! Compile the same ordered registry into the Hub, desktop and web bundle.
+//! Compile the same ordered registry into the Hub and desktop.
 //! Existing registrations keep their identity, permissions and credentials.
 use std::sync::LazyLock;
 

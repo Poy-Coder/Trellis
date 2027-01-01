@@ -34,9 +34,49 @@ pub(super) struct Messages {
     next: u64,
     stack: VecDeque<Bubble>,
     sync_issue: String,
+    form_error: Option<String>,
 }
+fn compact_path(text: &str, fits: impl Fn(&str) -> bool) -> String {
+    let Some((parent, file)) = text.rsplit_once(['/', '\\']) else {
+        return text.into();
+    };
+    if file.is_empty() || file.starts_with(char::is_whitespace) || fits(text) {
+        return text.into();
+    }
+    let mut prefix = parent.chars().take(60).collect::<String>();
+    loop {
+        let compact = format!("{prefix}…/{file}");
+        if fits(&compact) || prefix.is_empty() {
+            return compact;
+        }
+        prefix.pop();
+    }
+}
+
 impl Messages {
+    pub(super) fn clear_errors(&mut self) {
+        self.stack.retain(|b| b.kind != Kind::Error);
+        self.form_error = None;
+    }
+    pub(super) fn migration_error(&mut self, text: String) {
+        self.form_error = Some(text);
+    }
+    pub(super) fn show_migration_error(&mut self, ui: &mut Ui) {
+        if let Some(text) = &self.form_error {
+            let dismiss = ui
+                .horizontal_wrapped(|ui| {
+                    let dismiss = ui.small_button("关闭提示").clicked();
+                    ui.colored_label(colors(ui).danger, text);
+                    dismiss
+                })
+                .inner;
+            if dismiss {
+                self.form_error = None;
+            }
+        }
+    }
     pub(super) fn success(&mut self, message: impl AsRef<str>) {
+        self.clear_errors();
         self.push(Kind::Success, message.as_ref());
     }
     pub(super) fn info(&mut self, message: impl AsRef<str>) {
@@ -49,6 +89,7 @@ impl Messages {
         ui.ctx().copy_text(content);
         self.success("已复制");
     }
+    #[cfg(test)]
     pub(super) fn issue(&self) -> &str {
         &self.sync_issue
     }
@@ -73,7 +114,10 @@ impl Messages {
             return;
         }
         let text = if text.chars().nth(512).is_some() {
-            format!("{}…", text.chars().take(512).collect::<String>())
+            compact_path(text, |s| s.chars().count() <= 512)
+                .chars()
+                .take(512)
+                .collect()
         } else {
             text.to_owned()
         };
@@ -123,13 +167,12 @@ impl Messages {
         }
         self.stack.retain(|b| b.remaining > 0.);
     }
-    pub(super) fn show(&mut self, ctx: &egui::Context, top: f32, drawer: bool) {
+    pub(super) fn show(&mut self, ctx: &egui::Context, top: f32) {
         if self.stack.is_empty() {
             return;
         }
         self.advance(ctx.input(|i| i.time));
         let width = ctx.content_rect().width();
-        let reserved = if drawer { assistant::width(width) } else { 0. };
         let mut y = top.max(12.);
         let mut close = None;
         for b in &mut self.stack {
@@ -140,8 +183,12 @@ impl Messages {
                 Kind::Info => (c.accent, c.tint, Glyph::Spark),
                 Kind::Error | Kind::Sync => (c.danger, c.danger_bg, Glyph::Alert),
             };
-            let max = (width - reserved - 128.).clamp(130., 440.);
-            let mut job = egui::text::LayoutJob::simple(b.text.clone(), regular(14.), c.ink, max);
+            let max = (width - 128.).clamp(130., 440.);
+            let text = compact_path(&b.text, |s| {
+                ctx.fonts_mut(|f| f.layout_no_wrap(s.into(), regular(14.), c.ink).size().x <= max)
+            });
+            let compacted = text != b.text;
+            let mut job = egui::text::LayoutJob::simple(text, regular(14.), c.ink, max);
             job.wrap.max_rows = 3;
             job.wrap.break_anywhere = true;
             let galley = ctx.fonts_mut(|f| f.layout_job(job));
@@ -152,7 +199,7 @@ impl Messages {
             egui::Area::new(id)
                 .order(egui::Order::Tooltip)
                 .movable(false)
-                .anchor(Align2::CENTER_TOP, vec2(-reserved * 0.5, y))
+                .anchor(Align2::CENTER_TOP, vec2(0., y))
                 .default_size(size)
                 .show(ctx, |ui| {
                     let r = ui.allocate_space(size).1;
@@ -198,7 +245,7 @@ impl Messages {
                     label.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::Role::Label, true, &b.text)
                     });
-                    if galley.elided {
+                    if compacted || galley.elided {
                         label.on_hover_text(&b.text);
                     }
                     if arrow(
@@ -272,6 +319,26 @@ mod tests {
         assert!(q.is_empty());
     }
     #[test]
+    fn errors_are_scoped_and_paths_keep_the_filename() {
+        let mut q = Messages::default();
+        q.error("目标已存在");
+        assert_eq!(
+            compact_path("9 项 Skill / MCP", |_| false),
+            "9 项 Skill / MCP"
+        );
+        q.migration_error("ZIP 目标已存在".into());
+        q.clear_errors();
+        assert!(q.is_empty() && q.form_error.is_none());
+        q.migration_error("目标已存在".into());
+        q.success("已复制");
+        assert!(q.form_error.is_none());
+        assert_eq!(
+            compact_path(r"已导出 C:\long\folder\SKILL.md", |s| s.chars().count()
+                <= 14),
+            "已导出 …/SKILL.md"
+        );
+    }
+    #[test]
     fn burst_is_bounded_and_blank_messages_stay_silent() {
         let mut q = Messages::default();
         q.success(" ");
@@ -282,6 +349,6 @@ mod tests {
         }
         assert_eq!(q.stack.len(), 3);
         assert_eq!(q.stack[0].text, "完成 19");
-        assert!(q.stack.iter().any(|b| b.kind == Kind::Error));
+        assert!(!q.stack.iter().any(|b| b.kind == Kind::Error));
     }
 }

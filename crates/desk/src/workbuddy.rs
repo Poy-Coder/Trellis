@@ -3,9 +3,9 @@
 use crate::source_db::{millis, stamp, Columns};
 use crate::{
     cli::{directory, read_doc},
-    extract::{ordinary_request, request_titles, safe_text},
+    extract::{ordinary_request, safe_text},
     transcripts::{self, sample},
-    Extracted, Session,
+    Session,
 };
 use anyhow::Result;
 use chrono::Utc;
@@ -19,7 +19,7 @@ use std::{
 
 const AGENT: &str = "workbuddy";
 const MIB: usize = 1024 * 1024;
-type Work = (Vec<Session>, Vec<Extracted>);
+type Work = Vec<Session>;
 
 fn home() -> Option<PathBuf> {
     trellis_local::client_paths::workbuddy()
@@ -153,36 +153,28 @@ fn read_at(root: &Path) -> Result<Work> {
         return Ok(Work::default());
     }
     let files = transcripts(root);
-    let dir = root.join("tasks");
-    let mut budget = if directory(&dir) { 4 * MIB } else { 0 };
-    let mut tasks = vec![];
     for (rank, s) in sessions.iter_mut().enumerate() {
-        let mut list = transcripts::read_tasks(&dir, &s.id, &mut budget, AGENT, "WorkBuddy 任务");
         if let Some(file) = files.get(&s.id).filter(|_| rank < 128) {
             let size = transcripts::window(rank);
             if let Ok((data, gap)) = sample(file, size) {
-                let mut requests = vec![];
-                let count = messages(&s.id, &data, gap, |user, raw, ms, order| {
-                    if !user {
-                        return;
-                    }
-                    let Some(text) =
-                        message_text(true, raw, Some((&mut s.hints, ms.unwrap_or_default())))
-                    else {
-                        return;
-                    };
-                    for title in request_titles(&text) {
-                        let at = ms.and_then(stamp).unwrap_or_else(|| s.updated_at.clone());
-                        transcripts::push_request(&mut requests, AGENT, &s.id, title, at, order);
+                let count = messages(&s.id, &data, gap, |user, raw, ms, _| {
+                    if user {
+                        if let Some(t) =
+                            message_text(true, raw, Some((&mut s.hints, ms.unwrap_or_default())))
+                        {
+                            s.hints.digest = trellis_local::radar::digest(&t, "");
+                        }
+                    } else if let Some(t) = message_text(false, raw, None) {
+                        s.hints
+                            .digest
+                            .push_str(&trellis_local::radar::digest("", &t));
                     }
                 });
                 s.messages = gap.is_none().then_some(count);
-                transcripts::merge_requests(&mut list, requests);
             }
         }
-        tasks.extend(list);
     }
-    Ok((sessions, tasks))
+    Ok(sessions)
 }
 
 // Include tool IDs in a parent chain to skip rewound turns, but never use the
@@ -248,6 +240,7 @@ fn messages(
     count
 }
 
+#[cfg(test)]
 fn visible_text(user: bool, content: &RawValue) -> Option<String> {
     message_text(user, content, None)
 }
@@ -315,62 +308,6 @@ fn message_text(
         scope.outline.see_at(&text, at);
     }
     crate::extract::public_message(&text).then_some(text)
-}
-
-fn verified_root(id: &str) -> Option<PathBuf> {
-    if !valid_id(id) {
-        return None;
-    }
-    let root = home()?;
-    indexed(&root)
-        .ok()?
-        .iter()
-        .any(|s| s.id == id)
-        .then_some(root)
-}
-
-fn visit_verified_messages(id: &str, mut visit: impl FnMut(bool, Option<String>, Option<i64>)) {
-    let Some(root) = verified_root(id) else {
-        return;
-    };
-    let Some(path) = transcripts(&root).remove(id) else {
-        return;
-    };
-    let Ok((data, gap)) = sample(&path, 2 * MIB) else {
-        return;
-    };
-    messages(id, &data[gap.unwrap_or(0)..], None, |user, text, at, _| {
-        visit(user, visible_text(user, text), at);
-    });
-}
-
-pub(crate) fn lesson_messages(id: &str) -> Vec<(bool, String)> {
-    let mut rows = vec![];
-    visit_verified_messages(id, |user, text, _| {
-        rows.push((user, text.unwrap_or_default()));
-    });
-    rows
-}
-
-pub(crate) fn review_lines(id: &str) -> Vec<crate::handoff::ReviewLine> {
-    let mut result = vec![];
-    visit_verified_messages(id, |user, text, at| {
-        if user || text.is_some() {
-            if result.len() == 8 {
-                result.remove(0);
-            }
-            result.push((user, text.unwrap_or_default(), at.and_then(stamp)));
-        }
-    });
-    result
-}
-
-pub fn snippets(id: &str) -> Vec<(bool, String)> {
-    review_lines(id)
-        .into_iter()
-        .filter(|(_, t, _)| !t.is_empty())
-        .map(|(u, t, _)| (u, t))
-        .collect()
 }
 
 pub fn artifacts(id: &str) -> Vec<String> {
@@ -535,10 +472,10 @@ mod tests {
     }
 
     #[test]
-    fn index_filters_deleted_and_archived_and_distinguishes_tasks_from_turns() {
+    fn index_filters_deleted_and_archived_and_preserves_project_scope() {
         let root = test_home();
         let db_path = root.join("workbuddy.db");
-        assert!(read_at(&root).unwrap().0.is_empty());
+        assert!(read_at(&root).unwrap().is_empty());
         assert!(!db_path.exists());
         let db = Connection::open(&db_path).unwrap();
         db.execute_batch(&format!("PRAGMA journal_mode=WAL;
@@ -576,7 +513,7 @@ mod tests {
             r#"{"id":"2","subject":"填写发票","status":"in_progress"}"#,
         )
         .unwrap();
-        let (sessions, items) = read_at(&root).unwrap();
+        let sessions = read_at(&root).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title, "采购讨论");
         assert_eq!(
@@ -587,14 +524,8 @@ mod tests {
             ]))
         );
         assert_eq!(sessions[0].state, "done");
-        assert_eq!(items.len(), 3);
-        assert!(items.iter().all(|t| t.agent == AGENT && t.session == ID));
-        assert_eq!(items[0].status, "done");
-        assert_eq!(items[1].status, "doing");
-        assert_eq!(items[2].title, "部署公司主页");
-        assert!(items[2].status.is_empty() && items[2].topic_order > items[0].topic_order);
         crate::wal_test::check_closed(db, &db_path, || {
-            assert_eq!(read_at(&root).unwrap().1[2].key, items[2].key);
+            assert_eq!(read_at(&root).unwrap()[0].id, ID);
         });
         fs::remove_dir_all(root).unwrap();
     }

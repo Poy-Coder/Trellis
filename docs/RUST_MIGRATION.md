@@ -1,5 +1,7 @@
 # 原生桌面与升级
 
+> 本文保留旧版设计与操作记录。当前分支的桌面、接入工具和数据范围请看 [Trellis v2 使用与接入](V2.md) 和[数据与安全](../SECURITY.md)。
+
 从 v0.18.0 开始，Windows 与 macOS 发行包只提供 Rust 原生桌面和同版 Hub。桌面用 eframe 与 egui 绘制界面，直接调用本机命令分发器，Hub 继续为 Agent 提供回环 HTTP 与 MCP。Windows 安装器、归档和依赖清单由 Rust 构建。系统提供 SQLite、窗口和图形服务。[构建与测试](BUILD.md)
 
 ## 升级时保留的内容

@@ -1,104 +1,69 @@
-<p align="center"><img src="crates/desk/icon.png" width="72" height="72" alt="Trellis logo"></p>
+# Trellis v2
 
-<h1 align="center">Trellis</h1>
+[中文](README.md) · [Desktop and MCP guide (Chinese)](docs/V2.md) · [Build guide](docs/BUILD.md)
 
-**Keep work moving across AI tools, even a month later.**
+> Do you remember how many files, projects and products you've made with AI?
+> How much of your shared story do you still remember?
+> When a task changed hands, how much was lost, and how many tokens were wasted?
+> After round after round of changes, do you ever go back to the plan you first wrote?
 
-[简体中文](README.md) · [Download for Windows and macOS](https://github.com/Poy-Coder/Trellis/releases/latest) · [Brief for agents](AGENTS.md) · [MIT license](LICENSE)
+Trellis brings work with different AI clients and computers into one Markdown Vault. Find the question and conclusion behind a session, keep proven practices, and clean up files and tools.
 
-**You may have forgotten last month’s task. Trellis remembers.**
+**Your data lives on your computer and in your private Git repository. Semantic analysis calls a model you choose, on demand.** Without a remote, the Vault stays on your computer. Scans, comparisons and basic reports work without a model. Session digests, experience extraction, in-depth reviews, document comparisons and stale-reference checks can use an authorized model. Review the destination and exact excerpts before each request.
 
-You settled the budget rules with Claude Code and had Codex build the spreadsheet. A month later, the client asks for an update. All you remember is that something changed.
+## Download and try Trellis
 
-Open the project in Trellis. There’s the decision to **keep the original currencies**, the revised file and the **acceptance checklist** you still owe. Give the next agent those details and it can carry on. If the numbers run over budget, it can bring you the options and ask which investment to protect.
-
-Trellis is a local-first desktop app for working with AI agents. **People set priorities, make trade-offs and judge the result. Agents check the facts, do the work and verify the outcome.** You can set a project aside without keeping it all in your head.
-
-## What Trellis can do today
-
-Trellis runs on Windows and macOS. Its interface is in Simplified Chinese. Use 工作 to follow tasks and resume paused work, 积累 to find reusable methods, and 清理 to review duplicate files, aging rules and unused tools.
-
-| Spend less time on | How Trellis helps |
-| --- | --- |
-| Chasing updates and files | Read local records from **eight clients** including Codex and Claude Code. [Follow a project](docs/FOCUS.md#项目跟进) to see progress, decisions, open commitments and deliverables. Everyday tracking works offline without a model. |
-| Sorting through alerts | Open 助手 to see pending decisions, replies and reviews. Repeated background runs and forwarded messages are grouped under 已整理. Press `Ctrl+J` or `⌘J` to ask a question. |
-| Repeating yourself | Put the decision and next step into an [editable handoff](docs/DESKTOP.md#用交接工单换-agent). Agents can use [MCP](docs/INTEGRATION.md#按任务取回上下文) to check authorized tasks and accepted notes they can access. You review the result when an agent reports `done`. |
-| Finding tools again | Trellis can [recommend skills and plugins](docs/AGENT_CAPABILITIES.md#找回以前用过的能力) that succeeded on similar completed tasks. Handoff suggestions reflect the receiving client's own capabilities. |
-
-**Keep track of moved records and deliverables.** For migrated Codex history, explicitly select its actual local directory. Trellis can resolve known old index paths using the session ID without following directory links. Save an optional file fingerprint, then look for a moved deliverable only within a file or bounded folder you choose. Ambiguous matches and missing strong evidence require manual review; files are never deleted automatically.
-
-**Track authorized remote summaries.** Use the [session feed protocol](docs/SESSION_FEED.md) to report a work summary under a stable session ID and review its project association. This does not synchronize all cloud conversations or automatically complete existing tasks.
-
-## Our ultimate goal
-
-**Help people get better results with agents while spending less mental energy.**
-
-**Reduce both manual steps and the need to keep track of them.** You set the direction, make trade-offs and review results. Trellis and the agents you authorize should find the evidence and reuse past lessons even if you never maintain a knowledge base.
-
-Whether you take a month off or switch between several AI tools, you should be able to pick up where you left off, see why a decision was made and know what comes next.
-
-**A new agent should benefit from what worked on earlier tasks.** For example, check subtotals by currency before investigating exchange rates and rounding. Pass on a method only once repeated trials show it saves substantial time or reduces rework. Private memories stay separate.
-
-Open a project to review the timeline, dependencies, decisions and next steps. You can link related sessions and keep the reasons behind a decision on your computer. Optional model suggestions are off by default. External services require separate consent. Historical excerpts need your review before sending. See [Project tracking](docs/FOCUS.md#项目跟进).
-
-Trellis is still growing. Today it can surface tools used in the past and tell agents to check existing decisions before asking. Automatically discovering, testing and teaching effective methods is still a goal. Missing local records and mistaken matches between similar tasks remain limitations.
-
-## Change AI tools and keep what you learned
-
-When you deliver a budget, the spreadsheet is only part of what you gained. You caught errors, made trade-offs and worked out how to check the figures. You should be able to use those lessons next month, whichever agent builds the next spreadsheet.
-
-**Our goal as a neutral platform is to keep you in control.** You should be able to trace a decision to its source, correct it, choose what to share with each agent and take your records with you. They should remain useful even if you stop using Trellis.
-
-**Without this record, what would you or your agent have to do again, or risk getting wrong?** That's our starting point for [deciding what to keep and when to reuse it (in Chinese)](docs/REUSE.md).
-
-**Optional experiment.** Under 工作方法, enable 开启执行端复盘 to let a connected agent suggest checks it used. Once accepted, they can inform later tasks for that client and project. You decide whether to share them with other clients.
-
-## Download and try the demo
-
-[Trellis v0.22.0](https://github.com/Poy-Coder/Trellis/releases/tag/v0.22.0) · [What's new](CHANGELOG.md). Verify your download against [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/SHA256SUMS.txt).
+<!-- trellis:downloads:start -->
+[Trellis v2.0.0](https://github.com/Poy-Coder/Trellis/releases/tag/v2.0.0) · [What's new](CHANGELOG.md) · [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/SHA256SUMS.txt)
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 installer, recommended | [Trellis-v0.22.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/Trellis-v0.22.0-windows-x64-setup.exe) |
-| Windows x64 portable | [Trellis-v0.22.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/Trellis-v0.22.0-windows-x64.zip) |
-| Apple Silicon, macOS 14 or later | [Trellis-v0.22.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/Trellis-v0.22.0-macos-arm64.zip) |
-| Intel, macOS 14 or later | [Trellis-v0.22.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v0.22.0/Trellis-v0.22.0-macos-x86_64.zip) |
+| Windows x64 installer (recommended) | [Trellis-v2.0.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/Trellis-v2.0.0-windows-x64-setup.exe) |
+| Windows x64 portable | [Trellis-v2.0.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/Trellis-v2.0.0-windows-x64.zip) |
+| macOS 14+ · Apple silicon | [Trellis-v2.0.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/Trellis-v2.0.0-macos-arm64.zip) |
+| macOS 14+ · Intel | [Trellis-v2.0.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/Trellis-v2.0.0-macos-x86_64.zip) |
+<!-- trellis:downloads:end -->
 
-[Native overview](docs/screenshots/desk-overview.png) · [Task board](docs/screenshots/desk-board.png) · [Assistant](docs/screenshots/desk-assistant.png) · [Dark mode](docs/screenshots/desk-dark.png) · [Local clients](docs/screenshots/desk-clients.png)
+On Windows, run the installer or extract the entire portable ZIP and open `Trellis.exe`. On macOS, choose your architecture and drag `Trellis.app` into Applications. The Windows build is unsigned. The Mac build is locally signed and has not been notarized by Apple.
 
-The desktop, local Hub and Windows installer are written in Rust. Trellis uses system SQLite and graphics libraries. Update Windows before installing. Windows binaries are unsigned. Mac builds are ad hoc signed and have no Apple notarization.
+**Upgrading from v0.22?** Quit the desktop and Hub, back up the old data directory and keep it separate. Use a new installation folder on Windows. On macOS, set aside the old `~/Library/Application Support/Trellis/data` before first launch. v2 starts with fresh data and MCP credentials. It does not import the old dashboard database. In Settings, select custom directories again, configure and authorize models, and issue a separate MCP configuration for each client you use.
 
-- **Windows** — Save your work, run the installer and verify the destination. Choose No to select an existing installation. In-place upgrades support complete v0.13 through v0.17 releases and native releases with intact checksums from v0.18 onward. For a portable installation, extract the entire ZIP into a writable folder.
-- **macOS** — Drag `Trellis.app` into Applications. Quit both the desktop and the matching Hub and back up your data before replacing an older copy.
-- **Try the demo first** — Quit any running desktop instance. Run `.\Trellis.exe --demo` on Windows or `open -a Trellis --args --demo` on macOS. From the overview, choose 助手 → 待我验收 to see tasks waiting for your review. Demo mode uses separate databases and skips real client scans.
+### Try a source build
 
-**Missing Claude Code or Doubao Work sessions on Mac?** In 接入来源, choose 选择本地目录 under the affected client. For Claude Desktop select `~/Library/Application Support/Claude/claude-code-sessions`. For work mode inside Doubao select `~/Library/Application Support/Doubao`. Use `⌘⇧G` to enter a hidden path. [Directory guide](docs/INTEGRATION.md#自定义目录)
+Build the matching desktop and Hub with Rust from the repository root.
 
-The desktop reads local indexes and selected message fragments. Automatic Hub collection is off by default. Keep your data directory, snapshots and backups private. [Security](SECURITY.md)
+```sh
+cargo run --release --locked -p xtask -- build target/v2
+```
 
-## Supported clients
+Run `target\v2\Trellis.exe --demo` on Windows or `target/v2/Trellis --demo` on macOS. The isolated demo includes home and office records and reversible sample files. It skips real clients, remote repositories and model calls. Exit and launch without `--demo` for your own data.
 
-Trellis reads local records from MyAgents, DeepSeek Harness, Codex, Claude Code, Gemini CLI, OpenCode, WorkBuddy and Doubao Work. See [local directory overrides](docs/INTEGRATION.md#自定义目录) for non-default profiles. For the three CLI adapters, copy the session resume command and run it from the original project directory.
+On Windows, `.\run.ps1 -Demo` checks source freshness with Cargo and runs the matching pair in a separate `v2-demo` build folder. Exit other Trellis windows from the tray first.
 
-Open WorkBuddy session links, configure optional MCP reporting or follow local tasks from Doubao Work and Doubao desktop. For custom data folders, set `TRELLIS_WORKBUDDY_HOME` to the directory containing `workbuddy.db` or `TRELLIS_DOUBAO_HOME` to the work mode's `workspace` or `.sessions` directory. Restart Trellis after changing these. Ordinary Doubao chats, cloud-only sessions and Feishu data are outside this reader's scope.
+## Four views
 
-## Explore Trellis
+- **History and reviews** — Collect local records, filter by device and date, and browse sessions by project or time. Open the original session where supported, copy a CLI resume command or copy a reference for another machine. Read, edit and open Markdown in `vault/reviews/`. Click an active day in the heatmap to focus on it. Both local and in-depth reviews use the selected period and device. Text search only narrows the list.
+- **Experience and memory** — Edit preferences and boundaries in `me.md` (about 200–300 characters). MCP reads this file at handshake without writing to private client memory. Write a draft or extract one from a session. Confirm it before it becomes available through MCP. Export one verified card or the filtered set to `AGENTS.md`, `CLAUDE.md` or `SKILL.md`. Inspect read-only memory and stale references. Project notes separate operational details from credential locations. Never put secret values in the Vault.
+- **Cleanup** — Scan a workspace for drafts, duplicate versions, worktrees and dependencies. Inspect caches, Skills and MCP servers. Recycle or quarantine unowned items. For owned items, clean directly after review or send the original agent a checklist through `get_briefing` or the clipboard. Track acknowledgements per client. Restore quarantined files, Skills and worktrees in Trellis. MCP removal backs up the configuration first and refuses rollback over newer edits. Use the system bin for recycled items. Review ordinary quarantine entries older than 30 days before recycling. Optional project notices update only the existing rule files you approve, with up to ten entries from the last 14 days.
+- **Settings** — Discover MyAgents, DSH, Codex, Claude Code, Gemini CLI, OpenCode, WorkBuddy, Doubao and [declarative clients](crates/local/agents-registry.json). Pick a data directory or enroll one in `vault/agents-registry.local.json`. Rename this device without changing its identity, rebuild the disposable index, or switch Vaults after previewing the contents. Configure and authorize models. Issue, copy, rotate or revoke a separate Bearer configuration per MCP client at `http://127.0.0.1:17873/mcp`. Doubao supports local reads only.
 
-[Compare document versions](docs/DESKTOP.md#核对文档版本) · [Reuse working methods (experimental, off by default)](docs/AGENT_CAPABILITIES.md#工作方法实验)
+## Move or sync a Vault
 
-[Project tracking](docs/FOCUS.md) · [Artifacts and cleanup](docs/DESKTOP.md#把产物交给原会话或-agent) · [Skills and plugins](docs/AGENT_CAPABILITIES.md) · [Memory snapshots](docs/DESKTOP.md#快照与清理) · [Custom feeds](docs/SESSION_FEED.md)
+Review the Vault contents before syncing. Keep the repository private. Keep the data directory, credentials, quarantine and unencrypted ZIPs private too.
 
-## Build
+Configure Git identity and authentication. Use a signed-in GitHub CLI to create a private repository or test and save your own Git URL, including a NAS or personal server. Sync commits, pulls and pushes without force. Offline commits stay on your machine. Resolve listed conflicts manually before retrying.
 
-Use stable Rust with the system development tools. On macOS run `bash scripts/build-macos.sh --test`. On Windows run `.\scripts\build-desk.ps1` and `.\run.ps1 -Demo`. To run the Rust tests on either platform use `cargo run --locked --release -p xtask -- test`.
+On another computer, clone the same repository into a new directory or import a ZIP to a directory that does not exist yet. In Settings, select the Vault, check its path and record counts, then confirm the switch. Choosing an existing empty folder creates a separate Vault. Import alone leaves the current Vault in place. Each device keeps its own `device-id`. Local recovery files stay on the original machine.
 
-[Build and tests](docs/BUILD.md) · [Desktop guide](docs/DESKTOP.md) · [Agent integration](docs/INTEGRATION.md) · [Security](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES.md). Detailed guides are in Chinese.
+If an older memory mirror fails the privacy check, preview the affected files and explicitly export a redacted copy. This rewrites memory references only in the new archive. The original Vault and existing Git history remain unchanged. Other flagged documents require local review.
 
-## Contact the author
+## Verify
 
-I'd love to hear how you use Trellis. For collaboration or private feedback, you can reach me by email or WeChat.
+```sh
+cargo test --workspace
+cargo build --release
+cargo run --release --locked -p xtask -- dist target/v2-dist
+python scripts/smoke_mcp.py --bin-dir target/v2-dist/bin --all-clients
+```
 
-- **Email**  [912523538@qq.com](mailto:912523538@qq.com)
-- **WeChat**  `PrimeY111`. When adding me, please mention where you found me, for example “Trellis on GitHub”.
-
-Please post questions, bug reports and feature requests on [GitHub Issues](https://github.com/Poy-Coder/Trellis/issues) so others can follow along. For privacy or security concerns, see the [reporting guidelines](SECURITY.md#负责任地报告问题).
+Use a fresh destination for each package. The smoke command targets the Windows distribution. See the [engine integration tests](crates/local/tests/engines.rs).

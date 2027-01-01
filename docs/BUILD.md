@@ -13,7 +13,9 @@
 .\run.ps1 -Demo
 ```
 
-构建脚本将 `Trellis.exe` 和 `hubd.exe` 放到仓库的 `Trellis\`，写入源码启动标识。可用 `-OutputDirectory` 指定空闲的其他目录。重新构建前请退出该目录中的工作台和 Hub。直接启动源码目录下 `Trellis\Trellis.exe` 使用仓库根目录的 `data\`。便携包默认使用程序旁边的 `data\`。
+只想试用当前分支时，单独运行 `.\run.ps1 -Demo` 即可。它用 Cargo 检查源码和构建产物，在 `target\v2-demo\` 启动配套程序。如果设置了 `CARGO_TARGET_DIR`，演示目录随之调整。已有的桌面实例请先从托盘退出。
+
+`scripts\build-desk.ps1` 用于更新源码目录的正式工作台，将 `Trellis.exe` 和 `hubd.exe` 放到仓库的 `Trellis\`，写入源码启动标识。可用 `-OutputDirectory` 指定空闲的其他目录。重新构建前请退出该目录中的工作台和 Hub。直接启动源码目录下 `Trellis\Trellis.exe` 使用仓库根目录的 `data\`。便携包默认使用程序旁边的 `data\`。
 
 可选缓存设置 `.tools\build-cache.txt` 只含一行，填写仓库外已存在的绝对路径。构建脚本临时使用该路径下的 `cargo` 和 `Temp`，结束后恢复原环境。
 
@@ -44,6 +46,8 @@ cargo run --release --locked -p xtask -- notices
 客户端适配测试使用临时目录和虚构记录。修改来源时要覆盖目录不存在、格式变化、读取受限、无会话以及正常读取。检查文件读取前后的数据库与辅助文件，并保持令牌、工作记录和项目路径不进入测试日志或发布包。
 
 ## 生成 Windows 安装包与便携包
+
+`xtask dist` 为分发程序单独映射编译路径，避免把开发者的个人目录、源码路径和构建目录写入发行文件。可用 `python scripts/smoke_setup.py --folder <打包目录>` 独立核对压缩包、安装器载荷、私有路径及隔离目录内的安装、回滚和卸载。追加 `--previous <旧版便携包路径>` 可以验证从指定旧包升级和还原。
 
 ```powershell
 cargo run --release --locked -p xtask -- dist "target\windows-release"

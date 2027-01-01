@@ -72,8 +72,8 @@ pub(super) fn theme(ctx: &egui::Context) {
         ] {
             style.text_styles.insert(role, font);
         }
-        style.spacing.button_padding = vec2(12., 7.);
-        style.spacing.item_spacing = vec2(9., 10.);
+        style.spacing.button_padding = vec2(10., 5.);
+        style.spacing.item_spacing = vec2(8., 7.);
         style.spacing.interact_size = vec2(32., 30.);
         style.spacing.menu_margin = egui::Margin::same(7);
         style.spacing.window_margin = egui::Margin::same(22);
@@ -84,7 +84,7 @@ pub(super) fn theme(ctx: &egui::Context) {
 pub(super) fn panel(ui: &Ui) -> egui::Frame {
     egui::Frame::new()
         .fill(colors(ui).surface)
-        .corner_radius(14)
+        .corner_radius(9)
         .stroke(Stroke::new(1., colors(ui).border))
         .shadow(egui::epaint::Shadow {
             offset: [0, 2],
@@ -119,7 +119,7 @@ pub(super) fn modal(ctx: &egui::Context, id: &'static str) -> egui::Modal {
         )
 }
 pub(super) fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
-    panel(ui).inner_margin(18).show(ui, |ui| {
+    panel(ui).inner_margin(15).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 9.;
         content(ui)
@@ -159,8 +159,6 @@ pub(super) fn hit(
     id: impl std::hash::Hash + std::fmt::Debug,
     name: &str,
 ) -> Response {
-    #[cfg(test)]
-    super::interactions::track(ui, &id, r);
     let res = ui
         .interact(r, ui.scope_id().with(id), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -329,20 +327,6 @@ pub(super) fn status_mark(ui: &Ui, center: Pos2, caption: &str, state: &str, men
         galley,
         ink,
     );
-}
-pub(super) fn ago(stamp: &Value) -> String {
-    let when = super::stamp(stamp);
-    if when <= 0 {
-        return String::new();
-    }
-    let delta = (chrono::Utc::now().timestamp_millis() - when) / 60000;
-    match delta {
-        0 => "刚刚".into(),
-        1..=59 => format!("{delta} 分钟前"),
-        60..=1439 => format!("{} 小时前", delta / 60),
-        1440..=10079 => format!("{} 天前", delta / 1440),
-        _ => time(when).chars().take(5).collect(),
-    }
 }
 
 pub(super) fn texture(

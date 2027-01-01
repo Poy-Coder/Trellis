@@ -1,9 +1,5 @@
-//! Session status uses indexes and bounded V2 turn metadata. Task extraction
-//! is separate so routine status polling never needs conversation text.
 #[path = "myagents_events.rs"]
 pub(crate) mod events;
-#[path = "myagents_tasks.rs"]
-mod task_extract;
 use crate::Session;
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -14,7 +10,6 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
 };
-pub(crate) use task_extract::tasks;
 
 // Deserialize only these fields. Other fields include provider configuration,
 // message previews and user prompts that should stay with the original client.
@@ -83,10 +78,6 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 }
 
 pub fn scan() -> Result<Vec<Session>> {
-    scan_with_jobs(&crate::jobs::scan().unwrap_or_default())
-}
-
-pub(crate) fn scan_with_jobs(jobs: &crate::jobs::Index) -> Result<Vec<Session>> {
     let home = home_dir().context("未找到 MyAgents 目录")?;
     let index = home.join("sessions.json");
     if !trellis_local::storage::directory(&home)?
@@ -98,15 +89,11 @@ pub(crate) fn scan_with_jobs(jobs: &crate::jobs::Index) -> Result<Vec<Session>> 
     let mut sessions = crate::file_cache::timed(
         &index,
         "myagents-index",
-        (
-            &jobs.executions,
-            &jobs.schedules,
-            crate::file_cache::stamp(&goals),
-        ),
+        (crate::file_cache::stamp(&goals),),
         || {
             let data = read_index(index.clone()).ok()?;
             let goals = read_index(goals).unwrap_or_default();
-            parse(&data, jobs, &goals).ok()
+            parse(&data, &goals).ok()
         },
         |rows| {
             rows.iter()
@@ -269,35 +256,10 @@ pub(crate) fn sdk_workspaces() -> HashMap<String, String> {
 }
 
 pub(crate) fn sessions_from_index(index: &str) -> Result<Vec<Session>> {
-    parse(index, &Default::default(), "")
+    parse(index, "")
 }
 
-/// Live session detail is a changing status message, not an origin. A
-/// channel can contribute a structured delivery receipt, never chat text.
-pub(crate) fn receipt_sources(home: &Path) -> Option<std::collections::HashSet<String>> {
-    let path = home.join("sessions.json");
-    crate::file_cache::read(&path, "myagents-check-sources", (), || {
-        let data = read_index(path.clone()).ok()?;
-        let mut allowed = std::collections::HashSet::new();
-        let mut seen = std::collections::HashSet::new();
-        for (s, _) in index_rows(&data).ok()?.flatten() {
-            if !seen.insert(s.id.clone()) {
-                allowed.remove(&s.id);
-            } else if s.system_maintenance_kind.is_none()
-                && s.cron_task_id.is_none()
-                && matches!(
-                    s.origin.as_ref().and_then(|o| o.kind.as_deref()),
-                    Some("desktop" | "agent-channel")
-                )
-            {
-                allowed.insert(s.id);
-            }
-        }
-        Some(allowed)
-    })
-}
-
-fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Session>> {
+fn parse(index: &str, goals: &str) -> Result<Vec<Session>> {
     let rows = index_rows(index)?;
     let empty = rows.len() == 0;
     let mut latest_goals: HashMap<String, Goal> = HashMap::new();
@@ -315,8 +277,6 @@ fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Sess
         }
     }
 
-    // When the jobs catalog is unavailable we can still identify repeated
-    // native executions. Never infer recurrence from a duplicated index row.
     let indexed: Vec<_> = rows.flatten().collect();
     let mut owners = std::collections::HashSet::new();
     let mut ambiguous = std::collections::HashSet::new();
@@ -325,26 +285,6 @@ fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Sess
             if !owners.insert(id.clone()) {
                 ambiguous.insert(id);
             }
-        }
-    }
-    let mut first = HashMap::new();
-    let mut repeated = std::collections::HashSet::new();
-    for (row, _) in &indexed {
-        if row.origin.as_ref().and_then(|o| o.kind.as_deref()) != Some("automation") {
-            continue;
-        }
-        let Some(job) = row
-            .cron_task_id
-            .as_deref()
-            .filter(|id| !id.is_empty() && !jobs.schedules.contains_key(*id))
-        else {
-            continue;
-        };
-        if first
-            .insert(job, row.id.as_str())
-            .is_some_and(|prev| prev != row.id)
-        {
-            repeated.insert(job.to_owned());
         }
     }
     let mut sessions = Vec::new();
@@ -364,24 +304,6 @@ fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Sess
             && scheduled.is_none()
             && row.system_maintenance_kind.is_none()
             && !latest_goals.contains_key(&row.id);
-        let system = row.system_maintenance_kind.as_deref().or_else(|| {
-            row.origin
-                .as_ref()?
-                .surface
-                .as_deref()
-                .filter(|s| *s == "heartbeat")
-        });
-        let routine = if row.pending_continue_after_abort == Some(true)
-            || matches!(origin, Some("desktop" | "session-inbox" | "agent-channel"))
-        {
-            None
-        } else {
-            crate::routines::myagents(origin, system, scheduled, jobs).or_else(|| {
-                scheduled
-                    .filter(|id| origin == Some("automation") && repeated.contains(*id))
-                    .map(crate::routines::schedule_key)
-            })
-        };
         let mut detail = match row.system_maintenance_kind.as_deref() {
             Some("memory_gardener" | "memory_molt") => "自动维护记忆",
             _ => match row.origin.and_then(|o| o.kind).as_deref() {
@@ -391,21 +313,6 @@ fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Sess
                 _ => "桌面会话",
             },
         };
-        // A recurring task's "running" flag describes the schedule. Only a
-        // matching execution, newer than the session activity, has an outcome.
-        if let Some(run) = row
-            .cron_task_id
-            .as_ref()
-            .and_then(|id| jobs.executions.get(id))
-            .filter(|run| run.session_id.as_ref() == Some(&row.id) && run.at >= updated)
-        {
-            updated = run.at;
-            (state, detail) = if run.success {
-                ("done", "本次自动执行已完成")
-            } else {
-                ("failed", "本次自动执行失败")
-            };
-        }
         if let Some(goal) = latest_goals
             .get(&row.id)
             .filter(|g| g.updated_at >= updated)
@@ -465,7 +372,6 @@ fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Sess
             messages: row.stats.and_then(|v| v.messages),
             hints: crate::sources::SessionHints {
                 shared_sdk: shared.then_some(true),
-                routine,
                 forwarded,
                 ..Default::default()
             },
@@ -479,8 +385,8 @@ fn parse(index: &str, jobs: &crate::jobs::Index, goals: &str) -> Result<Vec<Sess
 mod tests {
     use super::*;
 
-    fn parse(index: &str, tasks: &str, goals: &str) -> Result<Vec<Session>> {
-        super::parse(index, &crate::jobs::parse(tasks).unwrap_or_default(), goals)
+    fn parse(index: &str, _tasks: &str, goals: &str) -> Result<Vec<Session>> {
+        super::parse(index, goals)
     }
 
     #[test]
@@ -599,60 +505,5 @@ mod tests {
         ]"#, "", "").unwrap();
         assert!(rows[0].hints.forwarded);
         assert!(!rows[1].hints.forwarded && !rows[2].hints.forwarded);
-        assert!(rows.iter().all(|s| s.hints.routine.is_none()));
-    }
-
-    #[test]
-    fn missing_job_catalog_requires_distinct_runs_and_never_hides_a_people_thread() {
-        let mut index = vec![];
-        for (id, kind) in [
-            ("one", "automation"),
-            ("two", "automation"),
-            ("real", "desktop"),
-        ] {
-            index.push(serde_json::json!({"id":id,"lastActiveAt":1700000000000i64,"origin":{"kind":kind},"cronTaskId":"q"}));
-        }
-        let data = parse(&serde_json::to_string(&index).unwrap(), "", "").unwrap();
-        assert!(data[0].hints.routine.is_some());
-        assert_eq!(data[0].hints.routine, data[1].hints.routine);
-        assert!(data[2].hints.routine.is_none());
-        index[1] = index[0].clone();
-        let data = parse(&serde_json::to_string(&index).unwrap(), "", "").unwrap();
-        assert!(data.iter().all(|s| s.hints.routine.is_none()));
-    }
-    #[test]
-    fn schedule_evidence_only_groups_recurring_runs() {
-        let index = serde_json::json!([
-            {"id":"a","title":"自动心跳","origin":{"kind":"desktop"},"lastActiveAt":1700000000000i64},
-            {"id":"b","title":"普通项目","origin":{"kind":"automation"},"lastActiveAt":1700000000000i64,"cronTaskId":"keep"},
-            {"id":"c","title":"普通项目","origin":{"kind":"automation"},"lastActiveAt":1700000000000i64,"cronTaskId":"fold"},
-            {"id":"d","origin":{"kind":"automation"},"lastActiveAt":1700000000000i64,"systemMaintenanceKind":"memory_gardener"}
-        ]);
-        let data=parse(&index.to_string(),"{\"id\":\"keep\",\"executionMode\":\"once\",\"deleted\":true}\n{\"id\":\"fold\",\"executionMode\":\"recurring\"}","").unwrap();
-        assert!(data[0].hints.routine.is_none() && data[1].hints.routine.is_none());
-        assert_eq!(
-            data[2].hints.routine,
-            Some(crate::routines::schedule_key("fold"))
-        );
-        assert_eq!(data[3].hints.routine.as_deref(), Some("memory_gardener"));
-    }
-    #[test]
-    fn matches_execution_by_session_and_time_not_schedule_status() {
-        let rows = r#"[{"id":"s","cronTaskId":"t","createdAt":"2025-01-01T00:00:00Z"}]"#;
-        let tasks = r#"{"id":"t","status":"running","lastExecution":{"sessionId":"s","at":1735689601000,"success":true}}"#;
-        assert_eq!(parse(rows, tasks, "").unwrap()[0].state, "done");
-        for other in [
-            tasks.replace("\"s\"", "\"b\""),
-            tasks.replace("1735", "1635"),
-        ] {
-            assert_eq!(parse(rows, &other, "").unwrap()[0].state, "unknown");
-        }
-        let goals =
-            r#"{"goals":[{"sessionId":"s","status":"failed","updatedAt":"2025-01-01T00:00:02Z"}]}"#;
-        assert_eq!(parse(rows, tasks, goals).unwrap()[0].state, "failed");
-        let stale = goals.replace("failed", "running");
-        assert_eq!(parse(rows, tasks, &stale).unwrap()[0].state, "unknown");
-        let recent = stale.replace("2025-01-01T00:00:02Z", &Utc::now().to_rfc3339());
-        assert_eq!(parse(rows, tasks, &recent).unwrap()[0].state, "active");
     }
 }

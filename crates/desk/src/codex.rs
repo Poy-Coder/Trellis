@@ -1,6 +1,6 @@
 //! Codex owns the index. Never create or migrate it, and never copy conversations.
-use crate::{Session, source_db::Columns};
-use anyhow::{Context, Result, ensure};
+use crate::{source_db::Columns, Session};
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -12,12 +12,21 @@ use std::{
 };
 
 const LIMIT: usize = 300;
+
+pub(crate) fn coverage(sessions: &[Session]) -> String {
+    let main = sessions.iter().filter(|s| !s.hints.child).count();
+    let children = sessions.len() - main;
+    let status = |n| {
+        if n >= LIMIT {
+            "已达上限"
+        } else {
+            "未达上限"
+        }
+    };
+    format!("\n本轮 Codex · 主会话 {main}/{LIMIT}（{}） · 派生与审核 {children}/{LIMIT}（{}） · 总结仅计主会话",status(main),status(children))
+}
 const EVENT_LIMIT: usize = 50;
 const EVENT_BYTES: u64 = 64 * 1024;
-
-#[path = "codex_tasks.rs"]
-mod extract;
-pub(crate) use extract::{WorkSignals, recognition_turns, tasks};
 
 pub(crate) use crate::client_dirs::codex_home;
 
@@ -49,6 +58,10 @@ pub(crate) fn database(home: &Path, prefix: &str) -> Result<Option<Connection>> 
 
 pub fn scan() -> Result<Vec<Session>> {
     let home = codex_home()?;
+    ensure!(
+        !crate::client_dirs::linked_root(&home),
+        "目录为联接或符号链接，未读取 Codex 会话和记忆。请在设置中选择真实目录"
+    );
     // JSONL includes stale names for archived threads. Never merge it into an
     // authoritative SQLite result, even if the active list is empty.
     let Some(conn) = database(&home, "state_")? else {
@@ -58,7 +71,7 @@ pub fn scan() -> Result<Vec<Session>> {
         {
             return Ok(Vec::new());
         }
-        return crate::file_cache::read(&path, "codex-index", (), || {
+        return crate::file_cache::read(&path, "codex-index", "split-quota", || {
             let mut index = trellis_local::storage::open_regular(&path).ok()?;
             Some(from_index(&tail(&mut index, 1024 * 1024).ok()?))
         })
@@ -68,11 +81,12 @@ pub fn scan() -> Result<Vec<Session>> {
     drop(conn);
     let root = home.join("sessions");
     let now = Utc::now();
+    let mut main_read = 0;
     Ok(records
         .into_iter()
-        .enumerate()
-        .map(|(i, (mut session, rollout))| {
-            if i < EVENT_LIMIT {
+        .map(|(mut session, rollout)| {
+            if !session.hints.child && main_read < EVENT_LIMIT {
+                main_read += 1;
                 if let Some(path) = rollout_path(&root, &rollout, &session.id) {
                     let version = (
                         &session.id,
@@ -85,7 +99,7 @@ pub fn scan() -> Result<Vec<Session>> {
                     );
                     if let Some(current) = crate::file_cache::timed(
                         &path,
-                        "codex-status",
+                        "codex-status-usage",
                         version,
                         || {
                             let bytes = tail(
@@ -127,7 +141,7 @@ fn thread_columns(conn: &Connection) -> Result<Columns> {
 // The unqualified Codex fields are seconds, including on legacy indexes.
 // Prefer millisecond timestamps when present, keeping second-based fallback.
 fn thread_stamp(fields: &Columns, ms: &'static str, seconds: &'static str) -> String {
-    use crate::source_db::{Unit, timestamp};
+    use crate::source_db::{timestamp, Unit};
     let a = timestamp(fields.optional(ms), Unit::Millis);
     let b = timestamp(fields.optional(seconds), Unit::Seconds);
     format!("COALESCE({a}, {b})")
@@ -157,16 +171,17 @@ pub(crate) fn indexed_sessions(conn: &Connection, limit: i64) -> Result<Vec<(Ses
            OR NULLIF({nick}, '') IS NOT NULL,0)"#
     );
     let mut query = conn.prepare(&format!(
-        "SELECT id, CASE WHEN {child}
+        "WITH ranked AS (SELECT id, CASE WHEN {child}
                 THEN '子 Agent · ' || COALESCE(NULLIF(substr({nick}, 1, 60), ''),
                     NULLIF(substr({name}, 1, 80), ''), substr(id, -6))
                 ELSE COALESCE(NULLIF(substr({name}, 1, 120), ''),
                 CASE WHEN length({title}) <= 80 AND instr({title}, char(10)) = 0 THEN {title} END, '') END,
                 {cwd}, {stamp} AS modified_ms, {rollout}, {child},
                 CASE WHEN {origin}='guardian_review' OR {source} IN ('guardian_review','\"guardian_review\"') THEN 'guardian_review'
-                     WHEN {origin} IN ('heartbeat','automation') THEN {origin} END
+                     WHEN {origin} IN ('heartbeat','automation') THEN {origin} END,
+                row_number() OVER (PARTITION BY {child} ORDER BY {stamp} DESC, id) AS quota
                 FROM threads
-         WHERE {visible} AND length(id)>0 ORDER BY modified_ms DESC, id LIMIT ?1"
+         WHERE {visible} AND length(id)>0 AND {stamp} IS NOT NULL) SELECT * FROM ranked WHERE quota <= ?1 ORDER BY modified_ms DESC, id"
     ))?;
     let mut rows = query.query([limit])?;
     let mut sessions = Vec::new();
@@ -219,19 +234,29 @@ fn from_index(bytes: &[u8]) -> Vec<Session> {
     struct Name {
         id: String,
         thread_name: String,
+        #[serde(default)]
+        thread_source: String,
+        #[serde(default)]
+        source: serde_json::Value,
         #[serde(deserialize_with = "crate::source_time::required")]
         updated_at: DateTime<Utc>,
     }
     let mut latest = HashMap::new();
+    let mut counts = [0usize; 2];
     for line in bytes.rsplit(|&b| b == b'\n') {
         if let Ok(row) = trellis_local::storage::decode_json::<Name>(line) {
             if !row.id.is_empty() && !latest.contains_key(&row.id) {
-                latest.insert(
-                    row.id.clone(),
-                    session(row.id, &row.thread_name, "", row.updated_at),
-                );
+                let child = matches!(row.thread_source.as_str(), "subagent" | "guardian_review")
+                    || matches!(row.source.as_str(), Some("subagent" | "guardian_review"))
+                    || !row.source["subagent"].is_null();
+                if counts[child as usize] < LIMIT {
+                    counts[child as usize] += 1;
+                    let mut record = session(row.id.clone(), &row.thread_name, "", row.updated_at);
+                    record.hints.child = child;
+                    latest.insert(row.id, record);
+                }
             }
-            if latest.len() == LIMIT {
+            if counts == [LIMIT, LIMIT] {
                 break;
             }
         }
@@ -324,6 +349,8 @@ struct Event<'a> {
 
 #[derive(Deserialize)]
 struct Header<'a> {
+    #[serde(borrow)]
+    info: Option<&'a serde_json::value::RawValue>,
     #[serde(rename = "type")]
     kind: &'a str,
     #[serde(alias = "threadId")]
@@ -394,6 +421,26 @@ fn latest_turn<'a>(id: &str, bytes: &'a [u8], now: DateTime<Utc>) -> Option<Turn
 }
 
 fn apply_events(session: &mut Session, bytes: &[u8], now: DateTime<Utc>) {
+    // The tail contains repeated cumulative snapshots, including on
+    // rate-limit updates. Read only the newest valid total for this thread.
+    session.hints.tokens = bytes.rsplit(|&b| b == b'\n').find_map(|line| {
+        let e = trellis_local::storage::decode_json::<Event>(line).ok()?;
+        if e.kind != "event_msg"
+            || e.payload.kind != "token_count"
+            || e.timestamp > now + chrono::Duration::seconds(30)
+            || e.thread_id.is_some_and(|v| v != session.id)
+            || e.payload.thread_id.is_some_and(|v| v != session.id)
+            || e.payload
+                .item
+                .as_ref()
+                .and_then(|i| i.thread_id)
+                .is_some_and(|v| v != session.id)
+        {
+            return None;
+        }
+        let info: serde_json::Value = serde_json::from_str(e.payload.info?.get()).ok()?;
+        crate::token_usage::codex(&info["total_token_usage"])
+    });
     if let Some(turn) = latest_turn(&session.id, bytes, now) {
         session.state = turn.state.into();
         session.detail = turn.detail.into();
@@ -410,6 +457,35 @@ fn apply_events(session: &mut Session, bytes: &[u8], now: DateTime<Utc>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cumulative_token_snapshots_are_never_added_together() {
+        let mut s = session("a".into(), "", "", Utc::now());
+        let event = |id: &str, n: u64| {
+            serde_json::json!({"timestamp":Utc::now(),"type":"event_msg","payload":{"thread_id":id,"type":"token_count",
+         "info":{"total_token_usage":{"input_tokens":40,"cached_input_tokens":20,"output_tokens":n,"reasoning_output_tokens":1,"total_tokens":40+n},
+            "last_token_usage":{"total_tokens":999}}}}).to_string()
+        };
+        let log = [event("a", 2), event("a", 7), event("a", 7), event("b", 99)].join("\n");
+        apply_events(&mut s, log.as_bytes(), Utc::now());
+        let t = s.hints.tokens.unwrap();
+        assert_eq!((t.input, t.output, t.cache_read, t.total), (40, 7, 20, 47));
+        apply_events(&mut s, b"{}", Utc::now());
+        assert!(s.hints.tokens.is_none());
+    }
+    #[test]
+    fn child_and_review_threads_never_displace_main_sessions() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT, name, updated_at, thread_source, archived);
+            WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<640)
+            INSERT INTO threads SELECT printf('%04d',n),'work',n,CASE WHEN n<=310 THEN 'cli' WHEN n%2=0 THEN 'guardian_review' ELSE 'subagent' END,0 FROM seq;").unwrap();
+        let rows = from_db(&db).unwrap();
+        let sessions: Vec<_> = rows.into_iter().map(|(s, _)| s).collect();
+        assert_eq!(sessions.len(), 600);
+        assert_eq!(sessions.iter().filter(|s| !s.hints.child).count(), 300);
+        assert_eq!(sessions.last().unwrap().id, "0011");
+        assert!(coverage(&sessions).contains("300/300（已达上限）"));
+        assert!(coverage(&sessions[..1]).contains("未达上限"));
+    }
     #[test]
     fn older_thread_schema_excludes_archived_and_hides_long_prompts() {
         let db = Connection::open_in_memory().unwrap();
@@ -474,6 +550,7 @@ mod tests {
 
     #[test]
     fn only_latest_named_thread_in_fallback_index() {
+        assert!(from_index(br#"{"id":"child","thread_name":"audit","thread_source":"guardian_review","updated_at":1700000000}"#)[0].hints.child);
         let rows = from_index(
             br#"{"id":"x","thread_name":"before","updated_at":"2026-01-01T12:00:00Z"}
 {"id":"x","thread_name":"after","updated_at":"2026-01-01T12:30:00Z"}

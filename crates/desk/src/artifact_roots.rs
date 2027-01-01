@@ -1,9 +1,7 @@
 //! Enumerate only configured roots or an explicitly selected document folder.
 //! A message, file reference or remote order never triggers enumeration.
 use super::{check, component, field, rows, Index, Source};
-use crate::{
-    delegation::{hash, supported, workspace_label},
-};
+use crate::artifacts::{hash, workspace_label};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -66,9 +64,15 @@ fn local(path: &Path) -> bool {
         if !matches!(unsafe { GetDriveTypeW(&HSTRING::from(&s[..3])) }, 2 | 3 | 6) {
             return false;
         }
-        path.ancestors().collect::<Vec<_>>().into_iter().rev().all(|p| {
-            p.symlink_metadata().is_ok_and(|m| m.is_dir() && m.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) == 0)
-        })
+        path.ancestors()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .all(|p| {
+                p.symlink_metadata().is_ok_and(|m| {
+                    m.is_dir() && m.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) == 0
+                })
+            })
     }
     #[cfg(target_os = "macos")]
     {
@@ -89,7 +93,10 @@ pub(super) fn add(dir: &Path, index: &mut Index<'_>) -> Result<()> {
     let mut budget = 4096;
     let mut visited = BTreeSet::new();
     for root in roots.into_iter().take(32) {
-        if !supported(&root.agent) || root.path.file_name().is_none() || !local(&root.path) {
+        if trellis_local::clients::builtin(&root.agent).is_none()
+            || root.path.file_name().is_none()
+            || !local(&root.path)
+        {
             continue;
         }
         for (name, deep) in root
@@ -188,11 +195,6 @@ fn backup_dir(name: &str) -> bool {
         })
     })
 }
-
-pub(super) fn relocation_folder(dir: &Path, demo: Option<&str>) -> bool {
-    dir.to_str().and_then(super::published_file).is_some() && document_folder(dir,demo) && local(dir)
-}
-pub(super) fn relocation_name(name: &str) -> bool { allowed(name) }
 
 fn document_folder(dir: &Path, demo: Option<&str>) -> bool {
     // A demo may itself live inside AppData/Temp. Only consider directories
@@ -343,7 +345,7 @@ pub(super) fn supplement(
             continue;
         }
         row["folder"] = anchor.clone();
-        row["dispatchable"] = json!(false);
+
         items.push(row);
     }
     snapshot["folder_partial"] = json!(incomplete);

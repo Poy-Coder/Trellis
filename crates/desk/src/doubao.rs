@@ -2,16 +2,16 @@
 //! agent_mode workspace. No browser stores, cloud calls or ordinary chat data.
 use crate::{
     cli::{directory, read_doc},
-    extract::{request_titles, safe_text},
+    extract::safe_text,
     myagents::regular_path,
-    Extracted, Session,
+    Session,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     env, fs,
     path::{Component, Path, PathBuf},
     time::SystemTime,
@@ -308,29 +308,11 @@ struct View {
     requests: Vec<(String, String)>,
     scope: crate::project_scope::Scope,
     evidence: crate::project_scope::Evidence,
-    tasks: BTreeMap<String, Todo>,
     paths: Vec<String>,
     // The board may list planned outputs. Only tool receipts inform grouping.
     confirmed_paths: Vec<String>,
     snippets: VecDeque<(bool, String)>,
     messages: u64,
-}
-
-struct Todo {
-    title: String,
-    status: &'static str,
-    blocked: bool,
-}
-
-fn status(s: &str) -> Option<(&'static str, bool)> {
-    match s {
-        "todo" | "待办" | "未开始" | "待处理" => Some(("todo", false)),
-        "blocked" | "阻塞" | "已阻塞" => Some(("todo", true)),
-        "running" | "进行中" | "执行中" => Some(("doing", false)),
-        "done" | "已完成" | "完成" => Some(("done", false)),
-        "review" | "待审核" => Some(("review", false)),
-        other => crate::extract::checklist_status(other).map(|status| (status, false)),
-    }
 }
 
 fn short(text: &str) -> Option<String> {
@@ -408,18 +390,6 @@ impl View {
             {
                 continue;
             }
-            let Some((status, blocked)) = status(&c[4]) else {
-                continue;
-            };
-            let Some(title) = short(&c[1]) else { continue };
-            self.tasks.insert(
-                format!("board-{}", c[0]),
-                Todo {
-                    title,
-                    status,
-                    blocked,
-                },
-            );
             self.path(c[6].trim_matches('\x60'), false);
         }
     }
@@ -459,9 +429,6 @@ struct Function<'a> {
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct Args {
-    subject: Option<String>,
-    task_id: Value,
-    status: Option<String>,
     #[serde(rename = "file_path")]
     path: Option<String>,
     artifacts: Vec<Artifact>,
@@ -489,7 +456,7 @@ fn plain(raw: &RawValue) -> Option<String> {
         return serde_json::from_str(s).ok();
     }
     // A multimodal payload can contain hidden/tool blocks mixed with text.
-    // Only public, purely textual turns qualify for handoff or task guessing.
+    // Only plain text from visible turns can supply a session title.
     let parts: Vec<Value> = serde_json::from_str(s).ok()?;
     let mut pieces = Vec::new();
     for part in &parts {
@@ -518,60 +485,17 @@ fn confirmed_read(arguments: &RawValue, response: &RawValue) -> Option<String> {
 }
 
 impl View {
-    fn confirm(&mut self, agent: &str, name: &str, args: Args, reply: &str, failed: bool, at: i64) {
+    fn confirm(
+        &mut self,
+        _agent: &str,
+        name: &str,
+        args: Args,
+        reply: &str,
+        failed: bool,
+        at: i64,
+    ) {
         let reply = reply.trim();
         match name {
-            "TaskCreate" => {
-                let Some((id, _)) = reply
-                    .strip_prefix("Task #")
-                    .and_then(|v| v.split_once(" created successfully"))
-                else {
-                    return;
-                };
-                if !valid_session(id) {
-                    return;
-                }
-                let Some(title) = args.subject.as_deref().and_then(short) else {
-                    return;
-                };
-                self.tasks.insert(
-                    format!("{agent}-{id}"),
-                    Todo {
-                        title,
-                        status: "todo",
-                        blocked: false,
-                    },
-                );
-            }
-            "TaskUpdate" => {
-                let id = match args.task_id {
-                    Value::String(s) if valid_session(&s) => s,
-                    Value::Number(n) if n.is_u64() => n.to_string(),
-                    _ => return,
-                };
-                let Some(changes) = reply.strip_prefix(&format!("Updated task #{id} ")) else {
-                    return;
-                };
-                let key = format!("{agent}-{id}");
-                let fields = |name: &str| changes.split(',').any(|s| s.trim() == name);
-                if fields("status") && args.status.as_deref() == Some("deleted") {
-                    self.tasks.remove(&key);
-                    return;
-                }
-                if let Some(item) = self.tasks.get_mut(&key) {
-                    if fields("status") {
-                        if let Some((s, b)) = args.status.as_deref().and_then(status) {
-                            item.status = s;
-                            item.blocked = b;
-                        }
-                    }
-                    if fields("subject") {
-                        if let Some(title) = args.subject.as_deref().and_then(short) {
-                            item.title = title;
-                        }
-                    }
-                }
-            }
             "Write" | "Edit" => {
                 if let Some(path) = args.path.filter(|p| {
                     reply.contains(p)
@@ -770,41 +694,10 @@ pub(crate) fn review(id: &str) -> (Vec<(bool, String)>, Vec<String>) {
         .unwrap_or_default()
 }
 
-pub(crate) fn lesson_messages(id: &str) -> Vec<(bool, String)> {
-    let Some(record) = find(id) else {
-        return vec![];
-    };
-    let mut rows = vec![];
-    for (_, folder) in record.systems.iter().take(3) {
-        let path = folder.join("trajectory.jsonl");
-        let Ok(mut f) = trellis_local::storage::open_regular(&path) else {
-            continue;
-        };
-        let Ok(bytes) = crate::codex::tail(&mut f, 2 * MIB) else {
-            continue;
-        };
-        rows.push((true, String::new()));
-        for line in bytes.split(|b| *b == b'\n').take(32768) {
-            let Ok(row) = trellis_local::storage::decode_json::<Row>(line) else {
-                rows.push((true, String::new()));
-                continue;
-            };
-            let user = row.role == "user";
-            if user || (row.role == "assistant" && row.tool_calls.is_none_or(|c| c.get() == "[]")) {
-                rows.push((user, row.content.and_then(plain).unwrap_or_default()));
-            }
-        }
-    }
-    rows
-}
-pub fn snippets(id: &str) -> Vec<(bool, String)> {
-    review(id).0
-}
-
-pub fn scan() -> Result<(Vec<Session>, Vec<Extracted>)> {
+pub fn scan() -> Result<Vec<Session>> {
     let roots = discover()?;
     let data = scan_roots(&roots);
-    if data.0.is_empty() {
+    if data.is_empty() {
         for root in &roots {
             let mut entries = fs::read_dir(root).context("无法读取豆包工作目录，请核对访问权限")?;
             if entries.any(|e| e.is_ok_and(|f| f.file_name().to_str().is_some_and(valid_session))) {
@@ -815,13 +708,12 @@ pub fn scan() -> Result<(Vec<Session>, Vec<Extracted>)> {
     Ok(data)
 }
 
-fn scan_roots(roots: &[PathBuf]) -> (Vec<Session>, Vec<Extracted>) {
+fn scan_roots(roots: &[PathBuf]) -> Vec<Session> {
     let mut sessions = Vec::new();
-    let mut tasks = Vec::new();
     let mut budget = 64 * MIB;
     for r in records(roots, None) {
         let mut v = sample(&r, &mut budget);
-        if r.systems.is_empty() && v.tasks.is_empty() {
+        if r.systems.is_empty() && v.requests.is_empty() && v.paths.is_empty() {
             continue;
         }
         v.requests.sort_by(|a, b| a.0.cmp(&b.0));
@@ -830,17 +722,8 @@ fn scan_roots(roots: &[PathBuf]) -> (Vec<Session>, Vec<Extracted>) {
             .requests
             .iter()
             .find_map(|(_, q)| short(q))
-            .or_else(|| v.tasks.values().next().map(|v| v.title.clone()))
             .unwrap_or_else(|| format!("豆包工作 · {}", r.id));
-        let (state, detail) = if v.tasks.values().any(|t| t.blocked) {
-            ("waiting", "工作清单有阻塞项")
-        } else if v.tasks.values().any(|t| t.status == "doing") {
-            ("unknown", "工作清单有进行中事项 · 未提供实时状态")
-        } else if !v.tasks.is_empty() && v.tasks.values().all(|t| t.status == "done") {
-            ("unknown", "已记录的清单项均已完成")
-        } else {
-            ("unknown", "本地工作记录 · 未提供实时状态")
-        };
+        let (state, detail) = ("unknown", "本地工作记录");
         sessions.push(Session {
             agent: ID.into(),
             id: r.id.clone(),
@@ -850,6 +733,13 @@ fn scan_roots(roots: &[PathBuf]) -> (Vec<Session>, Vec<Extracted>) {
             detail: detail.into(),
             messages: Some(v.messages.max(v.requests.len() as u64)),
             hints: crate::sources::SessionHints {
+                digest: trellis_local::radar::digest(
+                    v.requests.last().map_or("", |q| q.1.as_str()),
+                    v.snippets
+                        .back()
+                        .filter(|x| !x.0)
+                        .map_or("", |x| x.1.as_str()),
+                ),
                 scope: v.scope,
                 project_evidence: Some(v.evidence),
                 output_counts: crate::project_scope::output_counts(&v.confirmed_paths),
@@ -857,43 +747,8 @@ fn scan_roots(roots: &[PathBuf]) -> (Vec<Session>, Vec<Extracted>) {
             },
             updated_at: updated.clone(),
         });
-        for (key, item) in v.tasks.into_iter().take(128) {
-            tasks.push(Extracted {
-                agent: ID.into(),
-                session: r.id.clone(),
-                key: format!("todo-{key}"),
-                title: item.title,
-                status: item.status.into(),
-                blocked: item.blocked,
-                topic_order: 0,
-                source: "工作清单".into(),
-                updated_at: updated.clone(),
-            });
-        }
-        let mut seen = HashSet::new();
-        for (index, (stamp, text)) in v.requests.into_iter().enumerate().rev().take(128) {
-            if text.len() > 4096 || seen.len() >= 64 {
-                continue;
-            }
-            for title in request_titles(&text) {
-                if !seen.insert(title.clone()) {
-                    continue;
-                }
-                tasks.push(Extracted {
-                    agent: ID.into(),
-                    session: r.id.clone(),
-                    key: format!("request-{:016x}", crate::identity::text(&title)),
-                    title,
-                    status: String::new(),
-                    blocked: false,
-                    topic_order: index as u64 + 1,
-                    source: "用户请求".into(),
-                    updated_at: stamp.clone(),
-                });
-            }
-        }
     }
-    (sessions, tasks)
+    sessions
 }
 
 #[cfg(test)]
@@ -946,20 +801,12 @@ mod tests {
         let mut roots = vec![];
         profile_roots(&root.join("DoubaoWork"), ".doubaowork", &mut roots);
         assert_eq!(roots.len(), 1);
-        let (sessions, tasks) = scan_roots(&roots);
+        let sessions = scan_roots(&roots);
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].agent, "doubao");
         assert_eq!(sessions[0].title, "帮我写一份月报");
         let e = sessions[0].hints.project_evidence.as_ref().unwrap();
         assert_eq!((e.users, e.reads, e.writes), (3, 0, 0));
-        assert_eq!(tasks.iter().filter(|t| t.topic_order > 0).count(), 2);
-        let latest = tasks.iter().max_by_key(|t| t.topic_order).unwrap();
-        assert!(latest.title.contains("回访"));
-        assert_eq!(latest.updated_at, "2026-01-03T14:50:01.234Z");
-        assert_eq!(
-            tasks.iter().find(|t| t.status == "done").unwrap().title,
-            "统计每日报销量"
-        );
         let docs = memories(records(&roots, None));
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0]["session"], sessions[0].id);
@@ -991,7 +838,7 @@ mod tests {
         fs::write(&p, &rows).unwrap();
         let roots = [root.canonicalize().unwrap()];
         assert_eq!(
-            scan_roots(&roots).0[0].hints.scope,
+            scan_roots(&roots)[0].hints.scope,
             crate::project_scope::Scope::Directory(crate::identity::hint(&[
                 "folder",
                 "d:/clients/lily"
@@ -1006,7 +853,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            scan_roots(&roots).0[0].hints.scope,
+            scan_roots(&roots)[0].hints.scope,
             crate::project_scope::Scope::Multiple(_)
         ));
         fs::remove_dir_all(root).unwrap();
@@ -1057,9 +904,6 @@ mod tests {
         );
         let rows = format!("{created}{blocked}{wrong}{write}{failed}{artifact}");
         v.trajectory("m_b", rows.as_bytes(), "", &[]);
-        let t = &v.tasks["m_b-3"];
-        assert!(t.blocked);
-        assert_eq!(t.status, "todo");
         assert_eq!(
             v.paths,
             vec![output, "file:///office/result.csv".to_string()]
@@ -1068,14 +912,6 @@ mod tests {
         assert_eq!(v.confirmed_paths, v.paths);
         assert!(v.snippets.is_empty());
         assert!(v.requests.is_empty());
-        let change = action(
-            "i",
-            "TaskUpdate",
-            json!({"taskId":"3","status":"deleted"}),
-            "Updated task #3 status",
-        );
-        v.trajectory("m_b", change.as_bytes(), "", &[]);
-        assert!(v.tasks.is_empty());
     }
 
     #[test]
@@ -1194,10 +1030,10 @@ mod tests {
         assert_eq!(view.paths.len(), 4);
         assert_eq!(view.confirmed_paths.len(), 2);
         assert_eq!(view.evidence.writes, 2);
-        assert!(scan_roots(&roots).0[0].hints.output_counts.is_empty());
+        assert!(scan_roots(&roots)[0].hints.output_counts.is_empty());
         rows.push_str(&action("d", "present_files", artifacts, "ok"));
         fs::write(file, rows).unwrap();
-        assert_eq!(scan_roots(&roots).0[0].hints.output_counts, vec![2, 2]);
+        assert_eq!(scan_roots(&roots)[0].hints.output_counts, vec![2, 2]);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1205,8 +1041,6 @@ mod tests {
     fn board_only_uses_known_columns_and_messages_exclude_tools() {
         let mut v = View::default();
         v.board("| 任务ID | Organizer 标题 | Organizer | 开始时间 | 状态 | 任务进度 | 产物路径 | 产物链接 |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| t1 | 写完周报 | 团队 |  | 已完成 | 100% | file:///weekly.pdf |  |\n| t2 | password=fixture | 测试 |  | 未开始 |  |  |  |");
-        assert_eq!(v.tasks.len(), 1);
-        assert_eq!(v.tasks["board-t1"].status, "done");
         assert_eq!(v.paths, vec!["file:///weekly.pdf"]);
         let rows = [
             json!({"role":"system","content":"系统提示"}),

@@ -101,8 +101,8 @@ impl App {
     }
     pub(crate) fn hub_request(&self, route: &str, body: Option<&Value>) -> Result<Value> {
         let seconds = match route {
-            "manager/turn" => 100,
             "health" => 3,
+            "reviews/generate" | "vault/switch" => 200,
             _ => 20,
         };
         tokio::task::block_in_place(|| {

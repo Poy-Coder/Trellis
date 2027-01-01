@@ -1,99 +1,107 @@
-use crate::mcp;
-use crate::AppCtx;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::routing::{delete, get, post};
-use axum::{Json, Router};
-use hub_core::{
-    AppState, Branch, ChatMessage, CreateTaskRequest, Health, MemoryDoc, MoveTaskRequest, Project,
-    ResolveInboxRequest, Task, TaskDependency, UpdateTaskRequest,
+use crate::{mcp, AppCtx};
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
 };
-use serde::Deserialize;
+use hub_core::Health;
 use serde_json::{json, Value};
-#[path = "manager.rs"]
-pub(crate) mod manager;
 
-type ApiError = (StatusCode, Json<Value>);
-type ApiResult<T> = Result<Json<T>, ApiError>;
-
-fn api_error(error: impl ToString) -> ApiError {
+pub const REMOTE_SYNC: &str = "/api/remote/sync";
+pub(crate) type ApiResult<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
+pub(crate) fn api_error(msg: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
     (
         StatusCode::BAD_REQUEST,
-        Json(json!({ "error": error.to_string() })),
+        Json(json!({"error":msg.to_string()})),
     )
 }
-
 pub fn router(ctx: AppCtx) -> Router {
     Router::new()
         .route("/api/health", get(health))
-        .route("/api/state", get(get_state))
-        .route(
-            "/api/experience",
-            post(experience).layer(axum::extract::DefaultBodyLimit::max(4096)),
-        )
-        .route(
-            "/api/discovery",
-            post(discovery).layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
-        )
-        .route("/api/capability-orders", post(capability_order))
-        .route(
-            "/api/work-methods",
-            post(work_methods).layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
-        )
-        .route("/api/tasks", post(create_task))
-        .route("/api/tasks/{id}", post(update_task).delete(delete_task))
-        .route("/api/branches", post(create_branch))
-        .route("/api/projects", post(create_project))
-        .route(
-            "/api/projects/{id}",
-            post(update_project).delete(delete_project),
-        )
-        .route(
-            "/api/branches/{id}",
-            post(update_branch).delete(delete_branch),
-        )
-        .route("/api/branches/{id}/move", post(move_branch))
-        .route("/api/tasks/{id}/move", post(move_task))
-        .route("/api/tasks/{id}/release", post(release_task_driver))
-        .route("/api/tasks/{id}/dependencies", post(add_task_dependency))
-        .route(
-            "/api/tasks/{id}/dependencies/{depends_on}",
-            delete(remove_task_dependency),
-        )
-        .route("/api/inbox/{id}/resolve", post(resolve_inbox))
-        .route("/api/agents/register", post(register_agent))
+        .route("/api/agents", get(agents))
+        .route("/api/agents/register", post(register))
         .route("/api/agents/{id}/setup", post(agent_setup))
-        .route("/api/tasks/{id}/access", post(task_access))
-        .route("/api/memory/scan", post(scan_memory))
-        .route("/api/memory/policy", post(memory_policy))
-        .route("/api/memory/export", post(export_memory))
-        .route("/api/memory/import", post(import_memory))
-        .route("/api/memory/docs/{id}/history", get(memory_doc_history))
-        .route("/api/memory/restore", post(restore_memory_workspace))
-        .route(
-            "/api/manager/turn",
-            post(manager::turn).layer(axum::extract::DefaultBodyLimit::max(512 * 1024)),
-        )
-        .route(
-            "/api/manager/profiles",
-            get(manager::list)
-                .post(manager::configure)
-                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route(
-            "/api/manager/project",
-            post(project_model).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route("/api/manager/change", post(crate::manager_change::change))
-        .route(
-            "/api/assistant/history",
-            get(assistant_history).delete(clear_assistant_history),
-        )
+        .route("/api/manager/profiles", get(profiles).post(configure))
+        .route("/api/models/local", get(local_models))
+        .route("/api/vault/switch", post(switch_vault))
+        .route("/api/reviews/preview", post(crate::review::preview))
+        .route("/api/reviews/generate", post(crate::review::generate))
+        .route(REMOTE_SYNC, post(remote_sync))
         .route(mcp::PATH, mcp::endpoint())
         .route(mcp::PATH_SLASH, mcp::endpoint())
         .with_state(ctx)
 }
-
+async fn switch_vault(
+    State(ctx): State<AppCtx>,
+    Json(plan): Json<trellis_local::vault::SwitchPlan>,
+) -> ApiResult<Value> {
+    if ctx.server.demo {
+        return Err(api_error("演示模式不能切换资料库"));
+    }
+    tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        // Requests already using a library finish on that library. A new
+        // library must never receive an in-flight reply or an old preview.
+        let mut active = ctx
+            .vault
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("资料库正在使用，请稍后重试"))?;
+        let next = active.switch(&plan)?;
+        ctx.previews.clear();
+        *active = next;
+        Ok(json!({"switched":true,"root":active.root}))
+    })
+    .await
+    .map_err(api_error)?
+    .map(Json)
+    .map_err(api_error)
+}
+async fn remote_sync(
+    State(ctx): State<AppCtx>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(agent) =
+        mcp::bearer_token(&headers).and_then(|token| ctx.store.authenticate(token).ok())
+    else {
+        return mcp::unauthorized();
+    };
+    let Ok(batch) = serde_json::from_slice::<trellis_local::vault::Batch>(&body) else {
+        return api_error("上报字段不符合会话、记忆、产物和能力清单格式").into_response();
+    };
+    let device = format!("remote-{}", agent.id);
+    match tokio::task::spawn_blocking(move || ctx.active()?.remote(&agent.id, batch)).await {
+        Ok(Ok(())) => Json(json!({"device":device,"ok":true})).into_response(),
+        Ok(Err(_)) => api_error("上报内容或设备目录无效，未确认写入").into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+async fn agents(State(ctx): State<AppCtx>) -> ApiResult<Value> {
+    Ok(Json(
+        json!({"agents":ctx.store.agents().map_err(api_error)?}),
+    ))
+}
+async fn register(State(ctx): State<AppCtx>, Json(body): Json<Value>) -> ApiResult<Value> {
+    ctx.store
+        .register_agent(body["name"].as_str().unwrap_or_default())
+        .map(Json)
+        .map_err(api_error)
+}
+async fn local_models(State(ctx): State<AppCtx>) -> ApiResult<Value> {
+    if ctx.server.demo {
+        return Err(api_error("演示模式不读取本机模型"));
+    }
+    let views = tokio::task::spawn_blocking(|| {
+        crate::local_models::list()
+            .into_iter()
+            .map(|c| c.view)
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(api_error)?;
+    Ok(Json(json!({"models":views})))
+}
 async fn health(State(ctx): State<AppCtx>) -> Json<Health> {
     Json(Health {
         ok: true,
@@ -102,351 +110,12 @@ async fn health(State(ctx): State<AppCtx>) -> Json<Health> {
         demo: ctx.server.demo,
     })
 }
-
-#[derive(Deserialize)]
-struct StateOptions {
-    #[serde(default)]
-    capability_orders: bool,
-    #[serde(default)]
-    experience: bool,
-    #[serde(default)]
-    project_roots: bool,
-}
-#[derive(serde::Serialize)]
-struct StateResponse {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    recognition: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    experience: Option<Value>,
-    #[serde(flatten)]
-    state: AppState,
-    session_activity: Vec<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    capability_orders: Option<Vec<crate::db::capability_orders::Order>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    work_orders: Option<Vec<crate::db::capability_orders::Order>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    myagents_workspaces: Option<Vec<Value>>,
-}
-async fn get_state(
-    State(ctx): State<AppCtx>,
-    axum::Extension(desktop): axum::Extension<crate::gateway::DesktopRequest>,
-    axum::extract::Query(options): axum::extract::Query<StateOptions>,
-) -> ApiResult<StateResponse> {
-    let state = ctx.store.get_state(&ctx.server).map_err(api_error)?;
-    let capability_orders = options
-        .capability_orders
-        .then(|| ctx.store.desk_orders())
-        .transpose()
-        .map_err(api_error)?;
-    let (work_orders, capability_orders) = capability_orders
-        .map(|orders| orders.into_iter().partition(|o| o.is_job()))
-        .unzip();
-    Ok(Json(StateResponse {
-        recognition: ctx.store.recognition_scope().ok().flatten(),
-        experience: options
-            .experience
-            .then(|| ctx.store.desk_experience())
-            .transpose()
-            .map_err(api_error)?,
-        myagents_workspaces: options
-            .project_roots
-            .then(|| ctx.store.desk_project_roots(desktop, &state.memory_docs))
-            .transpose()
-            .map_err(api_error)?,
-        state,
-        session_activity: ctx.store.session_activity().map_err(api_error)?,
-        capability_orders,
-        work_orders,
-    }))
-}
-
-async fn project_model(
-    State(ctx): State<AppCtx>,
-    axum::Extension(desktop): axum::Extension<crate::gateway::DesktopRequest>,
-    Json(input): Json<Value>,
-) -> ApiResult<Value> {
-    ctx.store
-        .project_model(desktop, &input)
-        .map(Json)
-        .map_err(api_error)
-}
-
-async fn experience(
-    State(ctx): State<AppCtx>,
-    axum::Extension(desktop): axum::Extension<crate::gateway::DesktopRequest>,
-    Json(request): Json<Value>,
-) -> ApiResult<Value> {
-    ctx.store
-        .manage_experience(desktop, &request)
-        .map(Json)
-        .map_err(api_error)
-}
-
-async fn discovery(
-    State(ctx): State<AppCtx>,
-    axum::Extension(desktop): axum::Extension<crate::gateway::DesktopRequest>,
-    Json(request): Json<Value>,
-) -> ApiResult<Value> {
-    ctx.store
-        .manage_discovery(desktop, &request)
-        .map(Json)
-        .map_err(api_error)
-}
-
-async fn work_methods(
-    State(ctx): State<AppCtx>,
-    axum::Extension(desktop): axum::Extension<crate::gateway::DesktopRequest>,
-    Json(request): Json<Value>,
-) -> ApiResult<Value> {
-    if request["action"] == "recognize" {
-        return ctx
-            .store
-            .recognize(desktop, &request)
-            .map(Json)
-            .map_err(api_error);
-    }
-    ctx.store
-        .verified_methods(desktop, &request)
-        .map(Json)
-        .map_err(api_error)
-}
-
-async fn capability_order(
-    State(ctx): State<AppCtx>,
-    axum::Extension(desktop): axum::Extension<crate::gateway::DesktopRequest>,
-    Json(request): Json<crate::db::capability_orders::Request>,
-) -> ApiResult<Value> {
-    ctx.store
-        .verified_order(desktop, request)
-        .map(Json)
-        .map_err(api_error)
-}
-
-async fn create_task(
-    State(ctx): State<AppCtx>,
-    Json(request): Json<CreateTaskRequest>,
-) -> ApiResult<Task> {
-    let task = ctx.store.create_task(&request).map_err(api_error)?;
-    Ok(Json(task))
-}
-
-#[derive(Deserialize)]
-struct CreateBranchRequest {
-    project_id: Option<String>,
-    name: String,
-    #[serde(default)]
-    description: String,
-}
-
-async fn create_branch(
-    State(ctx): State<AppCtx>,
-    Json(request): Json<CreateBranchRequest>,
-) -> ApiResult<Branch> {
-    let branch = ctx
-        .store
-        .create_branch(
-            request.project_id.as_deref(),
-            &request.name,
-            &request.description,
-        )
-        .map_err(api_error)?;
-    Ok(Json(branch))
-}
-
-async fn update_task(
-    State(ctx): State<AppCtx>,
-    Path(task_id): Path<String>,
-    Json(request): Json<UpdateTaskRequest>,
-) -> ApiResult<Task> {
-    let task = ctx
-        .store
-        .update_task(&task_id, &request)
-        .map_err(api_error)?;
-    Ok(Json(task))
-}
-
-#[derive(Deserialize)]
-struct CreateProjectRequest {
-    name: String,
-    #[serde(default)]
-    description: String,
-}
-
-async fn create_project(
-    State(ctx): State<AppCtx>,
-    Json(request): Json<CreateProjectRequest>,
-) -> ApiResult<Project> {
-    let project = ctx
-        .store
-        .create_project(&request.name, &request.description)
-        .map_err(api_error)?;
-    Ok(Json(project))
-}
-
-#[derive(Deserialize)]
-struct UpdateProjectRequest {
-    name: String,
-    #[serde(default)]
-    description: String,
-}
-
-async fn update_project(
-    State(ctx): State<AppCtx>,
-    Path(project_id): Path<String>,
-    Json(request): Json<UpdateProjectRequest>,
-) -> ApiResult<Project> {
-    let project = ctx
-        .store
-        .update_project(&project_id, &request.name, &request.description)
-        .map_err(api_error)?;
-    Ok(Json(project))
-}
-
-async fn delete_project(
-    State(ctx): State<AppCtx>,
-    Path(project_id): Path<String>,
-) -> ApiResult<Project> {
-    let project = ctx.store.delete_project(&project_id).map_err(api_error)?;
-    Ok(Json(project))
-}
-
-async fn delete_task(State(ctx): State<AppCtx>, Path(task_id): Path<String>) -> ApiResult<Task> {
-    let task = ctx.store.delete_task(&task_id).map_err(api_error)?;
-    Ok(Json(task))
-}
-
-#[derive(Deserialize)]
-struct DependencyRequest {
-    depends_on_task_id: String,
-}
-
-async fn add_task_dependency(
-    State(ctx): State<AppCtx>,
-    Path(task_id): Path<String>,
-    Json(request): Json<DependencyRequest>,
-) -> ApiResult<TaskDependency> {
-    let dependency = ctx
-        .store
-        .add_task_dependency(&task_id, &request.depends_on_task_id)
-        .map_err(api_error)?;
-    Ok(Json(dependency))
-}
-
-async fn remove_task_dependency(
-    State(ctx): State<AppCtx>,
-    Path((task_id, depends_on_task_id)): Path<(String, String)>,
-) -> ApiResult<Value> {
-    let removed = ctx
-        .store
-        .remove_task_dependency(&task_id, &depends_on_task_id)
-        .map_err(api_error)?;
-    Ok(Json(json!({ "ok": true, "removed": removed })))
-}
-
-#[derive(Deserialize)]
-struct UpdateBranchRequest {
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    color: Option<String>,
-}
-
-async fn update_branch(
-    State(ctx): State<AppCtx>,
-    Path(branch_id): Path<String>,
-    Json(request): Json<UpdateBranchRequest>,
-) -> ApiResult<Branch> {
-    let branch = ctx
-        .store
-        .update_branch(
-            &branch_id,
-            &request.name,
-            &request.description,
-            request.color.as_deref(),
-        )
-        .map_err(api_error)?;
-    Ok(Json(branch))
-}
-
-async fn delete_branch(
-    State(ctx): State<AppCtx>,
-    Path(branch_id): Path<String>,
-) -> ApiResult<Branch> {
-    let branch = ctx.store.delete_branch(&branch_id).map_err(api_error)?;
-    Ok(Json(branch))
-}
-
-#[derive(Deserialize)]
-struct MoveBranchRequest {
-    direction: String,
-}
-
-async fn move_branch(
-    State(ctx): State<AppCtx>,
-    Path(branch_id): Path<String>,
-    Json(request): Json<MoveBranchRequest>,
-) -> ApiResult<Branch> {
-    let branch = ctx
-        .store
-        .move_branch(&branch_id, &request.direction)
-        .map_err(api_error)?;
-    Ok(Json(branch))
-}
-
-async fn move_task(
-    State(ctx): State<AppCtx>,
-    Path(task_id): Path<String>,
-    Json(request): Json<MoveTaskRequest>,
-) -> ApiResult<Task> {
-    let task = ctx
-        .store
-        .move_checked(&task_id, request.status, request.expected)
-        .map_err(api_error)?;
-    Ok(Json(task))
-}
-
-async fn release_task_driver(
-    State(ctx): State<AppCtx>,
-    Path(task_id): Path<String>,
-) -> ApiResult<Task> {
-    let task = ctx.store.release_task_driver(&task_id).map_err(api_error)?;
-    Ok(Json(task))
-}
-
-async fn resolve_inbox(
-    State(ctx): State<AppCtx>,
-    Path(inbox_id): Path<String>,
-    Json(request): Json<ResolveInboxRequest>,
-) -> ApiResult<hub_core::InboxItem> {
-    let item = ctx
-        .store
-        .resolve_inbox(&inbox_id, request.accepted, request.project_id.as_deref())
-        .map_err(api_error)?;
-    Ok(Json(item))
-}
-
-async fn register_agent(State(ctx): State<AppCtx>, Json(body): Json<Value>) -> ApiResult<Value> {
-    ctx.store
-        .register_agent(body["name"].as_str().unwrap_or_default())
-        .map(Json)
-        .map_err(api_error)
-}
-
 async fn agent_setup(
     State(ctx): State<AppCtx>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<Value> {
     let action = body["action"].as_str().unwrap_or("");
-    if action == "remove_registration" {
-        return ctx
-            .store
-            .remove_registration(&id)
-            .map(Json)
-            .map_err(api_error);
-    }
     if action == "revoke" {
         return ctx.store.revoke_agent(&id).map(Json).map_err(api_error);
     }
@@ -462,158 +131,146 @@ async fn agent_setup(
         None => json!({"requires_rotation":true}),
     }))
 }
-
-async fn task_access(
-    State(ctx): State<AppCtx>,
-    Path(id): Path<String>,
-    Json(body): Json<Value>,
-) -> ApiResult<Value> {
-    ctx.store
-        .task_access(&id, &body)
-        .map(Json)
-        .map_err(api_error)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ScanRequest {
-    automatic: bool,
-}
-async fn scan_memory(State(ctx): State<AppCtx>, Json(body): Json<ScanRequest>) -> ApiResult<Value> {
-    tokio::task::spawn_blocking(move || ctx.store.review_memory(body.automatic))
+async fn execute(ctx: AppCtx, op: &'static str, body: Value) -> ApiResult<Value> {
+    if ctx.server.demo {
+        return Err(api_error("演示模式不调用模型"));
+    }
+    tokio::task::spawn_blocking(move || ctx.store.profile_request(op, body))
         .await
-        .map_err(|_| api_error("记忆采集未完成"))?
+        .map_err(|_| api_error("模型配置操作异常"))?
         .map(Json)
         .map_err(api_error)
 }
-
-async fn memory_policy(State(ctx): State<AppCtx>, Json(body): Json<Value>) -> ApiResult<Value> {
-    ctx.store.memory_policy(&body).map(Json).map_err(api_error)
+async fn profiles(State(ctx): State<AppCtx>) -> ApiResult<Value> {
+    execute(ctx, "profiles", Value::Null).await
 }
-
-async fn export_memory(State(ctx): State<AppCtx>) -> ApiResult<Value> {
-    let state = ctx.store.get_state(&ctx.server).map_err(api_error)?;
-    let path = crate::memory::transfer::export(ctx.store.data_dir(), &state.memory_docs)
-        .map_err(api_error)?;
-    let count = state.memory_docs.len();
-    Ok(Json(json!({
-        "ok": true,
-        "documents": count,
-        "path": path.to_string_lossy(),
-        "message": format!("已导出 {count} 条记忆到 {}", path.display()),
-    })))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ImportMemoryRequest {
-    path: String,
-}
-
-async fn import_memory(
-    State(ctx): State<AppCtx>,
-    Json(request): Json<ImportMemoryRequest>,
-) -> ApiResult<Value> {
-    if request.path.trim().is_empty() {
-        return Err(api_error("请提供 imports 下的记忆包文件名"));
-    }
-    let summary = ctx
-        .store
-        .import_memory_pack(&request.path)
-        .map_err(api_error)?;
-    Ok(Json(json!({
-        "ok": true,
-        "documents": summary.documents,
-        "new_docs": summary.new_docs,
-        "message": summary.message,
-    })))
-}
-
-async fn memory_doc_history(
-    State(ctx): State<AppCtx>,
-    Path(doc_id): Path<String>,
-) -> ApiResult<Vec<MemoryDoc>> {
-    let history = ctx.store.memory_doc_history(&doc_id).map_err(api_error)?;
-    Ok(Json(history))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RestoreWorkspaceRequest {
-    source_workspace: String,
-}
-
-async fn restore_memory_workspace(
-    State(ctx): State<AppCtx>,
-    Json(request): Json<RestoreWorkspaceRequest>,
-) -> ApiResult<Value> {
-    if request.source_workspace.trim().is_empty() {
-        return Err(api_error("请提供工作区名称"));
-    }
-    let memory_docs = ctx
-        .store
-        .get_state(&ctx.server)
-        .map_err(api_error)?
-        .memory_docs;
-    let summary = crate::memory::transfer::restore_workspace(
-        &memory_docs,
-        request.source_workspace.trim(),
-        ctx.store.data_dir(),
-    )
-    .map_err(api_error)?;
-    Ok(Json(json!({
-        "ok": true,
-        "written": summary.written,
-        "skipped": summary.skipped,
-        "files": summary.files,
-        "target_dir": summary.target,
-        "message": format!(
-            "已在独立目录生成 {} 个文件，原工作区保持不变",summary.written
-        ),
-    })))
-}
-
-async fn assistant_history(State(ctx): State<AppCtx>) -> ApiResult<Vec<ChatMessage>> {
-    let messages = ctx.store.assistant_history(200).map_err(api_error)?;
-    Ok(Json(messages))
-}
-
-async fn clear_assistant_history(State(ctx): State<AppCtx>) -> ApiResult<Value> {
-    ctx.store.clear_assistant_history().map_err(api_error)?;
-    Ok(Json(json!({ "ok": true })))
+async fn configure(State(ctx): State<AppCtx>, Json(mut input): Json<Value>) -> ApiResult<Value> {
+    let op = match input["op"].as_str() {
+        Some("profile-save") => "profile-save",
+        Some("profile-trust") => "profile-trust",
+        Some("profile-remove") => "profile-remove",
+        _ => return Err(api_error("未知配置操作")),
+    };
+    execute(ctx, op, input["body"].take()).await
 }
 
 #[cfg(test)]
-#[tokio::test]
-async fn project_roots_are_opt_in_and_desktop_only() {
-    use crate::gateway::DesktopRequest;
-    let ctx = AppCtx {
-        store: std::sync::Arc::new(
-            crate::Store::open(std::path::Path::new(":memory:"), true).unwrap(),
-        ),
-        server: hub_core::ServerInfo {
-            name: "test".into(),
-            version: "test".into(),
-            port: 0,
-            endpoint: "http://127.0.0.1:0".into(),
-            demo: true,
-        },
-    };
-    for (query, enabled) in [
-        ("", false),
-        ("?project_roots=false", false),
-        ("?project_roots=true", true),
-    ] {
-        let uri = format!("/api/state{query}").parse().unwrap();
-        let options = axum::extract::Query::try_from_uri(&uri).unwrap();
-        let Json(result) = get_state(
-            State(ctx.clone()),
-            axum::Extension(DesktopRequest::fixture()),
-            options,
-        )
-        .await
-        .unwrap();
-        assert!(json!(&result.state).get("myagents_workspaces").is_none());
-        assert_eq!(json!(result).get("myagents_workspaces").is_some(), enabled);
+mod tests {
+    use super::*;
+    use crate::Store;
+    use std::{path::Path, sync::Arc};
+
+    #[tokio::test]
+    async fn switching_uses_one_library_for_every_hub_request() -> anyhow::Result<()> {
+        use trellis_local::vault::{Batch, Session, Vault};
+        let tmp = tempfile::tempdir()?;
+        let first = Vault::open(&tmp.path().join("first"))?;
+        let second = Vault::open(&tmp.path().join("second"))?;
+        let original = first.read_note("me.md")?;
+        second.save_note("me.md", &second.read_note("me.md")?, "另一套工作偏好")?;
+        first.record(Batch {
+            sessions: vec![Session {
+                agent: "codex".into(),
+                session_id: "s".into(),
+                title: "first".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })?;
+        let mut ctx = AppCtx {
+            previews: Default::default(),
+            vault: Arc::new(std::sync::RwLock::new(first.clone())),
+            store: Arc::new(Store::open(Path::new(":memory:"), false)?),
+            server: hub_core::ServerInfo {
+                name: "Trellis Hub".into(),
+                version: "test".into(),
+                port: 1,
+                endpoint: "http://127.0.0.1:1/mcp".into(),
+                demo: true,
+            },
+        };
+        let plan = first.plan_switch(&second.root)?;
+        assert!(switch_vault(State(ctx.clone()), Json(plan.clone()))
+            .await
+            .is_err());
+        ctx.server.demo = false;
+        let held = ctx.active()?;
+        assert!(switch_vault(State(ctx.clone()), Json(plan.clone()))
+            .await
+            .is_err());
+        drop(held);
+        let other_client = ctx.clone();
+        let reply = switch_vault(State(ctx), Json(plan)).await.unwrap();
+        assert_eq!(reply.0["switched"], true);
+        let current = other_client.active()?;
+        assert_eq!(
+            current.tool("codex", "get_briefing", &json!({}))?["me"],
+            "另一套工作偏好"
+        );
+        assert!(current.search_history(&json!({}))?.is_empty());
+        assert_eq!(current.device, first.device);
+        assert_eq!(first.read_note("me.md")?, original);
+        assert_eq!(Vault::open(&first.data)?.root, second.root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_requires_current_per_client_token_and_isolates_device_slots() -> anyhow::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let ctx = AppCtx {
+            previews: Default::default(),
+            vault: Arc::new(std::sync::RwLock::new(trellis_local::vault::Vault::open(
+                tmp.path(),
+            )?)),
+            store: Arc::new(Store::open(Path::new(":memory:"), false)?),
+            server: hub_core::ServerInfo {
+                name: "Trellis Hub".into(),
+                version: "test".into(),
+                port: 1,
+                endpoint: "http://127.0.0.1:1/mcp".into(),
+                demo: false,
+            },
+        };
+        let issue = |id: &str, rotate: bool| -> anyhow::Result<HeaderMap> {
+            let setup = ctx
+                .store
+                .issue_setup(id, &ctx.server.endpoint, rotate)?
+                .unwrap();
+            let value: Value = serde_json::from_str(&setup.snippet)?;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "authorization",
+                value["mcpServers"]["trellis"]["headers"]["Authorization"]
+                    .as_str()
+                    .unwrap()
+                    .parse()?,
+            );
+            Ok(headers)
+        };
+        let status = async |h| {
+            remote_sync(State(ctx.clone()), h, axum::body::Bytes::from_static(b"{}"))
+                .await
+                .status()
+        };
+        assert_eq!(status(HeaderMap::new()).await, StatusCode::UNAUTHORIZED);
+        let first = issue("claude-code", false)?;
+        let second = issue("gemini-cli", false)?;
+        assert!(ctx
+            .store
+            .issue_setup("claude-code", &ctx.server.endpoint, false)?
+            .is_none());
+        assert_eq!(status(first.clone()).await, StatusCode::OK);
+        let rotated = issue("claude-code", true)?;
+        assert_eq!(status(first).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(rotated.clone()).await, StatusCode::OK);
+        ctx.store.revoke_agent("claude-code")?;
+        assert_eq!(status(rotated).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status(second).await, StatusCode::OK);
+        assert!(ctx
+            .store
+            .issue_setup("doubao", &ctx.server.endpoint, false)
+            .is_err());
+        Ok(())
     }
 }

@@ -1,8 +1,7 @@
 //! The index reads metadata only. A bounded local comparison can check
 //! verified local documents by reference. No file contents leave this module.
 use crate::records::{field, rows};
-use crate::{discovery::private, handoff, App};
-use anyhow::{ensure, Context, Result};
+use crate::{discovery::private, public_text};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -15,15 +14,33 @@ use std::{
 #[path = "artifact_check.rs"]
 mod check;
 #[path = "artifact_compare.rs"]
-mod compare;
-pub(crate) use compare::{comparison_options, similar_documents};
+pub(crate) mod compare;
+pub(crate) use compare::similar_documents;
 pub(crate) fn file_pick(f: &Value) -> Value {
     json!({"id":f["id"],"stamp":f["stamp"],"revision":f["document"]["revision"]})
 }
 #[path = "artifact_roots.rs"]
 mod roots;
-#[path = "artifact_relocate.rs"]
-mod relocate;
+use sha2::{Digest, Sha256};
+pub(crate) fn hash(value: Value) -> String {
+    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+}
+pub(crate) fn thread(agent: &str, session: &str) -> String {
+    if session.is_empty() || agent.is_empty() {
+        String::new()
+    } else {
+        hash(json!([agent, session]))
+    }
+}
+pub(crate) use trellis_local::privacy::order_field as shareable;
+pub(crate) fn workspace_label(workspace: &str) -> &str {
+    workspace
+        .trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|v| shareable(v, 64) && !v.ends_with(':'))
+        .unwrap_or("本机项目")
+}
 const PATH_LIMIT: usize = 2048;
 const FILE_LIMIT: usize = 8192;
 const SOURCE_LIMIT: usize = 32;
@@ -65,12 +82,6 @@ pub(crate) fn published_file(raw: &str) -> Option<String> {
         return None;
     }
     resolve(&path, "", None)
-}
-
-pub(crate) fn review_file(raw: &str) -> Option<(String, u64, String)> {
-    let path = published_file(raw)?;
-    let (size, modified) = metadata(&path)?;
-    Some((path, size, modified?))
 }
 
 fn decode(s: &str) -> Option<String> {
@@ -362,7 +373,6 @@ struct Source {
     title: String,
     agent: String,
     session: String,
-    task: String,
 }
 
 impl Source {
@@ -373,13 +383,13 @@ impl Source {
             title: field(row, "title").chars().take(180).collect(),
             agent: agent.into(),
             session: session.into(),
-            task: String::new(),
         }
     }
 }
 
 #[derive(Default)]
 struct Index<'a> {
+    digests: Vec<Value>,
     demo: Option<&'a str>,
     workspaces: HashMap<(&'a str, &'a str), &'a str>,
     myagents_roots: HashMap<&'a str, Option<&'a str>>,
@@ -421,7 +431,6 @@ impl<'a> Index<'a> {
                 || source.id.len() > 4096
                 || source.agent.len() > 256
                 || source.session.len() > 1024
-                || source.task.len() > 4096
             {
                 self.partial.insert("路径数量或标识长度");
                 continue;
@@ -455,13 +464,15 @@ impl<'a> Index<'a> {
 
     fn collect(state: &'a Value, demo: Option<&'a str>) -> Self {
         let hub = &state["hub"];
-        let local = &state["local"];
         let sessions = rows(&state["sessions"]);
         let mut index = Self {
             demo,
             ..Self::default()
         };
         for s in sessions {
+            if trellis_local::budget::expired() {
+                break;
+            }
             let agent = field(s, "agent");
             let id = field(s, "id");
             index.workspaces.insert((agent, id), field(s, "workspace"));
@@ -487,127 +498,24 @@ impl<'a> Index<'a> {
                 &["title", "detail"],
             );
         }
-        // A task with multiple manually linked workspaces cannot resolve
-        // relative paths reliably unless the Hub specifies a primary session.
-        let mut links = HashMap::new();
-        for row in rows(&local["links"]) {
-            links
-                .entry(field(row, "task"))
-                .and_modify(|v| *v = None)
-                .or_insert(Some((field(row, "agent"), field(row, "session"))));
-        }
-        let mut tasks = HashMap::new();
-        for t in rows(&hub["tasks"]) {
-            let id = field(t, "id");
-            let mut pair = (field(t, "driver_agent"), field(t, "session_ref"));
-            if pair.1.is_empty() {
-                if let Some(Some(link)) = links.get(id) {
-                    pair = *link;
-                }
-            }
-            let mut source = Source::new("task", t, pair.0, pair.1);
-            source.task = id.into();
-            index.add(&source, t, &["title", "summary", "next_action"]);
-            tasks.insert(id, source);
-        }
-        // Reviewed work keeps its identity across changes of source session.
-        // Resolve its files through the same local path and existence checks.
-        for t in rows(&state["review"]["items"]) {
-            let mut source = Source::new("task", t, field(t, "agent"), field(t, "session"));
-            source.id = crate::identity::review_id(t);
-            source.task = source.id.clone();
-            for file in rows(&t["files"]) {
-                if let Some(path) = file.as_str().and_then(published_file) {
-                    index.references(&source, "", vec![path]);
-                }
-            }
-        }
-        for t in rows(&state["extracted"]) {
-            let mut source = Source::new("task", t, field(t, "agent"), field(t, "session"));
-            source.id = crate::identity::auto_id(t);
-            source.task = source.id.clone();
-            index.add(&source, t, &["title"]);
-        }
-        for (id, pause) in local["pauses"].as_object().into_iter().flatten() {
-            let mut source = Source::new(
-                "task",
-                pause,
-                field(pause, "agent"),
-                field(pause, "session"),
-            );
-            if source.session.is_empty() {
-                if let Some(task) = tasks.get(id.as_str()) {
-                    source = task.clone();
-                }
-            }
-            source.title = format!("暂存备注 · {}", source.title);
-            source.task = id.clone();
-            source.id = id.clone();
-            index.add(&source, pause, &["note"]);
-        }
-        for event in rows(&hub["task_events"]) {
-            let Some(task) = tasks.get(field(event, "subject")) else {
-                continue;
-            };
-            let mut source = task.clone();
-            source.kind = "event";
-            source.id = format!(
-                "{}:{}:{}",
-                task.id,
-                field(event, "at"),
-                field(event, "kind")
-            );
-            source.title = format!("{} · {}", task.title, field(event, "at"));
-            index.add(&source, event, &["detail"]);
-        }
-        // Prefer saved records over transient conversation samples when bounded.
-        for (docs, is_local) in [
-            (&local["notes"], true),
-            (&state["feed_docs"], false),
-            (&hub["memory_docs"], false),
-        ] {
+        for docs in [&state["memories"], &hub["memory_docs"]] {
             for doc in rows(docs) {
-                let mut source = Source::new(
+                if trellis_local::budget::expired() {
+                    break;
+                }
+                let source = Source::new(
                     "memory",
                     doc,
                     field(doc, "source_id"),
                     field(doc, "session"),
                 );
-                if is_local {
-                    source.task = field(doc, "task").into();
-                }
                 index.add(&source, doc, &["title", "content", "excerpt"]);
             }
         }
         if demo.is_none() {
-            // Include previously indexed public answers even when the native
-            // client no longer lists the thread in its short recent window.
-            for link in rows(&state["activity"]["file_links"]) {
-                let sid = field(link, "session");
-                let agent = field(link, "agent");
-                if sid.is_empty() || agent.is_empty() {
-                    continue;
-                }
-                let source = Source {
-                    kind: "session",
-                    id: sid.into(),
-                    agent: agent.into(),
-                    title: format!("历史产物 · {}", field(link, "context")),
-                    session: sid.into(),
-                    task: String::new(),
-                };
-                let paths = rows(&link["files"])
-                    .iter()
-                    .filter_map(|raw| published_file(raw.as_str()?))
-                    .collect();
-                index.references(&source, field(link, "workspace"), paths);
-            }
             let mut office: Vec<_> = sessions
                 .iter()
-                .filter(|s| {
-                    matches!(field(s, "agent"), "workbuddy" | "doubao")
-                        && !crate::records::is_task_reference(s)
-                })
+                .filter(|s| matches!(field(s, "agent"), "workbuddy" | "doubao"))
                 .collect();
             office.sort_by_key(|s| std::cmp::Reverse(field(s, "updated_at")));
             // These clients record actual exports. Keep their I/O budget
@@ -616,6 +524,9 @@ impl<'a> Index<'a> {
                 index.partial.insert("工作会话产物");
             }
             for session in office.into_iter().take(128) {
+                if trellis_local::budget::expired() {
+                    break;
+                }
                 let agent = field(session, "agent");
                 let id = field(session, "id");
                 let files = if agent == "workbuddy" {
@@ -632,13 +543,15 @@ impl<'a> Index<'a> {
                 .iter()
                 .filter(|s| {
                     matches!(field(s, "agent"), "codex" | "dsh" | "myagents")
-                        && !crate::records::is_task_reference(s)
                         && s["child"] != true
                         && !s["routine"].is_string()
                 })
                 .collect();
             native.sort_by_key(|s| std::cmp::Reverse(field(s, "updated_at")));
-            let truncated = handoff::artifact_paths(&native, |s, paths| {
+            let truncated = public_text::artifact_paths(&native, |s, paths, digest| {
+                index
+                    .digests
+                    .push(json!({"agent":s["agent"],"id":s["id"],"digest":digest}));
                 let mut source = Source::new("session", s, field(s, "agent"), field(s, "id"));
                 source.title = format!("最近答复 · {}", source.title);
                 index.references(&source, field(s, "workspace"), paths);
@@ -654,15 +567,27 @@ impl<'a> Index<'a> {
         let mut items = Vec::new();
         let checked = self.files.len();
         for (key, (path, sources)) in self.files {
+            if trellis_local::budget::expired() {
+                break;
+            }
             let observed = metadata(&path);
             let exists = observed.is_some();
-            let (size, modified) = observed.map(|(size, time)| (Some(size), time)).unwrap_or((None, None));
+            let (size, modified) = observed
+                .map(|(size, time)| (Some(size), time))
+                .unwrap_or((None, None));
             let name = path.rsplit(['/', '\\']).next().unwrap_or("");
             let (mut kind, mut reason) = kind(name);
-            if !exists && !(kind == "output" && sources.iter().any(|s| !s.agent.is_empty() && (!s.session.is_empty() || !s.task.is_empty()))) {
+            if !exists
+                && !(kind == "output"
+                    && sources
+                        .iter()
+                        .any(|s| !s.agent.is_empty() && (!s.session.is_empty())))
+            {
                 continue;
             }
-            if !exists { reason = "旧交付引用无法安全核实，保留收据。"; }
+            if !exists {
+                reason = "旧交付引用无法安全核实，保留收据。";
+            }
             if kind == "other"
                 && sources.iter().any(|s| s.kind == "cache")
                 && matches!(
@@ -684,7 +609,7 @@ impl<'a> Index<'a> {
                 "modified_at":modified,"sources":sources
             }));
         }
-        json!({"items":items,"truncated":!self.partial.is_empty(),"partial":self.partial,"checked":checked})
+        json!({"digests":self.digests,"items":items,"truncated":!self.partial.is_empty(),"partial":self.partial,"checked":checked})
     }
 }
 
@@ -755,49 +680,7 @@ fn metadata(_: &str) -> Option<(u64, Option<String>)> {
     None
 }
 
-#[cfg(target_os = "macos")]
-fn show_parent(path: &str) -> Result<()> {
-    ensure!(metadata(path).is_some(), "文件已变化，请刷新后重试");
-    // Reveal in Finder. Never execute a script or launch a file handler.
-    let result = std::process::Command::new("/usr/bin/open")
-        .args(["-R", path])
-        .status()?;
-    ensure!(result.success(), "无法在访达中定位文件");
-    Ok(())
-}
-
-#[cfg(windows)]
-fn show_parent(path: &str) -> Result<()> {
-    use windows::{
-        core::{w, HSTRING, PCWSTR},
-        Win32::{
-            System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
-            UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-        },
-    };
-    let parent = Path::new(path).parent().context("无法确认文件夹")?;
-    ensure!(metadata(path).is_some(), "文件已变化，请刷新后重试");
-    // Only the verified parent and a directory verb. Never pass the file
-    // name, a user-provided command line, arguments or a fallback open verb.
-    let result = unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        let result = ShellExecuteW(
-            None,
-            w!("explore"),
-            &HSTRING::from(parent.as_os_str()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-        CoUninitialize();
-        result
-    };
-    ensure!((result.0 as isize) > 32, "无法打开文件夹");
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn replay_index(dir: &Path, data: &Value) -> Value {
+pub(crate) fn inventory(dir: &Path, data: &Value) -> Value {
     let mut index = Index::collect(data, None);
     if roots::add(dir, &mut index).is_err() {
         index.partial.insert("项目目录配置");
@@ -805,108 +688,6 @@ pub(crate) fn replay_index(dir: &Path, data: &Value) -> Value {
     let mut snapshot = index.snapshot(metadata);
     check::enrich(&mut snapshot, data);
     snapshot
-}
-
-impl App {
-    pub fn artifacts(&self, op: &str, p: &Value) -> Result<Value> {
-        if matches!(op, "artifact-save-proof" | "artifact-locate-preview" | "artifact-confirm-location") {
-            let demo = if self.demo { self.dir.to_str() } else { None };
-            let c = self.local.lock().unwrap();
-            return match op {
-                "artifact-save-proof" => relocate::save_proof(&c, p),
-                "artifact-locate-preview" => relocate::preview(&c, p, demo),
-                _ => relocate::confirm(&c, p, demo),
-            };
-        }
-        let folder = p.get("folder");
-        let lookup = || match folder {
-            Some(anchor) => json!({"folder":anchor}),
-            None => json!({}),
-        };
-        if matches!(op, "artifact-compare" | "artifact-diff") {
-            let verified = self.artifacts("artifacts", &lookup())?;
-            let mut input = p.clone();
-            if let Some(obj) = input.as_object_mut() {
-                obj.remove("folder");
-            }
-            return if op == "artifact-diff" {
-                compare::difference(&verified, &input)
-            } else {
-                compare::documents(&verified, &input)
-            };
-        }
-        if op == "artifact-keep" {
-            let verified = self.artifacts("artifacts", &lookup())?;
-            let mut files = rows(&verified["items"])
-                .iter()
-                .filter(|f| f["id"] == p["id"]);
-            let file = files.next().context("文件未核实，请重新盘点")?;
-            ensure!(
-                files.next().is_none()
-                    && file["exists"] == true && file["relocated"] != true
-                    && file["stamp"] == p["stamp"]
-                    && file["kept"] == p["expected"],
-                "文件或保留条件已变化，请重新核对"
-            );
-            let pin = check::pin_ref(field(file, "path"));
-            let sql = if p["expected"] == true {
-                "DELETE FROM kept_files_v1 WHERE reference=?1"
-            } else {
-                "INSERT OR IGNORE INTO kept_files_v1 VALUES(?1)"
-            };
-            ensure!(
-                self.local.lock().unwrap().execute(sql, [pin])? == 1,
-                "保留条件已变化，请刷新"
-            );
-            return Ok(json!({"ok":true}));
-        }
-        let reveal = op == "artifact-reveal";
-        ensure!(reveal || op == "artifacts", "未知的文件操作");
-        let id = field(p, "id");
-        if reveal {
-            ensure!(
-                cfg!(any(windows, target_os = "macos")),
-                "当前系统无法打开本机文件夹"
-            );
-            ensure!(
-                id.strip_prefix("file-")
-                    .is_some_and(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-                    && p.as_object()
-                        .is_some_and(|v| v.len() == 1 + usize::from(folder.is_some())),
-                "文件标识无效"
-            );
-        }
-        let demo = if self.demo {
-            Some(self.dir.to_str().context("演示目录无效")?)
-        } else {
-            None
-        };
-        let mut state = self.state(&json!({"capRev":"skip"}))?;
-        if !self.demo {
-            state["activity"]["file_links"] = crate::review::links(self)?;
-        }
-        let mut index = Index::collect(&state, demo);
-        if !self.demo && roots::add(&self.dir, &mut index).is_err() {
-            index.partial.insert("项目目录配置");
-        }
-        let mut snapshot = index.snapshot(metadata);
-        relocate::overlay(&self.local.lock().unwrap(), &mut snapshot, &state, !reveal)?;
-        if !reveal || folder.is_some() {
-            check::enrich(&mut snapshot, &state);
-        }
-        if let Some(anchor) = folder {
-            roots::supplement(&mut snapshot, &state, anchor, demo)?;
-        }
-        if !reveal {
-            return Ok(snapshot);
-        }
-        let mut found = rows(&snapshot["items"]).iter().filter(|v| v["id"] == id);
-        let file = found.next().context("文件或引用已变化，请刷新后重试")?;
-        ensure!(found.next().is_none(), "文件标识冲突，请重新核对");
-        #[cfg(any(windows, target_os = "macos"))]
-        { ensure!(file["exists"] == true, "原路径不可核实"); show_parent(field(file, "path"))?; }
-        Ok(json!({"ok":true}))
-    }
 }
 
 #[cfg(test)]
@@ -1010,7 +791,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn mac_metadata_only_accepts_regular_local_files() -> Result<()> {
+    fn mac_metadata_only_accepts_regular_local_files() -> anyhow::Result<()> {
         use std::os::unix::fs::symlink;
         let dir = std::env::temp_dir()
             .canonicalize()?
@@ -1105,89 +886,6 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_artifacts_use_stable_task_identity_and_validate_each_path() {
-        let state = json!({"review":{"items":[{
-            "key":"review-device", "session":"new-session", "agent":"agent",
-            "files":["D:/demo/out.prg","D:/demo/a, b.mp4","D:/demo/missing.docx",
-                     "D:/demo/../escape.pdf","https://example.org/report.pdf"]
-        }]}});
-        let snap = Index::collect(&state, Some("D:/demo"))
-            .snapshot(|path| (!path.ends_with("missing.docx")).then_some((128, None)));
-        let items = rows(&snap["items"]);
-        assert_eq!(items.len(), 3);
-        let missing = items.iter().find(|row| field(row,"path").ends_with("missing.docx")).unwrap();
-        assert_eq!(missing["exists"], false);
-        assert_eq!(missing["candidate"], false);
-        for item in items {
-            assert_eq!(
-                item["sources"][0]["task"],
-                r#"auto:["agent","","review-device"]"#
-            );
-            assert_eq!(item["sources"][0]["session"], "new-session");
-        }
-    }
-
-    #[test]
-    fn synthetic_sources_are_cross_linked_deduplicated_and_checked_before_return() {
-        let state = json!({
-            "sessions":[{"agent":"tool","id":"s","title":"分析","workspace":"D:/demo",
-                "detail":"./report.pdf；D:/demo/unknown.rs；D:/demo/missing.txt；D:/outside/test.pdf"}],
-            "hub":{
-                "tasks":[{"id":"t","title":"工作","summary":"./REPORT.pdf","next_action":"check.py"}],
-                "task_events":[{"subject":"t","at":"2026-09-05","kind":"task.update","detail":"run.log"}],
-                "memory_docs":[{"id":"doc","source_id":"tool","workspace":"D:/demo","content":"./report.pdf"}]
-            },
-            "extracted":[{"agent":"tool","session":"s","key":"1","title":"check.py"}],
-            "local":{
-                "links":[{"agent":"tool","session":"s","task":"t"}],
-                "notes":[{"id":"n","session":"s","source_id":"tool","content":"./report.pdf"}],
-                "pauses":{"t":{"title":"暂存","note":"./work.tmp","agent":"tool","session":"s"}}
-            },
-            "feed_docs":[{"id":"feed:tool:m","source_id":"tool","session":"s","content":"./report.pdf"}]
-        });
-        // Inject metadata for synthetic references. No workstation access.
-        let snap = Index::collect(&state, Some(r"D:\demo")).snapshot(|path| {
-            assert!(path.starts_with(r"D:\demo\"));
-            (!path.ends_with("missing.txt")).then(|| (128, Some("2026-12-01T00:00:10Z".into())))
-        });
-        let items = rows(&snap["items"]);
-        assert_eq!(items.len(), 6);
-        let missing = items.iter().find(|v| field(v, "path").ends_with("missing.txt")).unwrap();
-        assert_eq!(missing["exists"], false);
-        let pick = |kind: &str| items.iter().find(|v| v["kind"] == kind && v["exists"] == true).unwrap();
-        assert_eq!(rows(&pick("output")["sources"]).len(), 5);
-        assert_eq!(pick("output")["candidate"], false);
-        assert_eq!(pick("script")["candidate"], false);
-        assert_eq!(
-            pick("script")["sources"][1]["task"],
-            r#"auto:["tool","s","1"]"#
-        );
-        assert_eq!(pick("other")["candidate"], false);
-        assert_eq!(pick("log")["candidate"], true);
-        assert_eq!(pick("log")["sources"][0]["kind"], "event");
-        assert_eq!(pick("temp")["candidate"], true);
-        assert_eq!(pick("temp")["sources"][0]["task"], "t");
-        assert_eq!(snap["truncated"], false);
-        assert!(items.iter().filter(|v| v["exists"] == true).all(|v| v["exists"] == true
-            && v["size"] == 128
-            && v["modified_at"] == "2026-12-01T00:00:10Z"));
-    }
-
-    #[test]
-    fn no_workspace_guessing_and_reports_truncated_evidence() {
-        let state = json!({
-            "local":{"links":[{"task":"t","agent":"a","session":"x"},{"task":"t","agent":"a","session":"y"}]},
-            "sessions":[{"id":"x","agent":"a","workspace":"D:/demo/a"},{"id":"y","agent":"a","workspace":"D:/demo/b"}],
-            "hub":{"tasks":[{"id":"t","summary":"./a.png"}]},
-            "feed_docs":[{"id":"doc","content":"D:/demo/out.pdf\n".repeat(FIELD_LIMIT+1)}]
-        });
-        let out = Index::collect(&state, Some("D:/demo")).snapshot(|_| Some((0, None)));
-        assert_eq!(out["truncated"], true);
-        assert_eq!(rows(&out["items"]).len(), 1);
-        assert_eq!(out["items"][0]["name"], "out.pdf");
-    }
-
-    #[test]
     fn myagents_memory_needs_one_exact_native_workspace_match() {
         let mut state = json!({
             "sessions":[{"agent":"myagents","id":"x","workspace":"D:/demo/A/报告"}],
@@ -1203,5 +901,33 @@ mod tests {
             .unwrap()
             .push(json!({"agent":"myagents","id":"y","workspace":"D:/demo/B/报告"}));
         assert!(rows(&snapshot(&state)["items"]).is_empty());
+    }
+}
+
+// Rebuild from local evidence. Callers select stamped IDs and cannot supply paths.
+pub(crate) fn compare_selected(
+    dir: &Path,
+    state: &Value,
+    op: &str,
+    p: &Value,
+) -> anyhow::Result<Value> {
+    let mut snapshot = inventory(dir, state);
+    if p["folder"].is_object() {
+        roots::supplement(&mut snapshot, state, &p["folder"], None)?;
+    }
+    let selected = json!({"files":p["files"]});
+    let files: Vec<_> = rows(&snapshot["items"])
+        .iter()
+        .filter(|file| {
+            rows(&selected["files"])
+                .iter()
+                .any(|f| f["id"] == file["id"])
+        })
+        .collect();
+    let (comparable, diff) = compare::comparison_options(&files);
+    match op {
+        "artifact-diff" if diff => compare::difference(&snapshot, &selected),
+        "artifact-compare" if comparable => compare::documents(&snapshot, &selected),
+        _ => anyhow::bail!("所选文档不支持此比对方式"),
     }
 }

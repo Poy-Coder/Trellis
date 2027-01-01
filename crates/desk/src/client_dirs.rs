@@ -1,9 +1,9 @@
 //! A choice made in the desktop belongs to this workspace only. Never read
 //! shell startup files, change the environment or follow client symlinks.
-use crate::{App, doubao};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{doubao, App};
+use anyhow::{bail, ensure, Context, Result};
 use rusqlite::Connection;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -42,6 +42,27 @@ pub fn restore(c: &Connection) -> Result<()> {
 pub fn selected(id: &str) -> Option<PathBuf> {
     SELECTED.read().unwrap().get(id).cloned()
 }
+pub(crate) fn linked_root(path: &Path) -> bool {
+    // Inspect the entry itself only after verifying the parent chain.
+    if !path
+        .parent()
+        .is_some_and(|p| storage::directory(p).unwrap_or(false))
+    {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.is_symlink()
+}
+
 pub fn codex_home() -> Result<PathBuf> {
     selected("codex").map_or_else(client_paths::codex, Ok)
 }
@@ -285,6 +306,7 @@ mod tests {
                 .env("USERPROFILE", &base)
                 .env_remove("CODEX_HOME")
                 .status()?;
+            fs::remove_dir_all(&base)?;
             ensure!(result.success(), "Codex 迁移测试失败");
             return Ok(());
         };
@@ -308,11 +330,7 @@ mod tests {
             demo: false,
             local: std::sync::Mutex::new(crate::local::open(&db_dir, false)?),
             cache: Default::default(),
-            turns: Default::default(),
-            review: Default::default(),
             capabilities: Default::default(),
-            prompts: Default::default(),
-            dsh_audit: Default::default(),
         };
         update(&app, "codex", &json!({"path":old}))?;
         update(&app, "codex", &json!({"path":new}))?;
@@ -356,12 +374,6 @@ mod tests {
         }
         let sessions = crate::codex::scan()?;
         assert_eq!(sessions.len(), 1);
-        let tasks = crate::codex::tasks(
-            &sessions,
-            &mut crate::codex::WorkSignals::new(),
-            &mut crate::extract::Scopes::new(),
-        );
-        assert!(tasks.iter().any(|t| t.title.contains("整理合成会议纪要")));
 
         let foreign = base.join("foreign/sessions").join(&tail);
         fs::create_dir_all(foreign.parent().unwrap())?;
@@ -370,19 +382,19 @@ mod tests {
             crate::codex::rollout_path(&new.join("sessions"), foreign.to_str().unwrap(), ID)
                 .is_none()
         );
-        assert!(
-            crate::codex::rollout_path(
-                &new.join("sessions"),
-                prior_file.to_str().unwrap(),
-                "wrong-id"
-            )
-            .is_none()
-        );
+        assert!(crate::codex::rollout_path(
+            &new.join("sessions"),
+            prior_file.to_str().unwrap(),
+            "wrong-id"
+        )
+        .is_none());
         assert!(checked("codex", &base).is_err());
         #[cfg(unix)]
         {
             let linked = base.join("linked-codex");
             std::os::unix::fs::symlink(&new, &linked)?;
+            assert!(linked_root(&linked));
+            assert!(!linked_root(&new));
             assert!(checked("codex", &linked).is_err());
         }
         #[cfg(windows)]
@@ -391,15 +403,19 @@ mod tests {
             let linked = base.join("linked-codex");
             let status = Command::new("cmd.exe")
                 .args(["/C", "mklink", "/J"])
+                .stdout(std::process::Stdio::null())
                 .arg(&linked)
                 .arg(&new)
                 .status()?;
             ensure!(status.success(), "未能创建合成联接");
+            assert!(linked_root(&linked));
+            assert!(!linked_root(&new));
             assert!(checked("codex", &linked).is_err());
             let nested = new.join("sessions").join("2027");
             let out = new.join("sessions").join("2026");
             let status = Command::new("cmd.exe")
                 .args(["/C", "mklink", "/J"])
+                .stdout(std::process::Stdio::null())
                 .arg(&nested)
                 .arg(&out)
                 .status()?;
@@ -407,18 +423,22 @@ mod tests {
             let link_path = old
                 .join("sessions/2027/12/24")
                 .join(format!("rollout-{ID}.jsonl"));
-            assert!(
-                crate::codex::rollout_path(&new.join("sessions"), link_path.to_str().unwrap(), ID)
-                    .is_none()
-            );
+            assert!(crate::codex::rollout_path(
+                &new.join("sessions"),
+                link_path.to_str().unwrap(),
+                ID
+            )
+            .is_none());
         }
         update(&app, "codex", &json!({"reset":true}))?;
         assert!(selected("codex").is_none());
         assert!(client_paths::configured_history_root(&db_dir, "codex")?.is_none());
-        assert!(
-            crate::codex::rollout_path(&new.join("sessions"), prior_file.to_str().unwrap(), ID)
-                .is_none()
-        );
+        assert!(crate::codex::rollout_path(
+            &new.join("sessions"),
+            prior_file.to_str().unwrap(),
+            ID
+        )
+        .is_none());
         Ok(())
     }
     fn populated(home: &Path) -> Result<()> {
@@ -499,21 +519,9 @@ mod tests {
             demo: false,
             local: std::sync::Mutex::new(crate::local::open(&home, false)?),
             cache: Default::default(),
-            turns: Default::default(),
-            review: Default::default(),
             capabilities: Default::default(),
-            prompts: Default::default(),
-            dsh_audit: Default::default(),
         };
-        let scan = || {
-            crate::sources::scan(
-                &home,
-                &json!({"tasks":[{"driver_agent":"claude-code",
-            "session_ref":"ref-only","title":"工单引用"}]}),
-                false,
-                &app.cache,
-            )
-        };
+        let scan = || crate::sources::scan(&home, false, &app.cache);
         let initial = scan();
         assert_eq!(initial["client_roots"]["counts"]["claude-code"], 1);
         assert_eq!(initial["client_roots"]["counts"]["doubao"], 2);
@@ -522,26 +530,24 @@ mod tests {
             .join("-Users-example-中文 项目")
             .join(format!("{ID}.jsonl"));
         let bytes = fs::read(&original)?;
-        assert_eq!(crate::claude::scan()?.0[0].title, "请核对季度工作简报");
-        assert_eq!(crate::doubao::scan()?.0.len(), 2);
+        assert_eq!(crate::claude::scan()?[0].title, "请核对季度工作简报");
+        assert_eq!(crate::doubao::scan()?.len(), 2);
         assert!(crate::doubao::standalone("901"));
         assert!(!crate::doubao::standalone(ID));
         let root = home.join("另一个配置");
         fs::rename(home.join(".claude"), &root)?;
-        assert!(crate::claude::scan()?.0.is_empty());
+        assert!(crate::claude::scan()?.is_empty());
         app.reset_scan();
         let missing = scan();
         assert_eq!(
             missing["client_roots"]["folders"]["claude-code"]["missing"],
             true
         );
-        assert!(
-            missing["sessions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|s| s["id"] == "ref-only")
-        );
+        assert!(missing["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["agent"] != "claude-code"));
         assert!(missing["client_roots"]["counts"]["claude-code"].is_null());
         app.command(
             "client-root",
@@ -556,12 +562,11 @@ mod tests {
         assert_eq!(custom["client_roots"]["counts"]["doubao"], 1);
         assert_eq!(custom["client_roots"]["folders"]["doubao"]["custom"], true);
         assert!(custom["client_roots"]["folders"]["claude-code"]["missing"].is_null());
-        assert_eq!(crate::claude::scan()?.0.len(), 1);
-        assert_eq!(crate::doubao::scan()?.0.len(), 1);
-        assert!(
-            app.command("client-root", json!({"id":"doubao","path":projects}))
-                .is_err()
-        );
+        assert_eq!(crate::claude::scan()?.len(), 1);
+        assert_eq!(crate::doubao::scan()?.len(), 1);
+        assert!(app
+            .command("client-root", json!({"id":"doubao","path":projects}))
+            .is_err());
         assert_eq!(selected("doubao").as_ref(), Some(&support));
         let workspace = support.join("Default/.doubaowork/agent_mode/workspace");
         for path in [&workspace, &workspace.join(".sessions")] {
@@ -582,7 +587,7 @@ mod tests {
             app.command("client-root", json!({"id":id,"reset":true}))?;
             assert!(selected(id).is_none());
         }
-        assert_eq!(crate::doubao::scan()?.0.len(), 2);
+        assert_eq!(crate::doubao::scan()?.len(), 2);
         // The actual desktop clients can have no projects store at all.
         let claude = home.join("Library/Application Support/Claude");
         let index = claude.join("claude-code-sessions");
@@ -607,17 +612,16 @@ mod tests {
                 .extend(update.as_object().unwrap().clone());
             fs::write(org.join(format!("{id}.json")), m.to_string())?;
         }
-        let (headers, tasks) = crate::claude::scan()?;
+        let headers = crate::claude::scan()?;
         assert_eq!(headers.len(), 1);
         assert_eq!(headers[0].id, ID);
         assert_eq!(headers[0].title, "核对月报");
         assert_eq!(headers[0].workspace, "");
-        assert!(tasks.is_empty());
         assert_eq!(crate::claude::desktop_id(ID), Some(local.clone()));
         assert!(!json!(headers).to_string().contains("private"));
         assert!(!json!(headers).to_string().contains("raw"));
         fs::rename(&root, home.join(".claude"))?;
-        let (merged, _) = crate::claude::scan()?;
+        let merged = crate::claude::scan()?;
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].title, "请核对季度工作简报");
         // An SDK stream can land in the same project directory as a real
@@ -625,7 +629,7 @@ mod tests {
         let sdk_log = json!({"type":"user","sessionId":ID,"cwd":"/Users/example/中文 项目",
             "entrypoint":"sdk-ts","message":{"role":"user","content":"请整理季度采购记录"}});
         fs::write(&original, sdk_log.to_string())?;
-        assert_eq!(crate::claude::scan()?.0[0].title, "请整理季度采购记录");
+        assert_eq!(crate::claude::scan()?[0].title, "请整理季度采购记录");
         let my = home.join(".myagents");
         fs::create_dir_all(&my)?;
         let idx = my.join("sessions.json");
@@ -633,11 +637,10 @@ mod tests {
             "agentDir":"/Users/example/中文 项目/","lastActiveAt":"2026-01-01T00:00:00Z",
             "title":"核对月报","cronTaskId":"schedule"});
         fs::write(&idx, json!([owner]).to_string())?;
-        let (separated, tasks) = crate::claude::scan()?;
+        let separated = crate::claude::scan()?;
         assert_eq!(separated.len(), 1);
         assert_eq!(separated[0].title, "核对月报");
         assert_eq!(separated[0].messages, None);
-        assert!(tasks.is_empty());
         assert!(crate::claude::review_lines(ID).is_empty());
         app.reset_scan();
         let data = scan();
@@ -650,26 +653,20 @@ mod tests {
                 .collect();
             assert_eq!(own.len(), 1);
         }
-        assert!(
-            !data["extracted"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["agent"] == "claude-code" && t["session"] == ID)
-        );
+        assert!(data.get("extracted").is_none());
         // No entrypoint on an older SDK mirror. Require matching workspace,
         // not merely the title or UUID, before attributing the copy.
         fs::write(&original, &bytes)?;
-        assert!(crate::claude::scan()?.0[0].messages.is_none());
+        assert!(crate::claude::scan()?[0].messages.is_none());
         let mut other = owner.clone();
         other["agentDir"] = json!("/Users/example/另一个项目");
         fs::write(&idx, json!([other]).to_string())?;
-        assert_eq!(crate::claude::scan()?.0[0].title, "请核对季度工作简报");
+        assert_eq!(crate::claude::scan()?[0].title, "请核对季度工作简报");
         fs::write(&idx, "[]")?;
         for location in [&claude, &index] {
             app.command("client-root", json!({"id":"claude-code","path":location}))?;
             assert_eq!(selected("claude-code").as_ref(), Some(&index));
-            assert_eq!(crate::claude::scan()?.0[0].title, "核对月报");
+            assert_eq!(crate::claude::scan()?[0].title, "核对月报");
             assert!(crate::claude::review_lines(ID).is_empty());
         }
         let doubao = home.join("Library/Application Support/Doubao");
@@ -678,7 +675,7 @@ mod tests {
         assert_eq!(only_desktop["client_roots"]["counts"]["claude-code"], 1);
         assert_eq!(only_desktop["client_roots"]["counts"]["doubao"], 1);
         assert!(!crate::doubao::standalone(ID));
-        assert_eq!(crate::doubao::scan()?.0[0].id, ID);
+        assert_eq!(crate::doubao::scan()?[0].id, ID);
         assert_eq!(fs::read_to_string(record)?, format!("\u{feff}{metadata}"));
         Ok(())
     }

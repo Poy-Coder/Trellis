@@ -78,6 +78,20 @@ class ReleasePlanTests(unittest.TestCase):
                 self.assertEqual(text.count(f"/download/v{new}/{second}"), 1)
                 self.assertLess(text.index(second), text.index(first))
 
+    def test_downloads_accept_a_source_only_page_and_require_explicit_boundaries(self):
+        start = "<!-- trellis:downloads:start -->"
+        end = "<!-- trellis:downloads:end -->"
+        page = f"intro\n{start}\n{end}\nmanual\n"
+        rendered = release.downloads(page, "README.md", self.old, self.new)
+        self.assertTrue(rendered.startswith(f"intro\n{start}\n"))
+        self.assertTrue(rendered.endswith(f"{end}\nmanual\n"))
+        for filename in release.github.filenames(self.new):
+            self.assertEqual(rendered.count(f"/download/v{self.new}/{filename}"), 1)
+        for broken in ("", page + end, page.replace(start, ""), end + start,
+                       page.replace(end, "handwritten\n" + end), rendered):
+            with self.assertRaises(ValueError):
+                release.downloads(broken, "README.md", self.old, self.new)
+
     def test_setup_source_files_included_with_release(self):
         sources = {"xtask/src/bin/trellis-setup.rs", "xtask/src/install/backup.rs", "xtask/Info.plist.in"}
         with patch.object(release, "paths", return_value=sources):

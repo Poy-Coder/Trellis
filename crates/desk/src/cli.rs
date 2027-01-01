@@ -1,5 +1,5 @@
 //! Read-only client integrations. Cache only bounded display data, never raw transcripts.
-use crate::{myagents::regular_path, Extracted, Session};
+use crate::{myagents::regular_path, Session};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::{
@@ -9,8 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Reader = fn() -> anyhow::Result<(Vec<Session>, Vec<Extracted>)>;
-const READERS: [(&str, Reader); 4] = [
+type Reader = fn() -> anyhow::Result<Vec<Session>>;
+pub(crate) const READERS: [(&str, Reader); 4] = [
     ("gemini-cli", crate::gemini::scan),
     ("opencode", crate::opencode::scan),
     ("workbuddy", crate::workbuddy::scan),
@@ -20,7 +20,6 @@ const READERS: [(&str, Reader); 4] = [
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub sessions: Vec<Session>,
-    pub tasks: Vec<Extracted>,
     pub docs: Vec<Value>,
     pub errors: Vec<Value>,
 }
@@ -51,9 +50,8 @@ impl Cache {
             .chain(READERS.into_iter().map(|(id, read)| (id, read())))
         {
             match records {
-                Ok((mut sessions, mut tasks)) => {
+                Ok(mut sessions) => {
                     result.sessions.append(&mut sessions);
-                    result.tasks.append(&mut tasks);
                 }
                 Err(e) => result.errors.push(json!({"id":id,"error":e.to_string()})),
             }
@@ -73,6 +71,7 @@ impl Cache {
         }
         result.docs.extend(crate::workbuddy::memory());
         result.docs.extend(crate::doubao::memory());
+        crate::native_memory::collect(&mut result.docs, &mut result.errors);
         self.recent = Some((Instant::now(), result.clone()));
         result
     }
@@ -153,7 +152,7 @@ fn custom_folder(setting: &str) -> Option<PathBuf> {
     Some(folder)
 }
 
-fn memory(
+pub(crate) fn memory(
     claude: Option<&Path>,
     gemini: &Path,
     opencode: &Path,
@@ -244,11 +243,15 @@ pub(crate) fn read_doc(agent: &str, path: &Path, layer: &str) -> Option<Value> {
     })
 }
 fn read_markdown(agent: &str, path: &Path, layer: &str) -> Option<Value> {
-    const MAX: u64 = 64 * 1024;
-    let (raw, meta) = trellis_local::storage::read_document(path, MAX).ok()?;
+    let limit = if matches!(agent, "codex" | "myagents") {
+        2 * 1024 * 1024
+    } else {
+        64 * 1024
+    };
+    let (raw, meta) = trellis_local::storage::read_document(path, limit).ok()?;
     let content = trellis_local::privacy::scrub(&raw);
     let file_name = path.file_name()?.to_str()?;
-    if content.len() as u64 > MAX
+    if content.len() as u64 > limit
         || content.trim().is_empty()
         || content.contains('\0')
         || !crate::extract::safe_text(file_name)
@@ -293,7 +296,7 @@ mod tests {
                 continue;
             }
             let start = Instant::now();
-            let (sessions, tasks) = scan().expect("work client scan failed");
+            let sessions = scan().expect("work client scan failed");
             let memory = if id == "workbuddy" {
                 crate::workbuddy::memory()
             } else {
@@ -311,12 +314,11 @@ mod tests {
                     }
                 })
                 .sum();
-            assert!(tasks
-                .iter()
-                .all(|t| t.agent == id && sessions.iter().any(|s| s.id == t.session)));
-            println!("{id}: {} sessions, {} requests, {} list items, {} memories, {} recent file references, scan {:?}",
-                sessions.len(), tasks.iter().filter(|t| t.topic_order > 0).count(),
-                tasks.iter().filter(|t| !t.status.is_empty()).count(), memory.len(), files, elapsed);
+            println!(
+                "{id}: {} sessions, {} memories, {files} recent file references, scan {elapsed:?}",
+                sessions.len(),
+                memory.len()
+            );
         }
     }
 

@@ -46,7 +46,7 @@ impl Budget {
     pub(crate) fn passages(
         &mut self,
         requested: &HashMap<String, (String, String)>,
-    ) -> HashMap<String, crate::project_history::Reading> {
+    ) -> HashMap<String, crate::project_outline::Outline> {
         let mut output = HashMap::new();
         if requested.is_empty() || requested.len() > self.slots {
             return output;
@@ -75,7 +75,7 @@ impl Budget {
                 let bytes =
                     storage::read_limited(&path, FILE_BYTES.min(self.compressed) as u64).ok()?;
                 self.compressed -= bytes.len();
-                let mut reading = crate::project_history::Reading::default();
+                let mut reading = crate::project_outline::Outline::default();
                 let mut parser = Session {
                     previews: Some(previews),
                     ..Default::default()
@@ -88,11 +88,11 @@ impl Budget {
                     &mut self.frames,
                     |item| {
                         if let Input::Text(text, at) = item {
-                            reading.request(at, text);
+                            reading.see_at(text, at);
                         }
                     },
                 )?;
-                Some(reading.finish())
+                Some(reading)
             });
             if let Some(reading) = answer.filter(|_| file_cache::stamp(&path) == Some(before)) {
                 output.insert(id, reading);
@@ -158,6 +158,9 @@ fn selected(root: &Path, ids: &HashSet<String>) -> Option<Vec<(String, PathBuf)>
     let mut remaining = 50000usize;
     let mut matches = HashMap::new();
     for workspace in fs::read_dir(root).ok()? {
+        if trellis_local::budget::expired() {
+            return None;
+        }
         remaining = remaining.checked_sub(1)?;
         let workspace = workspace.ok()?;
         if !workspace.file_type().ok()?.is_dir()
@@ -658,6 +661,9 @@ impl Session {
         let mut frame = Vec::new();
         let mut header = false;
         for _ in 0..FRAMES {
+            if trellis_local::budget::expired() {
+                return None;
+            }
             if bytes.is_empty() {
                 break;
             }
@@ -825,7 +831,7 @@ mod tests {
         let s = &selected[0];
         let request = HashMap::from([(s.id.clone(), (s.workspace.clone(), s.updated_at.clone()))]);
         let result = Budget::default().passages(&request);
-        let outline = &result.get(&s.id).expect("no verified projection").outline;
+        let outline = result.get(&s.id).expect("no verified projection");
         assert!(
             serde_json::to_value(outline).unwrap()["story"]
                 .as_array()

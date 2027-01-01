@@ -1,6 +1,4 @@
 //! Desk-only capability inventory. A file on disk is not an invocation.
-//! Only an explicit handoff produces a narrow maintenance request in the Hub.
-mod dispatch;
 mod inventory;
 #[cfg(test)]
 mod tests;
@@ -283,6 +281,9 @@ pub(crate) fn refresh(app: &App, force: bool) -> Result<()> {
 }
 
 fn scan(app: &App, force: bool) -> Result<()> {
+    scan_with(app, force, &Default::default())
+}
+pub(crate) fn scan_with(app: &App, force: bool, control: &crate::scan::Control) -> Result<()> {
     let (rev, profiles, old) = {
         let db = app.local.lock().unwrap();
         let tx = db.unchecked_transaction()?;
@@ -294,20 +295,29 @@ fn scan(app: &App, force: bool) -> Result<()> {
     };
     let mut next = BTreeMap::new();
     let today = Local::now().date_naive().to_string();
-    for p in &profiles {
+    for (index, p) in profiles.iter().enumerate() {
+        control.check()?;
+        control.step(
+            40 + index * 14 / profiles.len(),
+            format!(
+                "B · Skill / MCP · {}  ({}/{})",
+                p.agent,
+                index + 1,
+                profiles.len()
+            ),
+        );
         let key = p.key();
         let user = profiles
             .iter()
             .find(|other| other.agent == p.agent && other.scope.is_empty());
-        let mut inventory = inventory::collect(
-            p,
-            old.get(&format!("inventory:{key}"))
-                .unwrap_or(&Source::default()),
-            force
-                || old
-                    .get(&format!("inventory:{key}"))
-                    .is_none_or(|s| s.sweep != today),
-        );
+        let profile = p.clone();
+        let prior = old
+            .get(&format!("inventory:{key}"))
+            .cloned()
+            .unwrap_or_default();
+        let refresh = force || prior.sweep != today;
+        let mut inventory =
+            control.read(1800, move || inventory::collect(&profile, &prior, refresh));
         if !p.scope.is_empty() {
             if let Some(owner) = user {
                 if let Some(global) = next.get(&format!("inventory:{}", owner.key())) {
@@ -323,13 +333,18 @@ fn scan(app: &App, force: bool) -> Result<()> {
         });
         if p.scope.is_empty() {
             update_source(&old, &mut next, format!("usage:{key}"), p, |prev| {
-                usage::native(p, prev, force || prev.sweep != today)
+                let profile = p.clone();
+                let refresh = force || prev.sweep != today;
+                let prior = prev.clone();
+                control.read(3200, move || usage::native(&profile, &prior, refresh))
             });
             update_source(&old, &mut next, format!("report:{key}"), p, |prev| {
-                usage::report(&app.dir, p, prev)
+                let (dir, profile, prior) = (app.dir.clone(), p.clone(), prev.clone());
+                control.read(900, move || usage::report(&dir, &profile, &prior))
             });
         }
     }
+    control.check()?;
     let mut db = app.local.lock().unwrap();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure!(revision(&tx)? == rev, "盘点期间设置已更新，请重新核对");
@@ -399,16 +414,14 @@ fn rule(c: &mut Connection, p: &Value, demo: bool) -> Result<()> {
                 .as_str()
                 .is_some_and(|s| s.is_empty() || s.parse::<chrono::NaiveDate>().is_ok()),
             "ignored" => v.as_str().is_some_and(|s| s.len() <= 128),
-            "projects" | "excluded" | "tasks" | "dismissed" | "jobs" => {
-                v.as_array().is_some_and(|a| {
-                    a.len() <= 100
-                        && a.iter().all(|x| {
-                            x.as_str().is_some_and(|s| {
-                                !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
-                            })
+            "projects" | "excluded" | "dismissed" => v.as_array().is_some_and(|a| {
+                a.len() <= 100
+                    && a.iter().all(|x| {
+                        x.as_str().is_some_and(|s| {
+                            !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
                         })
-                })
-            }
+                    })
+            }),
             _ => false,
         };
         ensure!(valid, "偏好内容不受支持，请检查日期或别名");
@@ -478,7 +491,7 @@ pub(crate) fn command(app: &App, op: &str, p: &Value) -> Result<Value> {
                 return Ok(json!({"message":"设置已保存，请重新盘点核对最新状态"}));
             }
         }
-        _ => return dispatch::handle(app, op, p),
+        _ => bail!("未知盘点操作"),
     }
     Ok(json!({"ok":true}))
 }

@@ -1,7 +1,7 @@
 //! Local comparisons of verified documents. Return opaque ID sets or structural counts.
 //! The request cannot supply a path, expected digest, or bytes to compare.
+use super::hash;
 use super::{check, field, metadata, rows};
-use crate::delegation::hash;
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
@@ -18,7 +18,7 @@ const MAX_READ: u64 = 256 * 1024 * 1024;
 const CHANGED: &str = "文档、引用或保留条件已变化，请重新核对";
 
 #[path = "artifact_diff.rs"]
-mod diff;
+pub(crate) mod diff;
 
 fn check_handle(file: &File, row: &Value) -> Result<SystemTime> {
     let path = field(row, "path");

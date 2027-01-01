@@ -45,7 +45,7 @@
       "代码执行",
       "原生记忆",
       "MCP 工具",
-      "任务拆解"
+      "会话索引"
     ],
     "model_hint": "OpenAI Codex",
     "mcp": true,
@@ -58,11 +58,11 @@
     "id": "claude-code",
     "name": "Claude Code",
     "tagline": "Anthropic Claude Code",
-    "description": "按项目跟进本地会话、任务清单与项目记忆。",
+    "description": "按项目跟进本地会话、工作目录与项目记忆。",
     "accent": "#CE674B",
     "capabilities": [
       "会话记录",
-      "任务清单",
+      "工作目录",
       "项目记忆",
       "MCP 工具"
     ],
@@ -81,7 +81,7 @@
     "accent": "#4279E7",
     "capabilities": [
       "会话记录",
-      "任务清单",
+      "工作目录",
       "MCP 工具"
     ],
     "model_hint": "Gemini CLI",
@@ -95,11 +95,11 @@
     "id": "opencode",
     "name": "OpenCode",
     "tagline": "OpenCode",
-    "description": "从本地会话库跟进多模型任务和待办状态。",
+    "description": "只读索引本机多模型会话与项目目录。",
     "accent": "#4D5265",
     "capabilities": [
       "会话记录",
-      "任务清单",
+      "工作目录",
       "MCP 工具"
     ],
     "model_hint": "OpenCode",
@@ -111,11 +111,11 @@
     "id": "workbuddy",
     "name": "WorkBuddy",
     "tagline": "腾讯 WorkBuddy",
-    "description": "跟进本机工作会话、任务清单、产物和记忆。",
+    "description": "跟进本机工作会话、工作目录、产物和记忆。",
     "accent": "#129B82",
     "capabilities": [
       "工作会话",
-      "任务清单",
+      "工作目录",
       "产物",
       "记忆",
       "MCP 工具"
@@ -132,13 +132,13 @@
     "id": "doubao",
     "name": "豆包工作",
     "tagline": "豆包工作",
-    "description": "只读查看本机工作任务、交付文件和任务记忆。",
+    "description": "只读查看本机工作会话、交付文件和原生记忆。",
     "accent": "#3377DB",
     "capabilities": [
       "工作会话",
-      "任务清单",
+      "工作目录",
       "产物",
-      "任务记忆"
+      "原生记忆"
     ],
     "model_hint": "豆包工作",
     "mcp": false,

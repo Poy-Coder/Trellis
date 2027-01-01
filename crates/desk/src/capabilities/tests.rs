@@ -170,26 +170,6 @@ fn local_counts() {
 }
 
 #[test]
-fn dispatch_uses_source_identity_and_only_a_minimal_snapshot() {
-    let mut db = Connection::open_in_memory().unwrap();
-    init(&db).unwrap();
-    rule(&mut db,&json!({"id":"demo-budget","expected":{},"rule":{
-        "protect":true,"aliases":"private-alias","projects":["private-project"],"tasks":["private-task"]}}),true).unwrap();
-    let mut pick = json!({"id":"demo-budget","agent":"myagents","name":"untrusted","action":"cleanup","prompt":"ignored",
-        "mode":"enabled","fingerprint":hash("demo-budget"),"version":""});
-    let target = dispatch::target(&db, true, &pick).unwrap();
-    assert_eq!(target["agent"], "codex");
-    assert_eq!(target["name"], "季度报表");
-    assert_eq!(target["protected"], true);
-    assert_eq!(target["dependents"], 2);
-    for s in ["private-", "untrusted", "ignored", "Excel", "description"] {
-        assert!(!target.to_string().contains(s));
-    }
-    assert!(dispatch::target(&db, false, &pick).is_err());
-    pick["version"] = json!("stale");
-    assert!(dispatch::target(&db, true, &pick).is_err());
-}
-#[test]
 fn project_override_is_distinct_from_user_install_and_read_only() {
     let h = TestHome::new();
     h.save("skills/demo/SKILL.md", "---\nname: demo\n---\n");

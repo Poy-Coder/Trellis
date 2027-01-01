@@ -1,341 +1,1075 @@
-//! A local, dated review is evidence about work, not a new agent or session.
-use anyhow::{ensure, Result};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::{collections::HashSet, fs, io::Read, path::Path};
-
-#[derive(Serialize, Deserialize)]
-struct Review {
-    as_of: String,
-    #[serde(default)]
-    checked_through: String,
-    items: Vec<Item>,
-    // Signatures identify the exact request including agent, session, key
-    // and title. Never close an entire session on a single receipt.
-    #[serde(default)]
-    receipts: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    rechecks: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    receipt_dates: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    receipt_times: std::collections::BTreeMap<String, String>,
+use super::*;
+use chrono::{Datelike, Days};
+#[path = "insights.rs"]
+mod insights;
+#[derive(Default)]
+pub(super) struct History {
+    pub(super) view: usize,
+    pub(super) grain: usize,
+    exported: Option<PathBuf>,
+    device: String,
+    pub(super) period: String,
+    start: String,
+    end: String,
+    group: bool,
+    show_children: bool,
+    pub(super) query: String,
+    selected: Option<(String, String, String)>,
+    file: String,
+    original: String,
+    body: String,
+    edit: bool,
+    #[cfg(windows)]
+    image: Option<(PathBuf, egui::TextureHandle)>,
 }
-
-#[derive(Serialize, Deserialize)]
-struct Item {
-    key: String,
-    agent: String,
-    #[serde(default)]
-    session: String,
-    #[serde(default)]
-    workspace: String,
-    #[serde(default)]
-    path: String,
-    #[serde(default)]
-    covers: Vec<String>,
-    day: String,
-    title: String,
-    evidence: String,
-    next: String,
-    status: String,
-    #[serde(default)]
-    files: Vec<String>,
+#[derive(Clone)]
+pub(super) struct Row {
+    device: usize,
+    session: usize,
+    time: chrono::NaiveDateTime,
+    words: String,
 }
-
-pub fn load(dir: &Path) -> Result<Value> {
-    let path = dir.join("history-review.json");
-    if !path.try_exists()? {
-        return Ok(Value::Null);
-    }
-    let meta = path.symlink_metadata()?;
-    const LIMIT: u64 = 1024 * 1024;
-    ensure!(
-        meta.is_file() && meta.len() <= LIMIT,
-        "历史复盘文件无效或过大"
-    );
-    let mut buf = Vec::new();
-    fs::File::open(path)?
-        .take(LIMIT + 1)
-        .read_to_end(&mut buf)?;
-    ensure!(buf.len() as u64 <= LIMIT, "历史复盘文件过大");
-    parse(&buf)
-}
-
-fn parse(bytes: &[u8]) -> Result<Value> {
-    let review: Review = serde_json::from_slice(bytes)?;
-    let mut seen = HashSet::new();
-    let date = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d");
-    let cutoff = date(&review.as_of)?;
-    ensure!(review.items.len() <= 1000, "历史复盘条目过多");
-    for item in &review.items {
-        ensure!(
-            date(&item.day)? <= cutoff
-                && !item.agent.is_empty()
-                && item.agent.len() <= 128
-                && (item.key.starts_with("review-") || item.key.starts_with("memory-hint:"))
-                && item.key.len() <= 128
-                && seen.insert((&item.agent, &item.key))
-                && matches!(
-                    item.status.as_str(),
-                    "todo" | "done" | "unsure" | "shelved" | "abandoned"
-                )
-                && !item.title.trim().is_empty()
-                && !item.evidence.trim().is_empty()
-                && !item.next.trim().is_empty()
-                && item.files.len() <= 16,
-            "历史复盘条目重复或格式不正确"
-        );
-    }
-    Ok(json!(review))
-}
-
-fn signature(t: &Value) -> String {
-    let field = |k: &str| crate::records::field(t, k);
-    let mut parts = vec![
-        field("agent"),
-        field("session"),
-        field("key"),
-        field("title"),
+fn search_text(s: &vault::Session) -> String {
+    let fields = [
+        &s.title[..],
+        &s.digest,
+        &s.project,
+        &s.agent,
+        client(&s.agent),
+        &s.workspace,
+        &s.session_id,
     ];
-    if matches!(field("status"), "doing" | "todo") {
-        parts.extend([field("status"), field("updated_at")]);
-    }
-    crate::identity::hint(&parts)
+    fields.join("\n").to_lowercase()
 }
-
-fn current(t: &Value, review: &Value, sig: &str) -> bool {
-    let Some(at) = t["updated_at"]
-        .as_str()
-        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-    else {
-        return false;
-    };
-    if let Some(cutoff) = review["receipt_times"].get(sig) {
-        return cutoff
-            .as_str()
-            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-            .is_some_and(|v| at <= v);
-    }
-    // An older review has day precision only. Never resolve a reopened
-    // request on that same day without an exact checkpoint.
-    review["receipt_dates"][sig]
-        .as_str()
-        .or_else(|| review["as_of"].as_str())
-        .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-        .is_some_and(|day| at.with_timezone(&chrono::Local).date_naive() < day)
+fn matches_session(words: &str, query: &str) -> bool {
+    query.split_whitespace().all(|term| words.contains(term))
 }
-
-/// Only the native read model is enriched. Keep the Hub, scanner, signatures
-/// and on-disk client status independent of the desktop's conclusions.
-pub(crate) fn project(d: &mut Value) {
-    use crate::{
-        identity::{auto_id, review_id},
-        records::{field, rows},
-    };
-    let review = &d["review"];
-    if !review.is_object() && !d["local"]["saved_tasks"].is_object() {
-        return;
-    }
-    let local = &d["local"];
-    let mut covered = HashSet::new();
-    let mut known = HashSet::new();
-    let mut extra = Vec::new();
-    for item in rows(&review["items"]) {
-        let id = review_id(item);
-        if !known.insert(id.clone()) {
-            continue;
-        }
-        for v in rows(&item["covers"]).iter().filter_map(Value::as_str) {
-            if v.starts_with("hint:") || v.starts_with("auto:") || v.starts_with("memory-hint:") {
-                covered.insert((field(item, "agent"), v));
+impl Library {
+    pub(super) fn index_sessions(&mut self) {
+        let mut rows = vec![];
+        for (device, (_, batch)) in self.devices.iter().enumerate() {
+            let mut files = BTreeMap::<_, String>::new();
+            for a in &batch.artifacts {
+                let text = files.entry((&a.agent, &a.session_id)).or_default();
+                text.push('\n');
+                text.push_str(&a.path.to_lowercase());
+            }
+            for (session, item) in batch.sessions.iter().enumerate() {
+                if let Some(time) = vault::local_time(&item.date) {
+                    rows.push(Row {
+                        device,
+                        session,
+                        time,
+                        words: search_text(item)
+                            + files
+                                .get(&(&item.agent, &item.session_id))
+                                .map_or("", String::as_str),
+                    });
+                }
             }
         }
-        let mut row = item.clone();
-        row["reviewed_item"] = json!(true);
-        row["source"] = json!("历史复盘");
-        row["next_action"] = item["next"].clone();
-        row["summary"] = item["evidence"].clone();
-        row["updated_at"] = json!(format!("{}T00:00:00+00:00", field(item, "day")));
-        extra.push(row);
+        rows.sort_by_key(|r| std::cmp::Reverse(r.time));
+        self.timeline = rows;
     }
-    let mut out = Vec::new();
-    let mut resolved = 0;
-    for t in rows(&d["extracted"]) {
-        let id = auto_id(t);
-        if known.contains(&id) {
-            continue;
+}
+fn image_reference(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp"
+    )
+}
+#[cfg(windows)]
+fn preview_png(ctx: &egui::Context, path: &Path) -> Result<egui::TextureHandle> {
+    let bytes = trellis_local::storage::read_limited(path, 8 * 1024 * 1024)?;
+    let mut input =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(48 * 1024 * 1024);
+    input.limits(limits);
+    let pixels = input.decode()?.thumbnail(900, 600).to_rgba8();
+    let size = [pixels.width() as usize, pixels.height() as usize];
+    Ok(ctx.load_texture(
+        "本机图片",
+        egui::ColorImage::from_rgba_unmultiplied(size, &pixels),
+        Default::default(),
+    ))
+}
+fn checked_image(path: &Path) -> Result<()> {
+    use std::io::Read;
+    ensure!(image_reference(path), "不支持的图片类型");
+    #[cfg(windows)]
+    ensure!(
+        matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
+            && !path.components().any(
+                |p| matches!(p,std::path::Component::Normal(n) if n.to_string_lossy().contains(':'))
+            ),
+        "仅支持本机图片"
+    );
+    let mut bytes = [0; 12];
+    trellis_local::storage::open_regular(path)?.read_exact(&mut bytes)?;
+    let valid = match path
+        .extension()
+        .unwrap()
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpeg" | "jpg" => bytes.starts_with(&[255, 216, 255]),
+        "webp" => bytes.starts_with(b"RIFF") && &bytes[8..] == b"WEBP",
+        "bmp" => bytes.starts_with(b"BM"),
+        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        _ => false,
+    };
+    ensure!(valid, "图片格式不匹配");
+    Ok(())
+}
+
+// Filenames are generated from Period::key, including for old, edited
+// reports where the first paragraph may no longer contain the date.
+fn review_scope(key: &str, labels: &BTreeMap<String, String>) -> String {
+    let parse = || -> Option<_> {
+        let year = key.get(..4)?.parse().ok()?;
+        let rest = key.get(5..)?;
+        if rest.starts_with("annual") {
+            let p = Period::for_date(NaiveDate::from_ymd_opt(year, 1, 1)?, "year", false).ok()?;
+            Some((p.since, p.until, 11))
+        } else if let Some(q) = rest.strip_prefix('Q') {
+            let q: u32 = q.get(..1)?.parse().ok()?;
+            if !(1..=4).contains(&q) {
+                return None;
+            }
+            let p = Period::for_date(
+                NaiveDate::from_ymd_opt(year, 3 * q - 2, 1)?,
+                "quarter",
+                false,
+            )
+            .ok()?;
+            Some((p.since, p.until, 7))
+        } else if let (Some(start), Some(end)) = (
+            key.get(..10).and_then(|s| s.parse::<NaiveDate>().ok()),
+            key.get(11..21).and_then(|s| s.parse::<NaiveDate>().ok()),
+        ) {
+            Some((start, end, 21))
+        } else {
+            let p = Period::for_date(
+                NaiveDate::from_ymd_opt(year, rest.get(..2)?.parse().ok()?, 1)?,
+                "month",
+                false,
+            )
+            .ok()?;
+            Some((p.since, p.until, 7))
         }
-        let mut row = t.clone();
-        let state = field(t, "status");
-        let agent = field(t, "agent");
-        if local["flags"][&id].is_null()
-            && local["pauses"][&id].is_null()
-            && !crate::recognition::tracking_state_override(d, &id)
-            && !crate::local::upkeep_reference(local, agent, field(t, "session"), &id)
-            && !matches!(state, "done" | "review" | "hidden")
-            && !crate::lifecycle::stopped(state)
-            && t["task_decision"] != true
-            && t["blocked"] != true
-            && t["hold"] != true
-            && t["conflict"] != true
-            && t["missing"] != true
-            && t["continuation"].is_null()
+    };
+    let Some((start, end, n)) = parse() else {
+        return "范围未记录".into();
+    };
+    let suffix = key[n..].trim_end_matches(".md").trim_start_matches('-');
+    let known = labels
+        .iter()
+        .filter(|(id, _)| {
+            suffix == id.as_str()
+                || suffix
+                    .strip_prefix(id.as_str())
+                    .is_some_and(|s| s.starts_with('-'))
+        })
+        .max_by_key(|(id, _)| id.len());
+    let suffix = suffix.rsplit_once('-').map_or(suffix, |(prefix, hash)| {
+        if hash.len() == 8 && hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+            prefix
+        } else {
+            suffix
+        }
+    });
+    let device = known.map_or_else(
+        || match suffix.trim_end_matches("-deep") {
+            "" | "deep" => "全部设备",
+            s if s.len() == 8 && s.bytes().all(|c| c.is_ascii_hexdigit()) => "全部设备",
+            s => s,
+        },
+        |(_, label)| label.as_str(),
+    );
+    format!("{start} 至 {end} · {device}")
+}
+impl History {
+    pub(super) fn clear_preview(&mut self) {
+        #[cfg(windows)]
         {
-            let sig = signature(t);
-            if let Some(reason) = review["rechecks"][&sig]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-            {
-                row["review_note"] = json!(reason);
-            } else if let Some(receipt) = review["receipts"][&sig]
-                .as_str()
-                .filter(|s| !s.trim().is_empty() && current(t, review, &sig))
-            {
-                // A receipt closes this one extracted stage, never a Hub acceptance.
-                row["status"] = json!("done");
-                row["review_note"] = json!(receipt);
-                row["source"] = json!("阶段回执");
-                resolved += 1;
-            } else if state.is_empty()
-                && [id.as_str(), sig.as_str(), field(t, "key")]
+            self.image = None;
+        }
+    }
+    pub(super) fn modified(&self) -> bool {
+        self.body != self.original
+    }
+    pub(super) fn open(&mut self, lib: &Library, key: &str) {
+        self.file = format!("reviews/{key}");
+        self.original = lib.notes.get(&self.file).cloned().unwrap_or_default();
+        self.body = self.original.clone();
+        self.edit = false;
+    }
+    fn range(&self, today: NaiveDate, first: NaiveDate) -> Result<Period> {
+        let parse = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d");
+        let (since, until) = match self.period.as_str() {
+            "" => (today - Days::new(29), today),
+            "全部" => (first, today),
+            "自定义" => (parse(&self.start)?, parse(&self.end)?),
+            other => {
+                let (d, kind) = match other {
+                    "本月" => (today, "month"),
+                    "本周" => (today, "week"),
+                    "本季" => (today, "quarter"),
+                    year => (parse(&format!("{year}-01-01"))?, "year"),
+                };
+                let p = Period::for_date(d, kind, false)?;
+                (p.since, p.until)
+            }
+        };
+        ensure!(since <= until, "日期顺序无效");
+        Ok(Period {
+            since,
+            until,
+            local: false,
+            device: (!self.device.is_empty()).then(|| self.device.clone()),
+        })
+    }
+}
+fn calendar(period: Option<&Period>, today: NaiveDate) -> (NaiveDate, NaiveDate) {
+    if let Some(p) = period.filter(|p| {
+        p.since.year() == p.until.year()
+            && p.since.ordinal() == 1
+            && (p.until.month(), p.until.day()) == (12, 31)
+    }) {
+        return (p.since, p.until);
+    }
+    let end = period.map_or(today, |p| p.until.min(today));
+    (
+        end.checked_sub_days(Days::new(364))
+            .unwrap_or(NaiveDate::MIN),
+        end,
+    )
+}
+fn heatmap(
+    ui: &mut Ui,
+    period: Option<&Period>,
+    today: NaiveDate,
+    counts: &BTreeMap<NaiveDate, usize>,
+) -> Option<NaiveDate> {
+    let c = colors(ui);
+    let (start, end) = calendar(period, today);
+    let days = (end - start).num_days() as usize + 1;
+    let offset = start.weekday().num_days_from_monday() as usize;
+    let columns = (days + offset).div_ceil(7);
+    let pitch = (ui.available_width() / columns.max(53) as f32).min(14.);
+    let r = ui
+        .allocate_space(vec2(ui.available_width(), pitch * 7. + 46.))
+        .1;
+    let mut last = -5;
+    let mut selected = None;
+    for i in 0..days {
+        let date = start + Days::new(i as u64);
+        let n = counts.get(&date).copied().unwrap_or(0);
+        let col = ((i + offset) / 7) as i32;
+        let p = r.min + vec2(col as f32 * pitch, 22. + ((i + offset) % 7) as f32 * pitch);
+        if (date.day() == 1 || i == 0) && col - last >= 4 && col < 50 {
+            at(
+                ui,
+                pos2(p.x, r.top() + 9.),
+                &format!("{}月", date.month()),
+                regular(11.),
+                c.muted,
+            );
+            last = col;
+        }
+        let square = Rect::from_min_size(p, vec2(pitch - 1.6, pitch - 1.6));
+        let val = match n {
+            0 => 0.,
+            1 => 0.28,
+            2..=3 => 0.5,
+            4..=7 => 0.72,
+            _ => 1.,
+        };
+        ui.painter()
+            .rect_filled(square, 2, c.inset.lerp_to_gamma(c.primary, val));
+        if period.is_some_and(|p| date == p.since && date == p.until) {
+            ui.painter()
+                .rect_stroke(square, 2., Stroke::new(1.5, c.primary), StrokeKind::Outside);
+        }
+        if ui.rect_contains_pointer(square)
+            && period.is_some_and(|p| date >= p.since && date <= p.until)
+        {
+            let hint = format!("{date} · {n} 个会话");
+            if n > 0 {
+                if ui
+                    .interact(square, ui.scope_id().with(i), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{hint} · 点击查看当日"))
+                    .clicked()
+                {
+                    selected = Some(date);
+                }
+            } else {
+                ui.interact(square, ui.scope_id().with(i), egui::Sense::hover())
+                    .on_hover_text(hint);
+            }
+        }
+    }
+    at(
+        ui,
+        pos2(r.left(), r.bottom() - 9.),
+        &format!("{start} 至 {end}   ·   点击亮格查看当日"),
+        regular(11.),
+        c.muted,
+    );
+    selected
+}
+impl Work {
+    pub(super) fn history(&mut self, ui: &mut Ui, m: &mut Messages) {
+        let lib = self.lib.clone();
+        let c = colors(ui);
+        let today = Local::now().date_naive();
+        let mut years = BTreeSet::from([today.year(), today.year() - 1]);
+        let mut first = today;
+        let mut all = vec![];
+        for row in &lib.timeline {
+            let (id, b) = &lib.devices[row.device];
+            let s = &b.sessions[row.session];
+            let day = row.time.date();
+            years.insert(day.year());
+            if !self.history.device.is_empty() && &self.history.device != id {
+                continue;
+            }
+            if !s.derived() {
+                first = first.min(day);
+            }
+            all.push((id, s, day, &row.words));
+        }
+        let range = self.history.range(today, first);
+        let mut list = Vec::new();
+        let mut children = vec![];
+        let mut stats = insights::Stats::default();
+        let mut active_devices = BTreeSet::new();
+        let mut projects = BTreeSet::new();
+        let mut agents = BTreeMap::new();
+        if let Ok(p) = &range {
+            for (id, s, day, words) in all {
+                if day >= p.since && day <= p.until {
+                    if s.derived() {
+                        children.push((id, s, words));
+                        continue;
+                    }
+                    stats.add(day, s);
+                    active_devices.insert(id);
+                    if !s.project.is_empty() {
+                        projects.insert(&s.project);
+                    }
+                    *agents.entry(s.agent.as_str()).or_insert(0usize) += 1;
+                    list.push((id, s, words));
+                }
+            }
+        }
+        let can_generate = !list.is_empty() && self.job.is_none() && !self.history.modified();
+        let devices = lib
+            .devices
+            .iter()
+            .map(|(id, _)| (id.clone(), self.label(id)))
+            .collect::<Vec<_>>();
+        card(ui, |ui| {
+            let w = ui.available_width();
+            let left = (w * 0.55).min(w - 370.);
+            let mut options = vec![("全部".to_string(), "全部".to_string())];
+            options.extend(
+                years
                     .iter()
-                    .any(|k| covered.contains(&(agent, *k)))
-                && current(t, review, &sig)
-            {
-                continue;
+                    .rev()
+                    .map(|y| (y.to_string(), format!("{y} 年"))),
+            );
+            options.extend(["本周", "本月", "本季", "自定义"].map(|x| (x.into(), x.into())));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                let switch = ui.allocate_space(vec2(164., 30.)).1;
+                tabs(
+                    ui,
+                    switch,
+                    "overview",
+                    &["活跃度", "Token 用量"],
+                    &mut self.history.view,
+                );
+                choose(ui, "device", &mut self.history.device, "全部设备", devices);
+                choose(ui, "period", &mut self.history.period, "近 30 天", options);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_enabled_ui(can_generate, |ui| {
+                        if let Ok(p) = &range {
+                            if primary(
+                                ui,
+                                if p.key().ends_with("-annual") {
+                                    "生成年度总结"
+                                } else {
+                                    "生成深度总结"
+                                },
+                                None,
+                            ) {
+                                self.prepare(Input::Annual { period: p.clone() });
+                            }
+                        }
+                    });
+                    if ui
+                        .add_enabled(!list.is_empty(), egui::Button::new("导出战报卡片"))
+                        .on_hover_text("导出战报卡片 (PNG) · 仅含汇总数据")
+                        .clicked()
+                    {
+                        if let Ok(p) = &range {
+                            match insights::export(
+                                &self.app.dir,
+                                p,
+                                &stats,
+                                active_devices.len(),
+                                agents.len(),
+                                ui.visuals().dark_mode,
+                                self.app.demo,
+                            ) {
+                                Ok(path) => {
+                                    self.history.exported = Some(path);
+                                    m.success("战报已保存 · 点击「打开战报」查看");
+                                }
+                                Err(e) => m.error(format!("导出失败 · {e}")),
+                            }
+                        }
+                    }
+                    if let Some(path) = &self.history.exported {
+                        if ui
+                            .small_button("打开战报")
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            match checked_image(path) {
+                                Ok(()) => open_file(path, m),
+                                Err(e) => m.error(e.to_string()),
+                            }
+                        }
+                    }
+                    if w > 940. {
+                        ui.add_enabled_ui(self.job.is_none(), |ui| {
+                            if ui.button("扫描本机").clicked() {
+                                self.refresh(true);
+                            }
+                            if ui.button("刷新 Vault").clicked() {
+                                self.refresh(false);
+                            }
+                        });
+                    }
+                });
+            });
+            if self.history.period == "自定义" {
+                ui.horizontal(|ui| {
+                    text_box(ui, &mut self.history.start, "YYYY-MM-DD", 106.);
+                    ui.weak("至");
+                    text_box(ui, &mut self.history.end, "YYYY-MM-DD", 106.);
+                    if range.is_err() {
+                        ui.colored_label(c.warn, "请输入有效日期");
+                    }
+                });
+            }
+            if self.history.view == 1 {
+                if let Ok(p) = &range {
+                    insights::show(ui, &stats, agents.len(), p, &mut self.history.grain);
+                }
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(left);
+                    if let Some(day) = heatmap(ui, range.as_ref().ok(), today, &stats.activity) {
+                        self.history.period = "自定义".into();
+                        self.history.start = day.to_string();
+                        self.history.end = day.to_string();
+                        if !self.history.modified() {
+                            self.history.file.clear();
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                });
+                ui.add_space(12.);
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        for (num, label) in [
+                            (stats.activity.len(), "活跃天数"),
+                            (projects.len(), "参与项目"),
+                            (list.len(), "主会话"),
+                        ] {
+                            ui.weak(label);
+                            ui.label(strong(ui, &num.to_string(), 20.));
+                            ui.add_space(10.);
+                        }
+                    });
+                    let mut sorted = agents.into_iter().collect::<Vec<_>>();
+                    sorted.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+                    let shades = [
+                        c.primary,
+                        rgb(0x9aa7ec),
+                        rgb(0x727dd5),
+                        rgb(0x40aac6),
+                        rgb(0x22a995),
+                        rgb(0xc18e58),
+                        rgb(0xb3759f),
+                        rgb(0x678eae),
+                    ];
+                    let bar = ui.allocate_space(vec2(ui.available_width(), 7.)).1;
+                    ui.painter().rect_filled(bar, 3, c.inset);
+                    let mut x = bar.left();
+                    for (i, (_, n)) in sorted.iter().enumerate() {
+                        let width = bar.width() * *n as f32 / list.len() as f32;
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(pos2(x, bar.top()), vec2((width - 1.).max(1.), 7.)),
+                            2,
+                            shades[i % 8],
+                        );
+                        x += width;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        if sorted.is_empty() {
+                            ui.weak("没有主会话，请扫描本机或切换日期范围");
+                        }
+                        for (i, (a, n)) in sorted.iter().take(8).enumerate() {
+                            let text = format!(
+                                "{} {:.0}%",
+                                client(a),
+                                *n as f32 * 100. / list.len() as f32
+                            );
+                            let width = ui
+                                .painter()
+                                .layout_no_wrap(text.clone(), regular(12.), c.body)
+                                .size()
+                                .x;
+                            let (r, res) = ui.allocate_exact_size(
+                                vec2(width.min(142.) + 17., 19.),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().circle_filled(
+                                r.left_center() + vec2(4., 0.),
+                                3.5,
+                                shades[i],
+                            );
+                            line(
+                                ui,
+                                r.left_center() + vec2(13., 0.),
+                                r.width() - 13.,
+                                &text,
+                                regular(12.),
+                                c.body,
+                            );
+                            res.on_hover_text(format!("{} · {} 个主会话", client(a), n));
+                        }
+                    });
+                });
+            });
+        });
+        let (mut catalog, mut reader) = split(ui, 0.42);
+        let ui = &mut catalog;
+        ui.horizontal(|ui| {
+            ui.add_space(8.);
+            ui.selectable_value(&mut self.history.group, false, "时间轴");
+            ui.selectable_value(&mut self.history.group, true, "按项目");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.);
+                let reviews = lib
+                    .notes
+                    .keys()
+                    .filter_map(|s| s.strip_prefix("reviews/"))
+                    .collect::<Vec<_>>();
+                ui.menu_button(format!("查看总结 ({})", reviews.len()), |ui| {
+                    if reviews.is_empty() {
+                        ui.weak("暂无已保存的总结");
+                    }
+                    for key in reviews.iter().rev() {
+                        if ui
+                            .add_enabled(
+                                self.history.original == self.history.body,
+                                egui::Button::new(format!(
+                                    "{}\n{key}",
+                                    review_scope(key, &lib.labels)
+                                )),
+                            )
+                            .clicked()
+                        {
+                            self.history.open(&lib, key);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        });
+        let key =
+            |id: &String, s: &vault::Session| (id.clone(), s.agent.clone(), s.session_id.clone());
+        ui.horizontal(|ui| {
+            ui.add_space(8.);
+            let width = ui.available_width()
+                - if self.history.query.is_empty() {
+                    12.
+                } else {
+                    58.
+                };
+            text_box(
+                ui,
+                &mut self.history.query,
+                "搜索问题、结论、项目或文件名",
+                width,
+            );
+            if !self.history.query.is_empty() && ui.small_button("清空").clicked() {
+                self.history.query.clear();
+            }
+        });
+        if !children.is_empty() {
+            ui.checkbox(
+                &mut self.history.show_children,
+                format!("显示 {} 条派生与审核线程（不计入总结）", children.len()),
+            );
+            if self.history.show_children {
+                list.extend(children);
+                list.sort_by(|a, b| b.1.date.cmp(&a.1.date));
             }
         }
-        out.push(row);
-    }
-    out.extend(extra);
-    if let Some(saved) = local["saved_tasks"].as_object().filter(|m| !m.is_empty()) {
-        let live = out.iter().map(auto_id).collect::<HashSet<_>>();
-        for (id, record) in saved {
-            if live.contains(id) || auto_id(record) != *id {
-                continue;
-            }
-            let mut row = crate::local::card(record);
-            row["source"] = json!("本机保留");
-            row["review_note"] = json!("原记录不在当前扫描范围，显示上次手动保留的任务。");
-            row["saved_only"] = json!(true);
-            out.push(row);
+        if self.history.group {
+            list.sort_by_key(|(_, a, _)| &a.project);
         }
+        let q = self.history.query.trim().to_lowercase();
+        if !q.is_empty() {
+            list.retain(|(_, _, words)| matches_session(words, &q));
+            ui.weak(format!(
+                "  找到 {} 个会话 · 总结范围不随搜索改变",
+                list.len()
+            ));
+        }
+        let mut selected =
+            list.iter()
+                .position(|(id, s, _)| {
+                    self.history.selected.as_ref().is_some_and(|(d, a, key)| {
+                        d == *id && *a == s.agent && *key == s.session_id
+                    })
+                })
+                .unwrap_or_default();
+        if list.is_empty() {
+            empty(
+                ui,
+                Glyph::History,
+                if q.is_empty() {
+                    "请扫描本机或切换时间范围"
+                } else {
+                    "请更换关键词或扩大时间范围"
+                },
+            );
+        }
+        ui.spacing_mut().item_spacing.y = 0.;
+        let area = egui::ScrollArea::vertical()
+            .id_salt((
+                "history-list",
+                &q,
+                &self.history.device,
+                &self.history.period,
+                self.history.group,
+            ))
+            .auto_shrink([false, false]);
+        #[cfg(windows)]
+        let area = if self.shots.as_ref().is_some_and(|(_, i, _)| *i == 18) {
+            area.vertical_scroll_offset((81. * list.len() as f32 - ui.available_height()).max(0.))
+        } else if self.shots.as_ref().is_some_and(|(_, i, _)| *i >= 21) {
+            area.vertical_scroll_offset(0.)
+        } else {
+            area
+        };
+        area.show_rows(ui, 81., list.len(), |ui, rows| {
+            for i in rows {
+                let (id, s, _) = list[i];
+                let (r, res) = item(ui, 81., i == selected && self.history.file.is_empty());
+                rule(ui, r.left_bottom(), r.right_bottom());
+                let p = r.min + vec2(15., 16.);
+                let w = r.width() - 32.;
+                let title = if self.history.group {
+                    format!("{}  /  {}", s.project, s.title)
+                } else {
+                    s.title.clone()
+                };
+                line(ui, p, w, &title, weight(15.), c.ink);
+                let answer = s
+                    .digest
+                    .split_once("结论 · ")
+                    .map_or(s.digest.as_str(), |(_, a)| a);
+                line(ui, p + vec2(0., 25.), w, answer, regular(13.5), c.body);
+                logo(ui, p + vec2(8., 47.), 16., &s.agent);
+                line(
+                    ui,
+                    p + vec2(22., 47.),
+                    w - 22.,
+                    &format!(
+                        "{}   ·   {}   ·   {}",
+                        client(&s.agent),
+                        self.label(id),
+                        stamp(&s.date)
+                    ),
+                    regular(12.),
+                    c.muted,
+                );
+                if res.clicked() {
+                    if self.history.body != self.history.original {
+                        m.info("请先保存修改或放弃编辑");
+                        continue;
+                    }
+                    selected = i;
+                    self.history.selected = Some(key(id, s));
+                    self.history.file.clear();
+                }
+            }
+        });
+        let ui = &mut reader;
+        egui::ScrollArea::vertical()
+            .id_salt((
+                "detail",
+                list.get(selected)
+                    .map(|(d, s, _)| (*d, &s.agent, &s.session_id)),
+                &self.history.file,
+            ))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Ok(period) = &range {
+                    let device = period
+                        .device
+                        .as_deref()
+                        .map(|id| self.label(id))
+                        .unwrap_or_else(|| "全部设备".into());
+                    let scope =
+                        format!("新建范围 · {} 至 {} · {device}", period.since, period.until);
+                    let narrow = ui.available_width() < 600.;
+                    if narrow {
+                        ui.weak(&scope);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if !narrow {
+                            ui.weak(&scope);
+                        }
+                        ui.add_enabled_ui(can_generate, |ui| {
+                            if ui
+                                .button("生成本地总结")
+                                .on_hover_text("按上方筛选范围生成并保存 Markdown")
+                                .clicked()
+                            {
+                                let period = period.clone();
+                                self.start("生成本地总结", move |app, v| {
+                                    let key = review::basic(v, &period)?;
+                                    let mut change = Change::reload(app, v, "总结已保存")?;
+                                    change.review = Some(key);
+                                    Ok(change)
+                                });
+                            }
+                        });
+                        self.model_picker(ui);
+                    });
+                    ui.separator();
+                }
+                if !self.history.file.is_empty() {
+                    let h = &mut self.history;
+                    {
+                        ui.scope(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(strong(ui, "阶段总结", 17.));
+                                ui.toggle_value(&mut h.edit, "编辑");
+                                if ui.button("打开 Markdown").clicked() {
+                                    open_file(&self.vault.root.join(&h.file), m)
+                                }
+                                if h.body != h.original
+                                    && ui
+                                        .add_enabled(
+                                            self.job.is_none(),
+                                            egui::Button::new("保存修改"),
+                                        )
+                                        .clicked()
+                                {
+                                    match self.vault.save_note(&h.file, &h.original, &h.body) {
+                                        Ok(()) => {
+                                            h.original = h.body.clone();
+                                            Arc::make_mut(&mut self.lib)
+                                                .notes
+                                                .insert(h.file.clone(), h.body.clone());
+                                            h.edit = false;
+                                            m.success("已保存");
+                                        }
+                                        Err(e) => m.error(e.to_string()),
+                                    }
+                                }
+                                if h.body != h.original && ui.button("放弃编辑").clicked() {
+                                    h.body = h.original.clone();
+                                    h.edit = false;
+                                }
+                                if h.body == h.original && ui.button("收起").clicked() {
+                                    h.file.clear();
+                                }
+                            });
+                            let key = h.file.trim_start_matches("reviews/");
+                            ui.colored_label(
+                                c.accent,
+                                format!("正在阅读 · {}", review_scope(key, &lib.labels)),
+                            );
+                            if h.edit {
+                                editor(ui, &mut h.body, 12);
+                            } else {
+                                markdown(ui, &h.body);
+                            }
+                        });
+                    }
+
+                    return;
+                }
+                let Some(&(id, s, _)) = list.get(selected) else {
+                    ui.weak("选择左侧的会话或已保存的总结");
+                    return;
+                };
+                ui.label(strong(ui, &s.title, 20.));
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!(
+                        "{}   ·   {}   ·   {}   ·   {}",
+                        self.label(id),
+                        client(&s.agent),
+                        stamp(&s.date),
+                        s.project
+                    ));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("打开原会话")
+                        .on_hover_text("定位本机会话，跨设备时复制定位信息")
+                        .clicked()
+                    {
+                        self.jump(ui, m, &source(id, s));
+                    }
+                    ui.add_enabled_ui(self.job.is_none(), |ui| {
+                        let label = if id != &self.vault.device {
+                            "生成只读摘要"
+                        } else if s.model_digest {
+                            "重新提炼摘要"
+                        } else {
+                            "提炼摘要"
+                        };
+                        if ui
+                            .button(label)
+                            .on_hover_text("预览本地摘录，确认后由所选模型生成问题与结论")
+                            .clicked()
+                        {
+                            self.prepare(Input::Digest {
+                                source: source(id, s),
+                                turns: vec![],
+                            });
+                        }
+                        if primary(ui, "提炼为经验卡", None) {
+                            let (q, a) = s.digest.split_once("结论 · ").unwrap_or((&s.title, ""));
+                            self.prepare(Input::Experience {
+                                source: source(id, s),
+                                project: s.project.clone(),
+                                turns: vec![
+                                    review::Turn {
+                                        role: "user".into(),
+                                        text: q.trim_start_matches("问题 · ").trim().to_owned(),
+                                    },
+                                    review::Turn {
+                                        role: "assistant".into(),
+                                        text: a.into(),
+                                    },
+                                ],
+                                additional: vec![],
+                            });
+                        }
+                    });
+                });
+                ui.add_space(7.);
+                ui.label(strong(
+                    ui,
+                    if s.model_digest {
+                        "问题与结论摘要 · 模型提炼"
+                    } else {
+                        "问题与结论摘要"
+                    },
+                    16.,
+                ));
+                if s.digest.is_empty() {
+                    ui.weak("尚无摘要");
+                } else {
+                    markdown(ui, &s.digest.replace("结论 · ", "\n\n结论 · "));
+                }
+                ui.add_space(9.);
+                ui.label(strong(ui, "引用文件", 16.));
+                let mut found = false;
+                for a in lib
+                    .devices
+                    .iter()
+                    .filter(|(d, _)| d == id)
+                    .flat_map(|(_, b)| &b.artifacts)
+                    .filter(|a| a.agent == s.agent && a.session_id == s.session_id)
+                {
+                    ui.label(&a.path);
+                    let path = Path::new(&a.path);
+                    if id != &self.vault.device {
+                        ui.weak(format!("来源设备 · {}", self.label(id)));
+                    } else if !self.app.demo && image_reference(path) {
+                        if checked_image(path).is_err() {
+                            ui.colored_label(c.warn, "图片已失效或无法安全打开");
+                        } else {
+                            #[cfg(windows)]
+                            if path
+                                .extension()
+                                .is_some_and(|s| s.eq_ignore_ascii_case("png"))
+                            {
+                                if let Some((_, texture)) =
+                                    self.history.image.as_ref().filter(|(p, _)| p == path)
+                                {
+                                    ui.add(
+                                        egui::Image::new(texture)
+                                            .max_width(ui.available_width())
+                                            .max_height(340.),
+                                    );
+                                    if ui.button("收起图片").clicked() {
+                                        self.history.image = None;
+                                    }
+                                } else if ui.button("预览本机图片").clicked() {
+                                    match preview_png(ui.ctx(), path) {
+                                        Ok(texture) => {
+                                            self.history.image = Some((path.into(), texture))
+                                        }
+                                        Err(_) => m.error("无法预览，图片过大或格式无效"),
+                                    }
+                                }
+                            }
+                            if ui.button("打开图片原件").clicked() {
+                                if checked_image(path).is_ok() {
+                                    open_file(path, m)
+                                } else {
+                                    m.error("图片已失效");
+                                }
+                            }
+                        }
+                    }
+                    found = true;
+                }
+                if !found {
+                    ui.weak("未发现文件引用");
+                }
+                if !s.references.is_empty() {
+                    ui.weak(format!("关联工具  {}", s.references.join(" · ")));
+                }
+                if !s.workspace.is_empty() {
+                    ui.weak(format!("工作区  {}", s.workspace));
+                }
+            });
     }
-    d["extracted"] = Value::Array(out);
-    d["stage_receipts"] = json!(resolved);
+}
+pub(super) fn source(id: &str, s: &vault::Session) -> SourceRef {
+    SourceRef {
+        device: id.into(),
+        agent: s.agent.clone(),
+        session_id: s.session_id.clone(),
+        date: s.date.clone(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn reject_invalid_or_duplicate_conclusions() {
-        let mut review = json!({"as_of":"2026-05-02","items":[{
-            "agent":"agent","key":"review-a","title":"设备","status":"todo",
-            "day":"2026-05-01","evidence":"尚未试机","next":"真机验收"
-        }]});
-        let check = |r: &Value| parse(r.to_string().as_bytes()).is_ok();
-        assert!(check(&review));
-        let item = review["items"][0].clone();
-        review["items"][0]["day"] = json!("2026-05-03");
-        assert!(!check(&review));
-        review["items"] = json!([item, item]);
-        assert!(!check(&review));
-    }
-}
-
-#[cfg(test)]
-mod stage_tests {
-    use super::*;
-    fn sample() -> Value {
-        json!({"review":{"as_of":"2026-12-20","items":[{"agent":"codex","key":"review-1","title":"延续项目","session":"x","day":"2026-12-14","status":"todo","next":"验证交付","evidence":"确认当前范围"}],
-            "receipts":{"hint:484921f04411764c":"已提交本轮结果"},"receipt_times":{"hint:484921f04411764c":"2026-12-15T03:30:00Z"}},
-            "extracted":[{"agent":"codex","session":"s","key":"task-1","title":"复核😀","status":"todo","updated_at":"2026-12-15T03:00:00Z"}],
-            "hub":{"tasks":[{"id":"t","driver_agent":"codex","session_ref":"s","status":"review"}]}})
-    }
-    #[test]
-    fn exact_stage_matches_python_signature_and_never_accepts_the_hub_task() {
-        let mut d = sample();
-        assert_eq!(signature(&d["extracted"][0]), "hint:484921f04411764c");
-        project(&mut d);
-        assert_eq!(d["stage_receipts"], 1);
-        assert_eq!(d["extracted"][0]["status"], "done");
-        assert_eq!(d["hub"]["tasks"][0]["status"], "review");
-        assert_eq!(d["extracted"][1]["next_action"], "验证交付");
+    fn review_scope_uses_saved_interval_and_device() {
+        let labels = BTreeMap::from([("office".into(), "单位工作机".into())]);
         assert_eq!(
-            crate::identity::auto_id(&d["extracted"][1]),
-            crate::identity::review_id(&d["review"]["items"][0])
+            review_scope("2026-annual-office-deep-1234abcd.md", &labels),
+            "2026-01-01 至 2026-12-31 · 单位工作机"
         );
-        let rows = d["extracted"].clone();
-        project(&mut d);
-        assert_eq!(d["extracted"], rows);
+        assert_eq!(
+            review_scope("2026-12-03-2027-01-01-12345678.md", &labels),
+            "2026-12-03 至 2027-01-01 · 全部设备"
+        );
+        assert!(review_scope("2026-Q2.md", &labels).contains("06-30"));
+        assert!(review_scope("2024-02.md", &labels).contains("02-29"));
     }
     #[test]
-    fn project_membership_keeps_receipts_without_overriding_tracking_state() {
-        let mut d = sample();
-        let id = crate::identity::auto_id(&d["extracted"][0]);
-        let rule = crate::identity::hint(&["task", &id]);
-        d["local"]["tracking"]["rules"] = json!([{"id":rule,"target":"solo","state":"auto"}]);
-        let mut protected = d.clone();
-        protected["local"]["tracking"]["rules"][0]["state"] = json!("closed");
-        project(&mut protected);
-        assert_eq!(protected["stage_receipts"], 0);
-        assert_eq!(protected["extracted"][0]["status"], "todo");
-        project(&mut d);
-        assert_eq!(d["stage_receipts"], 1);
-        assert_eq!(d["extracted"][0]["status"], "done");
-        assert_eq!(d["extracted"][0]["review_note"], "已提交本轮结果");
+    #[cfg(windows)]
+    fn png_preview_only_accepts_real_local_images() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("{}.png", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"plain text, not an image")?;
+        assert!(checked_image(&path).is_err());
+        std::fs::write(&path, include_bytes!("../icon.png"))?;
+        checked_image(&path)?;
+        let texture = preview_png(&egui::Context::default(), &path)?;
+        assert!(texture.resolution()[0] <= 900);
+        std::fs::remove_file(&path)?;
+        assert!(checked_image(&path).is_err());
+        assert!(checked_image(Path::new(r"\\server\share\remote.png")).is_err());
+        Ok(())
     }
-
     #[test]
-    fn hold_newer_requests_and_unresolved_evidence_take_priority() {
-        let mut d = sample();
-        let id = crate::identity::auto_id(&d["extracted"][0]);
-        for table in ["flags", "pauses"] {
-            let mut paused = d.clone();
-            paused["local"][table][&id] = json!("hidden");
-            project(&mut paused);
-            assert_eq!(paused["extracted"][0]["status"], "todo");
+    fn filenames_are_scoped_by_device_client_and_session() {
+        let mut lib = Library::default();
+        let mut b = Batch::default();
+        for agent in ["codex", "dsh"] {
+            b.sessions.push(vault::Session {
+                agent: agent.into(),
+                session_id: "same".into(),
+                date: "2026-01-01".into(),
+                ..Default::default()
+            });
         }
-        for k in ["blocked", "hold", "conflict", "missing", "continuation"] {
-            let mut held = d.clone();
-            held["extracted"][0][k] = json!(true);
-            project(&mut held);
-            assert_eq!(held["stage_receipts"], 0);
-        }
-        let mut protected = d.clone();
-        protected["local"]["upkeep"] =
-            json!([{"state":"active","refs":[{"kind":"session","agent":"codex","id":"s"}]}]);
-        project(&mut protected);
-        assert_eq!(protected["stage_receipts"], 0);
-        let mut changed = d.clone();
-        changed["extracted"][0]["updated_at"] = json!("2026-12-15T04:00:00Z");
-        project(&mut changed);
-        assert_eq!(changed["extracted"][0]["status"], "todo");
-        d["review"]["rechecks"]["hint:484921f04411764c"] = json!("仍待核对");
-        project(&mut d);
-        assert_eq!(d["extracted"][0]["status"], "todo");
-        assert_eq!(d["extracted"][0]["review_note"], "仍待核对");
+        lib.devices.push(("other".into(), b.clone()));
+        b.artifacts.push(vault::Artifact {
+            agent: "dsh".into(),
+            session_id: "same".into(),
+            path: r"C:\Temp\Mug_preview.png".into(),
+            ..Default::default()
+        });
+        lib.devices.push(("local".into(), b));
+        lib.index_sessions();
+        let hits: Vec<_> = lib
+            .timeline
+            .iter()
+            .filter(|r| matches_session(&r.words, "mug_preview.png"))
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].device, hits[0].session), (1, 1));
+        assert!(checked_image(Path::new("missing.png")).is_err());
+        assert!(!image_reference(Path::new("image.png.exe")));
     }
     #[test]
-    fn partial_day_receipts_and_new_turns_cannot_close_current_work() {
-        let d = sample();
-        let t = &d["extracted"][0];
-        let date = chrono::DateTime::parse_from_rfc3339(t["updated_at"].as_str().unwrap())
-            .unwrap()
-            .with_timezone(&chrono::Local)
-            .date_naive();
-        assert!(!current(t, &json!({"as_of":date.to_string()}), "a"));
-        assert!(!current(
-            t,
-            &json!({"receipt_times":{"a":"2026-12-15T02:59:59Z"},"as_of":"2026-12-16"}),
-            "a"
-        ));
-        assert!(current(
-            t,
-            &json!({"receipt_dates":{"a":"2026-12-17"}}),
-            "a"
-        ));
+    fn january_window_and_previous_year() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let mut h = History::default();
+        assert_eq!(
+            h.range(today, today).unwrap().since.to_string(),
+            "2026-12-03"
+        );
+        h.period = "2026".into();
+        assert_eq!(h.range(today, today).unwrap().key(), "2026-annual");
+        h.period = "2027".into();
+        let (a, b) = calendar(Some(&h.range(today, today).unwrap()), today);
+        assert_eq!(a, today);
+        assert_eq!(b.to_string(), "2027-12-31");
+        h.period = "2024".into();
+        let (a, b) = calendar(Some(&h.range(today, today).unwrap()), today);
+        assert_eq!((b - a).num_days() + 1, 366);
+        assert_eq!(a.ordinal(), 1);
+        assert_eq!(calendar(None, today).0.to_string(), "2026-01-02");
+    }
+    #[test]
+    fn history_terms_can_span_project_client_and_conclusion() {
+        let s = vault::Session {
+            agent: "codex".into(),
+            title: "TLS 连接失败".into(),
+            project: "潮汐手册".into(),
+            digest: "更新根证书".into(),
+            ..Default::default()
+        };
+        let s = search_text(&s);
+        assert!(matches_session(&s, "tls 潮汐 证书 codex"));
+        assert!(!matches_session(&s, "tls 断网"));
+        assert!(matches_session(&s, ""));
     }
 }
