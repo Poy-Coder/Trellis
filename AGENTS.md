@@ -1,4 +1,4 @@
-# Trellis v2 · 给 Agent 的工作约定
+# Trellis v2.0.0 · 给 Agent 的工作约定
 
 Trellis 汇集跨设备的 AI 工作历程、经验和记忆，帮助用户清理工作现场。数据存在用户本机与私有 Git 仓库，语义环节按需调用自选模型。
 
@@ -11,7 +11,7 @@ Trellis 汇集跨设备的 AI 工作历程、经验和记忆，帮助用户清�
 
 ## MCP 协作
 
-接入地址和独立 Bearer 配置在「设置」管理。握手读取 `me.md`。使用 `get_briefing` 核对偏好、已验证经验与清理告知。按需调用 `search_work_history`、`search_experiences` 和 `read_experience` 复核原始依据。会话标题用于定位，按正文核实适用范围和用户的最新要求。区分用户确认、执行结果与推测。
+接入地址和独立 Bearer 配置在「设置 → 本机 MCP」管理。握手读取 `me.md`。使用 `get_briefing` 核对偏好、已验证经验与清理告知。按需调用 `search_work_history`、`search_experiences` 和 `read_experience` 复核原始依据。会话标题用于定位，按正文核实适用范围和用户的最新要求。区分用户确认、执行结果与推测。
 
 通过 `propose_experience` 提交脱敏草稿，写清场景、验证方法和例外，交给用户确认。无主项可由用户直接清理。有主项同时提供用户直接清理和派回原 Agent 核对两个选项。只按清单核实指定目标，核对路径、版本和归属，保留可恢复的原件。MCP 配置先备份再移除指定服务。用 `ack_cleanup_notice` 如实回报，区分已获知与实际处理结果。闭源端通过复制告知。
 

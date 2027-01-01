@@ -16,9 +16,23 @@ Trellis 把多台电脑上与不同 AI 合作的记录汇入一个 Markdown Vaul
 ## 下载与试用
 
 <!-- trellis:downloads:start -->
+[Trellis v2.0.0](https://github.com/Poy-Coder/Trellis/releases/tag/v2.0.0) · [更新记录](CHANGELOG.md) · [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/SHA256SUMS.txt)
+
+| 系统 | 下载 |
+| --- | --- |
+| Windows x64 安装与升级（推荐） | [Trellis-v2.0.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/Trellis-v2.0.0-windows-x64-setup.exe) |
+| Windows x64 便携版 | [Trellis-v2.0.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/Trellis-v2.0.0-windows-x64.zip) |
+| macOS 14+ · Apple 芯片 | [Trellis-v2.0.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/Trellis-v2.0.0-macos-arm64.zip) |
+| macOS 14+ · Intel | [Trellis-v2.0.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/Trellis-v2.0.0-macos-x86_64.zip) |
 <!-- trellis:downloads:end -->
 
-本分支提供 Windows 和 macOS 原生桌面源码。使用 Rust 构建配套的桌面与 Hub，在仓库根目录运行以下命令。
+Windows 可运行安装器，或完整解压便携包后打开 `Trellis.exe`。macOS 请选对应架构，将 `Trellis.app` 拖入「应用程序」。Windows 发行程序未签名，Mac 版使用本地签名，未经 Apple 公证。
+
+**从 v0.22 升级前**，请退出工作台和 Hub，备份并单独保留原数据目录。v2 使用全新的数据目录与 MCP 凭据，不继承旧看板数据库。请按[首次配置指引](docs/V2.md#从-v022-升级)重选目录、授权模型并重新签发各端配置。
+
+### 从源码试用
+
+在仓库根目录使用 Rust 构建配套的桌面与 Hub。
 
 ```sh
 cargo run --release --locked -p xtask -- build target/v2

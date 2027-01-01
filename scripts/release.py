@@ -96,6 +96,10 @@ def notes(version, history):
         files[0], files[1] = files[1], files[0]
         windows = ("双击安装包。升级 v0.13 至 v0.17 的完整发行包或 v0.18 起带校验清单的原生版时，请先保存工作，选择原程序目录。"
                    "安装器会先备份数据库。更早或改动过的版本请备份 data 后使用便携版。")
+    mac = "升级时先退出工作台和对应的 Hub，再选择「替换」。"
+    if version_key(version) >= (2, 0, 0):
+        windows = "运行安装器或完整解压便携包。从 v0.22 升级请另选空目录。"
+        mac = "从 v0.22 升级时，请在首次启动前备份并移走旧的 `~/Library/Application Support/Trellis/data`。"
     links = "\n".join(f"- [{title}]({base}/releases/download/v{version}/{name})"
                       for title, name in zip(titles, files, strict=True))
     return f"""## 本次更新
@@ -109,7 +113,7 @@ def notes(version, history):
 ## 安装与升级
 
 - Windows x64 使用系统 SQLite，请先安装系统更新。发行程序未签名。{windows}
-- Mac 请将 `Trellis.app` 拖入「应用程序」。升级时先退出工作台和对应的 Hub，再选择「替换」。应用使用本地签名，未经过 Apple 公证。
+- Mac 请将 `Trellis.app` 拖入「应用程序」。{mac}应用使用本地签名，未经过 Apple 公证。
 - 请勿分享个人数据或访问令牌。
 
 [使用手册]({base}/blob/v{version}/docs/V2.md) · [更新记录]({base}/blob/v{version}/CHANGELOG.md) · [数据与隐私]({base}/blob/v{version}/SECURITY.md)
