@@ -314,18 +314,8 @@ impl<'a> Sync<'a> {
     fn validate(&self) -> Result<Vec<String>> {
         let root = self.root();
         self.ignores()?;
-        let files = self.vault.files()?;
-        let mut manifest = SnapshotCheck::default();
-        for f in &files {
-            let p = root.join(f);
-            ensure!(
-                p.metadata()?.len() <= self.max_file,
-                "超过同步上限 {} 字节：{f}",
-                self.max_file
-            );
-            manifest.inspect(f, &portable_bytes(root, f)?)?;
-        }
-        manifest.finish()?;
+        self.vault.migrate_local_events()?;
+        let files = self.validate_snapshot()?;
         let tracked = git(root, &["ls-files", "-z"])?;
         for rel in tracked.split('\0').filter(|s| !s.is_empty()) {
             ensure!(
@@ -340,6 +330,38 @@ impl<'a> Sync<'a> {
         crate::vault::check_content(".gitignore", &text(&root.join(".gitignore"))?)?;
         Ok(files)
     }
+    /// Check a first snapshot locally, before creating a private remote.
+    pub fn prepare_snapshot(&self) -> Result<()> {
+        let _guard = self.vault.guard()?;
+        self.vault.migrate_local_events()?;
+        self.validate_snapshot()?;
+        if self.root().join(".git").try_exists()? {
+            self.repo()?;
+            if exec(self.root(), &["rev-parse", "--verify", "HEAD"])?
+                .status
+                .success()
+            {
+                self.preflight("HEAD", None)?;
+            }
+        }
+        Ok(())
+    }
+    fn validate_snapshot(&self) -> Result<Vec<String>> {
+        let root = self.root();
+        let files = self.vault.files()?;
+        let mut manifest = SnapshotCheck::default();
+        for f in &files {
+            let p = root.join(f);
+            ensure!(
+                p.metadata()?.len() <= self.max_file,
+                "超过同步上限 {} 字节：{f}",
+                self.max_file
+            );
+            manifest.inspect(f, &portable_bytes(root, f)?)?;
+        }
+        manifest.finish()?;
+        Ok(files)
+    }
     fn preflight(&self, range: &str, incoming: Option<&str>) -> Result<()> {
         // Check intermediate offline commits too, even if a later commit deleted the file.
         let mut objects = BTreeMap::new();
@@ -352,14 +374,22 @@ impl<'a> Sync<'a> {
             let entries = git(self.root(), &["ls-tree", "-rlz", rev])?;
             for entry in entries.split('\0').filter(|s| !s.is_empty()) {
                 let (meta, file) = entry.split_once('\t').context("Git 文件信息无效")?;
+                let size = meta
+                    .split_whitespace()
+                    .last()
+                    .and_then(|s| s.parse::<u64>().ok());
+                if file.ends_with("/events.jsonl") && size.is_some_and(|n| n > self.max_file) {
+                    let side = if incoming.is_some() {
+                        "远端"
+                    } else {
+                        "本地"
+                    };
+                    bail!("{side}历史提交 {rev} 包含超限旧事件文件 {file}。已停止同步并保留提交。请备份原库，将分片后的快照导出为 ZIP，导入新目录后连接空私库。");
+                }
                 ensure!(
                     (file == ".gitignore" || portable(file))
                         && meta.starts_with("100")
-                        && meta
-                            .split_whitespace()
-                            .last()
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .is_some_and(|n| n <= self.max_file),
+                        && size.is_some_and(|n| n <= self.max_file),
                     "提交含禁止同步的文件或超限内容 {file}"
                 );
                 let oid = meta

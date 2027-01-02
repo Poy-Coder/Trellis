@@ -550,6 +550,7 @@ impl Work {
                     url.split('/').count() == 2,
                     "请输入 GitHub 用户或组织/仓库名"
                 );
+                Sync::new(v).prepare_snapshot()?;
                 git_sync::create_private(&url)?;
                 url = format!("https://github.com/{url}.git");
             }

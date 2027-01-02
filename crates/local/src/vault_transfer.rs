@@ -102,6 +102,26 @@ impl Vault {
         let mut plan = MigrationPlan::default();
         let mut manifest = SnapshotCheck::default();
         let mut files = self.files()?;
+        // Export is read-only, including preview. Repack mixed generations in
+        // memory so an old device can be exported without modifying its files.
+        let mut generated = BTreeMap::new();
+        let mut remaining = MAX_BYTES;
+        for device in self.devices()? {
+            let prefix = format!("devices/{device}/events");
+            let legacy = format!("{prefix}.jsonl");
+            if files.contains(&legacy) || events::interrupted(&self.slot(&device)?)? {
+                let directory = format!("{prefix}/");
+                files.retain(|s| s != &legacy && !s.starts_with(&directory));
+                for (file, data) in events::pack(self.events(&device, None)?)? {
+                    remaining = remaining
+                        .checked_sub(data.len() as u64)
+                        .context("迁移包超过大小限制")?;
+                    let path = format!("{directory}{file}");
+                    files.push(path.clone());
+                    generated.insert(path, data);
+                }
+            }
+        }
         ensure!(files.len() <= MAX_FILES, "迁移包文件过多");
         // Resolve every content-addressed body before rewriting references.
         files.sort_by_key(|rel| rel.ends_with("/memories/index.jsonl"));
@@ -112,8 +132,12 @@ impl Vault {
         let total = files.len();
         for (index, rel) in files.into_iter().enumerate() {
             progress(index, total)?;
-            let file = path(&self.root, Path::new(&rel))?;
-            let mut data = storage::read_limited(&file, 64 * 1024 * 1024)?;
+            let mut data = match generated.remove(&rel) {
+                Some(bytes) => bytes,
+                None => {
+                    storage::read_limited(&path(&self.root, Path::new(&rel))?, 64 * 1024 * 1024)?
+                }
+            };
             let mut name = rel.clone();
             if redact {
                 revision.update(rel.as_bytes());
@@ -255,6 +279,17 @@ impl SnapshotCheck {
                 }
             }
             ["devices", _, "events.jsonl"] => rows(rel, body, |e: TimelineEvent| e.validate())?,
+            ["devices", _, "events", file] => {
+                ensure!(
+                    portable(rel) && bytes.len() <= events::LIMIT,
+                    "事件分片无效 · {rel}"
+                );
+                rows(rel, body, |e: TimelineEvent| {
+                    e.validate()?;
+                    ensure!(file.starts_with(&e.month()), "事件月份与分片不符");
+                    Ok(())
+                })?;
+            }
             ["devices", _, "sessions.jsonl"] => rows(rel, body, |s: Session| {
                 name(&s.agent)?;
                 ensure!(

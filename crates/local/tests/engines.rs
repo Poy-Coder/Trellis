@@ -2693,3 +2693,205 @@ fn event_history_is_idempotent_project_specific_and_uses_native_days() -> Result
     assert!(body.contains("abc1234") && !body.contains("不同项目"));
     Ok(())
 }
+
+fn legacy_events(v: &Vault, n: u64) -> Result<(std::path::PathBuf, Vec<TimelineEvent>)> {
+    use std::io::Write;
+    let dir = v.slot(&v.device)?;
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("events.jsonl");
+    let mut file = std::io::BufWriter::new(fs::File::create(&path)?);
+    let mut expected = vec![];
+    for line in 1..=n {
+        let row = TimelineEvent {
+            agent: "codex".into(),
+            session_id: "sample".into(),
+            date: "2026-12-31T18:00:00Z".into(),
+            project: "test".into(),
+            kind: "核查".into(),
+            role: "assistant".into(),
+            source: "conversation.jsonl".into(),
+            line,
+            digest: format!("v2.0.2 abc1234 node-{line}-end {}", "核对结果 ".repeat(172)),
+            ..Default::default()
+        };
+        serde_json::to_writer(&mut file, &row)?;
+        writeln!(file)?;
+        expected.push(row);
+    }
+    file.flush()?;
+    Ok((path, expected))
+}
+
+#[test]
+fn event_shards_first_push_and_second_device_preflight() -> Result<()> {
+    let (t, a) = setup()?;
+    let remote = t.path().join("bare.git");
+    let url = remote.to_str().unwrap();
+    git(t.path(), &["init", "--bare", "-b", "main", url])?;
+    let sender = Sync::new(&a);
+    sender.init()?;
+    identity(&a.root)?;
+    sender.connect(url)?;
+    // Same logical Vault, independent device, before A's very first commit.
+    let seed = t.path().join("seed.zip");
+    a.export_zip(&seed)?;
+    let dest = t.path().join("second");
+    Vault::import_zip(&seed, &dest)?;
+    let b = Vault::at(&t.path().join("peer"), &dest)?;
+    assert_ne!(a.device, b.device);
+    let receiver = Sync::new(&b);
+    receiver.init()?;
+    identity(&b.root)?;
+    receiver.connect(url)?;
+
+    let (old, expected) = legacy_events(&a, 4600)?;
+    let before = old.metadata()?.len();
+    assert!(before > 10 * 1024 * 1024);
+    assert_eq!(a.activity(&a.device)?.events, expected);
+    git(&a.root, &["add", "devices"])?;
+    let query = json!({"query":"node-4245-end abc1234"});
+    let hits = a.search_history(&query)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["line"], 4245);
+    assert_eq!(sender.sync()?, Outcome::Published);
+    assert!(!old.exists());
+    assert!(!git(&a.root, &["ls-files"])?.contains("/events.jsonl"));
+    let shards: Vec<_> = a
+        .files()?
+        .into_iter()
+        .filter(|f| f.contains("/events/"))
+        .collect();
+    assert!(shards.len() > 10);
+    let max = shards
+        .iter()
+        .map(|f| a.root.join(f).metadata().unwrap().len())
+        .max()
+        .unwrap();
+    assert!(max <= 1024 * 1024);
+    println!(
+        "{} events, {before} bytes, {} shards, max {max}",
+        expected.len(),
+        shards.len()
+    );
+    assert_eq!(a.snapshot(&a.device)?.events, expected);
+    assert_eq!(receiver.sync()?, Outcome::Published);
+    assert_eq!(b.activity(&a.device)?.events, expected);
+    assert_eq!(b.search_history(&query)?, hits);
+    Ok(())
+}
+
+#[test]
+fn event_shards_month_unknown_mixed_zip_and_stable_replacement() -> Result<()> {
+    use std::io::Write;
+    let (t, a) = setup()?;
+    let (old, expected) = legacy_events(&a, 500)?;
+    let legacy_zip = t.path().join("legacy.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&legacy_zip)?);
+    for rel in a.files()? {
+        zip.start_file(&rel, zip::write::SimpleFileOptions::default())?;
+        zip.write_all(&fs::read(a.root.join(rel))?)?;
+    }
+    zip.finish()?;
+    let new_zip = t.path().join("new.zip");
+    a.export_zip(&new_zip)?;
+    assert!(old.exists());
+    let mut zip = zip::ZipArchive::new(fs::File::open(&new_zip)?)?;
+    assert!(zip
+        .by_name(&format!("devices/{}/events.jsonl", a.device))
+        .is_err());
+    zip.by_name(&format!("devices/{}/events/2026-12-02.jsonl", a.device))?;
+    for (i, file) in [legacy_zip, new_zip].iter().enumerate() {
+        let root = t.path().join(format!("target{i}"));
+        Vault::import_zip(file, &root)?;
+        let other = Vault::at(&t.path().join(format!("data{i}")), &root)?;
+        assert!(!other.slot(&a.device)?.join("events.jsonl").exists());
+        assert_eq!(other.activity(&a.device)?.events, expected);
+    }
+    let old_bytes = fs::read(&old)?;
+    a.record(Batch::default())?;
+    assert!(!old.exists());
+    fs::write(&old, &old_bytes)?;
+    assert_eq!(a.browse()?.devices[0].1.events, expected);
+    let folder = old.parent().unwrap().join("events");
+    let first = folder.join("2026-12.jsonl");
+    let before = fs::read(&first)?;
+    let mut batch = Batch {
+        events: expected.clone(),
+        ..Default::default()
+    };
+    batch.events.reverse();
+    batch.events.push(TimelineEvent {
+        line: 501,
+        date: "invalid".into(),
+        ..expected[0].clone()
+    });
+    batch.events.push(TimelineEvent {
+        line: 502,
+        date: "2027-01-01T00:00:00+08:00".into(),
+        ..expected[0].clone()
+    });
+    a.record(batch)?;
+    assert!(!old.exists());
+    assert_eq!(fs::read(&first)?, before);
+    assert!(folder.join("unknown.jsonl").is_file() && folder.join("2027-01.jsonl").is_file());
+    Sync::new(&a).prepare_snapshot()?;
+    a.record(Batch {
+        events: vec![expected[0].clone()],
+        ..Default::default()
+    })?;
+    assert_eq!(fs::read_dir(&folder)?.count(), 1);
+    assert_eq!(a.activity(&a.device)?.events, expected[..1]);
+    fs::write(&old, b"{bad data}")?;
+    assert!(Sync::new(&a).prepare_snapshot().is_err());
+    assert_eq!(fs::read(&old)?, b"{bad data}");
+    assert!(first.exists());
+    Ok(())
+}
+
+#[test]
+fn event_shards_reject_unsafe_names_credentials_and_oversize_history() -> Result<()> {
+    for bad in [
+        "../x.jsonl",
+        "2026-00.jsonl",
+        "2026-13.jsonl",
+        "2026-01-01.jsonl",
+        "unknown-2.jsonl",
+        "unknown-002.jsonl",
+        "unknown.jsonl.tmp",
+        "2026-01\\x.jsonl",
+        "💬中-03.jsonl",
+    ] {
+        assert!(!portable(&format!("devices/home/events/{bad}")));
+    }
+    for good in ["2026-01.jsonl", "unknown-02.jsonl", "2026-11-100.jsonl"] {
+        assert!(portable(&format!("devices/home/events/{good}")));
+    }
+    let (t, a) = setup()?;
+    let (old, _) = legacy_events(&a, 900)?;
+    let sync = Sync::new(&a);
+    sync.init()?;
+    identity(&a.root)?;
+    git(&a.root, &["add", "devices"])?;
+    git(&a.root, &["commit", "-m", "legacy"])?;
+    let head = git(&a.root, &["rev-parse", "HEAD"])?;
+    assert!(sync
+        .prepare_snapshot()
+        .unwrap_err()
+        .to_string()
+        .contains(&head));
+    assert!(!old.exists());
+    let remote = t.path().join("empty.git");
+    let url = remote.to_str().unwrap();
+    git(t.path(), &["init", "--bare", "-b", "main", url])?;
+    sync.connect(url)?;
+    assert!(sync.sync().unwrap_err().to_string().contains("超限旧事件"));
+    git(&a.root, &["merge-base", "--is-ancestor", &head, "HEAD"])?;
+    assert!(git(&remote, &["branch"])?.is_empty());
+    let file = old.parent().unwrap().join("events/2026-12.jsonl");
+    fs::write(
+        &file,
+        fs::read_to_string(&file)?.replacen("abc1234", "password=forbidden", 1),
+    )?;
+    assert!(sync.sync().unwrap_err().to_string().contains("凭据"));
+    Ok(())
+}

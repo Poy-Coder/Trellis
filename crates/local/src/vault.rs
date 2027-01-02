@@ -22,6 +22,8 @@ pub struct Vault {
 }
 #[path = "vault_browse.rs"]
 mod browse;
+#[path = "vault_events.rs"]
+mod events;
 #[path = "vault_index.rs"]
 mod index;
 pub use browse::Browse;
@@ -243,19 +245,24 @@ impl Capability {
                     .contains(".agents/skills/"))
     }
 }
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TimelineEvent {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body: String,
     pub agent: String,
     pub session_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub date: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub project: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub kind: String,
     pub line: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub role: String,
     pub digest: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub source: String,
 }
 impl TimelineEvent {
@@ -270,7 +277,14 @@ impl TimelineEvent {
                 && self.line > 0,
             "事件缺少来源或超限"
         );
-        chrono::DateTime::parse_from_rfc3339(&self.date)?;
+        ensure!(
+            self.date.len() <= 128
+                && self.project.len() <= 4096
+                && self.kind.len() <= 512
+                && self.role.len() <= 512
+                && self.source.len() <= 32768,
+            "事件元数据超限"
+        );
         Ok(())
     }
 }
@@ -624,7 +638,7 @@ impl Vault {
         let root = self.slot(device)?;
         let mut batch = Batch {
             sessions: lines(&root.join("sessions.jsonl"))?,
-            events: lines(&root.join("events.jsonl"))?,
+            events: self.events(device, None)?,
             artifacts: lines(&root.join("artifacts.jsonl"))?,
             ..Default::default()
         };
@@ -667,6 +681,7 @@ impl Vault {
         let _guard = self.guard()?;
         let device = agent.map_or_else(|| self.device.clone(), |a| format!("remote-{a}"));
         let root = self.slot(&device)?;
+        events::migrate(&root)?;
         let mut prev = self.activity(&device)?;
         if agent.is_some()
             && batch.capabilities.is_empty()
@@ -847,11 +862,7 @@ impl Vault {
             prev.events
                 .retain(|e| !refreshed.contains(&(&e.agent, &e.session_id)));
             prev.events.append(&mut batch.events);
-            ensure!(
-                serde_json::to_vec(&prev.events)?.len() < 64 * 1024 * 1024,
-                "事件索引超出 64 MiB，保留原索引"
-            );
-            jsonl(&root.join("events.jsonl"), &prev.events)?;
+            events::write(&root, prev.events)?;
         }
         if !batch.capabilities.is_empty() || agent.is_none() {
             prev.capabilities = batch.capabilities;
@@ -1477,6 +1488,9 @@ impl Vault {
         }
         manifest.finish()?;
         transfer::stage_files(&mut pending)?;
+        for device in children(&staging.path().join("devices"))? {
+            events::migrate(&device)?;
+        }
         progress(zip.len(), zip.len())?;
         ensure!(!root.try_exists()?, "目标目录已存在，未覆盖");
         fs::rename(staging.path(), root)?;
@@ -1505,6 +1519,7 @@ pub fn portable(rel: &str) -> bool {
         | "capabilities.json"
         | "artifacts.jsonl"
         | "cleanup-ledger.jsonl"] => true,
+        ["devices", _, "events", file] => events::valid_name(file),
         ["devices", _, "memories", file] => *file == "index.jsonl" || file.ends_with(".md"),
         _ => false,
     }

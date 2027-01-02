@@ -486,6 +486,29 @@ fn assign(
 mod tests {
     use super::*;
     #[test]
+    fn forty_seven_nodes_keep_versions_commit_and_source_lines() -> Result<()> {
+        let turns = (1..=47)
+            .map(|i| {
+                let text = format!("已发布 v2.0.{i} {} abc1234", "验收通过 ".repeat(670));
+                Turn::new(i * 17, "2026-12-31T23:59:59Z", false, &text).unwrap()
+            })
+            .collect();
+        let events = slices("codex", "release", "history.jsonl", turns);
+        assert_eq!(events.len(), 47);
+        for (index, event) in events.iter().enumerate() {
+            let node = index + 1;
+            assert!(event.digest.contains(&format!("v2.0.{node} ")));
+            assert!(event.digest.contains("abc1234"));
+            assert_eq!(event.line, node as u64 * 17);
+            assert_eq!(event.source, "history.jsonl");
+            assert!(!event.body.is_empty());
+            let encoded = serde_json::to_vec(event)?;
+            assert_eq!(serde_json::from_slice::<TimelineEvent>(&encoded)?, *event);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn independent_requests_use_message_clocks_and_explicit_project() {
         let turns = [
             (1, "2026-01-01T10:00:00Z", true, "请看 Atlas 项目"),
