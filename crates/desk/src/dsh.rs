@@ -1,4 +1,4 @@
-//! Read DSH's projection cache. Never open the raw *.jsonl.zstd sessions.
+//! DSH projection cache. Raw transcripts are handled separately by the bounded inventory reader.
 use crate::Session;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -448,6 +448,13 @@ mod tests {
         p.record.session("session-1", now)
     }
 
+    #[test]
+    fn subagent_identity_marks_child_without_relying_on_title() {
+        let mut r = rows();
+        r["subagent"] = json!({"val":{"identity":{"label":"reviewer"}}});
+        assert!(read(r, 7100).unwrap().hints.child);
+        assert!(!read(rows(), 7100).unwrap().hints.child);
+    }
     #[test]
     fn idle_until_current_goal_is_explicitly_complete() {
         let mut r = rows();

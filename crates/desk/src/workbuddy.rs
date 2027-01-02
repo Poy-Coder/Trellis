@@ -1,5 +1,5 @@
-//! WorkBuddy's desktop index is authoritative. JSONL and task files can
-//! outlive a deleted session, so never discover sessions from them alone.
+//! The desktop index is authoritative, including deletions. Only standalone
+//! CLI roots with no desktop database use self-identifying message logs.
 use crate::source_db::{millis, stamp, Columns};
 use crate::{
     cli::{directory, read_doc},
@@ -27,13 +27,59 @@ fn home() -> Option<PathBuf> {
         .filter(|p| directory(p))
 }
 
-pub fn scan() -> Result<Work> {
-    let root = crate::client_dirs::workbuddy()?;
-    if !trellis_local::storage::directory(&root)? {
-        return Ok(Work::default());
+pub fn roots() -> Vec<PathBuf> {
+    let mut roots = crate::client_dirs::workbuddy()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if crate::client_dirs::selected(AGENT).is_none()
+        && ["WORKBUDDY_HOME", "TRELLIS_WORKBUDDY_HOME"]
+            .iter()
+            .all(|k| trellis_local::client_paths::variable(k).is_none())
+    {
+        for key in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(key) {
+                let p = PathBuf::from(base).join("WorkBuddy");
+                if !roots.contains(&p) && directory(&p) {
+                    roots.push(p)
+                }
+            }
+        }
     }
-    read_at(&root)
-        .map_err(|_| anyhow::anyhow!("无法只读打开 WorkBuddy 会话库，请检查目录权限和客户端版本"))
+    roots
+}
+pub fn scan() -> Result<Work> {
+    let mut rows = vec![];
+    let mut seen = HashSet::new();
+    for root in roots() {
+        if trellis_local::storage::directory(&root)? {
+            rows.extend(
+                read_at(&root)?
+                    .into_iter()
+                    .filter(|s| seen.insert(s.id.clone())),
+            );
+        }
+    }
+    Ok(rows)
+}
+pub fn turns(path: &Path, id: &str) -> Result<Vec<crate::timeline::Turn>> {
+    let bytes = trellis_local::storage::read_limited(path, 64 * 1024 * 1024)?;
+    let mut rows = vec![];
+    let mut offset = 0;
+    let mut line = 1;
+    messages(id, &bytes, None, |user, raw, ms, _| {
+        let pos = raw.get().as_ptr() as usize - bytes.as_ptr() as usize;
+        if pos < offset {
+            return;
+        }
+        line += bytes[offset..pos].iter().filter(|b| **b == b'\n').count() as u64;
+        offset = pos;
+        if let (Some(date), Some(text)) = (ms.and_then(stamp), message_text(user, raw, None)) {
+            if let Some(t) = crate::timeline::Turn::new(line, &date, user, &text) {
+                rows.push(t)
+            }
+        }
+    });
+    Ok(rows)
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -147,7 +193,40 @@ pub(crate) fn transcripts(root: &Path) -> HashMap<String, PathBuf> {
         .collect()
 }
 
+fn standalone(p: &Path, id: &str) -> Result<Option<Session>> {
+    let rows = turns(p, id)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut cwd = String::new();
+    crate::deep::lines(p, |_, line| {
+        if !cwd.is_empty() {
+            return Ok(());
+        }
+        let v: Value = serde_json::from_slice(line)?;
+        if v["sessionId"] == id && v["type"] == "message" {
+            if let Some(dir) = v["cwd"]
+                .as_str()
+                .filter(|p| safe_text(p) && Path::new(p).is_absolute())
+            {
+                cwd = dir.to_owned();
+            }
+        }
+        Ok(())
+    })?;
+    Ok((!cwd.is_empty()).then(|| crate::deep::session(AGENT, id, &cwd, &rows)))
+}
+
 fn read_at(root: &Path) -> Result<Work> {
+    if !root.join("workbuddy.db").try_exists()? {
+        let mut sessions = vec![];
+        for (id, p) in transcripts(root).into_iter().take(256) {
+            if let Some(s) = standalone(&p, &id)? {
+                sessions.push(s);
+            }
+        }
+        return Ok(sessions);
+    }
     let mut sessions = indexed(root)?;
     if sessions.is_empty() {
         return Ok(Work::default());
@@ -352,7 +431,10 @@ fn read_artifacts(root: &Path, id: &str) -> Vec<String> {
 }
 
 pub fn memory() -> Vec<Value> {
-    home().map(|root| memory_at(&root)).unwrap_or_default()
+    roots()
+        .into_iter()
+        .flat_map(|root| memory_at(&root))
+        .collect()
 }
 
 fn memory_at(root: &Path) -> Vec<Value> {
@@ -360,7 +442,9 @@ fn memory_at(root: &Path) -> Vec<Value> {
         return vec![];
     }
     let mut docs = Vec::new();
-    docs.extend(read_doc(AGENT, &root.join("MEMORY.md"), "全局记忆"));
+    for name in ["MEMORY.md", "USER.md", "SOUL.md"] {
+        docs.extend(read_doc(AGENT, &root.join(name), "全局记忆"));
+    }
     let folder = root.join("memory");
     if directory(&folder) {
         for entry in fs::read_dir(folder)
@@ -530,6 +614,18 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn standalone_project_requires_native_id_and_time() {
+        let root = test_home();
+        let project = root.join("projects/example");
+        fs::create_dir_all(&project).unwrap();
+        let log = json!({"sessionId":ID,"type":"message","role":"user","timestamp":1700000000000_i64,"cwd":root,"content":"核对报告"});
+        fs::write(project.join(format!("{ID}.jsonl")), log.to_string()).unwrap();
+        let sessions = read_at(&root).unwrap();
+        assert_eq!(sessions[0].id, ID);
+        assert_eq!(sessions[0].title, "核对报告");
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn visible_turns_exclude_rewound_requests_and_background_text() {
         let events=[

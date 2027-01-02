@@ -93,14 +93,17 @@ impl Control {
     fn publish(&self, index: usize, name: &str, total: usize) {
         let mut s = self.state.lock().unwrap();
         s.percent = index * 5;
-        s.label = format!("A · 扫描本机客户端 ({index}/8) · {name} · 已读取 {total} 个会话");
+        s.label = format!("A · 扫描本机客户端 ({index}/10) · {name} · 已读取 {total} 个会话");
     }
 }
-fn client_snapshot(id: &str) -> Result<cli::Snapshot> {
+fn client_snapshot(id: &str) -> Result<(cli::Snapshot, crate::deep::Data)> {
+    let mut deep = crate::deep::Data::default();
     let mut snap = cli::Snapshot::default();
     let records = match id {
-        "codex" => crate::codex::inventory(),
-        "myagents" => crate::myagents::scan(),
+        "codex" => crate::codex::inventory(&mut deep),
+        "antigravity" => crate::deep::antigravity(&crate::client_dirs::antigravity()?, &mut deep),
+        "hermes" => crate::deep::hermes(&crate::client_dirs::hermes()?, &mut deep),
+        "myagents" => crate::myagents::scan_at(&crate::client_dirs::myagents()?, &mut deep.gaps),
         "dsh" => crate::dsh::scan(),
         "claude-code" => crate::claude::scan(),
         _ => cli::READERS.iter().find(|(k, _)| *k == id).unwrap().1(),
@@ -134,10 +137,16 @@ fn client_snapshot(id: &str) -> Result<cli::Snapshot> {
         _ => (),
     }
     crate::native_memory::collect_for(id, docs, &mut snap.errors);
-    Ok(snap)
+    if let Err(e) = deep.collect(id, &snap.sessions) {
+        for root in crate::client_discovery::active(id) {
+            deep.warn(id, &root, &format!("正文读取中断 · {e}"));
+        }
+    }
+    Ok((snap, deep))
 }
 
 fn merge(report: &mut Report, part: Report) {
+    report.gaps.extend(part.gaps);
     report.found.extend(part.found);
     report.batch.agents.extend(part.batch.agents);
     report.batch.memories.extend(part.batch.memories);
@@ -162,6 +171,7 @@ impl App {
         let began = Instant::now();
         let mut sessions = vec![];
         let mut memories = vec![];
+        let mut timeline = vec![];
         for (i, id) in [
             "codex",
             "myagents",
@@ -171,6 +181,8 @@ impl App {
             "opencode",
             "workbuddy",
             "doubao",
+            "antigravity",
+            "hermes",
         ]
         .into_iter()
         .enumerate()
@@ -180,19 +192,34 @@ impl App {
             ctl.step(
                 i * 5,
                 format!(
-                    "A · 扫描本机客户端 ({}/8) · {name} · 已读取 {} 个会话",
+                    "A · 扫描本机客户端 ({}/10) · {name} · 已读取 {} 个会话",
                     i + 1,
                     sessions.len()
                 ),
             );
-            let snap = match ctl.read(4500, move || client_snapshot(id)) {
+            let (snap, deep) = match ctl.read(
+                if matches!(id, "codex" | "dsh" | "myagents") {
+                    120000
+                } else {
+                    15000
+                },
+                move || client_snapshot(id),
+            ) {
                 Ok(s) => s,
                 Err(e) => {
+                    for p in crate::client_discovery::active(id) {
+                        crate::deep::gap(&mut report.gaps, id, &p, &e.to_string());
+                    }
                     report.warnings.push(format!("{name} · {e}"));
-                    cli::Snapshot::default()
+                    (cli::Snapshot::default(), crate::deep::Data::default())
                 }
             };
+            report.gaps.extend(deep.gaps);
+            timeline.extend(deep.events);
             for e in snap.errors {
+                for p in crate::client_discovery::active(id) {
+                    crate::deep::gap(&mut report.gaps, id, &p, field(&e, "error"));
+                }
                 report
                     .warnings
                     .push(format!("{name} · {}", field(&e, "error")))
@@ -337,6 +364,32 @@ impl App {
         radar::assess(&mut report, rows(&u["events"]));
         batch.capabilities.clone_from(&report.batch.capabilities);
         report.batch.capabilities.truncate(verified);
+        batch.events = timeline;
+        // Even when file discovery times out, a session must not degrade to a
+        // title-only record if native messages have already been projected.
+        let mut last = std::collections::BTreeMap::new();
+        for e in &batch.events {
+            let pair = last.entry((&e.agent, &e.session_id)).or_insert(("", ""));
+            if e.role == "user" {
+                *pair = (&e.digest, "");
+            } else {
+                pair.1 = &e.digest;
+            }
+        }
+        for s in &mut batch.sessions {
+            if let Some((q, a)) = last.get(&(&s.agent, &s.session_id)) {
+                if s.digest.is_empty() || !s.digest.contains("结论 · ") {
+                    s.digest = radar::digest(q, a);
+                }
+            }
+        }
+        crate::timeline::attribute(&mut batch, &mut report.gaps);
+        crate::deep::detect(vault, &batch, &mut report)?;
+        for g in &report.gaps {
+            report
+                .warnings
+                .push(format!("{} · {} · {}", g.agent, g.path.display(), g.reason))
+        }
         let before = batch.sessions.len();
         batch.sessions.retain(|s| {
             !s.title.trim().is_empty()

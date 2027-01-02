@@ -79,29 +79,91 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 
 pub fn scan() -> Result<Vec<Session>> {
     let home = home_dir().context("未找到 MyAgents 目录")?;
-    let index = home.join("sessions.json");
-    if !trellis_local::storage::directory(&home)?
-        || !trellis_local::storage::regular(&index, false)?
-    {
-        return Ok(Vec::new());
+    scan_at(&home, &mut vec![])
+}
+pub(crate) fn merged_index(
+    home: &Path,
+    gaps: &mut Vec<trellis_local::radar::Gap>,
+) -> Result<String> {
+    let mut entries = std::collections::BTreeMap::new();
+    if !trellis_local::storage::directory(home)? {
+        return Ok("[]".into());
     }
-    let goals = home.join("session_goals.json");
-    let mut sessions = crate::file_cache::timed(
-        &index,
-        "myagents-index",
-        (crate::file_cache::stamp(&goals),),
-        || {
-            let data = read_index(index.clone()).ok()?;
-            let goals = read_index(goals).unwrap_or_default();
-            parse(&data, &goals).ok()
-        },
-        |rows| {
-            rows.iter()
-                .filter_map(crate::file_cache::session_lifetime)
-                .min()
-        },
-    )
-    .context("无法读取 MyAgents 会话索引")?;
+    let db = home.join("sessions.sqlite/index.db");
+    let mut load = || -> Result<()> {
+        let Some(conn) = trellis_local::storage::open_local(&db)? else {
+            return Ok(());
+        };
+        crate::source_db::Columns::read(&conn, "sessions")?.require(&["id", "body"])?;
+        let mut q = conn.prepare(
+            "SELECT id,CASE WHEN length(body)<=2097152 THEN body END FROM sessions LIMIT 10001",
+        )?;
+        let mut rows = q.query([])?;
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if entries.len() == 10000 {
+                crate::deep::gap(gaps, "myagents", &db, "已达到索引行上限");
+                break;
+            }
+            let Ok(body) = row.get::<_, String>(1) else {
+                crate::deep::gap(gaps, "myagents", &db, "索引条目超限或类型错误");
+                continue;
+            };
+            bytes += body.len();
+            ensure!(bytes <= 32 * 1024 * 1024, "索引超限");
+            if serde_json::from_str::<Row>(&body)
+                .is_ok_and(|r| r.id == id && r.last_active_at.or(r.created_at).is_some())
+            {
+                entries.insert(id, body);
+            } else {
+                crate::deep::gap(gaps, "myagents", &db, "sessions.body 未识别或 ID 不匹配");
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = load() {
+        crate::deep::gap(
+            gaps,
+            "myagents",
+            &db,
+            &format!("SQLite 索引不可读或 schema 不支持 · {e}"),
+        );
+    }
+    let legacy = home.join("sessions.json");
+    if legacy.exists() {
+        match read_index(legacy.clone())
+            .and_then(|s| Ok(serde_json::from_str::<Vec<Box<RawValue>>>(&s)?))
+        {
+            Ok(rows) => {
+                for row in rows {
+                    if let Ok(entry) = serde_json::from_str::<Row>(row.get()) {
+                        entries
+                            .entry(entry.id)
+                            .or_insert_with(|| row.get().to_owned());
+                    } else {
+                        crate::deep::gap(gaps, "myagents", &legacy, "旧索引条目格式异常");
+                    }
+                }
+            }
+            Err(_) => crate::deep::gap(gaps, "myagents", &legacy, "旧索引无法读取或解析"),
+        }
+    }
+    Ok(format!(
+        "[{}]",
+        entries.into_values().collect::<Vec<_>>().join(",")
+    ))
+}
+pub(crate) fn scan_at(
+    home: &Path,
+    gaps: &mut Vec<trellis_local::radar::Gap>,
+) -> Result<Vec<Session>> {
+    if !trellis_local::storage::directory(home)? {
+        return Ok(vec![]);
+    }
+    let data = merged_index(home, gaps)?;
+    let goals = read_index(home.join("session_goals.json")).unwrap_or_default();
+    let mut sessions = parse(&data, &goals)?;
     let root = home.join("sessions-v2");
     if regular_path(&home, true) && regular_path(&root, true) {
         let now = Utc::now();
@@ -137,7 +199,7 @@ struct Turn {
     status: String,
 }
 
-fn v2_path(root: &Path, id: &str) -> Option<PathBuf> {
+pub(crate) fn v2_path(root: &Path, id: &str) -> Option<PathBuf> {
     // Only native UUID filenames. No arbitrary paths from the session index.
     if id.len() != 36
         || !id.bytes().enumerate().all(|(i, c)| {
@@ -241,18 +303,17 @@ pub(crate) fn sdk_workspaces() -> HashMap<String, String> {
     let Some(home) = home_dir().filter(|p| regular_path(p, true)) else {
         return HashMap::new();
     };
-    let path = home.join("sessions.json");
-    crate::file_cache::read(&path, "myagents-sdk", (), || {
-        let data = read_index(path.clone()).ok()?;
-        let mut owners = HashMap::new();
-        for (row, _) in index_rows(&data).ok()?.flatten() {
-            let Some(sdk) = row.sdk_id() else { continue };
-            let dir = row.agent_dir.as_deref().unwrap_or_default();
-            owners.insert(sdk.to_ascii_lowercase(), dir.to_owned());
+    let mut owners = HashMap::new();
+    if let Ok(data) = merged_index(&home, &mut vec![]) {
+        if let Ok(rows) = index_rows(&data) {
+            for (row, _) in rows.flatten() {
+                if let Some(id) = row.sdk_id() {
+                    owners.insert(id.to_ascii_lowercase(), row.agent_dir.unwrap_or_default());
+                }
+            }
         }
-        Some(owners)
-    })
-    .unwrap_or_default()
+    }
+    owners
 }
 
 pub(crate) fn sessions_from_index(index: &str) -> Result<Vec<Session>> {

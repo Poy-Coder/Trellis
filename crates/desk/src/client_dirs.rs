@@ -73,6 +73,23 @@ pub fn codex_home() -> Result<PathBuf> {
 pub fn myagents() -> Result<PathBuf> {
     resolve("myagents", client_paths::myagents)
 }
+pub fn antigravity() -> Result<PathBuf> {
+    resolve("antigravity", || {
+        if let Some(home) = client_paths::variable("ANTIGRAVITY_HOME")
+            .or_else(|| client_paths::variable("AGY_HOME"))
+        {
+            return client_paths::expand_home(Path::new(&home));
+        }
+        client_paths::expand_home(Path::new("~/.gemini/antigravity"))
+    })
+}
+pub fn hermes() -> Result<PathBuf> {
+    resolve("hermes", || {
+        client_paths::expand_home(Path::new(
+            &client_paths::variable("HERMES_HOME").unwrap_or_else(|| "~/.hermes".into()),
+        ))
+    })
+}
 pub fn dsh() -> Result<PathBuf> {
     resolve("dsh", client_paths::dsh)
 }
@@ -257,7 +274,7 @@ pub(crate) fn checked(id: &str, path: &Path) -> Result<PathBuf> {
             }
             path.into()
         }
-        "myagents" | "workbuddy" | "gemini-cli" | "dsh" | "opencode" => {
+        "myagents" | "workbuddy" | "gemini-cli" | "dsh" | "opencode" | "hermes" | "antigravity" => {
             ensure!(
                 crate::client_discovery::marker(id, path).is_some(),
                 "未识别该客户端的会话或配置指纹"

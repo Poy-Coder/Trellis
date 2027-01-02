@@ -67,6 +67,14 @@ struct Source<'a> {
 }
 
 impl Message<'_> {
+    pub(crate) fn direct_input(&self) -> bool {
+        self.message_kind.is_none()
+            && self.async_question_reply.is_none()
+            && self
+                .metadata
+                .as_ref()
+                .is_some_and(|m| matches!(m.source, "feishu_private" | "cli"))
+    }
     pub(crate) fn ordinary(&self) -> bool {
         self.message_kind.is_none()
             && self.async_question_reply.is_none()

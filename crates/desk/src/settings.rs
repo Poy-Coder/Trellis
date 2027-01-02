@@ -166,6 +166,25 @@ impl Work {
                 }
             } else {
                 self.client_rows(ui, m);
+                if !inv.report.gaps.is_empty() {
+                    ui.colored_label(
+                        c.warn,
+                        format!(
+                            "采集断层 · {} 处，部分历程可能不完整",
+                            inv.report.gaps.len()
+                        ),
+                    );
+                    ui.collapsing("按客户端核查断层", |ui| {
+                        for g in &inv.report.gaps {
+                            ui.label(format!(
+                                "{} · {}\n{}",
+                                client(&g.agent),
+                                g.reason,
+                                g.path.display()
+                            ));
+                        }
+                    });
+                }
                 if !inv.report.warnings.is_empty() {
                     ui.collapsing("查看扫描异常", |ui| {
                         for s in &inv.report.warnings {

@@ -9,6 +9,7 @@ mod client_dirs;
 mod client_discovery;
 mod client_icons;
 mod codex;
+mod deep;
 mod discovery;
 mod doubao;
 mod dsh;
@@ -34,6 +35,7 @@ mod shortcuts;
 mod source_db;
 mod source_time;
 mod sources;
+mod timeline;
 mod token_usage;
 mod transcripts;
 mod update;
@@ -188,17 +190,25 @@ fn start_hub(app: &App, port: u16, root: &Path) -> Result<Option<std::process::C
 async fn run() -> Result<()> {
     let root = root()?;
     let mut args = std::env::args().skip(1);
+    let mut project = None;
+    let mut once = false;
+    let mut explicit = false;
     let (mut demo, mut port, mut dir) = (false, None, data_dir(&root)?);
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => demo = true,
+            "--scan-once" => once = true,
+            "--project-review" => project = Some(args.next().context("缺少项目名")?),
             "--port" => port = Some(args.next().context("缺少 Hub 端口")?.parse::<u16>()?),
             "--version" => {
                 println!("Trellis {} · Rust", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            "--data-dir" => dir = std::path::absolute(args.next().context("缺少数据目录")?)?,
+            "--data-dir" => {
+                explicit = true;
+                dir = std::path::absolute(args.next().context("缺少数据目录")?)?
+            }
             #[cfg(target_os = "macos")]
             _ if arg.starts_with("-psn_") => (),
             _ => bail!("未知参数 {arg}"),
@@ -206,6 +216,61 @@ async fn run() -> Result<()> {
     }
     let port = port.unwrap_or(17873 + u16::from(demo));
     trellis_local::storage::check_runtime()?;
+    anyhow::ensure!(
+        project.is_none() || once,
+        "--project-review 仅用于一次性扫描"
+    );
+    if once {
+        anyhow::ensure!(
+            explicit && !demo && !dir.try_exists()?,
+            "一次性扫描须指定新的 --data-dir"
+        );
+        fs::create_dir(&dir)?;
+        let app = App {
+            runtime: tokio::runtime::Handle::current(),
+            port,
+            local: Mutex::new(local::open(&dir, false)?),
+            cache: Default::default(),
+            dir: dir.clone(),
+            demo: false,
+            capabilities: Default::default(),
+        };
+        let result = (|| -> Result<()> {
+            let v = trellis_local::vault::Vault::open(&dir)?;
+            if let Some(path) = trellis_local::client_paths::variable("CODEX_HOME") {
+                client_dirs::update(
+                    &app,
+                    "codex",
+                    &serde_json::json!({"path":path.to_string_lossy()}),
+                )?;
+            }
+            let (summary, report, _) = app.inventory(&v, &Default::default())?;
+            if let Some(project) = project {
+                let until = chrono::Local::now().date_naive();
+                trellis_local::review::project_review(
+                    &v,
+                    &trellis_local::review::Period {
+                        since: until - chrono::Duration::days(29),
+                        until,
+                        device: None,
+                        local: true,
+                    },
+                    &project,
+                )?;
+            }
+            fs::write(
+                dir.join("scan.json"),
+                serde_json::to_vec_pretty(
+                    &serde_json::json!({"summary":summary,"warnings":report.warnings,"gaps":report.gaps}),
+                )?,
+            )?;
+            Ok(())
+        })();
+        if let Err(e) = &result {
+            fs::write(dir.join("scan-error.txt"), format!("{e:#}"))?;
+        }
+        return result;
+    }
     let Some(instance) = window::claim()? else {
         return Ok(());
     };
@@ -243,7 +308,9 @@ fn main() {
     if let Err(e) = result {
         eprintln!("{e:#}");
         #[cfg(any(windows, target_os = "macos"))]
-        window::error(&format!("{e:#}"));
+        if !std::env::args().any(|s| s == "--scan-once") {
+            window::error(&format!("{e:#}"));
+        }
         std::process::exit(1)
     }
 }

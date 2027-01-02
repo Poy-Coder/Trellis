@@ -41,7 +41,11 @@ pub fn marker(id: &str, p: &Path) -> Option<&'static str> {
         "codex" => Some("sessions 与会话索引"),
         "claude-code" => Some("projects 或桌面会话索引"),
         "doubao" => Some(".sessions 工作记录"),
-        "myagents" if has("sessions.json") || dir("sessions-v2") => {
+        "antigravity" if dir("brain") => Some("brain"),
+        "hermes" if has("state.db") || dir("sessions") => Some("state.db / sessions"),
+        "myagents"
+            if has("sessions.sqlite/index.db") || has("sessions.json") || dir("sessions-v2") =>
+        {
             Some("sessions.json 或 sessions-v2")
         }
         "dsh"
@@ -69,6 +73,9 @@ pub fn marker(id: &str, p: &Path) -> Option<&'static str> {
             Some("Gemini 项目、指令或聊天目录")
         }
         "workbuddy" if has("workbuddy.db") => Some("workbuddy.db"),
+        "workbuddy" if dir("projects") && !crate::workbuddy::transcripts(p).is_empty() => {
+            Some("WorkBuddy 项目日志")
+        }
         "opencode"
             if has("opencode.db")
                 || has("opencode.json")
@@ -205,7 +212,9 @@ pub fn active(id: &str) -> Vec<PathBuf> {
         "myagents" => dirs::myagents().into_iter().collect(),
         "dsh" => dirs::dsh().into_iter().collect(),
         "gemini-cli" => dirs::gemini().into_iter().collect(),
-        "workbuddy" => dirs::workbuddy().into_iter().collect(),
+        "workbuddy" => crate::workbuddy::roots(),
+        "antigravity" => dirs::antigravity().into_iter().collect(),
+        "hermes" => dirs::hermes().into_iter().collect(),
         "doubao" => crate::doubao::roots(),
         "claude-code" => dirs::claude_roots()
             .into_iter()
@@ -349,7 +358,10 @@ fn inspect(rule: &Rule, radar: &Radar, links: &[icons::Icon]) -> Client {
         client.restricted = problem.map(|e| e.to_string());
     }
     let defaults = defaults(rule, radar);
-    if clients::builtin(id).is_none() && chosen.is_none() {
+    if clients::builtin(id).is_none()
+        && chosen.is_none()
+        && !matches!(id.as_str(), "antigravity" | "hermes")
+    {
         current.extend(rule.data_roots.iter().filter_map(|s| radar.expand(s)));
     }
     if id == "doubao" && chosen.is_none() {
@@ -743,6 +755,8 @@ mod tests {
                 "gemini-cli" => fs::write(p.join("projects.json"), r#"{"projects":{}}"#)?,
                 "opencode" => fs::write(p.join("opencode.db"), "")?,
                 "workbuddy" => fs::write(p.join("workbuddy.db"), "")?,
+                "hermes" => fs::write(p.join("state.db"), "")?,
+                "antigravity" => fs::create_dir(p.join("brain"))?,
                 _ => fs::write(p.join("AGENTS.md"), "demo")?,
             }
             app.command("client-root", json!({"id":r.id,"path":p}))?;

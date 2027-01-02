@@ -1,4 +1,4 @@
-//! Local, on-demand DSH checks. The regular scanner never opens these files.
+//! Bounded DSH evidence and native transcript discovery.
 //! Project reading and manual file inspection have separate projections.
 use crate::{
     file_cache,
@@ -151,7 +151,7 @@ impl Budget {
 
 // Complete the bounded directory walk before opening anything. An ID in two
 // workspaces must never be resolved by filesystem enumeration order.
-fn selected(root: &Path, ids: &HashSet<String>) -> Option<Vec<(String, PathBuf)>> {
+pub(crate) fn selected(root: &Path, ids: &HashSet<String>) -> Option<Vec<(String, PathBuf)>> {
     if !storage::directory(root).ok()? {
         return None;
     }
@@ -195,7 +195,7 @@ fn selected(root: &Path, ids: &HashSet<String>) -> Option<Vec<(String, PathBuf)>
     Some(result)
 }
 
-fn session_file(dir: &Path) -> Option<(PathBuf, u8)> {
+pub(crate) fn session_file(dir: &Path) -> Option<(PathBuf, u8)> {
     if !storage::directory(dir).ok()? {
         return None;
     }

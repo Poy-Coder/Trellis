@@ -27,6 +27,11 @@ pub fn variable(key: &str) -> Option<std::ffi::OsString> {
             | "CLAUDE_CONFIG_DIR"
             | "MYAGENTS_HOME"
             | "GEMINI_CLI_HOME"
+            | "HERMES_HOME"
+            | "ANTIGRAVITY_HOME"
+            | "AGY_HOME"
+            | "DSH_HOME"
+            | "WORKBUDDY_HOME"
             | "TRELLIS_DSH_HOME"
             | "TRELLIS_DOUBAO_HOME"
             | "TRELLIS_WORKBUDDY_HOME"
@@ -233,6 +238,11 @@ pub fn myagents() -> Result<PathBuf> {
 }
 
 pub fn workbuddy() -> Result<PathBuf> {
+    if variable("TRELLIS_WORKBUDDY_HOME").is_none() {
+        if let Some(p) = variable("WORKBUDDY_HOME") {
+            return expand_home(Path::new(&p));
+        }
+    }
     home("TRELLIS_WORKBUDDY_HOME", ".workbuddy")
 }
 
@@ -241,6 +251,11 @@ pub fn claude() -> Result<PathBuf> {
 }
 
 pub fn dsh() -> Result<PathBuf> {
+    if variable("TRELLIS_DSH_HOME").is_none() {
+        if let Some(p) = variable("DSH_HOME") {
+            return expand_home(Path::new(&p));
+        }
+    }
     home("TRELLIS_DSH_HOME", ".dsh")
 }
 

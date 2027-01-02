@@ -480,15 +480,22 @@ impl Work {
         }
         let p = json!({"agent":s.agent,"session":s.session_id});
         self.start("定位原会话", move |app, _| {
-            let r = app.command("navigate", p)?;
+            let r = app.command("navigate", p.clone())?;
             let copy = field(&r, "command").to_string();
             Ok(Change {
-                message: if copy.is_empty() {
-                    "已请求打开原会话"
-                } else {
-                    "已复制 CLI 恢复命令"
-                }
-                .into(),
+                message: match field(&r, "mode") {
+                    "located" if r["parent"] != true => "已定位目标会话".into(),
+                    "copy-resume" if !copy.is_empty() => "已复制 CLI 恢复命令".into(),
+                    "activated" => format!("仅唤起客户端，请手动搜索标题或 ID · {}", p["session"]),
+                    "invoked" => {
+                        format!("已请求打开，未确认落点，请核对会话 ID · {}", p["session"])
+                    }
+                    _ => format!(
+                        "{} · 请按标题或 ID 手动查找 {}",
+                        field(&r, "message"),
+                        p["session"]
+                    ),
+                },
                 copy,
                 ..Default::default()
             })
@@ -1080,7 +1087,12 @@ fn item(ui: &mut Ui, height: f32, selected: bool) -> (Rect, egui::Response) {
     (r, response.on_hover_cursor(egui::CursorIcon::PointingHand))
 }
 fn client(id: &str) -> &str {
-    trellis_local::clients::builtin(id).map_or(id, |c| &c.name)
+    match id {
+        "git" => "Git · 本机提交",
+        "antigravity" => "Antigravity",
+        "hermes" => "Hermes Agent",
+        _ => trellis_local::clients::builtin(id).map_or(id, |c| &c.name),
+    }
 }
 fn stamp(s: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(s)

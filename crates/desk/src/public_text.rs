@@ -28,6 +28,10 @@ trait PublicText {
         }
     }
     fn timestamp(&mut self, _at: Option<&str>) {}
+    fn line(&mut self, _line: u64) {}
+    fn local_timeline(&self) -> bool {
+        false
+    }
 }
 #[derive(Deserialize)]
 struct Event<'a> {
@@ -218,7 +222,8 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
     let mut messages = HashMap::new();
     let mut pieces: Vec<Piece> = Vec::new();
     let mut active = HashMap::new();
-    for line in data.split(|&b| b == b'\n') {
+    let mut locations = HashMap::new();
+    for (line_no, line) in data.split(|&b| b == b'\n').enumerate() {
         for op in myagents::events::operations(line) {
             if let Some(ids) = op.message_ids {
                 for id in ids {
@@ -233,9 +238,13 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
                 continue;
             }
             if op.kind == "message-create" {
-                let Some(msg) = op.created().filter(|msg| msg.ordinary()) else {
+                let Some(msg) = op
+                    .created()
+                    .filter(|msg| msg.ordinary() || (out.local_timeline() && msg.direct_input()))
+                else {
                     continue;
                 };
+                locations.insert(msg.id, (line_no as u64 + 1, msg.direct_input()));
                 match msg.role {
                     "user" => {
                         let Some(text) = plain(msg.content) else {
@@ -312,8 +321,13 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
                         p.units = usize::MAX;
                     }
                 }
-                "content-confirm" if who == User => {
-                    p.text = plain(op.content).unwrap_or_default();
+                "content-confirm" if who == User && !locations[id].1 => {
+                    let confirmed = plain(op.content).unwrap_or_default();
+                    if !out.local_timeline()
+                        || !confirmed.trim_start().starts_with("<system-reminder>")
+                    {
+                        p.text = confirmed;
+                    }
                     p.units = p.text.encode_utf16().count();
                 }
                 "block-update" if who == Assistant && op.target == Some("block") => {
@@ -342,6 +356,7 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
             }
             let at = time.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
             out.timestamp(at.as_deref());
+            out.line(locations[p.message].0);
             out.identified(p.message, who, &p.text);
         }
     }
@@ -350,6 +365,42 @@ fn myagent_events(data: &[u8], out: &mut impl PublicText) {
 // Reuse the public-message readers. Keep file references separate from
 // display text, which must pass the same privacy filter as handoffs.
 pub(crate) type ReviewLine = (bool, String, Option<String>);
+#[derive(Default)]
+struct SliceReader {
+    date: String,
+    line: u64,
+    rows: Vec<crate::timeline::Turn>,
+}
+impl PublicText for SliceReader {
+    fn line(&mut self, n: u64) {
+        self.line = n
+    }
+    fn local_timeline(&self) -> bool {
+        true
+    }
+    fn timestamp(&mut self, t: Option<&str>) {
+        self.date = t.unwrap_or_default().into()
+    }
+    fn add(&mut self, who: Speaker, text: &str) {
+        if let Some(t) = crate::timeline::Turn::new(self.line, &self.date, who == User, text) {
+            if let Some(last) = self
+                .rows
+                .last_mut()
+                .filter(|p| p.line == t.line && p.date == t.date && p.user == t.user)
+            {
+                last.text.push('\n');
+                last.text.push_str(&t.text);
+            } else {
+                self.rows.push(t)
+            }
+        }
+    }
+}
+pub(crate) fn my_turns(data: &[u8]) -> Vec<crate::timeline::Turn> {
+    let mut out = SliceReader::default();
+    myagent_events(data, &mut out);
+    out.rows
+}
 #[derive(Default)]
 struct RecentAnswers(
     std::collections::VecDeque<String>,
@@ -453,12 +504,10 @@ fn sample_sessions(
     let my_index = || {
         let home = myagents::home_dir()?;
         let root = home.join("sessions-v2");
-        let index = home.join("sessions.json");
-        if !regular_path(&home, true) || !regular_path(&root, true) || !regular_path(&index, false)
-        {
+        if !regular_path(&home, true) || !regular_path(&root, true) {
             return None;
         }
-        let data = myagents::read_index(index).ok()?;
+        let data = myagents::merged_index(&home, &mut vec![]).ok()?;
         let ids: std::collections::HashSet<_> = myagents::sessions_from_index(&data)
             .ok()?
             .into_iter()
@@ -506,6 +555,12 @@ fn sample_sessions(
                     continue;
                 };
                 let Some(path) = paths.get(id) else { continue };
+                if !review
+                    && codex::rollout_path(root, path, id)
+                        .is_some_and(|p| p.extension().is_some_and(|x| x == "zst"))
+                {
+                    continue;
+                }
                 if let Some(data) = codex::rollout_tail(root, path, id, SAMPLE) {
                     codex_events(&data, id, &mut out);
                 }

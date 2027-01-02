@@ -44,8 +44,15 @@ pub struct ReadCounts {
     pub tools: usize,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct Gap {
+    pub agent: String,
+    pub path: PathBuf,
+    pub reason: String,
+}
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
+    pub gaps: Vec<Gap>,
     #[serde(skip)]
     pub counts: BTreeMap<String, ReadCounts>,
     pub found: Vec<Found>,
@@ -279,7 +286,8 @@ impl Radar {
     pub fn discover(&self, rules: &[Rule]) -> Report {
         let mut report = Report::default();
         for rule in rules {
-            let deep = crate::clients::builtin(&rule.id).is_some();
+            let deep = crate::clients::builtin(&rule.id).is_some()
+                || matches!(rule.id.as_str(), "antigravity" | "hermes");
             let binaries = rule
                 .binaries
                 .iter()
@@ -293,6 +301,11 @@ impl Radar {
                     crate::client_paths::data_path(p).is_ok()
                         && p != &self.home
                         && storage::directory(p).unwrap_or_else(|e| {
+                            report.gaps.push(Gap {
+                                agent: rule.id.clone(),
+                                path: p.clone(),
+                                reason: format!("目录不可访问或为联接 · {e}"),
+                            });
                             report.warnings.push(format!("{} · {e}", rule.id));
                             false
                         })
@@ -304,6 +317,11 @@ impl Radar {
             report.batch.agents.push(rule.id.clone());
             for root in &roots {
                 if let Err(e) = self.read_root(rule, root, deep, &mut report) {
+                    report.gaps.push(Gap {
+                        agent: rule.id.clone(),
+                        path: root.clone(),
+                        reason: format!("读取中断 · {e}"),
+                    });
                     report.warnings.push(format!("{}: {e}", rule.id))
                 }
             }
@@ -422,6 +440,20 @@ impl Radar {
                     cap.issues.push("high_chars".into())
                 }
                 out.batch.capabilities.push(cap);
+            }
+        }
+        if agent == "hermes" {
+            // Only presence and size. YAML can contain inline provider credentials.
+            let file = root.join("config.yaml");
+            if local_file(&file) {
+                out.batch.capabilities.push(Capability {
+                    agent: agent.clone(),
+                    kind: "config".into(),
+                    name: "config.yaml".into(),
+                    path: file.display().to_string(),
+                    bytes: fs::symlink_metadata(file)?.len(),
+                    ..Default::default()
+                });
             }
         }
         for cfg in &r.mcp_configs {
