@@ -631,7 +631,7 @@ mod tests {
             r"\\.\C:\test",
             r"C:\Windows\Temp",
             r"C:\",
-            r"C:\Users\pc\.aws",
+            r"C:\Users\sample-user\.aws",
             r"C:\a\..\x",
             "/Network/a",
             "/net/x",
