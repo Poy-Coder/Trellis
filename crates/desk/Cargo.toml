@@ -1,6 +1,6 @@
 [package]
 name = "trellis"
-version = "2.0.0"
+version = "2.0.1"
 build = "src/resources.rs"
 edition.workspace = true
 license.workspace = true
@@ -49,4 +49,4 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 libc = "0.2"
 objc2 = "0.5.3"
 objc2-app-kit = { version = "0.2.2", features = ["NSAlert", "NSApplication", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder"] }
-objc2-foundation = { version = "0.2.2", features = ["NSString", "NSThread"] }
+objc2-foundation = { version = "0.2.2", features = ["NSString", "NSThread", "NSURL", "NSError", "NSDictionary"] }

@@ -3,7 +3,7 @@
 //! used by our bindings. No DLL, C compiler or downloaded SDK is required.
 use std::{env, fs, path::PathBuf, process::Command};
 
-fn main() {
+pub fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

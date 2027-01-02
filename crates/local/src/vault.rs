@@ -100,10 +100,8 @@ impl Session {
     pub fn derived(&self) -> bool {
         // Older Codex imports used this reserved display prefix before
         // the index flag was persisted. Explicit flags always take priority.
-        self.agent == "codex"
-            && self
-                .child
-                .unwrap_or_else(|| self.title.starts_with("子 Agent · "))
+        self.child
+            .unwrap_or_else(|| self.agent == "codex" && self.title.starts_with("子 Agent · "))
     }
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -247,7 +245,40 @@ impl Capability {
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct TimelineEvent {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    pub agent: String,
+    pub session_id: String,
+    pub date: String,
+    pub project: String,
+    pub kind: String,
+    pub line: u64,
+    pub role: String,
+    pub digest: String,
+    pub source: String,
+}
+impl TimelineEvent {
+    pub fn validate(&self) -> Result<()> {
+        name(&self.agent)?;
+        ensure!(
+            !self.session_id.is_empty()
+                && self.session_id.len() <= 512
+                && !self.digest.is_empty()
+                && self.digest.len() <= 32768
+                && self.body.len() <= 65536
+                && self.line > 0,
+            "事件缺少来源或超限"
+        );
+        chrono::DateTime::parse_from_rfc3339(&self.date)?;
+        Ok(())
+    }
+}
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Batch {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<TimelineEvent>,
     pub agents: Vec<String>,
     pub sessions: Vec<Session>,
     pub memories: Vec<Memory>,
@@ -593,6 +624,7 @@ impl Vault {
         let root = self.slot(device)?;
         let mut batch = Batch {
             sessions: lines(&root.join("sessions.jsonl"))?,
+            events: lines(&root.join("events.jsonl"))?,
             artifacts: lines(&root.join("artifacts.jsonl"))?,
             ..Default::default()
         };
@@ -658,6 +690,13 @@ impl Vault {
             agents.insert(name(a)?.to_owned());
             Ok(())
         };
+        ensure!(
+            agent.is_none() || batch.events.is_empty(),
+            "外部写入不支持原生事件"
+        );
+        for event in &batch.events {
+            event.validate()?;
+        }
         for s in &mut batch.sessions {
             assign(&mut s.agent)?;
             if agent.is_some() {
@@ -798,6 +837,22 @@ impl Vault {
             check(&file)?;
             tmp.persist_noclobber(file)?;
         }
+        if !batch.events.is_empty() {
+            // Replace complete timelines by source. Missing/unreadable clients retain their last snapshot.
+            let refreshed: BTreeSet<_> = batch
+                .events
+                .iter()
+                .map(|e| (&e.agent, &e.session_id))
+                .collect();
+            prev.events
+                .retain(|e| !refreshed.contains(&(&e.agent, &e.session_id)));
+            prev.events.append(&mut batch.events);
+            ensure!(
+                serde_json::to_vec(&prev.events)?.len() < 64 * 1024 * 1024,
+                "事件索引超出 64 MiB，保留原索引"
+            );
+            jsonl(&root.join("events.jsonl"), &prev.events)?;
+        }
         if !batch.capabilities.is_empty() || agent.is_none() {
             prev.capabilities = batch.capabilities;
         }
@@ -888,11 +943,31 @@ impl Vault {
                         .or_insert_with(|| basename(&remote))
                         .clone();
                 }
+            }
+            for s in &b.sessions {
                 if !s.project.is_empty() {
                     projects.insert(
                         (s.agent.as_str(), s.session_id.as_str()),
                         s.project.as_str(),
                     );
+                }
+            }
+            let session_map: BTreeMap<_, _> = b
+                .sessions
+                .iter()
+                .map(|s| ((&s.agent, &s.session_id), s))
+                .collect();
+            for e in &mut b.events {
+                if let Some(s) = session_map.get(&(&e.agent, &e.session_id)).filter(|s| {
+                    e.project == basename(&s.workspace) || e.project == basename(&s.remote)
+                }) {
+                    e.project = s.project.clone();
+                } else if e.project.is_empty() {
+                    if let Some(key) = projects.get(&(e.agent.as_str(), e.session_id.as_str())) {
+                        e.project = (*key).into();
+                    }
+                } else {
+                    e.project = resolve("", &e.project);
                 }
             }
             // Attach related evidence to the same cross-device project. A
@@ -1103,6 +1178,30 @@ impl Vault {
             Ok(batch)
         })?;
         for (d, b) in batches {
+            for e in &b.events {
+                if matches(&d, &e.agent, &e.project, &e.date)
+                    && q.split_whitespace().all(|term| {
+                        [
+                            &e.digest,
+                            &e.body,
+                            &e.project,
+                            &e.kind,
+                            &e.agent,
+                            &e.session_id,
+                            &e.source,
+                        ]
+                        .iter()
+                        .any(|s| filter(s, term))
+                            || b.artifacts.iter().any(|a| {
+                                a.agent == e.agent
+                                    && a.session_id == e.session_id
+                                    && filter(&a.path, term)
+                            })
+                    })
+                {
+                    out.push(json!({"kind":"event","device":d,"agent":e.agent,"date":e.date,"session_id":e.session_id,"project":e.project,"title":e.kind,"digest":e.digest,"excerpt":excerpt(&e.body,q),"line":e.line,"source":e.source,"role":e.role}));
+                }
+            }
             for s in b.sessions {
                 if matches(&d, &s.agent, &s.project, &s.date)
                     && q.split_whitespace().all(|term| {
@@ -1402,6 +1501,7 @@ pub fn portable(rel: &str) -> bool {
         ["projects" | "experiences" | "reviews", file] => file.ends_with(".md"),
         ["devices", _, "device.json"
         | "sessions.jsonl"
+        | "events.jsonl"
         | "capabilities.json"
         | "artifacts.jsonl"
         | "cleanup-ledger.jsonl"] => true,

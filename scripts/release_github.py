@@ -86,7 +86,14 @@ def wait_macos(commit, timeout=2700, *, branch="main"):
         if status != previous:
             print(status, flush=True)
             previous = status
+        if run:
+            jobs = api(f'actions/runs/{run["id"]}/jobs')["jobs"]
+            for job in jobs:
+                if job["status"] == "completed":
+                    check(job["conclusion"] == "success", f'{job["name"]} 未通过，已停发 {job["html_url"]}')
         if run and run["status"] == "completed":
+            check({job["name"] for job in jobs if job["conclusion"] == "success"}
+                  >= {"macOS arm64", "macOS x86_64"}, "两种 macOS 架构尚未全部通过")
             check(run["conclusion"] == "success", f'macOS 构建未通过，请查看 {run["html_url"]}')
             return run["id"]
         time.sleep(20)

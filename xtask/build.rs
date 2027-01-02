@@ -2,7 +2,12 @@
 #[path = "../crates/desk/src/windows_icon.rs"]
 mod windows_icon;
 
+#[path = "../crates/local/build.rs"]
+mod system_sqlite;
+
 fn main() {
+    println!("cargo:rerun-if-changed=../crates/local/build.rs");
+    system_sqlite::main();
     let desk = std::path::Path::new("../crates/desk");
     println!("cargo:rerun-if-changed=../crates/desk/Cargo.toml");
     let manifest = std::fs::read_to_string(desk.join("Cargo.toml")).unwrap();

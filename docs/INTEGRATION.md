@@ -71,11 +71,17 @@ MyAgents、DSH、Codex、Claude Code、Gemini CLI、OpenCode、WorkBuddy 和豆�
 
 ### 自定义目录
 
-从程序坞或 Finder 打开的工作台可能没有继承终端里的环境变量。**Codex、Claude Code 和豆包工作** 可以直接在「接入来源」选择本地目录。选择保存在当前工作区，优先于进程环境变量和默认路径。点「恢复自动识别」即可取消。工作台会重新读取来源，不改客户端配置，也不改变 MCP 授权。
+首次打开空资料库时，选择「开始扫描」会只读采集本机记录、记忆与产物。默认勾选以后启动时自动增量扫描，也可选「稍后手动」。在「设置 → 本机客户端」能随时更改偏好，正在进行的扫描可以在顶部取消。演示模式跳过这些步骤。
+
+1. **已选目录**优先。所有内置客户端和注册表客户端都可以手选目录或「恢复默认」。选择只保存在当前数据目录的 `desk.db`。
+2. **环境变量**先查进程，Windows 再查 `HKCU\Environment` 中下表列出的变量及 `OPENCODE_DB`。
+3. **默认位置与注册表规则**按明确的目录名查找。顶层联接或符号链接只解析一跳，确认物理目录与客户端指纹后可一键采纳。不会递归追踪链接，也不遍历磁盘。
+4. **配置与便携线索**包括 Claude 的 `autoMemoryDirectory`、MyAgents 的 `config.json` 和工作区、OpenCode 的 XDG 目录，以及已知快捷方式的 `--user-data-dir`、`--data-dir` 或程序旁的数据目录。附属记忆目录保留原本的读取范围。
+5. **拖入窗口**支持真实目录、Windows `.lnk`、macOS `.app` 或 Finder 应用替身。未知图标只在应用数据位置尝试同名子目录，最多展示三个。未知文件夹可通过通用目录向导接入。确认前不保存拖入结果，不启动图标所指程序。
 
 - **Codex**　选择含 `sessions` 和会话索引的实际本机目录，避免联接及符号链接。仅当明确选择新目录时，旧索引里已知旧根的会话路径按固定结构和会话编号定位新目录；不读取旧联接、不寻找其他账号或猜测任意路径。Hub 的本机记忆快照使用同一选择，但模型配置与凭据不变。
 - **Claude 桌面版的 Code 页**　自动检查 Mac 的 `~/Library/Application Support/Claude/claude-code-sessions` 或 Windows 的 `%APPDATA%\Claude\claude-code-sessions`。也可手选该目录或其应用目录。只读两级配置下的 `local_<UUID>.json`，通过 `cliSessionId` 与本地记录去重。只有索引时保留会话入口，不推导用户请求、进度或验收结论。不会读取通用对话或 Cowork 记录。[桌面索引格式的社区反馈](https://github.com/anthropics/claude-code/issues/85209)
-- **Claude Code 本地正文**　自动检查 `~/.claude/projects/<项目>/<会话编号>.jsonl`。使用同一记录格式的终端和编辑器会话可一起显示。手选 `.claude`、`projects` 或自定义配置目录后只查该配置。手选桌面索引则只查索引。点「恢复自动识别」可回到默认组合。指定 `CLAUDE_CONFIG_DIR` 时仅用该目录。[Claude Code 本地记录](https://code.claude.com/docs/en/how-claude-code-works) · [配置](https://code.claude.com/docs/en/settings)
+- **Claude Code 本地正文**　自动检查 `~/.claude/projects/<项目>/<会话编号>.jsonl`。使用同一记录格式的终端和编辑器会话可一起显示。手选 `.claude`、`projects` 或自定义配置目录后只查该配置。手选桌面索引则只查索引。点「恢复默认」可回到默认组合。指定 `CLAUDE_CONFIG_DIR` 时仅用该目录。[Claude Code 本地记录](https://code.claude.com/docs/en/how-claude-code-works) · [配置](https://code.claude.com/docs/en/settings)
 - **MyAgents 与 Claude Code**　两端可能在同一份项目日志中留下记录。Trellis 核对 MyAgents 本地索引的 `sdkSessionId`、实际工作目录、日志的 `entrypoint` 和 Claude 桌面索引。MyAgents 的桌面、频道和定时任务只在本端计数。仅标为通用 SDK 且无法确认归属的日志不作为 Claude Code 会话。用户在 Claude 桌面或终端接续的独立轮次仍可显示。[Mac 入口字段示例](https://github.com/anthropics/claude-code/issues/102943)
 - **豆包工作**　先选下表中的应用目录。也可选择实际的 `workspace` 或其 `.sessions` 子目录。独立版和豆包内的工作模式使用不同的配置目录。只选一个配置时，仅扫描该配置。
 - **Mac 排查**　在文件选择框按 `⌘⇧G` 输入路径。使用当前账号实际可读的本机目录，避开软链接。先确认客户端已有保存在本机的工作记录，在 Trellis 点「刷新」。未找到目录、没有可显示的会话、读取出错会分别提示。请勿发送会话正文、数据库或访问令牌。

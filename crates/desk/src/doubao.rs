@@ -107,12 +107,13 @@ fn application_roots(parent: &Path) -> Vec<PathBuf> {
 
 fn discover() -> Result<Vec<PathBuf>> {
     let custom = crate::client_dirs::selected(ID).or_else(|| {
-        env::var_os("TRELLIS_DOUBAO_HOME")
+        trellis_local::client_paths::variable("TRELLIS_DOUBAO_HOME")
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
     });
     if let Some(custom) = custom {
         let root = trellis_local::client_paths::expand_home(&custom)?;
+        trellis_local::client_paths::data_path(&root)?;
         ensure!(
             trellis_local::storage::directory(&root)?,
             "豆包工作目录不可用，请重新选择"

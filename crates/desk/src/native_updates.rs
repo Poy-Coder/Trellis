@@ -160,7 +160,7 @@ impl Updates {
                     self.status = if self.available() {
                         "更新未完成，请检查网络和磁盘空间后重试，或到官网手动下载。"
                     } else {
-                        "暂时无法核对 GitHub 发布清单，请检查网络后重试。"
+                        "暂时无法核对官网或 GitHub 发布清单，请检查网络后重试。"
                     };
                 }
             }
@@ -211,7 +211,7 @@ impl Updates {
             } else {
                 ui.weak("源码版或自定义启动参数仅支持手动检查，请按原方式升级。");
             }
-            ui.weak("从 GitHub 查询正式版，优先从官网下载并核对 SHA-256。不会发送工作记录。");
+            ui.weak("优先从官网查版和下载，失败时转到 GitHub。安装前核对 SHA-256。不会发送工作记录。");
             if ui.link("前往 Trellis 官网").clicked() {
                 const SITE: &str = "https://zft.qixingzhuhsou.top/";
                 #[cfg(windows)]

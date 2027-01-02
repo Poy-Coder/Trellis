@@ -422,6 +422,9 @@ impl<'a> Index<'a> {
             let Some(path) = resolve(&item, workspace, self.demo) else {
                 continue;
             };
+            if crate::deep::excluded(Path::new(&path)) {
+                continue;
+            }
             let key = if drive(&path) {
                 path.to_lowercase()
             } else {

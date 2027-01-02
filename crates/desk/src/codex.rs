@@ -12,18 +12,22 @@ use std::{
 };
 
 const LIMIT: usize = 300;
+// Vault inventory imports index metadata beyond the live overview quota,
+// without increasing the number of transcripts opened.
+const INVENTORY_LIMIT: usize = 10_000;
 
 pub(crate) fn coverage(sessions: &[Session]) -> String {
     let main = sessions.iter().filter(|s| !s.hints.child).count();
     let children = sessions.len() - main;
+    let limit = INVENTORY_LIMIT;
     let status = |n| {
-        if n >= LIMIT {
+        if n >= limit {
             "已达上限"
         } else {
             "未达上限"
         }
     };
-    format!("\n本轮 Codex · 主会话 {main}/{LIMIT}（{}） · 派生与审核 {children}/{LIMIT}（{}） · 总结仅计主会话",status(main),status(children))
+    format!("\n本轮 Codex · 主会话 {main}/{limit}（{}） · 派生与审核 {children}/{limit}（{}） · 总结仅计主会话",status(main),status(children))
 }
 const EVENT_LIMIT: usize = 50;
 const EVENT_BYTES: u64 = 64 * 1024;
@@ -57,6 +61,12 @@ pub(crate) fn database(home: &Path, prefix: &str) -> Result<Option<Connection>> 
 }
 
 pub fn scan() -> Result<Vec<Session>> {
+    scan_limit(LIMIT, None)
+}
+pub fn inventory(out: &mut crate::deep::Data) -> Result<Vec<Session>> {
+    scan_limit(INVENTORY_LIMIT, Some(out))
+}
+fn scan_limit(limit: usize, mut out: Option<&mut crate::deep::Data>) -> Result<Vec<Session>> {
     let home = codex_home()?;
     ensure!(
         !crate::client_dirs::linked_root(&home),
@@ -71,13 +81,17 @@ pub fn scan() -> Result<Vec<Session>> {
         {
             return Ok(Vec::new());
         }
-        return crate::file_cache::read(&path, "codex-index", "split-quota", || {
+        return crate::file_cache::read(&path, "codex-index", ("split-quota", limit), || {
             let mut index = trellis_local::storage::open_regular(&path).ok()?;
-            Some(from_index(&tail(&mut index, 1024 * 1024).ok()?))
+            Some(index_rows(&tail(&mut index, 1024 * 1024).ok()?, limit))
         })
         .context("未找到 Codex 会话索引");
     };
-    let records = from_db(&conn)?;
+    let records = if limit == LIMIT {
+        from_db(&conn)?
+    } else {
+        indexed_sessions(&conn, limit as i64)?
+    };
     drop(conn);
     let root = home.join("sessions");
     let now = Utc::now();
@@ -85,9 +99,25 @@ pub fn scan() -> Result<Vec<Session>> {
     Ok(records
         .into_iter()
         .map(|(mut session, rollout)| {
-            if !session.hints.child && main_read < EVENT_LIMIT {
+            if let Some(data) = out.as_deref_mut().filter(|_| !session.hints.child) {
+                if let Some(path) = rollout_path(&root, &rollout, &session.id) {
+                    match history(&path, &mut session) {
+                        Ok(rows) => data.add(&session, &path, rows),
+                        Err(e) => data.warn("codex", &path, &e.to_string()),
+                    }
+                } else {
+                    data.warn(
+                        "codex",
+                        &root,
+                        &format!("{} · rollout 路径未通过检查、联接或原件缺失", session.id),
+                    );
+                }
+            } else if !session.hints.child && main_read < EVENT_LIMIT {
                 main_read += 1;
                 if let Some(path) = rollout_path(&root, &rollout, &session.id) {
+                    if path.extension().is_some_and(|e| e == "zst") {
+                        return session;
+                    }
                     let version = (
                         &session.id,
                         &session.title,
@@ -229,7 +259,11 @@ fn session(id: String, title: &str, cwd: &str, updated: DateTime<Utc>) -> Sessio
     }
 }
 
+#[cfg(test)]
 fn from_index(bytes: &[u8]) -> Vec<Session> {
+    index_rows(bytes, LIMIT)
+}
+fn index_rows(bytes: &[u8], limit: usize) -> Vec<Session> {
     #[derive(Deserialize)]
     struct Name {
         id: String,
@@ -249,14 +283,14 @@ fn from_index(bytes: &[u8]) -> Vec<Session> {
                 let child = matches!(row.thread_source.as_str(), "subagent" | "guardian_review")
                     || matches!(row.source.as_str(), Some("subagent" | "guardian_review"))
                     || !row.source["subagent"].is_null();
-                if counts[child as usize] < LIMIT {
+                if counts[child as usize] < limit {
                     counts[child as usize] += 1;
                     let mut record = session(row.id.clone(), &row.thread_name, "", row.updated_at);
                     record.hints.child = child;
                     latest.insert(row.id, record);
                 }
             }
-            if counts == [LIMIT, LIMIT] {
+            if counts == [limit, limit] {
                 break;
             }
         }
@@ -283,6 +317,21 @@ pub(crate) fn tail(file: &mut (impl Read + Seek), limit: u64) -> std::io::Result
 }
 
 pub(crate) fn rollout_tail(root: &Path, value: &str, id: &str, limit: u64) -> Option<Vec<u8>> {
+    let path = rollout_path(root, value, id)?;
+    if path.extension()?.to_str()? == "zst" {
+        let mut lines = std::collections::VecDeque::new();
+        let mut size = 0;
+        crate::deep::lines(&path, |_, l| {
+            size += l.len();
+            lines.push_back(l.to_vec());
+            while size > limit as usize {
+                size -= lines.pop_front().unwrap().len();
+            }
+            Ok(())
+        })
+        .ok()?;
+        return Some(lines.into_iter().flatten().collect());
+    }
     tail(&mut open_rollout(root, value, id)?, limit).ok()
 }
 
@@ -314,14 +363,20 @@ fn rollout_at(
         || id.is_empty()
         || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         || !file.starts_with("rollout-")
-        || !file.ends_with(&format!("-{id}.jsonl"))
+        || !file
+            .strip_suffix(".zst")
+            .unwrap_or(file)
+            .ends_with(&format!("-{id}.jsonl"))
         || !file
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
     {
         return None;
     }
-    let target = root.join(suffix);
+    let mut target = root.join(suffix);
+    if !target.try_exists().ok()? && file.ends_with(".jsonl") {
+        target.set_extension("jsonl.zst");
+    }
     if !trellis_local::storage::directory(target.parent()?).ok()?
         || !trellis_local::storage::regular(&target, false).ok()?
     {
@@ -330,7 +385,104 @@ fn rollout_at(
     Some(target)
 }
 pub(crate) fn open_rollout(root: &Path, value: &str, id: &str) -> Option<fs::File> {
-    trellis_local::storage::open_regular(&rollout_path(root, value, id)?).ok()
+    let path = rollout_path(root, value, id)?;
+    if path.extension()?.to_str()? == "zst" {
+        return None;
+    }
+    trellis_local::storage::open_regular(&path).ok()
+}
+
+fn history(path: &Path, s: &mut Session) -> Result<Vec<crate::timeline::Turn>> {
+    use serde_json::Value;
+    let mut turns = vec![];
+    let mut latest = None;
+    let mut status = Vec::new();
+    crate::deep::lines(path, |line, raw| {
+        // Skip huge image snapshots and tool results before materializing JSON.
+        let head = &raw[..raw.len().min(512)];
+        if ![
+            b"\"message\"".as_slice(),
+            b"\"token_usage_record\"",
+            b"\"event_msg\"",
+            b"\"session_meta\"",
+        ]
+        .iter()
+        .any(|w| head.windows(w.len()).any(|a| a == *w))
+        {
+            return Ok(());
+        }
+        #[derive(Deserialize)]
+        struct Envelope<'a> {
+            timestamp: &'a str,
+            #[serde(rename = "type")]
+            kind: &'a str,
+            #[serde(borrow)]
+            payload: &'a serde_json::value::RawValue,
+        }
+        let Ok(record) = serde_json::from_slice::<Envelope>(raw) else {
+            anyhow::bail!("无效 JSONL · 第 {line} 行")
+        };
+        let data = record.payload.get();
+        if record.kind == "event_msg"
+            && ![
+                "token_count",
+                "task_complete",
+                "turn_complete",
+                "turn_aborted",
+                "turn_failed",
+                "task_started",
+                "request_user_input",
+            ]
+            .iter()
+            .any(|k| data.get(..100).unwrap_or(data).contains(k))
+        {
+            return Ok(());
+        }
+        let p: Value = serde_json::from_str(data)?;
+        if p["thread_id"].as_str().is_some_and(|id| id != s.id) {
+            return Ok(());
+        }
+        match record.kind {
+            "session_meta" => ensure!(
+                p["id"].as_str().is_none_or(|id| id == s.id),
+                "会话 ID 不匹配"
+            ),
+            "token_usage_record" if p["thread_id"] == s.id => {
+                latest = crate::token_usage::codex(&p["thread_token_usage"]).or(latest)
+            }
+            "event_msg" if p["type"] == "token_count" => {
+                latest = crate::token_usage::codex(&p["info"]["total_token_usage"]).or(latest)
+            }
+            "event_msg" => {
+                status.clear();
+                status.extend_from_slice(raw);
+            }
+            "response_item" if p["type"] == "message" => {
+                let user = p["role"] == "user";
+                if !user
+                    && (p["role"] != "assistant"
+                        || !matches!(
+                            p["phase"].as_str(),
+                            None | Some("final_answer" | "commentary")
+                        ))
+                {
+                    return Ok(());
+                }
+                let text = crate::deep::visible(&p["content"]);
+                if user && (text.trim_start().starts_with('<') || text.contains("<INSTRUCTIONS>")) {
+                    return Ok(());
+                }
+                if let Some(t) = crate::timeline::Turn::new(line, record.timestamp, user, &text) {
+                    turns.push(t)
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    })?;
+    apply_events(s, &status, Utc::now());
+    s.hints.tokens = latest;
+    Ok(turns)
 }
 
 // Deserialise only the event header. Message bodies, tool inputs/outputs,
@@ -458,6 +610,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compressed_rows_use_native_lines_and_cumulative_usage() -> Result<()> {
+        use ruzstd::encoding::{compress_to_vec, CompressionLevel};
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let folder = root.join("2026/12/18");
+        fs::create_dir_all(&folder)?;
+        let plain = folder.join("rollout-demo-abc.jsonl");
+        let path = plain.with_extension("jsonl.zst");
+        let time = "2026-12-18T01:01:01Z";
+        let log=[
+            serde_json::json!({"type":"response_item","timestamp":time,"payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"已发布 v1.0.0"}]}}),
+            serde_json::json!({"timestamp":time,"type":"token_usage_record","payload":{"thread_id":"abc","thread_token_usage":{"input_tokens":12,"output_tokens":4,"total_tokens":16}}})
+        ].map(|v|v.to_string()).join("\n");
+        fs::write(
+            &path,
+            compress_to_vec(log.as_bytes(), CompressionLevel::Uncompressed),
+        )?;
+        for p in [&plain, &path] {
+            assert_eq!(
+                rollout_at(&root, p.to_str().unwrap(), "abc", &[]).as_ref(),
+                Some(&path)
+            );
+        }
+        let mut s = session("abc".into(), "", "", Utc::now());
+        let turns = history(&path, &mut s)?;
+        assert_eq!(turns[0].text, "已发布 v1.0.0");
+        assert_eq!(s.hints.tokens.unwrap().total, 16);
+        fs::write(&path, "invalid")?;
+        assert!(history(&path, &mut s).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
     fn cumulative_token_snapshots_are_never_added_together() {
         let mut s = session("a".into(), "", "", Utc::now());
         let event = |id: &str, n: u64| {
@@ -481,9 +665,13 @@ mod tests {
         let rows = from_db(&db).unwrap();
         let sessions: Vec<_> = rows.into_iter().map(|(s, _)| s).collect();
         assert_eq!(sessions.len(), 600);
+        assert_eq!(
+            indexed_sessions(&db, INVENTORY_LIMIT as i64).unwrap().len(),
+            640
+        );
         assert_eq!(sessions.iter().filter(|s| !s.hints.child).count(), 300);
         assert_eq!(sessions.last().unwrap().id, "0011");
-        assert!(coverage(&sessions).contains("300/300（已达上限）"));
+        assert!(coverage(&sessions).contains("300/10000（未达上限）"));
         assert!(coverage(&sessions[..1]).contains("未达上限"));
     }
     #[test]

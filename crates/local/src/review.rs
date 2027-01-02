@@ -178,7 +178,11 @@ fn collect_stats(v: &Vault, p: &Period, for_model: bool) -> Result<Stats> {
                 "{} · {project} · {} · {}（{}）",
                 time.format("%Y-%m-%d %H:%M"),
                 s.title,
-                clean(&s.digest, 360),
+                if for_model {
+                    clean(&s.digest, 360)
+                } else {
+                    s.digest.clone()
+                },
                 source(&s.agent, &s.session_id)
             ));
         }
@@ -246,6 +250,81 @@ pub fn save(v: &Vault, p: &Period, deep: bool, body: &str) -> Result<String> {
         atomic(&dir.join(&key), body)?;
     }
     Ok(key)
+}
+pub fn project_review(v: &Vault, p: &Period, project: &str) -> Result<String> {
+    ensure!(!project.is_empty(), "请选择项目");
+    let mut timeline = vec![];
+    let mut highlights = vec![];
+    let mut counts = BTreeMap::new();
+    let only = if p.local {
+        &v.device
+    } else {
+        p.device.as_deref().unwrap_or("")
+    };
+    for (device, b) in v.report_activity(only)? {
+        let mut seen = BTreeSet::new();
+        let children: BTreeSet<_> = b
+            .sessions
+            .iter()
+            .filter(|s| s.derived())
+            .map(|s| (&s.agent, &s.session_id))
+            .collect();
+        for e in &b.events {
+            seen.insert((&e.agent, &e.session_id));
+            if e.project != project || children.contains(&(&e.agent, &e.session_id)) {
+                continue;
+            }
+            let Some(at) = local_time(&e.date).filter(|t| (p.since..=p.until).contains(&t.date()))
+            else {
+                continue;
+            };
+            *counts.entry(e.kind.clone()).or_insert(0usize) += 1;
+            let row = format!(
+                "- {} · {} / {} · {} · {} （{} / {} / {} #{}）",
+                at.format("%Y-%m-%d %H:%M:%S"),
+                e.agent,
+                e.kind,
+                e.role,
+                e.digest,
+                device,
+                e.session_id,
+                e.source,
+                e.line
+            );
+            if matches!(e.kind.as_str(), "发布回报" | "Git 标签" | "更正") {
+                highlights.push(row.clone())
+            }
+            timeline.push(row);
+        }
+        for s in &b.sessions {
+            if s.project != project || s.derived() || seen.contains(&(&s.agent, &s.session_id)) {
+                continue;
+            }
+            if let Some(at) =
+                local_time(&s.date).filter(|t| (p.since..=p.until).contains(&t.date()))
+            {
+                timeline.push(format!(
+                    "- {} · 会话更新 · {} · {} （{} / {} / {}）",
+                    at.format("%Y-%m-%d %H:%M:%S"),
+                    s.title,
+                    s.digest,
+                    device,
+                    s.agent,
+                    s.session_id
+                ));
+            }
+        }
+    }
+    ensure!(!timeline.is_empty(), "所选项目在该时段没有记录");
+    highlights.sort();
+    timeline.sort();
+    let counts = counts
+        .into_iter()
+        .map(|(k, v)| format!("{k} {v}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let body=format!("# {project} 项目总结\n\n{} 至 {} · {counts}\n\n## 发布与更正\n\n{}\n\n## 项目时间线\n\n{}\n",p.since,p.until,highlights.join("\n"),timeline.join("\n"));
+    save(v, p, false, &body)
 }
 pub fn basic(v: &Vault, p: &Period) -> Result<String> {
     let data = stats(v, p)?;

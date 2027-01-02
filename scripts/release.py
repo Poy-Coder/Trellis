@@ -100,6 +100,9 @@ def notes(version, history):
     if version_key(version) >= (2, 0, 0):
         windows = "运行安装器或完整解压便携包。从 v0.22 升级请另选空目录。"
         mac = "从 v0.22 升级时，请在首次启动前备份并移走旧的 `~/Library/Application Support/Trellis/data`。"
+    if version_key(version) >= (2, 0, 1):
+        windows = ("请先退出工作台与 Hub，另存旧数据。安装器可原地升级，校验通过后清理旧程序、"
+                   "已验证的升级备份和识别出的 v0.x 旧数据。使用便携包时请另选空目录解压。")
     links = "\n".join(f"- [{title}]({base}/releases/download/v{version}/{name})"
                       for title, name in zip(titles, files, strict=True))
     return f"""## 本次更新
@@ -125,11 +128,13 @@ def git(*args):
 
 
 def paths(*args):
-    return set(git(*args, "-z").split("\0")) - {""}
+    command, *options = args
+    return set(git(command, "-z", *options).split("\0")) - {""}
 
 
 def new_sources():
-    unknown = paths("ls-files", "--others", "--exclude-standard")
+    unknown = paths("ls-files", "--others", "--exclude-standard", "--",
+                    "crates", "scripts", "docs", ".github", "xtask")
     # Pick up new code alongside tracked edits. Data, screenshots, notes and
     # other resources require an explicit git add, even in interactive mode.
     sources = {p for p in unknown if re.fullmatch(

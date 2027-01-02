@@ -47,18 +47,58 @@ pub fn regular(path: &Path, directory: bool) -> Result<bool> {
     }
 }
 
-/// Every path component must be a real local directory. Never follow
-/// intermediate links, including Windows directory junctions.
-pub fn directory(path: &Path) -> Result<bool> {
+/// Reject device/UNC prefixes before even querying file attributes.
+pub fn local_disk(path: &Path) -> Result<()> {
+    check_disk(path, true)
+}
+
+#[cfg(windows)]
+fn supported_drive(kind: u32, fixed: bool) -> bool {
+    kind == 3 || (!fixed && matches!(kind, 2 | 5 | 6))
+}
+#[cfg(windows)]
+#[test]
+fn discovery_requires_fixed_drive_even_with_a_drive_letter() {
+    for kind in 0..=6 {
+        assert_eq!(supported_drive(kind, true), kind == 3);
+    }
+    assert!(!supported_drive(4, false));
+}
+fn check_disk(path: &Path, _fixed: bool) -> Result<()> {
     ensure!(
         path.is_absolute() && !path.components().any(|p| p == Component::ParentDir),
         "需要本机绝对路径"
     );
     #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            anyhow::bail!("只支持本机磁盘")
+        };
+        let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+            anyhow::bail!("不支持 UNC 或设备路径")
+        };
+        let drive = [letter as u16, 58, 92, 0];
+        // SAFETY: a NUL-terminated drive root; no file on the volume is opened.
+        let kind =
+            unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(drive.as_ptr()) };
+        ensure!(supported_drive(kind, _fixed), "不支持网络盘或非本机磁盘");
+    }
+    #[cfg(unix)]
     ensure!(
-        matches!(path.components().next(),Some(Component::Prefix(prefix)) if matches!(prefix.kind(),std::path::Prefix::Disk(_)|std::path::Prefix::VerbatimDisk(_))),
-        "只支持本机磁盘"
+        !path.as_os_str().as_encoded_bytes().starts_with(b"//")
+            && !["/Network", "/net", "/dev"]
+                .iter()
+                .any(|s| path.starts_with(s)),
+        "不访问网络或设备路径"
     );
+    Ok(())
+}
+
+/// Every component must be a real local directory. Never follow intermediate
+/// links, including Windows junctions. Portable Vaults can use removable media.
+pub fn directory(path: &Path) -> Result<bool> {
+    check_disk(path, false)?;
     for parent in path
         .ancestors()
         .filter(|p| p.is_absolute())
@@ -68,6 +108,20 @@ pub fn directory(path: &Path) -> Result<bool> {
     {
         if !regular(parent, true)? {
             return Ok(false);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+            let p = CString::new(parent.as_os_str().as_bytes())?;
+            let mut stat = MaybeUninit::<libc::statfs>::uninit();
+            // statfs fills the output only on success. The component is already link-free.
+            ensure!(
+                unsafe {
+                    libc::statfs(p.as_ptr(), stat.as_mut_ptr()) == 0
+                        && stat.assume_init().f_flags & libc::MNT_LOCAL as u32 != 0
+                },
+                "不访问网络磁盘"
+            );
         }
     }
     Ok(true)

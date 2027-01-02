@@ -1,4 +1,4 @@
-//! Read DSH's projection cache. Never open the raw *.jsonl.zstd sessions.
+//! DSH projection cache. Raw transcripts are handled separately by the bounded inventory reader.
 use crate::Session;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -12,7 +12,7 @@ use std::{fs, path::Path};
 pub(crate) const MAX_PROJECTION_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) fn index_dir() -> Result<std::path::PathBuf> {
-    Ok(trellis_local::client_paths::dsh()?.join("storages/session_projcache/sessions"))
+    Ok(crate::client_dirs::dsh()?.join("storages/session_projcache/sessions"))
 }
 
 pub fn scan() -> Result<Vec<Session>> {
@@ -236,7 +236,7 @@ struct Navigation {
 /// DSH's Ctrl+K index hides child sessions. Only return a nonblank, persisted
 /// main session or a verified child's unique parent, never arbitrary input.
 pub fn navigation_id(session: &str) -> Option<String> {
-    let home = trellis_local::client_paths::dsh().ok()?;
+    let home = crate::client_dirs::dsh().ok()?;
     let mut found = false;
     let mut parent = Vec::new();
     let mut main = false;
@@ -448,6 +448,13 @@ mod tests {
         p.record.session("session-1", now)
     }
 
+    #[test]
+    fn subagent_identity_marks_child_without_relying_on_title() {
+        let mut r = rows();
+        r["subagent"] = json!({"val":{"identity":{"label":"reviewer"}}});
+        assert!(read(r, 7100).unwrap().hints.child);
+        assert!(!read(rows(), 7100).unwrap().hints.child);
+    }
     #[test]
     fn idle_until_current_goal_is_explicitly_complete() {
         let mut r = rows();

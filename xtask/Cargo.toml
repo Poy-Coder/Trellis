@@ -8,6 +8,8 @@ default-run = "xtask"
 
 [dependencies]
 anyhow.workspace = true
+rusqlite.workspace = true
+tempfile = "3"
 serde_json.workspace = true
 sha2.workspace = true
 uuid.workspace = true

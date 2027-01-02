@@ -703,8 +703,8 @@ fn inputs(
         }
         "myagents" => {
             let root = p.home.join("sessions-v2");
-            if directory(&root) && regular_path(&p.home.join("sessions.json"), false) {
-                let index_json = crate::myagents::read_index(p.home.join("sessions.json"))?;
+            if directory(&root) {
+                let index_json = crate::myagents::merged_index(&p.home, &mut vec![])?;
                 let mut rows = vec![];
                 for raw in serde_json::from_str::<Vec<&RawValue>>(&index_json)? {
                     #[derive(Deserialize)]

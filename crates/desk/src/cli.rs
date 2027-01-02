@@ -56,7 +56,7 @@ impl Cache {
                 Err(e) => result.errors.push(json!({"id":id,"error":e.to_string()})),
             }
         }
-        use trellis_local::client_paths;
+        use crate::client_dirs as client_paths;
         if let (Ok(claude), Ok(gemini), Ok(opencode)) = (
             crate::client_dirs::claude_roots(),
             client_paths::gemini(),
@@ -145,7 +145,10 @@ fn custom_folder(setting: &str) -> Option<PathBuf> {
     } else {
         PathBuf::from(setting)
     };
-    if folder.parent().is_none() || env::home_dir().as_ref() == Some(&folder) || !directory(&folder)
+    if trellis_local::client_paths::data_path(&folder).is_err()
+        || folder.parent().is_none()
+        || env::home_dir().as_ref() == Some(&folder)
+        || !directory(&folder)
     {
         return None;
     }
@@ -238,6 +241,9 @@ pub(crate) fn memory(
 }
 
 pub(crate) fn read_doc(agent: &str, path: &Path, layer: &str) -> Option<Value> {
+    if !directory(path.parent()?) {
+        return None;
+    }
     crate::file_cache::read(path, "memory-preview", (agent, layer), || {
         read_markdown(agent, path, layer)
     })

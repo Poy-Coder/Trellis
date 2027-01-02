@@ -2651,3 +2651,45 @@ fn missing_git_identity_reports_only_missing_keys_before_snapshot() -> Result<()
     assert!(matches!(sync.sync()?, Outcome::Local));
     Ok(())
 }
+
+#[test]
+fn event_history_is_idempotent_project_specific_and_uses_native_days() -> Result<()> {
+    let (_tmp, v) = setup()?;
+    let first = TimelineEvent {
+        agent: "dsh".into(),
+        session_id: "long".into(),
+        date: "2026-04-06T12:00:00Z".into(),
+        project: "atlas".into(),
+        line: 12,
+        role: "assistant".into(),
+        kind: "发布回报".into(),
+        body: String::new(),
+        source: "transcript.jsonl".into(),
+        digest: format!("{} 已发布 v1.3.0 abc1234", "说明".repeat(250)),
+    };
+    let other = TimelineEvent {
+        line: 22,
+        project: "beta".into(),
+        digest: "不同项目".into(),
+        ..first.clone()
+    };
+    let batch = Batch {
+        sessions: vec![session("long")],
+        events: vec![first, other],
+        ..Default::default()
+    };
+    v.record(batch.clone())?;
+    v.record(batch)?;
+    let loaded = v.browse()?;
+    assert_eq!(loaded.devices[0].1.events.len(), 2);
+    let hits = v.search_history(
+        &json!({"project":"atlas","query":"v1.3.0 abc1234","until":"2026-04-07"}),
+    )?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["line"], 12);
+    let p = Period::for_date("2026-04-06".parse()?, "month", true)?;
+    let key = review::project_review(&v, &p, "atlas")?;
+    let body = v.read_note(&format!("reviews/{key}"))?;
+    assert!(body.contains("abc1234") && !body.contains("不同项目"));
+    Ok(())
+}

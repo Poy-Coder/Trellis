@@ -12,6 +12,9 @@ pub(super) struct History {
     start: String,
     end: String,
     group: bool,
+    project: String,
+    sessions_only: bool,
+    review_page: usize,
     show_children: bool,
     pub(super) query: String,
     selected: Option<(String, String, String)>,
@@ -26,6 +29,8 @@ pub(super) struct History {
 pub(super) struct Row {
     device: usize,
     session: usize,
+    event: Option<vault::Session>,
+    sliced: bool,
     time: chrono::NaiveDateTime,
     words: String,
 }
@@ -54,11 +59,69 @@ impl Library {
                 text.push('\n');
                 text.push_str(&a.path.to_lowercase());
             }
+            let mut sliced = BTreeSet::new();
+            let indices: BTreeMap<_, _> = batch
+                .sessions
+                .iter()
+                .enumerate()
+                .map(|(i, s)| ((&s.agent, &s.session_id), i))
+                .collect();
+            for e in &batch.events {
+                let Some(time) = vault::local_time(&e.date) else {
+                    continue;
+                };
+                let session = indices
+                    .get(&(&e.agent, &e.session_id))
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                let parent = batch.sessions.get(session);
+                if parent.is_some_and(|s| s.derived()) {
+                    continue;
+                }
+                sliced.insert(session);
+                let location = if e.agent == "git" {
+                    e.session_id.clone()
+                } else {
+                    format!("{} #{}", e.source, e.line)
+                };
+                let title = format!(
+                    "{} · {}",
+                    e.kind,
+                    e.digest.chars().take(72).collect::<String>()
+                );
+                let s = vault::Session {
+                    agent: e.agent.clone(),
+                    session_id: e.session_id.clone(),
+                    date: e.date.clone(),
+                    project: e.project.clone(),
+                    title,
+                    digest: e.digest.clone(),
+                    workspace: parent.map(|p| p.workspace.clone()).unwrap_or_default(),
+                    references: vec![location],
+                    ..Default::default()
+                };
+                let words = search_text(&s)
+                    + "\n"
+                    + &e.body.to_lowercase()
+                    + files
+                        .get(&(&s.agent, &s.session_id))
+                        .map_or("", String::as_str);
+                rows.push(Row {
+                    device,
+                    session,
+                    event: Some(s),
+                    time,
+                    words,
+                    sliced: false,
+                });
+            }
             for (session, item) in batch.sessions.iter().enumerate() {
                 if let Some(time) = vault::local_time(&item.date) {
                     rows.push(Row {
                         device,
                         session,
+                        event: None,
+                        sliced: sliced.contains(&session),
                         time,
                         words: search_text(item)
                             + files
@@ -208,6 +271,7 @@ impl History {
         self.body != self.original
     }
     pub(super) fn open(&mut self, lib: &Library, key: &str) {
+        self.review_page = 0;
         self.file = format!("reviews/{key}");
         self.original = lib.notes.get(&self.file).cloned().unwrap_or_default();
         self.body = self.original.clone();
@@ -303,7 +367,7 @@ fn heatmap(
         if ui.rect_contains_pointer(square)
             && period.is_some_and(|p| date >= p.since && date <= p.until)
         {
-            let hint = format!("{date} · {n} 个会话");
+            let hint = format!("{date} · {n} 条记录");
             if n > 0 {
                 if ui
                     .interact(square, ui.scope_id().with(i), egui::Sense::click())
@@ -338,7 +402,15 @@ impl Work {
         let mut all = vec![];
         for row in &lib.timeline {
             let (id, b) = &lib.devices[row.device];
-            let s = &b.sessions[row.session];
+            if self.history.sessions_only && row.event.is_some()
+                || !self.history.sessions_only && row.sliced
+            {
+                continue;
+            }
+            let s = row
+                .event
+                .as_ref()
+                .unwrap_or_else(|| &b.sessions[row.session]);
             let day = row.time.date();
             years.insert(day.year());
             if !self.history.device.is_empty() && &self.history.device != id {
@@ -354,6 +426,8 @@ impl Work {
         let mut children = vec![];
         let mut stats = insights::Stats::default();
         let mut active_devices = BTreeSet::new();
+        let mut days = BTreeMap::new();
+        let mut unique = BTreeSet::new();
         let mut projects = BTreeSet::new();
         let mut agents = BTreeMap::new();
         if let Ok(p) = &range {
@@ -363,13 +437,30 @@ impl Work {
                         children.push((id, s, words));
                         continue;
                     }
-                    stats.add(day, s);
+                    *days.entry(day).or_insert(0usize) += 1;
+                    if s.agent != "git" && unique.insert((id, &s.agent, &s.session_id)) {
+                        *agents.entry(s.agent.as_str()).or_insert(0usize) += 1;
+                    }
                     active_devices.insert(id);
                     if !s.project.is_empty() {
                         projects.insert(&s.project);
                     }
-                    *agents.entry(s.agent.as_str()).or_insert(0usize) += 1;
+
                     list.push((id, s, words));
+                }
+            }
+        }
+        if let Ok(p) = &range {
+            for (id, batch) in &lib.devices {
+                if !self.history.device.is_empty() && id != &self.history.device {
+                    continue;
+                }
+                for s in batch.sessions.iter().filter(|s| !s.derived()) {
+                    if let Some(at) = vault::local_time(&s.date)
+                        .filter(|at| (p.since..=p.until).contains(&at.date()))
+                    {
+                        stats.add(at.date(), s)
+                    }
                 }
             }
         }
@@ -484,7 +575,7 @@ impl Work {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(left);
-                    if let Some(day) = heatmap(ui, range.as_ref().ok(), today, &stats.activity) {
+                    if let Some(day) = heatmap(ui, range.as_ref().ok(), today, &days) {
                         self.history.period = "自定义".into();
                         self.history.start = day.to_string();
                         self.history.end = day.to_string();
@@ -499,9 +590,9 @@ impl Work {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         for (num, label) in [
-                            (stats.activity.len(), "活跃天数"),
+                            (days.len(), "活跃天数"),
                             (projects.len(), "参与项目"),
-                            (list.len(), "主会话"),
+                            (unique.len(), "主会话"),
                         ] {
                             ui.weak(label);
                             ui.label(strong(ui, &num.to_string(), 20.));
@@ -524,7 +615,7 @@ impl Work {
                     ui.painter().rect_filled(bar, 3, c.inset);
                     let mut x = bar.left();
                     for (i, (_, n)) in sorted.iter().enumerate() {
-                        let width = bar.width() * *n as f32 / list.len() as f32;
+                        let width = bar.width() * *n as f32 / unique.len().max(1) as f32;
                         ui.painter().rect_filled(
                             Rect::from_min_size(pos2(x, bar.top()), vec2((width - 1.).max(1.), 7.)),
                             2,
@@ -541,7 +632,7 @@ impl Work {
                             let text = format!(
                                 "{} {:.0}%",
                                 client(a),
-                                *n as f32 * 100. / list.len() as f32
+                                *n as f32 * 100. / unique.len().max(1) as f32
                             );
                             let width = ui
                                 .painter()
@@ -577,6 +668,7 @@ impl Work {
             ui.add_space(8.);
             ui.selectable_value(&mut self.history.group, false, "时间轴");
             ui.selectable_value(&mut self.history.group, true, "按项目");
+            ui.checkbox(&mut self.history.sessions_only, "按会话更新");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.);
                 let reviews = lib
@@ -606,8 +698,23 @@ impl Work {
                 });
             });
         });
-        let key =
-            |id: &String, s: &vault::Session| (id.clone(), s.agent.clone(), s.session_id.clone());
+        let key = |id: &String, s: &vault::Session| {
+            (
+                id.clone(),
+                s.agent.clone(),
+                format!("{}:{}:{:?}", s.session_id, s.date, s.references.first()),
+            )
+        };
+        ui.horizontal_wrapped(|ui| {
+            choose(
+                ui,
+                "history-project",
+                &mut self.history.project,
+                "全部项目",
+                projects.iter().map(|p| ((*p).clone(), (*p).clone())),
+            );
+            ui.weak("本地总结按项目与日期生成");
+        });
         ui.horizontal(|ui| {
             ui.add_space(8.);
             let width = ui.available_width()
@@ -639,22 +746,18 @@ impl Work {
         if self.history.group {
             list.sort_by_key(|(_, a, _)| &a.project);
         }
+        if !self.history.project.is_empty() {
+            list.retain(|(_, s, _)| s.project == self.history.project);
+        }
         let q = self.history.query.trim().to_lowercase();
         if !q.is_empty() {
             list.retain(|(_, _, words)| matches_session(words, &q));
-            ui.weak(format!(
-                "  找到 {} 个会话 · 总结范围不随搜索改变",
-                list.len()
-            ));
+            ui.weak(format!("  找到 {} 条记录 · 搜索不影响总结范围", list.len()));
         }
-        let mut selected =
-            list.iter()
-                .position(|(id, s, _)| {
-                    self.history.selected.as_ref().is_some_and(|(d, a, key)| {
-                        d == *id && *a == s.agent && *key == s.session_id
-                    })
-                })
-                .unwrap_or_default();
+        let mut selected = list
+            .iter()
+            .position(|(id, s, _)| self.history.selected.as_ref() == Some(&key(id, s)))
+            .unwrap_or_default();
         if list.is_empty() {
             empty(
                 ui,
@@ -674,6 +777,8 @@ impl Work {
                 &self.history.device,
                 &self.history.period,
                 self.history.group,
+                &self.history.project,
+                self.history.sessions_only,
             ))
             .auto_shrink([false, false]);
         #[cfg(windows)]
@@ -696,7 +801,14 @@ impl Work {
                 } else {
                     s.title.clone()
                 };
-                line(ui, p, w, &title, weight(15.), c.ink);
+                line(
+                    ui,
+                    p,
+                    w,
+                    &title,
+                    weight(15.),
+                    if s.agent == "git" { c.accent } else { c.ink },
+                );
                 let answer = s
                     .digest
                     .split_once("结论 · ")
@@ -731,8 +843,7 @@ impl Work {
         egui::ScrollArea::vertical()
             .id_salt((
                 "detail",
-                list.get(selected)
-                    .map(|(d, s, _)| (*d, &s.agent, &s.session_id)),
+                list.get(selected).map(|(d, s, _)| key(d, s)),
                 &self.history.file,
             ))
             .auto_shrink([false, false])
@@ -755,13 +866,22 @@ impl Work {
                         }
                         ui.add_enabled_ui(can_generate, |ui| {
                             if ui
-                                .button("生成本地总结")
+                                .button(if self.history.project.is_empty() {
+                                    "生成本地总结".into()
+                                } else {
+                                    format!("生成 {} 项目总结", self.history.project)
+                                })
                                 .on_hover_text("按上方筛选范围生成并保存 Markdown")
                                 .clicked()
                             {
                                 let period = period.clone();
+                                let project = self.history.project.clone();
                                 self.start("生成本地总结", move |app, v| {
-                                    let key = review::basic(v, &period)?;
+                                    let key = if project.is_empty() {
+                                        review::basic(v, &period)?
+                                    } else {
+                                        review::project_review(v, &period, &project)?
+                                    };
                                     let mut change = Change::reload(app, v, "总结已保存")?;
                                     change.review = Some(key);
                                     Ok(change)
@@ -818,7 +938,41 @@ impl Work {
                             if h.edit {
                                 editor(ui, &mut h.body, 12);
                             } else {
-                                markdown(ui, &h.body);
+                                // Large multi-week timelines are paged, never clipped.
+                                let pages = h.body.lines().count().div_ceil(60).max(1);
+                                h.review_page = h.review_page.min(pages - 1);
+                                if pages > 1 {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                h.review_page > 0,
+                                                egui::Button::new("上一页"),
+                                            )
+                                            .clicked()
+                                        {
+                                            h.review_page -= 1
+                                        }
+                                        ui.label(format!("{} / {}", h.review_page + 1, pages));
+                                        if ui
+                                            .add_enabled(
+                                                h.review_page + 1 < pages,
+                                                egui::Button::new("下一页"),
+                                            )
+                                            .clicked()
+                                        {
+                                            h.review_page += 1
+                                        }
+                                    });
+                                }
+                                markdown(
+                                    ui,
+                                    &h.body
+                                        .lines()
+                                        .skip(60 * h.review_page)
+                                        .take(60)
+                                        .collect::<Vec<_>>()
+                                        .join("\n"),
+                                );
                             }
                         });
                     }
@@ -830,6 +984,65 @@ impl Work {
                     return;
                 };
                 ui.label(strong(ui, &s.title, 20.));
+                if s.agent == "git" {
+                    ui.colored_label(
+                        c.accent,
+                        format!("本机 Git · 提交时间 {} · {}", stamp(&s.date), s.project),
+                    );
+                    ui.label(&s.digest);
+                    if ui.button("复制提交哈希").clicked() {
+                        m.copy(ui, s.session_id.clone());
+                    }
+                    return;
+                }
+                let original = lib
+                    .devices
+                    .iter()
+                    .find(|(d, _)| d == id)
+                    .and_then(|(_, b)| {
+                        b.sessions
+                            .iter()
+                            .find(|p| p.agent == s.agent && p.session_id == s.session_id)
+                    })
+                    .unwrap_or(s);
+                let event = !std::ptr::eq(original, s);
+                if event {
+                    if let Some(record) =
+                        lib.devices
+                            .iter()
+                            .find(|(d, _)| d == id)
+                            .and_then(|(_, b)| {
+                                b.events.iter().find(|e| {
+                                    e.session_id == s.session_id
+                                        && e.agent == s.agent
+                                        && e.date == s.date
+                                        && e.digest == s.digest
+                                        && !e.body.is_empty()
+                                })
+                            })
+                    {
+                        ui.collapsing("展开脱敏正文", |ui| {
+                            ui.label(&record.body);
+                        });
+                    }
+                    ui.label(format!(
+                        "原始发生 {} · 会话更新 {}",
+                        stamp(&s.date),
+                        stamp(&original.date)
+                    ));
+                    ui.weak(format!("原会话 · {} · {}", original.title, s.session_id));
+                    if ui.small_button("复制来源定位").clicked() {
+                        m.copy(
+                            ui,
+                            format!(
+                                "{} · {} · {}",
+                                s.agent,
+                                s.session_id,
+                                s.references.join(" ")
+                            ),
+                        )
+                    }
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.weak(format!(
                         "{}   ·   {}   ·   {}   ·   {}",
@@ -840,14 +1053,18 @@ impl Work {
                     ));
                 });
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button("打开原会话")
-                        .on_hover_text("定位本机会话，跨设备时复制定位信息")
-                        .clicked()
+                    if !matches!(s.agent.as_str(), "hermes" | "antigravity")
+                        && ui
+                            .button("打开原会话")
+                            .on_hover_text("定位本机会话，跨设备时复制定位信息")
+                            .clicked()
                     {
-                        self.jump(ui, m, &source(id, s));
+                        self.jump(ui, m, &source(id, original));
                     }
                     ui.add_enabled_ui(self.job.is_none(), |ui| {
+                        if event {
+                            return;
+                        }
                         let label = if id != &self.vault.device {
                             "生成只读摘要"
                         } else if s.model_digest {
@@ -891,7 +1108,11 @@ impl Work {
                     if s.model_digest {
                         "问题与结论摘要 · 模型提炼"
                     } else {
-                        "问题与结论摘要"
+                        if event {
+                            "事件摘要"
+                        } else {
+                            "问题与结论摘要"
+                        }
                     },
                     16.,
                 ));
@@ -958,7 +1179,15 @@ impl Work {
                     ui.weak("未发现文件引用");
                 }
                 if !s.references.is_empty() {
-                    ui.weak(format!("关联工具  {}", s.references.join(" · ")));
+                    ui.weak(format!(
+                        "{}  {}",
+                        if event {
+                            "原文定位"
+                        } else {
+                            "关联工具"
+                        },
+                        s.references.join(" · ")
+                    ));
                 }
                 if !s.workspace.is_empty() {
                     ui.weak(format!("工作区  {}", s.workspace));

@@ -254,6 +254,7 @@ impl SnapshotCheck {
                         .map_err(|_| invalid())?;
                 }
             }
+            ["devices", _, "events.jsonl"] => rows(rel, body, |e: TimelineEvent| e.validate())?,
             ["devices", _, "sessions.jsonl"] => rows(rel, body, |s: Session| {
                 name(&s.agent)?;
                 ensure!(

@@ -35,7 +35,7 @@ pub(crate) fn collect_for(which: &str, docs: &mut Vec<Value>, errors: &mut Vec<V
 }
 fn global_rules(which: &str) -> Vec<Value> {
     let mut out = vec![];
-    use trellis_local::client_paths;
+    use crate::client_dirs as client_paths;
     for (agent, root, names) in [
         ("dsh", client_paths::dsh(), ["AGENTS.md", "MEMORY.md"]),
         (
@@ -78,7 +78,7 @@ fn debit(budget: &mut usize, doc: &Value) -> Result<()> {
 }
 type Reader = fn(&mut Vec<Value>, &mut usize) -> Result<()>;
 fn myagents(docs: &mut Vec<Value>, unreadable: &mut usize) -> Result<()> {
-    let home = trellis_local::client_paths::myagents()?;
+    let home = crate::client_dirs::myagents()?;
     let mut workspaces: BTreeSet<PathBuf> = BTreeSet::new();
 
     // Deserialize only the workspace references. Never report config contents.
@@ -101,7 +101,9 @@ fn myagents(docs: &mut Vec<Value>, unreadable: &mut usize) -> Result<()> {
             let settings = storage::read_json::<Local>(&config, MAX_FILE_BYTES).ok();
             if let Some(local) = settings {
                 for path in local.agents.into_iter().filter_map(|a| a.path).take(256) {
-                    match storage::directory(&path) {
+                    match trellis_local::client_paths::data_path(&path)
+                        .and_then(|_| storage::directory(&path))
+                    {
                         Ok(true) => {
                             workspaces.insert(path);
                         }
