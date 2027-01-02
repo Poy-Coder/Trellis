@@ -203,7 +203,7 @@ fn upgrade(zip: &[u8], root: &Path, save_location: bool) -> Result<()> {
     install::check_install(root)?;
     if dialog(
         &format!(
-            "退出此目录中的工作台和 Hub，备份数据并升级？\n{}\n\n请先保存工作。",
+            "退出此目录中的工作台和 Hub 并升级？校验成功后清除旧程序、升级备份及识别出的 v0.x 旧数据。\n{}\n\n如要保留历史，请先另存数据。",
             root.display()
         ),
         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
@@ -213,7 +213,77 @@ fn upgrade(zip: &[u8], root: &Path, save_location: bool) -> Result<()> {
     }
     request_exit(root)?;
     install::change(root, "--upgrade", zip)?;
+    if let Err(e) = repair_desktop(root) {
+        error(&format!("升级已完成，无法修复失效的桌面快捷方式。{e}"));
+    }
     launch(root, save_location)
+}
+
+pub fn repair_desktop(root: &Path) -> Result<()> {
+    let _com = shell::Com::enter()?;
+    repair_link(&shell::known_folder(true)?, &root.join("Trellis.exe"))
+}
+
+fn repair_link(folder: &Path, exe: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::{
+        core::Interface,
+        Win32::{
+            System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ},
+            UI::Shell::{IShellLinkW, ShellLink},
+        },
+    };
+    install::check_directory(folder)?;
+    let path = folder.join("Trellis.lnk");
+    let Ok(meta) = path.symlink_metadata() else {
+        return Ok(());
+    };
+    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 || meta.len() > 1024 * 1024 {
+        return Ok(());
+    }
+    let original = fs::read(&path)?;
+    // Raw path only. Never resolve, launch or follow network/custom shortcuts.
+    let target = unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let file: IPersistFile = link.cast()?;
+        file.Load(&HSTRING::from(path.as_os_str()), STGM_READ)?;
+        let mut target = vec![0; 32768];
+        let mut args = [0; 256];
+        link.GetPath(&mut target, std::ptr::null_mut(), 4)?;
+        link.GetArguments(&mut args)?;
+        if args[0] != 0 {
+            return Ok(());
+        }
+        shell::buffer_path(&target)
+    };
+    if !target.is_absolute()
+        || !matches!(target.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
+        || !target
+            .file_name()
+            .is_some_and(|s| s.eq_ignore_ascii_case("Trellis.exe"))
+    {
+        return Ok(());
+    }
+    for p in target.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        match p.symlink_metadata() {
+            Ok(m) if m.file_attributes() & 0x400 == 0 => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let scratch = tempfile::tempdir_in(folder)?;
+                shell::create_link(scratch.path(), exe)?;
+                let replacement = scratch.path().join("Trellis.lnk");
+                ensure!(
+                    shell::same_target(&replacement, exe)?
+                        && path.symlink_metadata()?.file_attributes() & 0x400 == 0
+                        && fs::read(&path)? == original,
+                    "快捷方式已变化"
+                );
+                fs::rename(replacement, &path)?;
+                break;
+            }
+            _ => break,
+        }
+    }
+    Ok(())
 }
 
 fn launch(root: &Path, save_location: bool) -> Result<()> {
@@ -236,6 +306,26 @@ mod tests {
         thread,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn repairs_only_a_broken_trellis_link() -> Result<()> {
+        let _com = shell::Com::enter()?;
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path();
+        let link = folder.join("Trellis.lnk");
+        let old = folder.join("old").join("Trellis.exe");
+        let new = folder.join("Trellis.exe");
+        fs::create_dir(folder.join("old"))?;
+        fs::write(&old, b"old")?;
+        fs::write(&new, b"new")?;
+        shell::create_link(folder, &old)?;
+        repair_link(folder, &new)?;
+        assert!(shell::same_target(&link, &old)?);
+        fs::remove_file(&old)?;
+        repair_link(folder, &new)?;
+        assert!(shell::same_target(&link, &new)?);
+        Ok(())
+    }
 
     const CHILD: &str = "TRELLIS_SETUP_TEST_CHILD";
 

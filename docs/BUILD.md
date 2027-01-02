@@ -47,7 +47,7 @@ cargo run --release --locked -p xtask -- notices
 
 ## 生成 Windows 安装包与便携包
 
-`xtask dist` 为分发程序单独映射编译路径，避免把开发者的个人目录、源码路径和构建目录写入发行文件。可用 `python scripts/smoke_setup.py --folder <打包目录>` 独立核对压缩包、安装器载荷、私有路径及隔离目录内的安装、回滚和卸载。追加 `--previous <旧版便携包路径>` 可以验证从指定旧包升级和还原。
+`xtask dist` 为分发程序单独映射编译路径，避免把开发者的个人目录、源码路径和构建目录写入发行文件。可用 `python scripts/smoke_setup.py --folder <打包目录>` 独立核对压缩包、安装器载荷、私有路径及隔离目录内的安装、回滚和卸载。追加 `--previous <旧版便携包路径>` 可以验证从指定旧包升级及清理。
 
 ```powershell
 cargo run --release --locked -p xtask -- dist "target\windows-release"
@@ -63,7 +63,7 @@ python -X utf8 scripts/smoke_mcp.py --bin-dir target\windows-release\bin --all-c
 python -X utf8 scripts/smoke_setup.py --folder target\windows-release
 ```
 
-`smoke_setup.py` 可追加 `--previous` 和一组先前的官方 ZIP，验证原地升级、回退和数据保留。
+`smoke_setup.py` 可追加 `--previous` 和一组先前的官方 ZIP，验证原地升级、事务失败恢复和数据保留。
 
 ## 从 Windows 发布桌面版
 
@@ -78,7 +78,7 @@ python -X utf8 scripts/release.py --verify
 
 将示例版号替换为目标版本。`--candidate` 会提交并验证 Windows 候选包，`--publish` 会提交、推送和正式发布。只有完成授权与核对后才执行发布操作。`--verify` 单独从公开下载地址核验指定版号或当前版。构建和下载产物保存在 `target/releases/`，本机交付记录在 `data/release-evidence.json`。
 
-桌面更新读取 [GitHub 最新正式版校验清单](https://github.com/Poy-Coder/Trellis/releases/latest/download/SHA256SUMS.txt)。保留三段数字版本、现有文件名和双空格分隔格式。官网镜像用 `/downloads/v<版本>/<附件名>` 提供同一份文件。请保留 Windows 安装器的 `--update <绝对目录>` 入口，旧工作台通过它启动新安装器并显示升级确认。官网同步后可运行以下测试，只下载并核对当前平台的发布包。
+桌面优先请求 [官网最新版清单](https://zft.qixingzhuhsou.top/downloads/latest/SHA256SUMS.txt)，仅允许 HTTPS，每次最多 20 秒、两次重定向和 16 KiB。网络错误、非 200 或解析失败时自动回退到 [GitHub 最新正式版校验清单](https://github.com/Poy-Coder/Trellis/releases/latest/download/SHA256SUMS.txt)。保留三段数字版本、现有文件名和双空格分隔格式。先将四个包和清单放到 `/downloads/v<版本>/`，逐项核对下载和 SHA-256，最后原子切换 `/downloads/latest/SHA256SUMS.txt`，使用短缓存或 `no-cache`。包优先从官网获取，失败时回退 GitHub 同版附件，执行前校验 64 位十六进制摘要。请保留 Windows 安装器的 `--update <绝对目录>` 入口，旧工作台通过它启动新安装器并显示升级确认。官网同步后可运行以下测试，只下载并核对当前平台的发布包。
 
 ```powershell
 cargo test --release --locked -p trellis update::tests::live_release -- --ignored

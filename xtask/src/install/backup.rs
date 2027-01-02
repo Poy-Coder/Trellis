@@ -41,7 +41,7 @@ fn verified(folder: &Path) -> Result<Vec<PathBuf>> {
     let mut entries = vec![];
     for name in names() {
         let src = folder.join(&name);
-        if src.try_exists()? {
+        if present(&src)? {
             sum.push_str(&digest(&mut open(&src)?, &name)?);
             entries.push(src);
         }
@@ -56,58 +56,26 @@ fn verified(folder: &Path) -> Result<Vec<PathBuf>> {
     entries.push(marker);
     Ok(entries)
 }
-fn prune(parent: &Path, current: &Path) -> Result<()> {
-    let mut earlier = Vec::new();
-    for entry in fs::read_dir(parent)?.flatten() {
-        let path = entry.path();
-        if path == current
-            || !entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("upgrade-rust-")
-        {
-            continue;
-        }
-        if regular(&path, true).is_ok() && regular(&path.join(MARKER), false).is_ok() {
-            earlier.push((entry.metadata()?.modified()?, path));
-        }
-    }
-    earlier.sort_unstable_by(|a, b| b.cmp(a));
-    let mut kept = 0;
-    for (_, folder) in earlier {
-        if let Ok(entries) = verified(&folder) {
-            if kept < 2 {
-                kept += 1;
-                continue;
-            }
-            for path in entries {
-                fs::remove_file(path)?;
-            }
-            fs::remove_dir(folder)?;
-        }
-    }
-    Ok(())
-}
-pub(super) fn create(root: &Path) -> Result<()> {
+pub(super) fn create(root: &Path) -> Result<Option<PathBuf>> {
     #[cfg(windows)]
     let root = trellis_windows_shell::workspace_root(root);
     let data = root.join("data");
-    if !data.try_exists()? {
-        return Ok(());
+    if !present(&data)? {
+        return Ok(None);
     }
     regular(&data, true)?;
     let mut files = vec![];
     for name in names() {
         let file = data.join(&name);
-        if file.try_exists()? {
+        if present(&file)? {
             files.push((name, open(&file)?));
         }
     }
     if files.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let parent = data.join("backups");
-    if !parent.try_exists()? {
+    if !present(&parent)? {
         fs::create_dir(&parent)?
     }
     regular(&parent, true)?;
@@ -122,38 +90,184 @@ pub(super) fn create(root: &Path) -> Result<()> {
     }
     fresh(&folder.join(MARKER), sums.as_bytes())?;
     verified(&folder).context("数据备份校验失败，未替换程序")?;
-    // A failed retirement must never prevent a verified upgrade.
-    let _ = prune(&parent, &folder);
+    Ok(Some(folder))
+}
+
+// SQLite may create/change shared memory even on a read-only WAL connection.
+// Inspect a private copy of the verified snapshot, never open live files in SQLite.
+fn old_schema(folder: &Path, name: &str, legacy: bool) -> Result<bool> {
+    use rusqlite::{Connection, OpenFlags};
+    let scratch = tempfile::tempdir_in(folder.parent().context("缺少备份目录")?)?;
+    for suffix in ["", "-wal", "-journal"] {
+        let file = format!("{name}{suffix}");
+        let src = folder.join(&file);
+        if present(&src)? {
+            std::io::copy(
+                &mut open(&src)?,
+                &mut fs::File::create_new(scratch.path().join(file))?,
+            )?;
+        }
+    }
+    let db = Connection::open_with_flags(
+        scratch.path().join(name),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")?;
+    let (generic, specific): (i64, i64) = db.query_row(
+        "SELECT count(*) FILTER(WHERE name IN ('tasks','branches')),
+                count(*) FILTER(WHERE name IN ('task_dependencies','work_methods_v1','task_cards_v1','task_meta','note_tasks'))
+         FROM pragma_table_list WHERE schema='main' AND type='table'", [],
+        |r| Ok((r.get(0)?,r.get(1)?)))?;
+    // A lone generic name in an unidentified workspace is ambiguous.
+    Ok(specific > 0 || generic == 2 || legacy && generic == 1)
+}
+
+fn remove_old_db(data: &Path, folder: &Path, name: &str, legacy: bool) -> Result<bool> {
+    if !present(&folder.join(name))? || !old_schema(folder, name, legacy).unwrap_or(false) {
+        return Ok(false);
+    }
+    // Re-check the whole family before removing any member. Never use a db* glob.
+    let mut paths = Vec::new();
+    for suffix in ["", "-wal", "-journal", "-shm"] {
+        let file = format!("{name}{suffix}");
+        let src = data.join(&file);
+        let copy = folder.join(&file);
+        if suffix != "-shm" {
+            ensure!(present(&src)? == present(&copy)?, "日志已变化");
+        }
+        if present(&src)? {
+            let mut input = open(&src)?;
+            if suffix != "-shm" {
+                ensure!(
+                    digest(&mut input, &file)? == digest(&mut open(&copy)?, &file)?,
+                    "数据库已变化"
+                );
+            }
+            paths.push((src, input));
+        }
+    }
+    for (path, input) in paths {
+        drop(input);
+        regular(&path, false)?;
+        fs::remove_file(path)?;
+    }
+    Ok(true)
+}
+
+fn state_file(name: &str) -> bool {
+    ["demo.db", "desk-demo.db"].iter().any(|db| {
+        matches!(
+            name.strip_prefix(db),
+            Some("" | "-wal" | "-shm" | "-journal")
+        )
+    }) || matches!(name, "history-review.json" | "review-roots.json")
+        || [
+            ("project-comparison-", ".json"),
+            ("hubd-demo.", ".log"),
+            (".hub-live-", ".session"),
+        ]
+        .iter()
+        .any(|(a, b)| {
+            name.strip_prefix(a)
+                .and_then(|s| s.strip_suffix(b))
+                .is_some_and(|s| !s.is_empty())
+        })
+}
+
+pub(super) fn retire(root: &Path, legacy: bool, snapshot: Option<&Path>) -> Result<()> {
+    let data = root.join("data");
+    regular(&data, true)?;
+    let parent = data.join("backups");
+    let mut old = legacy;
+    if let Some(folder) = snapshot {
+        // A source checkout can back up its parent workspace, never prune it.
+        ensure!(folder.parent() == Some(&parent), "保留安装目录外的数据");
+        regular(&parent, true)?;
+        verified(folder)?;
+        for name in ["trellis.db", "desk.db"] {
+            old |= remove_old_db(&data, folder, name, legacy)?;
+        }
+    }
+    if old {
+        for e in fs::read_dir(&data)?.flatten() {
+            if e.file_name().to_str().is_some_and(state_file) && regular(&e.path(), false).is_ok() {
+                fs::remove_file(e.path())?;
+            }
+        }
+        let _ = remove_cache(&data.join("demo-feeds"));
+    }
+    if present(&parent)? {
+        regular(&parent, true)?;
+        for e in fs::read_dir(&parent)?.flatten() {
+            let path = e.path();
+            if !e.file_name().to_string_lossy().starts_with("upgrade-rust-") {
+                continue;
+            }
+            if let Ok(files) = verified(&path) {
+                for file in files {
+                    regular(&file, false)?;
+                    fs::remove_file(file)?;
+                }
+                fs::remove_dir(path)?;
+            }
+        }
+    }
     Ok(())
 }
-#[test]
-fn retain_three_verified_snapshots_and_unrelated_files() -> Result<()> {
-    let root = unused(&env::temp_dir());
-    let parent = root.join("data/backups");
-    let other = parent.join("upgrade-rust-manual");
-    fs::create_dir_all(&other)?;
-    fs::write(other.join("mine.txt"), b"private")?;
-    for value in 0..5 {
-        fs::write(root.join("data/desk.db"), [value])?;
-        create(&root)?;
-    }
-    assert_eq!(fs::read(other.join("mine.txt"))?, b"private");
-    assert_eq!(fs::read_dir(&parent)?.count(), 4);
-    for entry in fs::read_dir(&parent)?.flatten() {
-        let path = entry.path();
-        if path == other {
-            continue;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn legacy_upgrade_only_retires_identified_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("app");
+        install(&example(b"old", b"hub"), &root)?;
+        let data = root.join("data");
+        fs::create_dir_all(data.join("backups/upgrade-rust-manual"))?;
+        fs::write(data.join("backups/upgrade-rust-manual/mine.txt"), b"keep")?;
+        fs::write(data.join("desk.db.bak"), b"keep")?;
+        fs::write(data.join("history-review.json"), b"{}")?;
+        Connection::open(data.join("trellis.db"))?
+            .execute_batch("CREATE TABLE tasks(id);CREATE TABLE branches(id);")?;
+        Connection::open(data.join("desk.db"))?.execute_batch("CREATE TABLE task_cards_v1(id);")?;
+        let earlier = create(&root)?.unwrap();
+        change(&root, "--upgrade", &example(b"new", b"new hub"))?;
+        for file in ["trellis.db", "desk.db", "history-review.json"] {
+            assert!(!data.join(file).exists());
         }
-        for file in verified(&path)? {
-            fs::remove_file(file)?
+        assert!(!earlier.exists() && !root.join(PREVIOUS).exists());
+        for file in ["desk.db.bak", "backups/upgrade-rust-manual/mine.txt"] {
+            assert_eq!(fs::read(data.join(file))?, b"keep");
         }
-        fs::remove_dir(path)?;
+        Ok(())
     }
-    fs::remove_file(other.join("mine.txt"))?;
-    fs::remove_dir(other)?;
-    fs::remove_dir(parent)?;
-    fs::remove_file(root.join("data/desk.db"))?;
-    fs::remove_dir(root.join("data"))?;
-    fs::remove_dir(root)?;
-    Ok(())
+
+    #[test]
+    fn current_unknown_corrupt_and_view_only_databases_survive() -> Result<()> {
+        for sql in [
+            "CREATE TABLE desktop_preferences(name);",
+            "CREATE TABLE tasks(id);",
+            "CREATE VIEW work_methods_v1 AS SELECT 1;",
+            "",
+        ] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().join("app");
+            install(&example(b"current", b"hub"), &root)?;
+            let data = root.join("data");
+            fs::create_dir(&data)?;
+            let path = data.join("desk.db");
+            if sql.is_empty() {
+                fs::write(&path, b"unknown")?;
+            } else {
+                Connection::open(&path)?.execute_batch(sql)?;
+            }
+            let original = fs::read(&path)?;
+            change(&root, "--upgrade", &example(b"next", b"next hub"))?;
+            assert_eq!(fs::read(&path)?, original);
+        }
+        Ok(())
+    }
 }

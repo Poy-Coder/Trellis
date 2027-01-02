@@ -1,5 +1,4 @@
-//! The release owner publishes the digest on GitHub. The website is only a
-//! download mirror: it cannot choose the version, URL, digest or command.
+//! Both HTTPS origins can supply a manifest. Derive package URLs locally.
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -40,16 +39,30 @@ fn version(s: &str) -> Option<[u32; 3]> {
 }
 
 pub(crate) fn parse(sums: &str, current: &str) -> Result<Option<Release>> {
-    let suffix = format!("-{PACKAGE}");
+    let mut seen = std::collections::HashSet::new();
+    let mut release = None;
     let mut found = None;
-    for line in sums.lines().filter(|line| line.ends_with(&suffix)) {
+    for line in sums.lines() {
         let (hash, name) = line.split_once("  Trellis-v").context("清单格式错误")?;
-        let tag = name.strip_suffix(&suffix).context("缺少版本")?;
+        let (tag, package) = name.split_once('-').context("缺少版本")?;
         ensure!(
-            found.is_none() && trellis_local::is_sha256(hash),
-            "清单校验值无效或重复"
+            version(tag).is_some() && *release.get_or_insert(tag) == tag,
+            "发布版本无效或不一致"
         );
-        found = Some((tag, hash));
+        ensure!(
+            matches!(
+                package,
+                "windows-x64.zip"
+                    | "windows-x64-setup.exe"
+                    | "macos-arm64.zip"
+                    | "macos-x86_64.zip"
+            ) && seen.insert(package)
+                && trellis_local::is_sha256(hash),
+            "清单文件名或校验值无效或重复"
+        );
+        if package == PACKAGE {
+            found = Some((tag, hash));
+        }
     }
     let (tag, hash) = found.context("缺少当前平台的发布包")?;
     let latest = version(tag).context("发布版本无效")?;
@@ -78,10 +91,29 @@ fn get(url: &str, seconds: u64, redirects: u32) -> Result<ureq::Body> {
     Ok(response.into_body())
 }
 
+const SITE_SUMS: &str = "https://zft.qixingzhuhsou.top/downloads/latest/SHA256SUMS.txt";
+const GITHUB_SUMS: &str =
+    "https://github.com/Poy-Coder/Trellis/releases/latest/download/SHA256SUMS.txt";
+
+fn check_with(
+    current: &str,
+    mut fetch: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<Option<Release>> {
+    let mut attempt = |url: &str| {
+        let bytes = fetch(url)?;
+        parse(std::str::from_utf8(&bytes)?, current)
+    };
+    // A valid equal or older version is authoritative, even during a rollout.
+    attempt(SITE_SUMS).or_else(|_| attempt(GITHUB_SUMS))
+}
+
 pub fn check() -> Result<Option<Release>> {
-    let mut body = get(&format!("{RELEASES}/latest/download/SHA256SUMS.txt"), 20, 4)?;
-    let sums = body.with_config().limit(16 * 1024).read_to_vec()?;
-    parse(std::str::from_utf8(&sums)?, env!("CARGO_PKG_VERSION"))
+    check_with(env!("CARGO_PKG_VERSION"), |url| {
+        Ok(get(url, 20, 2)?
+            .with_config()
+            .limit(16 * 1024)
+            .read_to_vec()?)
+    })
 }
 
 fn verified_copy(mut from: impl Read, mut to: impl Write, hash: &str, limit: u64) -> Result<()> {
@@ -225,6 +257,73 @@ impl Release {
 mod tests {
     use super::*;
 
+    fn manifest(v: &str) -> Vec<u8> {
+        format!("{}  Trellis-v{v}-{PACKAGE}\n", "a".repeat(64)).into_bytes()
+    }
+
+    #[test]
+    fn website_hit_never_requests_github() -> Result<()> {
+        let release = check_with("2.0.0", |url| {
+            assert_eq!(url, SITE_SUMS);
+            Ok(manifest("2.0.1"))
+        })?
+        .unwrap();
+        assert_eq!(release.version, "2.0.1");
+        Ok(())
+    }
+
+    #[test]
+    fn website_failure_or_invalid_response_falls_back() -> Result<()> {
+        for response in [
+            Err(anyhow::anyhow!("HTTP 503")),
+            Err(anyhow::anyhow!("timeout")),
+            Ok(vec![255]),
+            Ok(manifest("02.0.1")),
+            Ok(b"not a manifest".to_vec()),
+        ] {
+            let mut first = Some(response);
+            let release = check_with("2.0.0", |url| match first.take() {
+                Some(value) => {
+                    assert_eq!(url, SITE_SUMS);
+                    value
+                }
+                None => {
+                    assert_eq!(url, GITHUB_SUMS);
+                    Ok(manifest("2.0.1"))
+                }
+            })?
+            .unwrap();
+            assert_eq!(release.version, "2.0.1");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_invalid_hash_or_mixed_manifest_on_both_origins() {
+        let line = String::from_utf8(manifest("2.0.1")).unwrap();
+        for bad in [
+            line[1..].to_owned(),
+            format!("f{line}"),
+            format!("g{}", &line[1..]),
+            format!("{line}junk"),
+            format!("{line}{}  Trellis-v2.0.2-windows-x64.zip", "a".repeat(64)),
+        ] {
+            assert!(check_with("2.0.0", |_| Ok(bad.as_bytes().to_vec())).is_err());
+        }
+    }
+
+    #[test]
+    fn older_or_current_release_does_not_downgrade_or_retry() -> Result<()> {
+        for v in ["0.22.0", "2.0.0", "2.0.1"] {
+            assert!(check_with("2.0.1", |url| {
+                assert_eq!(url, SITE_SUMS);
+                Ok(manifest(v))
+            })?
+            .is_none());
+        }
+        Ok(())
+    }
+
     #[test]
     fn stable_newer_package_for_this_platform_only() {
         let line = |v: &str| format!("{}  Trellis-v{v}-{PACKAGE}\n", "A".repeat(64));
@@ -289,7 +388,7 @@ mod tests {
     #[test]
     #[ignore = "downloads public release files without executing them"]
     fn live_release() -> Result<()> {
-        let mut body = get(&format!("{RELEASES}/latest/download/SHA256SUMS.txt"), 20, 4)?;
+        let mut body = get(SITE_SUMS, 20, 2)?;
         let sums = body.with_config().limit(16 * 1024).read_to_string()?;
         let release = parse(&sums, "0.0.0")?.unwrap();
         let mut package = get(

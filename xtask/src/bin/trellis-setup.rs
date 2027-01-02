@@ -31,7 +31,19 @@ fn run(interactive: bool) -> Result<()> {
                 matches!(op, "--upgrade" | "--rollback" | "--uninstall"),
                 "操作无效"
             );
-            install::change(Path::new(dir), op, zip)
+            let root = std::path::absolute(dir)?;
+            install::change(&root, op, zip)?;
+            // Silent upgrades of isolated portable copies must leave the desktop alone.
+            #[cfg(windows)]
+            if op == "--upgrade"
+                && trellis_windows_shell::setup_location()
+                    .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(root.as_os_str()))
+            {
+                if let Err(e) = gui::repair_desktop(&root) {
+                    eprintln!("升级已完成，无法修复快捷方式。{e}");
+                }
+            }
+            Ok(())
         }
         _ => bail!("请提供新目录，或 --verify、--upgrade、--rollback、--uninstall"),
     }

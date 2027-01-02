@@ -100,6 +100,25 @@ class ReleasePlanTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.new_sources()
 
+    def test_macos_requires_both_jobs_and_stops_on_first_failure(self):
+        run = dict(id=42, head_sha="commit", head_branch="main", event="push",
+                   status="completed", conclusion="success", html_url="test")
+        jobs = [dict(name=f"macOS {arch}", status="completed", conclusion="success", html_url="test")
+                for arch in ("arm64", "x86_64")]
+
+        def wait():
+            with patch.object(release.github, "api", side_effect=[{"workflow_runs": [run]}, {"jobs": jobs}]):
+                return release.github.wait_macos("commit")
+
+        self.assertEqual(wait(), 42)
+        jobs.pop()
+        with self.assertRaises(ValueError):
+            wait()
+        run["status"] = "in_progress"
+        jobs[0]["conclusion"] = "failure"
+        with self.assertRaisesRegex(ValueError, "arm64"):
+            wait()
+
     def test_private_files_are_rejected(self):
         for name in ("data/history-review.json", "crates/.env", "scripts/demo.db", "docs/old.zip"):
             with self.assertRaises(ValueError):

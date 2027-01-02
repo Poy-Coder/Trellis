@@ -14,19 +14,19 @@ Trellis brings work with different AI clients and computers into one Markdown Va
 ## Download and try Trellis
 
 <!-- trellis:downloads:start -->
-[Trellis v2.0.0](https://github.com/Poy-Coder/Trellis/releases/tag/v2.0.0) · [What's new](CHANGELOG.md) · [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/SHA256SUMS.txt)
+[Trellis v2.0.1](https://github.com/Poy-Coder/Trellis/releases/tag/v2.0.1) · [What's new](CHANGELOG.md) · [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/SHA256SUMS.txt)
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 installer (recommended) | [Trellis-v2.0.0-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/Trellis-v2.0.0-windows-x64-setup.exe) |
-| Windows x64 portable | [Trellis-v2.0.0-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/Trellis-v2.0.0-windows-x64.zip) |
-| macOS 14+ · Apple silicon | [Trellis-v2.0.0-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/Trellis-v2.0.0-macos-arm64.zip) |
-| macOS 14+ · Intel | [Trellis-v2.0.0-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.0/Trellis-v2.0.0-macos-x86_64.zip) |
+| Windows x64 installer (recommended) | [Trellis-v2.0.1-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/Trellis-v2.0.1-windows-x64-setup.exe) |
+| Windows x64 portable | [Trellis-v2.0.1-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/Trellis-v2.0.1-windows-x64.zip) |
+| macOS 14+ · Apple silicon | [Trellis-v2.0.1-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/Trellis-v2.0.1-macos-arm64.zip) |
+| macOS 14+ · Intel | [Trellis-v2.0.1-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/Trellis-v2.0.1-macos-x86_64.zip) |
 <!-- trellis:downloads:end -->
 
 On Windows, run the installer or extract the entire portable ZIP and open `Trellis.exe`. On macOS, choose your architecture and drag `Trellis.app` into Applications. The Windows build is unsigned. The Mac build is locally signed and has not been notarized by Apple.
 
-**Upgrading from v0.22?** Quit the desktop and Hub, back up the old data directory and keep it separate. Use a new installation folder on Windows. On macOS, set aside the old `~/Library/Application Support/Trellis/data` before first launch. v2 starts with fresh data and MCP credentials. It does not import the old dashboard database. In Settings, select custom directories again, configure and authorize models, and issue a separate MCP configuration for each client you use.
+**Upgrading from v0.22?** Quit the desktop and Hub, back up the old data directory and keep it separate. The Windows installer supports in-place upgrades. After verification it removes the old program, verified upgrade snapshots and identified legacy databases. Extract portable builds into a new folder. On macOS, set aside the old `~/Library/Application Support/Trellis/data` before first launch. v2 starts with fresh data and MCP credentials. It does not import the old dashboard database. In Settings, select custom directories again, configure and authorize models, and issue a separate MCP configuration for each client you use.
 
 ### Try a source build
 

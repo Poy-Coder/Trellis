@@ -35,9 +35,29 @@ fn regular(path: &Path, dir: bool) -> Result<()> {
     }
     Ok(())
 }
+// Do not follow a dangling link, junction or an ancestor reparse point.
+fn present(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+pub fn check_directory(dir: &Path) -> Result<()> {
+    for part in std::path::absolute(dir)?
+        .ancestors()
+        .filter(|p| p.parent().is_some())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        regular(part, true)?;
+    }
+    Ok(())
+}
 fn verify(dir: &Path) -> Result<&'static [&'static str]> {
     regular(dir, true)?;
-    let native = dir.join(RECEIPT).try_exists()?;
+    let native = present(&dir.join(RECEIPT))?;
     let names: &[&str] = if native { &NAMES } else { &LEGACY };
     let mut actual = vec![];
     for name in names {
@@ -64,6 +84,7 @@ fn verify(dir: &Path) -> Result<&'static [&'static str]> {
     }
 }
 pub fn check_install(dir: &Path) -> Result<()> {
+    check_directory(dir)?;
     verify(dir).map(drop)
 }
 fn cleanup(dir: &Path) -> Result<()> {
@@ -76,7 +97,7 @@ fn cleanup(dir: &Path) -> Result<()> {
 fn transfer(src: &Path, dst: &Path) -> Result<()> {
     let files = verify(src)?;
     for name in files {
-        ensure!(!dst.join(name).try_exists()?, "目标文件已存在")
+        ensure!(!present(&dst.join(name))?, "目标文件已存在")
     }
     let mut moved = Vec::new();
     let result = (|| -> Result<()> {
@@ -100,7 +121,7 @@ fn unused(root: &Path) -> PathBuf {
 }
 pub fn change(root: &Path, op: &str, archive: &[u8]) -> Result<()> {
     let root = std::path::absolute(root)?;
-    regular(&root, true)?;
+    check_directory(&root)?;
     let lock_path = root.join(".trellis-install.lock");
     let lock = fs::File::create_new(&lock_path).context("安装锁已存在，请检查其他安装过程")?;
     let result = replace(&root, op, archive);
@@ -110,7 +131,7 @@ pub fn change(root: &Path, op: &str, archive: &[u8]) -> Result<()> {
 }
 fn replace(root: &Path, op: &str, bytes: &[u8]) -> Result<()> {
     let previous = root.join(PREVIOUS);
-    let had_previous = previous.try_exists()?;
+    let had_previous = present(&previous)?;
     if had_previous {
         let files = verify(&previous)?;
         ensure!(
@@ -118,15 +139,18 @@ fn replace(root: &Path, op: &str, bytes: &[u8]) -> Result<()> {
             "旧版备份中存在其他文件，请核对"
         );
     }
-    if op == "--rollback" && !root.join(NAMES[0]).try_exists()? {
+    if op == "--rollback" && !present(&root.join(NAMES[0]))? {
         transfer(&previous, root)?;
         fs::remove_dir(previous)?;
         return Ok(());
     }
-    verify(root)?;
-    if op == "--upgrade" || op == "--rollback" {
-        backup::create(root)?;
-    }
+    let files = verify(root)?;
+    let legacy = files == LEGACY || legacy_version(root)?;
+    let snapshot = if op == "--upgrade" || op == "--rollback" {
+        backup::create(root)?
+    } else {
+        None
+    };
     let staged = unused(root);
     let source = match op {
         "--upgrade" => {
@@ -178,6 +202,12 @@ fn replace(root: &Path, op: &str, bytes: &[u8]) -> Result<()> {
         }
         return result;
     }
+    // transfer() checked the complete destination inside the transaction.
+    // From here on a locked remnant must not turn success into a rollback.
+    if op == "--upgrade" && VERSION.starts_with("2.") {
+        retire(root, legacy, snapshot.as_deref());
+        return Ok(());
+    }
     if op == "--upgrade" {
         fs::remove_dir(staged)?
     }
@@ -190,9 +220,114 @@ fn replace(root: &Path, op: &str, bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+fn legacy_version(root: &Path) -> Result<bool> {
+    let mut header = Vec::new();
+    fs::File::open(root.join(NAMES[4]))?
+        .take(100)
+        .read_to_end(&mut header)?;
+    let Some(version) = header
+        .strip_prefix(b"Trellis 0.")
+        .and_then(|s| s.split(|b| *b == b' ').next())
+    else {
+        return Ok(false);
+    };
+    let mut parts = version.split(|b| *b == b'.');
+    let minor = parts
+        .next()
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .and_then(|s| s.parse::<u8>().ok());
+    Ok(matches!(minor, Some(13..=22))
+        && parts
+            .next()
+            .is_some_and(|s| !s.is_empty() && s.iter().all(u8::is_ascii_digit))
+        && parts.next().is_none())
+}
+
+// A directory name alone is not proof of an installer-owned stage.
+fn retire(root: &Path, legacy: bool, snapshot: Option<&Path>) {
+    if let Ok(entries) = fs::read_dir(root) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name != PREVIOUS && !name.starts_with(".trellis-stage-") {
+                continue;
+            }
+            let path = e.path();
+            if regular(&path, true).is_err() {
+                continue;
+            }
+            if fs::remove_dir(&path).is_err()
+                && verify(&path).is_ok_and(|files| {
+                    fs::read_dir(&path).is_ok_and(|entries| entries.count() == files.len())
+                })
+            {
+                let _ = cleanup(&path);
+            }
+        }
+    }
+    let _ = remove_cache(&root.join("Trellis.exe.WebView2"));
+    let _ = backup::retire(root, legacy, snapshot);
+}
+
+// Only used for the two explicitly disposable cache trees. Preflight the
+// entire tree before removing anything. Never recurse through a reparse point.
+fn remove_cache(dir: &Path) -> Result<()> {
+    let mut dirs = vec![dir.to_owned()];
+    let mut files = Vec::new();
+    let mut index = 0;
+    while index < dirs.len() {
+        regular(&dirs[index], true)?;
+        for e in fs::read_dir(&dirs[index])? {
+            let p = e?.path();
+            if p.symlink_metadata()?.is_dir() {
+                regular(&p, true)?;
+                dirs.push(p);
+            } else {
+                regular(&p, false)?;
+                files.push(p);
+            }
+        }
+        index += 1;
+    }
+    for p in files {
+        regular(&p, false)?;
+        fs::remove_file(p)?;
+    }
+    for p in dirs.into_iter().rev() {
+        regular(&p, true)?;
+        fs::remove_dir(p)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn locked_hub_rolls_back_desktop_before_any_retirement() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("old");
+        install(&example(b"old", b"old hub"), &root)?;
+        fs::create_dir(root.join("data"))?;
+        fs::write(root.join("data/history-review.json"), b"old state")?;
+        fs::create_dir(root.join("Trellis.exe.WebView2"))?;
+        use std::os::windows::fs::OpenOptionsExt;
+        let _locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(root.join("hubd.exe"))?;
+        assert!(change(&root, "--upgrade", &example(b"next", b"next hub")).is_err());
+        check_install(&root)?;
+        assert_eq!(fs::read(root.join("Trellis.exe"))?, b"old");
+        assert_eq!(
+            fs::read(root.join("data/history-review.json"))?,
+            b"old state"
+        );
+        assert!(root.join("Trellis.exe.WebView2").is_dir());
+        Ok(())
+    }
+
     #[test]
     fn replace_restore_remove_and_reinstall_keep_work() -> Result<()> {
         let dir = unused(&env::temp_dir());
@@ -204,8 +339,9 @@ mod tests {
         fs::write(&work, b"notes")?;
         change(&dir, "--upgrade", &b)?;
         assert_eq!(fs::read(dir.join(NAMES[1]))?, b"new-hub");
-        change(&dir, "--rollback", &b)?;
-        assert_eq!(fs::read(dir.join(NAMES[0]))?, b"old");
+        assert!(!dir.join(PREVIOUS).exists());
+        assert!(change(&dir, "--rollback", &b).is_err());
+        assert_eq!(fs::read(dir.join(NAMES[0]))?, b"new");
         change(&dir, "--upgrade", &b)?;
         change(&dir, "--uninstall", &b)?;
         assert!(!dir.join(NAMES[0]).exists());
