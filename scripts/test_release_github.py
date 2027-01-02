@@ -118,8 +118,13 @@ class ReleaseGitHubTests(unittest.TestCase):
                                                   dict(run, id=2, event="pull_request"),
                                                   dict(run, id=3, head_sha="b" * 40),
                                                   dict(run, id=4, event="push"), run]}
+        self.api.side_effect = [self.api.return_value, {"jobs": [
+            dict(name=f"macOS {arch}", status="completed", conclusion="success", html_url="test")
+            for arch in ("arm64", "x86_64")
+        ]}]
         self.assertEqual(gh.wait_macos(self.commit, branch=branch), 7)
-        self.assertIn("branch=release%2Fv1.2.3-native", self.api.call_args.args[0])
+        self.assertIn("branch=release%2Fv1.2.3-native", self.api.call_args_list[0].args[0])
+        self.api.assert_called_with("actions/runs/7/jobs")
 
     def test_macos_rejects_wrong_commit_and_wrong_digest_before_writing(self):
         path = self.folder / f"Trellis-v{self.version}-macos-arm64.zip"
