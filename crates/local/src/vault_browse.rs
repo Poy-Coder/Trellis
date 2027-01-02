@@ -43,7 +43,10 @@ impl Vault {
             let root = self.slot(device)?;
             let mut batch = Batch {
                 sessions: display_rows(&root.join("sessions.jsonl"), issues),
-                events: display_rows(&root.join("events.jsonl"), issues),
+                events: self.events(device, Some(issues)).unwrap_or_else(|_| {
+                    issues.push(format!("{device} · 事件索引读取失败"));
+                    vec![]
+                }),
                 artifacts: display_rows(&root.join("artifacts.jsonl"), issues),
                 ..Default::default()
             };

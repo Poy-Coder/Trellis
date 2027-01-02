@@ -16,14 +16,14 @@ Trellis 把多台电脑上与不同 AI 合作的记录汇入一个 Markdown Vaul
 ## 下载与试用
 
 <!-- trellis:downloads:start -->
-[Trellis v2.0.1](https://github.com/Poy-Coder/Trellis/releases/tag/v2.0.1) · [更新记录](CHANGELOG.md) · [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/SHA256SUMS.txt)
+[Trellis v2.0.2](https://github.com/Poy-Coder/Trellis/releases/tag/v2.0.2) · [更新记录](CHANGELOG.md) · [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.2/SHA256SUMS.txt)
 
 | 系统 | 下载 |
 | --- | --- |
-| Windows x64 安装与升级（推荐） | [Trellis-v2.0.1-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/Trellis-v2.0.1-windows-x64-setup.exe) |
-| Windows x64 便携版 | [Trellis-v2.0.1-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/Trellis-v2.0.1-windows-x64.zip) |
-| macOS 14+ · Apple 芯片 | [Trellis-v2.0.1-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/Trellis-v2.0.1-macos-arm64.zip) |
-| macOS 14+ · Intel | [Trellis-v2.0.1-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/Trellis-v2.0.1-macos-x86_64.zip) |
+| Windows x64 安装与升级（推荐） | [Trellis-v2.0.2-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.2/Trellis-v2.0.2-windows-x64-setup.exe) |
+| Windows x64 便携版 | [Trellis-v2.0.2-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.2/Trellis-v2.0.2-windows-x64.zip) |
+| macOS 14+ · Apple 芯片 | [Trellis-v2.0.2-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.2/Trellis-v2.0.2-macos-arm64.zip) |
+| macOS 14+ · Intel | [Trellis-v2.0.2-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.2/Trellis-v2.0.2-macos-x86_64.zip) |
 <!-- trellis:downloads:end -->
 
 Windows 可运行安装器，或完整解压便携包后打开 `Trellis.exe`。macOS 请选对应架构，将 `Trellis.app` 拖入「应用程序」。Windows 发行程序未签名，Mac 版使用本地签名，未经 Apple 公证。

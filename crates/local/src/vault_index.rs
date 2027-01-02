@@ -14,6 +14,19 @@ fn stamp(meta: &fs::Metadata) -> Option<i64> {
 }
 
 impl Vault {
+    // Event files, unlike immutable memory bodies, may be replaced on every scan.
+    pub(super) fn events(
+        &self,
+        device: &str,
+        issues: Option<&mut Vec<String>>,
+    ) -> Result<Vec<TimelineEvent>> {
+        events::read(&self.slot(device)?, issues)
+    }
+
+    pub(crate) fn migrate_local_events(&self) -> Result<()> {
+        events::migrate(&self.slot(&self.device)?)
+    }
+
     fn cache(&self) -> Option<Connection> {
         let file = self.state().join("index.db");
         storage::open_regular(&file).ok()?;

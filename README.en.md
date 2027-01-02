@@ -14,14 +14,14 @@ Trellis brings work with different AI clients and computers into one Markdown Va
 ## Download and try Trellis
 
 <!-- trellis:downloads:start -->
-[Trellis v2.0.1](https://github.com/Poy-Coder/Trellis/releases/tag/v2.0.1) · [What's new](CHANGELOG.md) · [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/SHA256SUMS.txt)
+[Trellis v2.0.2](https://github.com/Poy-Coder/Trellis/releases/tag/v2.0.2) · [What's new](CHANGELOG.md) · [SHA256SUMS.txt](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.2/SHA256SUMS.txt)
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 installer (recommended) | [Trellis-v2.0.1-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/Trellis-v2.0.1-windows-x64-setup.exe) |
-| Windows x64 portable | [Trellis-v2.0.1-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/Trellis-v2.0.1-windows-x64.zip) |
-| macOS 14+ · Apple silicon | [Trellis-v2.0.1-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/Trellis-v2.0.1-macos-arm64.zip) |
-| macOS 14+ · Intel | [Trellis-v2.0.1-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.1/Trellis-v2.0.1-macos-x86_64.zip) |
+| Windows x64 installer (recommended) | [Trellis-v2.0.2-windows-x64-setup.exe](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.2/Trellis-v2.0.2-windows-x64-setup.exe) |
+| Windows x64 portable | [Trellis-v2.0.2-windows-x64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.2/Trellis-v2.0.2-windows-x64.zip) |
+| macOS 14+ · Apple silicon | [Trellis-v2.0.2-macos-arm64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.2/Trellis-v2.0.2-macos-arm64.zip) |
+| macOS 14+ · Intel | [Trellis-v2.0.2-macos-x86_64.zip](https://github.com/Poy-Coder/Trellis/releases/download/v2.0.2/Trellis-v2.0.2-macos-x86_64.zip) |
 <!-- trellis:downloads:end -->
 
 On Windows, run the installer or extract the entire portable ZIP and open `Trellis.exe`. On macOS, choose your architecture and drag `Trellis.app` into Applications. The Windows build is unsigned. The Mac build is locally signed and has not been notarized by Apple.
